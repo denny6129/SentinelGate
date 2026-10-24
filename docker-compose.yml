@@ -1,1 +1,13 @@
 # SentinelGate
+services:
+  target-app:
+    image: bkimminich/juice-shop:latest
+    container_name: target-app
+    ports:
+      - "3000:3000"
+    networks:
+      - sentinelgate-net
+
+networks:
+  sentinelgate-net:
+    driver: bridge
