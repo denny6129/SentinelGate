@@ -1,3 +1,4 @@
-from .http_client import HTTPClient
+from .engine import ExecutionEngine, TargetNotAllowedError
+from .http_client import HttpClient, HttpResult
 
-__all__ = ["HTTPClient"]
+__all__ = ["ExecutionEngine", "TargetNotAllowedError", "HttpClient", "HttpResult"]
