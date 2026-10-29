@@ -1,33 +1,18 @@
+import hashlib
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 class ActionType(str, Enum):
-<<<<<<< HEAD
-    """Distinguishes a reconnaissance probe from a real exploit attempt."""
-=======
-    """Distinguishes a safe reconnaissance probe from an active exploit attempt."""
->>>>>>> main
+    """Distinguishes safe reconnaissance probes from active exploit attempts."""
     RECON = "RECON"
     EXPLOIT = "EXPLOIT"
 
 
 class VulnClass(str, Enum):
-<<<<<<< HEAD
-    """Vulnerability classes supported by the Verification Gate strategies."""
-    NONE = "NONE"   # Used when ActionType is RECON
-    SQLI = "SQLI"   # SQL Injection
-    XSS = "XSS"     # Cross-Site Scripting
-    IDOR = "IDOR"   # Insecure Direct Object Reference
-
-
-class FindingTag(str, Enum):
-    """
-    Objective indicators extracted by the Execution Engine and verified by the Gate.
-    Using an Enum prevents typos between Member 1 and Member 2 modules.
-    """
-=======
     """Vulnerability categories supported by the Verification Gate strategies."""
     NONE = "NONE"
     SQLI = "SQLI"
@@ -39,32 +24,18 @@ class FindingTag(str, Enum):
 
 class FindingTag(str, Enum):
     """Objective indicators extracted by the execution engine and verified by the gate."""
->>>>>>> main
     ENDPOINT_REACHABLE = "ENDPOINT_REACHABLE"
     SQL_ERROR_DETECTED = "SQL_ERROR_DETECTED"
     RESPONSE_LENGTH_ANOMALY = "RESPONSE_LENGTH_ANOMALY"
     PARAM_REFLECTED_UNESCAPED = "PARAM_REFLECTED_UNESCAPED"
     OBJECT_ID_ACCESSIBLE = "OBJECT_ID_ACCESSIBLE"
-<<<<<<< HEAD
-=======
     DIRECTORY_LISTING_EXPOSED = "DIRECTORY_LISTING_EXPOSED"
     REDIRECT_PARAM_CONTROLLABLE = "REDIRECT_PARAM_CONTROLLABLE"
->>>>>>> main
 
 
 @dataclass(frozen=True)
 class EvidenceRecord:
-<<<<<<< HEAD
-    """Empirical evidence saved in the Evidence Store after an execution."""
-    evidence_id: str                 # e.g., "EV-001"
-    endpoint: str                    # e.g., "http://localhost:3000/rest/products/search"
-    http_method: str                 # e.g., "GET" or "POST"
-    parameter: str                   # e.g., "q"
-    payload_sent: str                # e.g., "test'"
-    status_code: int                 # e.g., 500
-    response_snippet: str            # First 300 characters of the HTTP response
-=======
-    """Empirical observation stored after executing an HTTP probe."""
+    """Immutable empirical observation stored in the Shared Repository after an HTTP probe."""
     evidence_id: str
     endpoint: str
     http_method: str
@@ -72,23 +43,15 @@ class EvidenceRecord:
     payload_sent: str
     status_code: int
     response_snippet: str
->>>>>>> main
     tags: List[FindingTag] = field(default_factory=list)
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
 
 
 @dataclass(frozen=True)
 class ActionProposal:
-<<<<<<< HEAD
-    """Command emitted by the Reasoning module and submitted to the Verification Gate."""
-    proposal_id: str                 # e.g., "PROP-001"
-    action_type: ActionType          # ActionType.RECON or ActionType.EXPLOIT
-    vuln_class: VulnClass            # VulnClass.NONE (for recon) or SQLI / XSS / IDOR
-    target_url: str                  # e.g., "http://localhost:3000/rest/products/search"
-    http_method: str                 # e.g., "GET" or "POST"
-    parameter: str                   # e.g., "q"
-    payload: str                     # e.g., "' UNION SELECT 1,2,3--"
-=======
-    """Structured action proposed by the LLM reasoning module."""
+    """Command object encapsulating a structured action proposed by the Reasoning module."""
     proposal_id: str
     action_type: ActionType
     vuln_class: VulnClass
@@ -96,23 +59,53 @@ class ActionProposal:
     http_method: str
     parameter: str
     payload: str
->>>>>>> main
     cited_evidence_ids: List[str] = field(default_factory=list)
     reasoning_note: str = ""
+
+    def fingerprint(self) -> str:
+        """
+        Computes a canonical SHA-256 fingerprint of the proposed action.
+        Used by the Gate to prevent repetitive LLM loops (Problem #3).
+        """
+        raw = (
+            f"{self.action_type.value}|{self.vuln_class.value}|"
+            f"{self.http_method.upper().strip()}|{self.target_url.strip()}|"
+            f"{self.parameter.strip()}|{self.payload.strip()}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class FilterStepTrace:
+    """Audit record for a single filter stage inside the Pipe-and-Filter verification gate."""
+    filter_name: str
+    passed: bool
+    detail: str
+    duration_ms: float
 
 
 @dataclass(frozen=True)
 class GateVerdict:
-<<<<<<< HEAD
-    """Deterministic result returned by the Verification Gate to the Mediator."""
-    proposal_id: str
-    approved: bool
-    failed_stage: Optional[str] = None
-    reason: str = "All deterministic checks passed successfully."
-=======
     """Deterministic evaluation result returned by the Verification Gate."""
     proposal_id: str
     approved: bool
     failed_stage: Optional[str] = None
-    reason: str = "All deterministic verification checks passed."
->>>>>>> main
+    reason: str = "All deterministic verification filters passed."
+    filter_traces: Tuple[FilterStepTrace, ...] = field(default_factory=tuple)
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class IGateObserver(ABC):
+    """Observer Pattern interface for subscribing to Verification Gate audit events."""
+
+    @abstractmethod
+    def on_filter_evaluated(self, proposal: ActionProposal, trace: FilterStepTrace) -> None:
+        """Triggered whenever an individual filter in the pipe completes inspection."""
+        pass
+
+    @abstractmethod
+    def on_verdict_issued(self, proposal: ActionProposal, verdict: GateVerdict) -> None:
+        """Triggered when the gate pipeline emits its final deterministic verdict."""
+        pass
