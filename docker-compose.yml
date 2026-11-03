@@ -1,13 +1,52 @@
-# SentinelGate
 services:
+  # CONTAINER 2 nel diagramma: target sandboxed, raggiungibile SOLO
+  # dalla rete interna sentinelgate-net, nessuna porta esposta sull'host
+  # di default (si può scommentare "ports" qui sotto solo per debug manuale).
   target-app:
     image: bkimminich/juice-shop:latest
     container_name: target-app
-    ports:
-      - "3000:3000"
+    networks:
+      - sentinelgate-net
+    # ports:
+    #   - "3000:3000"   # scommenta SOLO per ispezionare il target da browser durante il debug
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('http').get('http://localhost:3000', r => process.exit(r.statusCode===200?0:1)).on('error', () => process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  # CONTAINER 1 nel diagramma: l'applicazione SentinelGate.
+  sentinelgate-core:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sentinelgate-core
+    depends_on:
+      target-app:
+        condition: service_healthy
+    environment:
+      SENTINELGATE_TARGET_URL: "http://target-app:3000"
+      SENTINELGATE_ALLOWED_HOSTS: "target-app"
+      SENTINELGATE_EVIDENCE_PATH: "/app/data/evidence.json"
+      SENTINELGATE_AUDIT_LOG_PATH: "/app/data/audit.jsonl"
+      SENTINELGATE_HTTP_TIMEOUT: "8.0"
+      # Chiave per il backend LLM scelto (Opzione A nel diagramma) — da
+      # valorizzare in un file .env locale, mai committato (vedi .gitignore).
+      # GROQ_API_KEY: ${GROQ_API_KEY}
+    volumes:
+      - sentinelgate-data:/app/data
     networks:
       - sentinelgate-net
 
 networks:
+  # Rete isolata: sentinelgate-core e target-app si parlano solo qui dentro.
+  # Non è "internal: true" perché sentinelgate-core deve poter raggiungere
+  # il backend LLM esterno (Opzione A: hosted cloud API) — se si usa solo
+  # un backend locale (Opzione B), si può impostare "internal: true" per
+  # un isolamento più stretto.
   sentinelgate-net:
     driver: bridge
+
+volumes:
+  sentinelgate-data:
