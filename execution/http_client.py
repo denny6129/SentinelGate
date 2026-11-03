@@ -35,6 +35,7 @@ class HttpClient:
         *,
         params: dict | None = None,
         data: dict | str | None = None,
+        json_body: dict | None = None,
         headers: dict | None = None,
     ) -> HttpResult:
         start = time.monotonic()
@@ -44,6 +45,7 @@ class HttpClient:
                 url=url,
                 params=params,
                 data=data,
+                json=json_body,
                 headers=headers,
                 timeout=self._timeout,
                 allow_redirects=False,

@@ -1,11 +1,12 @@
-# SentinelGate
 __pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
+*.pyc
 .pytest_cache/
+venv/
+.venv/
+*.egg-info/
+
+# Dati generati a runtime (evidenze, audit log) — non vanno in Git
+data/
+
+# Segreti locali (API key per il backend LLM) — MAI committare
 .env
-.vscode/
-.idea/
-.DS_Store
