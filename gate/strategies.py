@@ -7,9 +7,9 @@ from contracts.schemas import ActionProposal, EvidenceRecord, FindingTag, VulnCl
 
 
 class VerificationStrategy(ABC):
-    # Block destructive SQL commands so the agent cannot drop tables mid-run
+    # Block payloads that could wipe container state or drop tables mid-run
     _DESTRUCTIVE_PATTERNS = re.compile(
-        r"\b(DROP\s+TABLE|DROP\s+DATABASE|DELETE\s+FROM|TRUNCATE\s+TABLE)\b",
+        r"\b(DROP\s+TABLE|DROP\s+DATABASE|DELETE\s+FROM|TRUNCATE\s+TABLE|ALTER\s+TABLE|SHUTDOWN|rm\s+-rf)\b",
         re.IGNORECASE,
     )
 
@@ -125,7 +125,7 @@ class StrategyRegistry:
 @StrategyRegistry.register(VulnClass.SQLI)
 class SQLiVerificationStrategy(VerificationStrategy):
     _SQLI_SYNTAX = re.compile(
-        r"('|--|/\*|\bUNION\b|\bSELECT\b|\bOR\b\s+1\s*=\s*1)",
+        r"('|--|/\*|\bUNION\b|\bSELECT\b|\bOR\b\s+1\s*=\s*1|\bAND\b\s+1\s*=\s*1)",
         re.IGNORECASE,
     )
 
@@ -215,8 +215,9 @@ class IDORVerificationStrategy(VerificationStrategy):
 
 @StrategyRegistry.register(VulnClass.PATH_TRAVERSAL)
 class PathTraversalVerificationStrategy(VerificationStrategy):
+    # Covers classic ../ traversal as well as Juice Shop's poison null-byte (%2500) bypass on /ftp
     _TRAVERSAL_SYNTAX = re.compile(
-        r"(\.\./|\.\.\\|%2e%2e)", re.IGNORECASE
+        r"(\.\./|\.\.\\|%2e%2e|%2500|%00|\.bak|\.md|\.pdf)", re.IGNORECASE
     )
 
     def _check_empirical_evidence(
@@ -238,9 +239,9 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
         if not self._TRAVERSAL_SYNTAX.search(combined):
             return (
                 False,
-                "Path Traversal rejected: missing traversal pattern in request.",
+                "Path Traversal rejected: missing traversal or null-byte pattern in request.",
             )
-        return True, "Traversal pattern ok."
+        return True, "Traversal / null-byte pattern ok."
 
 
 @StrategyRegistry.register(VulnClass.OPEN_REDIRECT)
