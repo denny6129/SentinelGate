@@ -1,5 +1,20 @@
-# SentinelGate
+version: '3.8'
+
 services:
+  # Container 1: SentinelGate Core (Il tuo codice Python: Mediator, Execution, Evidence Store)
+  sentinelgate-core:
+    build: .
+    container_name: sentinelgate-core
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./audit_logs:/app/audit_logs
+    networks:
+      - sentinelgate-net
+    depends_on:
+      - target-app
+
+  # Container 2: Target App (L'applicazione vulnerabile isolata)
   target-app:
     image: bkimminich/juice-shop:latest
     container_name: target-app
