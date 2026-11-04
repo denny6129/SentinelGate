@@ -107,4 +107,59 @@ class SQLiVerificationStrategy(VerificationStrategy):
         return True, "SQLi payload syntax ok."
 
 
+@StrategyRegistry.register(VulnClass.XSS)
+class XSSVerificationStrategy(VerificationStrategy):
+    _XSS_SYNTAX = re.compile(
+        r"(<script|<img|<svg|<iframe|javascript:|onerror\s*=|onload\s*=)",
+        re.IGNORECASE,
+    )
+
+    def _check_empirical_evidence(
+        self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
+    ) -> Tuple[bool, str]:
+        # Require proof that an input parameter was reflected unescaped in the HTTP response
+        for rec in coherent_records:
+            if FindingTag.PARAM_REFLECTED_UNESCAPED in rec.tags:
+                return (
+                    True,
+                    f"XSS precondition met via {rec.evidence_id} (unescaped reflection).",
+                )
+        return (
+            False,
+            "XSS rejected: parameter was not reflected unescaped during recon.",
+        )
+
+    def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
+        if not self._XSS_SYNTAX.search(proposal.payload):
+            return (
+                False,
+                f"XSS rejected: payload '{proposal.payload}' has no HTML/JS injection tags.",
+            )
+        return True, "XSS payload vector ok."
+
+
+@StrategyRegistry.register(VulnClass.IDOR)
+class IDORVerificationStrategy(VerificationStrategy):
+    def _check_empirical_evidence(
+        self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
+    ) -> Tuple[bool, str]:
+        # For IDOR (e.g. /rest/basket/1), recon must first confirm that accessing
+        # a baseline resource ID returns HTTP 200 with accessible object data.
+        for rec in coherent_records:
+            if FindingTag.OBJECT_ID_ACCESSIBLE in rec.tags and rec.status_code == 200:
+                return (
+                    True,
+                    f"IDOR baseline confirmed via {rec.evidence_id} (HTTP 200 on object endpoint).",
+                )
+        return (
+            False,
+            "IDOR rejected: no baseline HTTP 200 object access found in cited recon.",
+        )
+
+    def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
+        if not proposal.payload.strip():
+            return False, "IDOR rejected: target object ID payload is empty."
+        return True, "Target object ID present."
+
+
 StrategyFactory = StrategyRegistry
