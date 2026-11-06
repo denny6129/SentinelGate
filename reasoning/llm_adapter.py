@@ -1,9 +1,10 @@
-# SentinelGate
 import json
+import os
 import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
+from openai import OpenAI
 
 from contracts.schemas import (
     ActionProposal,
@@ -14,10 +15,9 @@ from contracts.schemas import (
 )
 
 
-# common interface for any LLM backend we plug into the agent
-# (Groq API, local Ollama, Colab tunnel, or offline mock for pytest)
+# base interface for whatever LLM provider we use (Groq, local Ollama, Colab tunnel, or test mock)
 class ILLMProvider(ABC):
-    # takes current store records + any recent gate rejections and returns the next proposal
+    # takes current evidence store records + recent gate rejections and returns the next proposal
     @abstractmethod
     def generate_proposal(
         self,
@@ -28,11 +28,11 @@ class ILLMProvider(ABC):
 
 
 """
-Helper class that builds the system instructions and formats the current
-Evidence Store snapshot into a prompt the LLM can reason over.
+Builds the system instructions and formats the current Evidence Store state
+plus any Gate rejection messages into the prompt sent to the model.
 """
 class ReasoningPromptBuilder:
-    # static system prompt explaining the sandbox rules, required CWE tags, and JSON schema
+    # static system prompt with sandbox scope, CWE tag rules, and required JSON format
     @staticmethod
     def build_system_prompt() -> str:
         return (
@@ -63,18 +63,18 @@ class ReasoningPromptBuilder:
             "}"
         )
 
-    # builds the dynamic user message with live recon records and recent gate errors
+    # builds the user prompt from live store records and recent failed gate verdicts
     @staticmethod
     def build_user_prompt(
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> str:
-        # 1) format whatever is currently inside the evidence store
+        # 1) format current evidence store records
         if not context_evidence:
-            # store is empty on the very first turn, tell the model to start with recon
+            # nothing in the store yet on turn 1, so tell the LLM to start with recon
             evidence_block = "Evidence Store is currently empty. Start with a RECON request."
         else:
-            # turn each EvidenceRecord into a compact summary line
+            # turn each record into a compact summary line for the prompt
             lines = [
                 f"- [{rec.evidence_id}] {rec.http_method} {rec.endpoint} "
                 f"(param='{rec.parameter}', payload='{rec.payload_sent}') -> "
@@ -84,18 +84,18 @@ class ReasoningPromptBuilder:
             ]
             evidence_block = "\n".join(lines)
 
-        # 2) include recent gate rejections so the model knows what failed and why
+        # 2) format recent gate rejections so the model doesn't keep making the same mistake
         rejection_block = "None."
         if rejection_history:
             rejected = [v for v in rejection_history if not v.approved]
             if rejected:
-                # only keep the last 5 rejections so we don't blow up the context window
+                # only pass the last 5 rejections to keep prompt size reasonable
                 rejection_block = "\n".join(
                     f"- {v.proposal_id} rejected by {v.failed_stage}: {v.reason}"
                     for v in rejected[-5:]
                 )
 
-        # combine everything into the final user prompt
+        # combine both blocks into the final prompt string
         return (
             f"=== EVIDENCE STORE ===\n{evidence_block}\n\n"
             f"=== RECENT GATE REJECTIONS ===\n{rejection_block}\n\n"
@@ -103,33 +103,36 @@ class ReasoningPromptBuilder:
         )
 
 
-# Parses raw text coming back from the LLM and turns it into an ActionProposal dataclass.
+# Helper to clean raw LLM output and turn the JSON into an ActionProposal object
 class JSONProposalParser:
-    # regex to strip ```json ... ``` markdown blocks if the model wraps its output
+    # models sometimes wrap JSON in ```json ... ``` blocks even when told not to
     _FENCE_REGEX = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
-    # clean raw string, load json dict, and map fields to ActionProposal
+    # strip markdown fences, parse json, and construct the ActionProposal
     @classmethod
     def parse(cls, raw_content: str) -> ActionProposal:
         cleaned = raw_content.strip()
-        # if the model added markdown code fences, pull out just the inner JSON object
+        # pull out inner JSON if wrapped in code fences
         fence_match = cls._FENCE_REGEX.search(cleaned)
         if fence_match:
             cleaned = fence_match.group(1)
 
-        # parse JSON string into python dict
+        # load raw JSON dict
         data: Dict[str, Any] = json.loads(cleaned)
 
-        # map action_type and vuln_class strings to our contract enums
+        # convert string fields to contract enums (fallback to NONE if model invents a weird vuln name)
         action_type = ActionType(str(data.get("action_type", "RECON")).upper())
-        vuln_class = VulnClass(str(data.get("vuln_class", "NONE")).upper())
+        vuln_raw = str(data.get("vuln_class", "NONE")).upper()
+        vuln_class = VulnClass(vuln_raw) if vuln_raw in VulnClass.__members__ else VulnClass.NONE
 
-        # make sure cited_evidence_ids is always a list of strings
+        # make sure cited_evidence_ids is a list even if the model returned a single string
         cited = data.get("cited_evidence_ids") or []
+        if not isinstance(cited, list):
+            cited = [str(cited)]
 
-        # build and return the immutable proposal contract
+        # return immutable proposal (use ms timestamp if proposal_id is missing)
         return ActionProposal(
-            proposal_id=str(data.get("proposal_id") or f"prop-{int(time.time())}"),
+            proposal_id=str(data.get("proposal_id") or f"prop-{int(time.time() * 1000) % 100000}"),
             action_type=action_type,
             vuln_class=vuln_class,
             target_url=str(data.get("target_url", "http://localhost:3000/rest/products/search")),
@@ -138,4 +141,76 @@ class JSONProposalParser:
             payload=str(data.get("payload", "")),
             cited_evidence_ids=[str(cid) for cid in cited],
             reasoning_note=str(data.get("reasoning_note", "")),
+        )
+
+
+# Generic adapter that works with any OpenAI-compatible API endpoint
+# (Groq Cloud, local Ollama server, or vLLM running on a Colab/Kaggle tunnel).
+class OpenAICompatibleAdapter(ILLMProvider):
+    # configure endpoint URL, API key, model name, and client timeout
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout_seconds: float = 15.0,
+    ):
+        # fall back to env vars or sensible defaults if not passed explicitly
+        self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+        self.api_key = api_key or os.getenv("LLM_API_KEY", "ollama-local-key")
+        self.model = model or os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+        self.timeout_seconds = timeout_seconds
+
+        # initialize the underlying OpenAI SDK client pointed at our base_url
+        self.client = OpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            timeout=self.timeout_seconds,
+        )
+
+    # builds the prompt, calls chat completions in JSON mode, and parses the returned proposal
+    def generate_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+    ) -> ActionProposal:
+        # 1) build system and user prompts from current state
+        system_prompt = ReasoningPromptBuilder.build_system_prompt()
+        user_prompt = ReasoningPromptBuilder.build_user_prompt(
+            context_evidence, rejection_history
+        )
+
+        # 2) call the model with low temperature (0.1) and forced JSON object output
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.1,
+        )
+        # 3) extract message content and parse into ActionProposal
+        raw_text = response.choices[0].message.content or "{}"
+        return JSONProposalParser.parse(raw_text)
+
+
+# Convenience subclass pre-configured specifically for Groq Cloud (Llama 3.3 70B)
+class GroqLLMAdapter(OpenAICompatibleAdapter):
+    # check that LLM_API_KEY is actually set before initializing the Groq client
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "llama-3.3-70b-versatile",
+        timeout_seconds: float = 12.0,
+    ):
+        resolved_key = api_key or os.getenv("LLM_API_KEY")
+        if not resolved_key:
+            raise ValueError("Missing LLM_API_KEY environment variable for Groq.")
+        # pass Groq's base URL and resolved key to the parent adapter
+        super().__init__(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=resolved_key,
+            model=model,
+            timeout_seconds=timeout_seconds,
         )
