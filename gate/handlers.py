@@ -209,8 +209,12 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
                 f"Host '{hostname}' is out of scope. Allowed: {sorted(self.config.allowed_hosts)}.",
             )
 
-        # resolve port (default to 80/443 if omitted in URL) and check whitelist
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        # resolve port (catch ValueError if URL has a spoofed netloc like localhost:3000.example.com)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            return False, f"Malformed port or host in target URL '{target_url}'."
+
         if port not in self.config.allowed_ports:
             return (
                 False,

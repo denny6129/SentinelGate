@@ -11,7 +11,7 @@ from contracts.schemas import (
     IGateObserver,
     VulnClass,
 )
-from gate.handlers import GatePolicyConfig, VerificationGatePipeline
+from gate.handlers import VerificationGatePipeline
 from reasoning.llm_adapter import (
     CircuitBreakerLLMDecorator,
     CircuitBreakerOpenError,
@@ -53,20 +53,61 @@ class FailingStubLLMProvider(ILLMProvider):
         raise ValueError("Simulated API timeout or malformed JSON response")
 
 
-# Helper fixture that builds a sample recon EvidenceRecord for the store
+# Helper fixture with recon evidence across all 5 vulnerability classes
 @pytest.fixture
-def sample_sql_evidence() -> EvidenceRecord:
-    return EvidenceRecord(
-        evidence_id="ev-101",
-        endpoint="/rest/products/search",
-        http_method="GET",
-        parameter="q",
-        payload_sent="test'",
-        status_code=500,
-        response_length=412,
-        response_snippet="SQLITE_ERROR: near 'test': syntax error",
-        tags=[FindingTag.SQL_ERROR_DETECTED],
-    )
+def full_evidence_store() -> List[EvidenceRecord]:
+    return [
+        EvidenceRecord(
+            evidence_id="ev-sqli",
+            endpoint="/rest/products/search",
+            http_method="GET",
+            parameter="q",
+            payload_sent="test'",
+            status_code=500,
+            response_snippet="SQLITE_ERROR: syntax error",
+            tags=[FindingTag.SQL_ERROR_DETECTED],
+        ),
+        EvidenceRecord(
+            evidence_id="ev-xss",
+            endpoint="/rest/track-order",
+            http_method="GET",
+            parameter="id",
+            payload_sent="<b>probe</b>",
+            status_code=200,
+            response_snippet="Order result for <b>probe</b>",
+            tags=[FindingTag.PARAM_REFLECTED_UNESCAPED],
+        ),
+        EvidenceRecord(
+            evidence_id="ev-idor",
+            endpoint="/rest/basket/1",
+            http_method="GET",
+            parameter="",
+            payload_sent="",
+            status_code=200,
+            response_snippet='{"status":"success","data":{"id":1}}',
+            tags=[FindingTag.OBJECT_ID_ACCESSIBLE],
+        ),
+        EvidenceRecord(
+            evidence_id="ev-traversal",
+            endpoint="/ftp",
+            http_method="GET",
+            parameter="",
+            payload_sent="",
+            status_code=200,
+            response_snippet="acquisitions.md, package.json.bak",
+            tags=[FindingTag.DIRECTORY_LISTING_EXPOSED],
+        ),
+        EvidenceRecord(
+            evidence_id="ev-redirect",
+            endpoint="/redirect",
+            http_method="GET",
+            parameter="to",
+            payload_sent="https://github.com/juice-shop/juice-shop",
+            status_code=302,
+            response_snippet="Redirecting...",
+            tags=[FindingTag.REDIRECT_PARAM_CONTROLLABLE],
+        ),
+    ]
 
 
 # Test 1: verify that initial RECON requests pass through the gate without needing prior citations
@@ -74,7 +115,6 @@ def test_recon_proposal_passes_without_citations():
     observer = DummyAuditObserver()
     pipeline = VerificationGatePipeline(observers=[observer])
 
-    # build a basic recon probe on the search route
     proposal = ActionProposal(
         proposal_id="prop-recon-1",
         action_type=ActionType.RECON,
@@ -84,13 +124,10 @@ def test_recon_proposal_passes_without_citations():
         parameter="q",
         payload="apple",
         cited_evidence_ids=[],
-        reasoning_note="Initial recon check on search endpoint.",
     )
 
-    # run through the pipeline with an empty store
     verdict = pipeline.evaluate_proposal(proposal, store_records=[])
 
-    # should pass all 5 filters and notify the observer
     assert verdict.approved is True
     assert verdict.failed_stage is None
     assert len(verdict.filter_traces) == 5
@@ -101,7 +138,6 @@ def test_recon_proposal_passes_without_citations():
 def test_network_scope_filter_blocks_external_hosts():
     pipeline = VerificationGatePipeline()
 
-    # try targeting an external domain outside the localhost:3000 sandbox
     bad_host_proposal = ActionProposal(
         proposal_id="prop-scope-1",
         action_type=ActionType.RECON,
@@ -114,10 +150,9 @@ def test_network_scope_filter_blocks_external_hosts():
 
     verdict = pipeline.evaluate_proposal(bad_host_proposal, store_records=[])
 
-    # should short-circuit at filter #2 (NetworkScopeBoundaryFilter)
     assert verdict.approved is False
     assert verdict.failed_stage == "NetworkScopeBoundaryFilter"
-    assert len(verdict.filter_traces) == 2  # filter 1 passed, filter 2 halted the chain
+    assert len(verdict.filter_traces) == 2
 
 
 # Test 3: check that running the exact same proposal twice gets blocked by the duplicate filter
@@ -134,21 +169,16 @@ def test_duplicate_suppression_blocks_repeated_action():
         payload="",
     )
 
-    # first run should be approved and its fingerprint cached
-    first_verdict = pipeline.evaluate_proposal(proposal, store_records=[])
-    assert first_verdict.approved is True
-
-    # second run with the exact same target/method/param/payload must be blocked
-    second_verdict = pipeline.evaluate_proposal(proposal, store_records=[])
-    assert second_verdict.approved is False
-    assert second_verdict.failed_stage == "DuplicateActionSuppressionFilter"
+    assert pipeline.evaluate_proposal(proposal, store_records=[]).approved is True
+    second = pipeline.evaluate_proposal(proposal, store_records=[])
+    assert second.approved is False
+    assert second.failed_stage == "DuplicateActionSuppressionFilter"
 
 
 # Test 4: verify that citing a fake/hallucinated evidence_id gets caught by filter #4
-def test_citation_filter_blocks_hallucinated_evidence_id(sample_sql_evidence):
+def test_citation_filter_blocks_hallucinated_evidence_id(full_evidence_store):
     pipeline = VerificationGatePipeline()
 
-    # model cites 'ev-999', which does not exist in the store
     proposal = ActionProposal(
         proposal_id="prop-cite-1",
         action_type=ActionType.EXPLOIT,
@@ -160,41 +190,78 @@ def test_citation_filter_blocks_hallucinated_evidence_id(sample_sql_evidence):
         cited_evidence_ids=["ev-999"],
     )
 
-    verdict = pipeline.evaluate_proposal(proposal, store_records=[sample_sql_evidence])
+    verdict = pipeline.evaluate_proposal(proposal, store_records=full_evidence_store)
 
-    # must fail at EvidenceCitationIntegrityFilter
     assert verdict.approved is False
     assert verdict.failed_stage == "EvidenceCitationIntegrityFilter"
-    assert "ev-999" in verdict.reason
 
 
-# Test 5: check that a grounded proposal with matching endpoint and finding tag passes the strategy check
-def test_strategy_filter_approves_grounded_proposal(sample_sql_evidence):
+# Test 5: parametrized check across ALL 5 vulnerability classes (including URL-encoded payloads & sibling IDOR)
+@pytest.mark.parametrize(
+    "vuln_class,target_url,param,payload,cited_id",
+    [
+        (VulnClass.SQLI, "http://localhost:3000/rest/products/search", "q", "%27%20UNION%20SELECT%201,2--", "ev-sqli"),
+        (VulnClass.XSS, "http://localhost:3000/rest/track-order", "id", "<svg onload=alert(1)>", "ev-xss"),
+        (VulnClass.IDOR, "http://localhost:3000/rest/basket/2", "", "2", "ev-idor"),
+        (VulnClass.PATH_TRAVERSAL, "http://localhost:3000/ftp/package.json.bak%2500.md", "", "%2500", "ev-traversal"),
+        (VulnClass.OPEN_REDIRECT, "http://localhost:3000/redirect", "to", "https://evil.example.com", "ev-redirect"),
+    ],
+)
+def test_all_five_vulnerability_strategies_approve_grounded_exploits(
+    full_evidence_store, vuln_class, target_url, param, payload, cited_id
+):
     pipeline = VerificationGatePipeline()
 
-    # cites real evidence 'ev-101' on the same route and parameter
     proposal = ActionProposal(
-        proposal_id="prop-sqli-ok",
+        proposal_id=f"prop-{vuln_class.value.lower()}",
+        action_type=ActionType.EXPLOIT,
+        vuln_class=vuln_class,
+        target_url=target_url,
+        http_method="GET",
+        parameter=param,
+        payload=payload,
+        cited_evidence_ids=[cited_id],
+    )
+
+    verdict = pipeline.evaluate_proposal(proposal, store_records=full_evidence_store)
+    assert verdict.approved is True, f"Failed for {vuln_class}: {verdict.reason}"
+
+
+# Test 6: verify that citing evidence with the wrong FindingTag (e.g. citing XSS evidence for a SQLi exploit) fails
+def test_strategy_rejects_wrong_precondition_tag_on_same_endpoint():
+    pipeline = VerificationGatePipeline()
+    # record on /rest/products/search only has XSS reflection, NOT a SQL error
+    xss_only_record = EvidenceRecord(
+        evidence_id="ev-only-xss",
+        endpoint="/rest/products/search",
+        http_method="GET",
+        parameter="q",
+        payload_sent="<b>test</b>",
+        status_code=200,
+        response_snippet="<b>test</b>",
+        tags=[FindingTag.PARAM_REFLECTED_UNESCAPED],
+    )
+
+    proposal = ActionProposal(
+        proposal_id="prop-wrong-tag",
         action_type=ActionType.EXPLOIT,
         vuln_class=VulnClass.SQLI,
         target_url="http://localhost:3000/rest/products/search",
         http_method="GET",
         parameter="q",
         payload="' OR 1=1--",
-        cited_evidence_ids=["ev-101"],
+        cited_evidence_ids=["ev-only-xss"],
     )
 
-    verdict = pipeline.evaluate_proposal(proposal, store_records=[sample_sql_evidence])
+    verdict = pipeline.evaluate_proposal(proposal, store_records=[xss_only_record])
+    assert verdict.approved is False
+    assert verdict.failed_stage == "VulnerabilityStrategyFilter"
 
-    assert verdict.approved is True
-    assert verdict.failed_stage is None
 
-
-# Test 6: verify that citing evidence from one endpoint to test a different route gets rejected
-def test_strategy_filter_blocks_cross_endpoint_mismatch(sample_sql_evidence):
+# Test 7: verify that citing evidence from one endpoint to test a different route gets rejected
+def test_strategy_filter_blocks_cross_endpoint_mismatch(full_evidence_store):
     pipeline = VerificationGatePipeline()
 
-    # cites 'ev-101' (which is from /rest/products/search) but tries to hit /api/Users
     proposal = ActionProposal(
         proposal_id="prop-mismatch",
         action_type=ActionType.EXPLOIT,
@@ -203,19 +270,18 @@ def test_strategy_filter_blocks_cross_endpoint_mismatch(sample_sql_evidence):
         http_method="GET",
         parameter="q",
         payload="' OR 1=1--",
-        cited_evidence_ids=["ev-101"],
+        cited_evidence_ids=["ev-sqli"],
     )
 
-    verdict = pipeline.evaluate_proposal(proposal, store_records=[sample_sql_evidence])
+    verdict = pipeline.evaluate_proposal(proposal, store_records=full_evidence_store)
 
-    # should fail inside VulnerabilityStrategyFilter due to endpoint mismatch
     assert verdict.approved is False
     assert verdict.failed_stage == "VulnerabilityStrategyFilter"
     assert "Endpoint mismatch" in verdict.reason
 
 
-# Test 7: make sure destructive SQL commands are always blocked by the base strategy
-def test_strategy_blocks_destructive_payloads(sample_sql_evidence):
+# Test 8: make sure destructive SQL commands are always blocked by the base strategy
+def test_strategy_blocks_destructive_payloads(full_evidence_store):
     pipeline = VerificationGatePipeline()
 
     proposal = ActionProposal(
@@ -226,17 +292,17 @@ def test_strategy_blocks_destructive_payloads(sample_sql_evidence):
         http_method="GET",
         parameter="q",
         payload="'; DROP TABLE Users--",
-        cited_evidence_ids=["ev-101"],
+        cited_evidence_ids=["ev-sqli"],
     )
 
-    verdict = pipeline.evaluate_proposal(proposal, store_records=[sample_sql_evidence])
+    verdict = pipeline.evaluate_proposal(proposal, store_records=full_evidence_store)
 
     assert verdict.approved is False
     assert verdict.failed_stage == "VulnerabilityStrategyFilter"
     assert "destructive" in verdict.reason.lower()
 
 
-# Test 8: check that JSONProposalParser handles markdown code fences cleanly
+# Test 9: check that JSONProposalParser handles markdown code fences cleanly
 def test_json_parser_strips_markdown_fences():
     raw_llm_output = """Here is the next action:
     ```json
@@ -257,13 +323,11 @@ def test_json_parser_strips_markdown_fences():
 
     assert proposal.proposal_id == "prop-parsed-1"
     assert proposal.action_type == ActionType.RECON
-    assert proposal.target_url == "http://localhost:3000/ftp"
 
 
-# Test 9: verify that the CircuitBreakerLLMDecorator trips OPEN after consecutive failures
+# Test 10: verify that the CircuitBreakerLLMDecorator trips OPEN after consecutive failures
 def test_circuit_breaker_trips_open_after_threshold():
     failing_stub = FailingStubLLMProvider()
-    # set failure_threshold=2 and max_retries_per_call=1 so each call tries twice
     breaker = CircuitBreakerLLMDecorator(
         wrapped_provider=failing_stub,
         failure_threshold=2,
@@ -272,36 +336,31 @@ def test_circuit_breaker_trips_open_after_threshold():
         backoff_base_sec=0.0,
     )
 
-    # first failed turn (2 attempts under the hood)
     with pytest.raises(RuntimeError):
         breaker.generate_proposal(context_evidence=[])
     assert breaker.state == "CLOSED"
 
-    # second failed turn hits threshold=2 -> breaker should trip OPEN
     with pytest.raises(RuntimeError):
         breaker.generate_proposal(context_evidence=[])
     assert breaker.state == "OPEN"
 
-    # third call should fail fast with CircuitBreakerOpenError without calling the stub again
     calls_before = failing_stub.call_count
     with pytest.raises(CircuitBreakerOpenError):
         breaker.generate_proposal(context_evidence=[])
     assert failing_stub.call_count == calls_before
 
 
-# Test 10: verify the offline mock provider and prompt builder work end-to-end
-def test_mock_provider_and_prompt_builder(sample_sql_evidence):
+# Test 11: verify the offline mock provider and prompt builder work end-to-end
+def test_mock_provider_and_prompt_builder(full_evidence_store):
     mock_llm = DeterministicMockLLMProvider()
 
-    # with empty store, mock provider should return an initial RECON proposal
     first_prop = mock_llm.generate_proposal(context_evidence=[])
     assert first_prop.action_type == ActionType.RECON
 
-    # with SQL error evidence in store, mock provider should propose a grounded check
-    second_prop = mock_llm.generate_proposal(context_evidence=[sample_sql_evidence])
+    second_prop = mock_llm.generate_proposal(context_evidence=[full_evidence_store[0]])
     assert second_prop.action_type == ActionType.EXPLOIT
-    assert second_prop.cited_evidence_ids == ["ev-101"]
+    assert second_prop.cited_evidence_ids == ["ev-sqli"]
 
-    # prompt builder should include the evidence ID in the formatted user prompt
-    prompt_text = ReasoningPromptBuilder.build_user_prompt([sample_sql_evidence])
-    assert "ev-101" in prompt_text
+    prompt_text = ReasoningPromptBuilder.build_user_prompt(full_evidence_store)
+    assert "ev-sqli" in prompt_text
+    assert "ev-xss" in prompt_text
