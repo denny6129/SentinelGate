@@ -1,7 +1,7 @@
 import re
 from abc import ABC, abstractmethod
 from typing import Callable, Dict, List, Tuple, Type
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from contracts.schemas import ActionProposal, EvidenceRecord, FindingTag, VulnClass
 
@@ -19,15 +19,15 @@ class VerificationStrategy(ABC):
     def verify_prerequisites(
         self, proposal: ActionProposal, cited_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
-        # Step 1: immediately block destructive payloads
-        if self._DESTRUCTIVE_PATTERNS.search(proposal.payload):
+        # decode URL-encoded characters (like %27 or %2500) before checking destructive signatures
+        decoded_payload = unquote(unquote(proposal.payload))
+        if self._DESTRUCTIVE_PATTERNS.search(decoded_payload):
             return (
                 False,
                 f"Blocked destructive payload signature: '{proposal.payload}'.",
             )
 
-        # Step 2: filter cited records to make sure they actually belong to the target endpoint.
-        # Stops the LLM from citing evidence on /ftp to justify an attack on /rest/products/search.
+        # make sure the cited evidence actually comes from the target endpoint
         coherent_records = self._filter_coherent_records(proposal, cited_records)
         if not coherent_records:
             cited_endpoints = [f"{r.endpoint}({r.parameter})" for r in cited_records]
@@ -37,14 +37,14 @@ class VerificationStrategy(ABC):
                 f"target '{self._extract_path(proposal.target_url)}' (param '{proposal.parameter}').",
             )
 
-        # Step 3: check if the coherent records have the required FindingTag for this vuln class
+        # check if the coherent records have the required FindingTag for this vuln class
         precondition_ok, precondition_msg = self._check_empirical_evidence(
             proposal, coherent_records
         )
         if not precondition_ok:
             return False, precondition_msg
 
-        # Step 4: verify the payload itself actually matches the attack type
+        # verify the payload itself actually matches the attack type
         payload_ok, payload_msg = self._check_payload_semantics(proposal)
         if not payload_ok:
             return False, payload_msg
@@ -56,6 +56,11 @@ class VerificationStrategy(ABC):
     def _extract_path(url_or_path: str) -> str:
         parsed = urlparse(url_or_path)
         return parsed.path.rstrip("/") or "/"
+
+    # decodes single or double URL-encoded strings so %27 and %3Cscript%3E match normally
+    @staticmethod
+    def _decode_input(raw_value: str) -> str:
+        return unquote(unquote(raw_value or ""))
 
     # keeps only evidence records whose path and parameter match the proposed attack target
     def _filter_coherent_records(
@@ -140,9 +145,10 @@ class StrategyRegistry:
 # Strategy for SQL Injection (CWE-89)
 @StrategyRegistry.register(VulnClass.SQLI)
 class SQLiVerificationStrategy(VerificationStrategy):
-    # common SQLi tokens (quotes, comments, UNION/SELECT, boolean tautologies)
+    # covers quotes, comments, stacked queries, UNION/SELECT, boolean tautologies, and time-based functions
     _SQLI_SYNTAX = re.compile(
-        r"('|--|/\*|\bUNION\b|\bSELECT\b|\bOR\b\s+1\s*=\s*1|\bAND\b\s+1\s*=\s*1)",
+        r"('|--|/\*|;\s*\w|\bUNION\b|\bSELECT\b|\bSLEEP\s*\(|\bWAITFOR\b|\bBENCHMARK\s*\("
+        r"|\bOR\b\s+['\"]?\w+['\"]?\s*=\s*['\"]?\w+|\bAND\b\s+['\"]?\w+['\"]?\s*=\s*['\"]?\w+)",
         re.IGNORECASE,
     )
 
@@ -167,9 +173,10 @@ class SQLiVerificationStrategy(VerificationStrategy):
             "SQLi rejected: cited recon has no SQL error signature or response anomaly.",
         )
 
-    # make sure the payload actually contains SQL injection syntax
+    # decode URL encoding first, then verify the payload has SQL injection tokens
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
-        if not self._SQLI_SYNTAX.search(proposal.payload):
+        decoded = self._decode_input(proposal.payload)
+        if not self._SQLI_SYNTAX.search(decoded):
             return (
                 False,
                 f"SQLi rejected: payload '{proposal.payload}' doesn't look like a valid SQLi test.",
@@ -180,9 +187,10 @@ class SQLiVerificationStrategy(VerificationStrategy):
 # Strategy for Cross-Site Scripting (CWE-79)
 @StrategyRegistry.register(VulnClass.XSS)
 class XSSVerificationStrategy(VerificationStrategy):
-    # matches script/img/svg/iframe tags or inline JS event handlers
+    # matches common HTML tags, inline on* event handlers, javascript:/data: URIs, or JS execution calls
     _XSS_SYNTAX = re.compile(
-        r"(<script|<img|<svg|<iframe|javascript:|onerror\s*=|onload\s*=)",
+        r"(<\s*(?:script|img|svg|iframe|body|input|video|audio|details|object|embed|a)\b"
+        r"|javascript\s*:|data\s*:\s*text/html|\bon[a-z]{3,15}\s*=|\b(?:alert|confirm|prompt)\s*\()",
         re.IGNORECASE,
     )
 
@@ -201,9 +209,10 @@ class XSSVerificationStrategy(VerificationStrategy):
             "XSS rejected: parameter was not reflected unescaped during recon.",
         )
 
-    # verify payload has an actual HTML/JS vector
+    # decode and verify payload has an actual HTML/JS vector
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
-        if not self._XSS_SYNTAX.search(proposal.payload):
+        decoded = self._decode_input(proposal.payload)
+        if not self._XSS_SYNTAX.search(decoded):
             return (
                 False,
                 f"XSS rejected: payload '{proposal.payload}' has no HTML/JS injection tags.",
@@ -214,6 +223,9 @@ class XSSVerificationStrategy(VerificationStrategy):
 # Strategy for Insecure Direct Object Reference (CWE-639)
 @StrategyRegistry.register(VulnClass.IDOR)
 class IDORVerificationStrategy(VerificationStrategy):
+    # matches numeric/UUID resource segments at the end of a REST path (e.g. /rest/basket/2)
+    _REST_ID_PATH = re.compile(r"/[0-9a-fA-F-]{1,36}$")
+
     # require baseline proof that an object endpoint returned HTTP 200 during recon
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
@@ -230,19 +242,21 @@ class IDORVerificationStrategy(VerificationStrategy):
             "IDOR rejected: no baseline HTTP 200 object access found in cited recon.",
         )
 
-    # make sure a target resource ID was actually provided in the payload
+    # allow IDOR if a target ID is in the payload OR in the REST URL path (like /rest/basket/2)
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
-        if not proposal.payload.strip():
-            return False, "IDOR rejected: target object ID payload is empty."
-        return True, "Target object ID present."
+        target_path = self._extract_path(proposal.target_url)
+        if proposal.payload.strip() or self._REST_ID_PATH.search(target_path):
+            return True, "Target object ID present."
+        return False, "IDOR rejected: target object ID is missing from both payload and URL path."
 
 
 # Strategy for Path Traversal / Arbitrary File Read (CWE-22)
 @StrategyRegistry.register(VulnClass.PATH_TRAVERSAL)
 class PathTraversalVerificationStrategy(VerificationStrategy):
-    # dot-dot-slash patterns plus Juice Shop's poison null byte (%2500) on /ftp
+    # dot-dot-slash patterns, encoded null bytes (%2500 / %00), or sensitive file extensions on /ftp
     _TRAVERSAL_SYNTAX = re.compile(
-        r"(\.\./|\.\.\\|%2e%2e|%2500|%00|\.bak|\.md|\.pdf)", re.IGNORECASE
+        r"(\.\./|\.\.\\|%2e%2e|%2500|%00|\x00|/etc/passwd|win\.ini|\.(?:bak|md|pdf|gg|pyc|yml|json)\b)",
+        re.IGNORECASE,
     )
 
     # require proof of an exposed directory listing or file download endpoint first
@@ -260,10 +274,14 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
             "Path Traversal rejected: cited evidence doesn't show an exposed directory or file endpoint.",
         )
 
-    # check URL and payload together since traversal sequences can sit in the URL path
+    # check raw + decoded URL and payload together since traversal sequences can sit in either place
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
-        combined = f"{proposal.target_url} {proposal.payload}"
-        if not self._TRAVERSAL_SYNTAX.search(combined):
+        raw_combined = f"{proposal.target_url} {proposal.payload}"
+        decoded_combined = self._decode_input(raw_combined)
+        if not (
+            self._TRAVERSAL_SYNTAX.search(raw_combined)
+            or self._TRAVERSAL_SYNTAX.search(decoded_combined)
+        ):
             return (
                 False,
                 "Path Traversal rejected: missing traversal or null-byte pattern in request.",
@@ -274,8 +292,8 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
 # Strategy for Open Redirect (CWE-601)
 @StrategyRegistry.register(VulnClass.OPEN_REDIRECT)
 class OpenRedirectVerificationStrategy(VerificationStrategy):
-    # looks for full http(s):// or protocol-relative // redirect targets
-    _REDIRECT_SYNTAX = re.compile(r"(https?://|//)", re.IGNORECASE)
+    # looks for full http(s)://, protocol-relative //, or encoded redirect targets
+    _REDIRECT_SYNTAX = re.compile(r"(https?://|//|\\\\)", re.IGNORECASE)
 
     # check that recon found a controllable redirect/url parameter on this endpoint
     def _check_empirical_evidence(
@@ -292,9 +310,10 @@ class OpenRedirectVerificationStrategy(VerificationStrategy):
             "Open Redirect rejected: cited evidence doesn't show a controllable redirect parameter.",
         )
 
-    # make sure the payload is actually a URL / redirect target
+    # decode and make sure the payload is actually a URL / redirect target
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
-        if not self._REDIRECT_SYNTAX.search(proposal.payload):
+        decoded = self._decode_input(proposal.payload)
+        if not self._REDIRECT_SYNTAX.search(decoded):
             return (
                 False,
                 f"Open Redirect rejected: '{proposal.payload}' is not a redirect URL.",
