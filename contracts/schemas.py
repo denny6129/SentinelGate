@@ -53,7 +53,7 @@ class EvidenceRecord:
 
 """
 Candidate action proposed by the LLM reasoning module to be evaluated by the Gate.
-Supports both the full Gate contract fields and Member 2's shorthand aliases
+Supports both the full Gate contract fields and shorthand aliases
 (action_id, target_endpoint, method, and dict payloads).
 """
 class ActionProposal:
