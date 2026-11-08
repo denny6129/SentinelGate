@@ -20,9 +20,9 @@ from gate.strategies import StrategyRegistry
 @dataclass
 class GatePolicyConfig:
     allowed_schemes: Set[str] = field(default_factory=lambda: {"http", "https"})
-    # local docker targets only
+    # local docker targets only (includes both juice-shop and target-app container aliases)
     allowed_hosts: Set[str] = field(
-        default_factory=lambda: {"localhost", "127.0.0.1", "juice-shop"}
+        default_factory=lambda: {"localhost", "127.0.0.1", "juice-shop", "target-app"}
     )
     allowed_ports: Set[int] = field(default_factory=lambda: {3000, 80})  # juice shop is on 3000
     allowed_methods: Set[str] = field(default_factory=lambda: {"GET", "POST", "PUT"})
