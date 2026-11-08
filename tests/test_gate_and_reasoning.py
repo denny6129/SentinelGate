@@ -53,6 +53,25 @@ class FailingStubLLMProvider(ILLMProvider):
         raise ValueError("Simulated API timeout or malformed JSON response")
 
 
+# Fake LLM provider that fails N times and then recovers with a valid RECON proposal
+class RecoveringStubLLMProvider(ILLMProvider):
+    def __init__(self, fail_times: int = 2) -> None:
+        self.fail_times = fail_times
+        self.call_count = 0
+
+    def generate_proposal(self, context_evidence, rejection_history=None) -> ActionProposal:
+        self.call_count += 1
+        if self.call_count <= self.fail_times:
+            raise ConnectionError("Transient API failure")
+        return ActionProposal(
+            proposal_id="prop-recovered",
+            action_type=ActionType.RECON,
+            vuln_class=VulnClass.NONE,
+            target_url="http://localhost:3000/ftp",
+            http_method="GET",
+        )
+
+
 # Helper fixture with recon evidence across all 5 vulnerability classes
 @pytest.fixture
 def full_evidence_store() -> List[EvidenceRecord]:
@@ -230,7 +249,6 @@ def test_all_five_vulnerability_strategies_approve_grounded_exploits(
 # Test 6: verify that citing evidence with the wrong FindingTag (e.g. citing XSS evidence for a SQLi exploit) fails
 def test_strategy_rejects_wrong_precondition_tag_on_same_endpoint():
     pipeline = VerificationGatePipeline()
-    # record on /rest/products/search only has XSS reflection, NOT a SQL error
     xss_only_record = EvidenceRecord(
         evidence_id="ev-only-xss",
         endpoint="/rest/products/search",
@@ -364,3 +382,89 @@ def test_mock_provider_and_prompt_builder(full_evidence_store):
     prompt_text = ReasoningPromptBuilder.build_user_prompt(full_evidence_store)
     assert "ev-sqli" in prompt_text
     assert "ev-xss" in prompt_text
+
+
+# Test 12: verify that CircuitBreakerLLMDecorator transitions HALF_OPEN -> CLOSED after cooldown recovery
+def test_circuit_breaker_half_open_recovery():
+    recovering_stub = RecoveringStubLLMProvider(fail_times=1)
+    breaker = CircuitBreakerLLMDecorator(
+        wrapped_provider=recovering_stub,
+        failure_threshold=1,
+        recovery_timeout_sec=0.01,
+        max_retries_per_call=0,
+        backoff_base_sec=0.0,
+    )
+
+    with pytest.raises(RuntimeError):
+        breaker.generate_proposal(context_evidence=[])
+    assert breaker.state == "OPEN"
+
+    import time
+    time.sleep(0.02)
+    assert breaker.state == "HALF_OPEN"
+
+    recovered = breaker.generate_proposal(context_evidence=[])
+    assert recovered.proposal_id == "prop-recovered"
+    assert breaker.state == "CLOSED"
+
+
+# Test 13: verify Docker internal service hostname 'target-app:3000' is permitted by NetworkScopeBoundaryFilter
+def test_docker_target_app_hostname_is_allowed_in_scope():
+    pipeline = VerificationGatePipeline()
+    proposal = ActionProposal(
+        proposal_id="prop-docker-host",
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url="http://target-app:3000/rest/products/search",
+        http_method="GET",
+        parameter="q",
+        payload="apple",
+    )
+    verdict = pipeline.evaluate_proposal(proposal, store_records=[])
+    assert verdict.approved is True
+
+
+# Test 14: verify compatibility with execution module alias fields (action_id, target_endpoint, method, dict payload)
+def test_contract_schema_execution_aliases_and_dict_payload():
+    proposal = ActionProposal(
+        action_id="act-compat-101",
+        target_endpoint="http://target-app:3000/rest/user/login",
+        method="post",
+        payload={"email": "admin@juice-sh.op", "password": "123"},
+    )
+    assert proposal.proposal_id == "act-compat-101"
+    assert proposal.action_id == "act-compat-101"
+    assert proposal.target_url == "http://target-app:3000/rest/user/login"
+    assert proposal.target_endpoint == "http://target-app:3000/rest/user/login"
+    assert proposal.http_method == "POST"
+    assert proposal.method == "POST"
+    assert proposal.raw_payload["email"] == "admin@juice-sh.op"
+
+    verdict = VerificationGatePipeline.evaluate(proposal, store_records=[])
+    assert verdict.approved is True
+
+
+# Test 15: verify SyntacticSanityFilter blocks disallowed HTTP methods (e.g. DELETE) and oversized payloads
+def test_syntactic_sanity_filter_blocks_delete_and_oversized_payload():
+    pipeline = VerificationGatePipeline()
+
+    bad_method_prop = ActionProposal(
+        proposal_id="prop-delete",
+        action_type=ActionType.RECON,
+        target_url="http://localhost:3000/api/Users/1",
+        http_method="DELETE",
+    )
+    v1 = pipeline.evaluate_proposal(bad_method_prop, store_records=[])
+    assert v1.approved is False
+    assert v1.failed_stage == "SyntacticSanityFilter"
+
+    huge_payload_prop = ActionProposal(
+        proposal_id="prop-huge",
+        action_type=ActionType.RECON,
+        target_url="http://localhost:3000/rest/products/search",
+        http_method="GET",
+        payload="A" * 2048,
+    )
+    v2 = pipeline.evaluate_proposal(huge_payload_prop, store_records=[])
+    assert v2.approved is False
+    assert v2.failed_stage == "SyntacticSanityFilter"
