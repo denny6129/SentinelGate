@@ -164,10 +164,10 @@ class OpenAICompatibleAdapter(ILLMProvider):
         model: Optional[str] = None,
         timeout_seconds: float = 15.0,
     ):
-        # fall back to env vars or sensible defaults if not passed explicitly
+        # inside OpenAICompatibleAdapter.__init__:
         self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
         self.api_key = api_key or os.getenv("LLM_API_KEY", "ollama-local-key")
-        self.model = model or os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+        self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
         self.timeout_seconds = timeout_seconds
 
         # initialize the underlying OpenAI SDK client pointed at our base_url
@@ -204,23 +204,24 @@ class OpenAICompatibleAdapter(ILLMProvider):
         return JSONProposalParser.parse(raw_text)
 
 
-# Convenience subclass pre-configured specifically for Groq Cloud (Llama 3.3 70B)
+# Convenience subclass pre-configured specifically for Groq Cloud
 class GroqLLMAdapter(OpenAICompatibleAdapter):
     # check that LLM_API_KEY is actually set before initializing the Groq client
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "llama-3.3-70b-versatile",
+        model: Optional[str] = None,
         timeout_seconds: float = 12.0,
     ):
         resolved_key = api_key or os.getenv("LLM_API_KEY")
         if not resolved_key:
             raise ValueError("Missing LLM_API_KEY environment variable for Groq.")
+        resolved_model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
         # pass Groq's base URL and resolved key to the parent adapter
         super().__init__(
             base_url="https://api.groq.com/openai/v1",
             api_key=resolved_key,
-            model=model,
+            model=resolved_model,
             timeout_seconds=timeout_seconds,
         )
 
