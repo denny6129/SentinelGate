@@ -1,45 +1,197 @@
-# SentinelGatefrom contracts.schemas import ActionProposal, GateVerdict
-from execution.http_client import HTTPClient
-from evidence_store.repository import EvidenceRepository
-from evidence_store.audit_observer import AuditObserver
-from contracts.schemas import ActionProposal, GateVerdict
-import datetime
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
+from contracts.schemas import (
+    ActionProposal,
+    EvidenceRecord,
+    FindingTag,
+    GateVerdict,
+)
+from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import EvidenceRepository, _to_serializable
+from execution.http_client import HTTPClient
+from gate.handlers import VerificationGatePipeline
+from reasoning.llm_adapter import ILLMProvider
+
+
+# Convert an ActionProposal into a clean dictionary for JSON serialization
+def _proposal_to_dict(proposal: ActionProposal) -> Dict[str, Any]:
+    return {
+        "proposal_id": proposal.proposal_id,
+        "action_id": proposal.action_id,
+        "action_type": (
+            proposal.action_type.value
+            if isinstance(proposal.action_type, Enum)
+            else str(proposal.action_type)
+        ),
+        "vuln_class": (
+            proposal.vuln_class.value
+            if isinstance(proposal.vuln_class, Enum)
+            else str(proposal.vuln_class)
+        ),
+        "target_url": proposal.target_url,
+        "target_endpoint": proposal.target_endpoint,
+        "http_method": proposal.http_method,
+        "method": proposal.method,
+        "parameter": proposal.parameter,
+        "payload": proposal.payload,
+        "cited_evidence_ids": list(proposal.cited_evidence_ids),
+        "reasoning_note": getattr(proposal, "reasoning_note", ""),
+    }
+
+
+# Mediator coordinating Gate verification, HTTP execution, Evidence storage, and Audit logging
 class PipelineMediator:
-    def __init__(self, execution_client: HTTPClient, evidence_repo: EvidenceRepository, audit_observer: AuditObserver):
+    # wire colleague components together and attach the AuditObserver to the Verification Gate
+    def __init__(
+        self,
+        execution_client: HTTPClient,
+        evidence_repo: EvidenceRepository,
+        audit_observer: AuditObserver,
+        gate_pipeline: Optional[VerificationGatePipeline] = None,
+        llm_provider: Optional[ILLMProvider] = None,
+    ) -> None:
         self.execution_client = execution_client
         self.evidence_repo = evidence_repo
         self.audit_observer = audit_observer
+        self.gate_pipeline = gate_pipeline or VerificationGatePipeline(
+            observers=[self.audit_observer]
+        )
+        existing_observers = getattr(
+            self.gate_pipeline,
+            "_observers",
+            getattr(self.gate_pipeline, "observers", []),
+        )
+        if isinstance(existing_observers, list) and self.audit_observer not in existing_observers:
+            existing_observers.append(self.audit_observer)
+        self.llm_provider = llm_provider
+        self.rejection_history: List[GateVerdict] = []
 
-    def process_proposal(self, proposal: ActionProposal, verdict: GateVerdict) -> dict:
-        # Traccia l'arrivo della proposta tramite l'Audit Observer
-        self.audit_observer.notify("PROPOSAL_RECEIVED", {"action_id": proposal.action_id, "approved": verdict.approved})
+    # build the outbound request payload dictionary from an ActionProposal
+    @staticmethod
+    def _extract_request_payload(proposal: ActionProposal) -> Dict[str, Any]:
+        if proposal.parameter and proposal.payload:
+            return {proposal.parameter: proposal.payload}
+        if isinstance(proposal.raw_payload, dict) and proposal.raw_payload:
+            return proposal.raw_payload
+        if proposal.payload:
+            return {"q": proposal.payload}
+        return {}
+
+    # evaluate a proposal through the 5-stage Verification Gate and execute it if approved
+    def evaluate_and_execute(self, proposal: ActionProposal) -> Dict[str, Any]:
+        store_records = self.evidence_repo.get_evidence_records()
+        verdict = self.gate_pipeline.evaluate_proposal(
+            proposal=proposal,
+            store_records=store_records,
+        )
+        return self.process_proposal(proposal=proposal, verdict=verdict)
+
+    # process a proposal given its GateVerdict, executing approved actions and storing EvidenceRecords
+    def process_proposal(
+        self, proposal: ActionProposal, verdict: GateVerdict
+    ) -> Dict[str, Any]:
+        self.audit_observer.notify(
+            "PROPOSAL_RECEIVED",
+            {
+                "action_id": proposal.action_id,
+                "action_type": proposal.action_type.value,
+                "vuln_class": proposal.vuln_class.value,
+                "approved": verdict.approved,
+            },
+        )
 
         if not verdict.approved:
-            reason = verdict.reason or "Bloccato dal Gate di sicurezza"
-            self.evidence_repo.save_evidence({
+            self.rejection_history.append(verdict)
+            reason = verdict.reason or "Blocked by the Security Verification Gate."
+            rejection_entry = {
                 "action_id": proposal.action_id,
+                "proposal_id": proposal.proposal_id,
                 "status": "REJECTED",
+                "failed_stage": verdict.failed_stage,
                 "reason": reason,
-                "timestamp": datetime.datetime.utcnow().isoformat()
-            })
-            return {"result": "rejected", "reason": reason}
+                "filter_traces": [_to_serializable(t) for t in verdict.filter_traces],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.evidence_repo.save_evidence(rejection_entry)
+            self.audit_observer.notify("ACTION_REJECTED", rejection_entry)
+            return {
+                "result": "rejected",
+                "failed_stage": verdict.failed_stage,
+                "reason": reason,
+                "verdict": _to_serializable(verdict),
+            }
 
-        # Esegue la chiamata sicura verso la target-app tramite l'Execution Engine
+        # Execute the approved proposal against the target application
+        request_payload = self._extract_request_payload(proposal)
         exec_result = self.execution_client.send_request(
             endpoint=proposal.target_endpoint,
             method=proposal.method,
-            payload=proposal.payload
+            payload=request_payload,
+            parameter=proposal.parameter,
         )
 
-        # Salva l'evidenza dell'operazione eseguita
-        evidence = {
-            "action_id": proposal.action_id,
-            "status": "EXECUTED",
-            "execution_result": exec_result,
-            "timestamp": datetime.datetime.utcnow().isoformat()
-        }
-        self.evidence_repo.save_evidence(evidence)
-        self.audit_observer.notify("ACTION_EXECUTED", evidence)
+        # Convert raw tag strings into validated FindingTag enums
+        detected_tags: List[FindingTag] = []
+        for raw_tag in exec_result.get("tags", []):
+            try:
+                detected_tags.append(FindingTag(raw_tag))
+            except ValueError:
+                continue
 
-        return {"result": "success", "execution": exec_result}
+        parsed_path = urlparse(proposal.target_url).path or "/"
+        evidence_id = self.evidence_repo.next_evidence_id()
+        evidence_record = EvidenceRecord(
+            evidence_id=evidence_id,
+            endpoint=parsed_path,
+            http_method=proposal.http_method,
+            parameter=proposal.parameter,
+            payload_sent=proposal.payload,
+            status_code=int(exec_result.get("status_code", 200)),
+            response_snippet=str(
+                exec_result.get("response_data") or exec_result.get("error") or ""
+            )[:500],
+            tags=detected_tags,
+        )
+
+        # Save both the typed EvidenceRecord in memory and the JSON audit entry on disk
+        self.evidence_repo._records[evidence_id] = evidence_record
+        audit_record = {
+            "evidence_id": evidence_id,
+            "action_id": proposal.action_id,
+            "proposal_id": proposal.proposal_id,
+            "status": "EXECUTED",
+            "endpoint": evidence_record.endpoint,
+            "http_method": evidence_record.http_method,
+            "parameter": evidence_record.parameter,
+            "payload_sent": evidence_record.payload_sent,
+            "tags": [t.value for t in detected_tags],
+            "execution_result": exec_result,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        self.evidence_repo.save_evidence(audit_record)
+        self.audit_observer.notify("ACTION_EXECUTED", audit_record)
+
+        return {
+            "result": "success",
+            "evidence_id": evidence_id,
+            "tags": [t.value for t in detected_tags],
+            "execution": exec_result,
+            "verdict": _to_serializable(verdict),
+        }
+
+    # run a single closed-loop autonomous turn: LLM Reasoning -> Gate -> Execution -> Evidence Store
+    def run_autonomous_turn(self) -> Dict[str, Any]:
+        if self.llm_provider is None:
+            raise RuntimeError("No ILLMProvider configured on PipelineMediator.")
+
+        context_records = self.evidence_repo.get_evidence_records()
+        proposal = self.llm_provider.generate_proposal(
+            context_evidence=context_records,
+            rejection_history=self.rejection_history,
+        )
+        outcome = self.evaluate_and_execute(proposal)
+        outcome["proposal"] = _proposal_to_dict(proposal)
+        return outcome
