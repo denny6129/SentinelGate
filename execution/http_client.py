@@ -197,4 +197,4 @@ class HTTPClient:
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
                 "tags": [],
-            }
+            } 
