@@ -1,45 +1,153 @@
-from fastapi import FastAPI
-from contracts.schemas import ActionProposal, GateVerdict
-from execution.http_client import HTTPClient
-from evidence_store.repository import EvidenceRepository
+import os
+from typing import Any, Dict
+from dotenv import load_dotenv
+from fastapi import Body, FastAPI, HTTPException
+
+from contracts.schemas import (
+    ActionProposal,
+    ActionType,
+    GateVerdict,
+    VulnClass,
+)
 from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import EvidenceRepository, _to_serializable
+from execution.http_client import HTTPClient
+from gate.handlers import VerificationGatePipeline
 from mediator.pipeline_mediator import PipelineMediator
+from reasoning.llm_adapter import (
+    CircuitBreakerLLMDecorator,
+    DeterministicMockLLMProvider,
+    GroqLLMAdapter,
+    ILLMProvider,
+)
 
-app = FastAPI(title="SentinelGate - Member 2 Environment", version="1.0.0")
+load_dotenv()
 
-# Inizializzazione dei componenti architetturali del Membro 2
-# Nota: 'target-app' si collega al servizio isolato di Juice Shop nella rete Docker comune
-target_url = "http://target-app:3000" 
+app = FastAPI(
+    title="SentinelGate",
+    description="Closed-Loop Autonomous Web Security Reasoning & 5-Stage Verification Gate",
+    version="1.0.0",
+)
+
+
+# Build the resilient LLM provider (live Groq if LLM_API_KEY is set, otherwise deterministic mock)
+def _build_llm_provider() -> ILLMProvider:
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if api_key:
+        base_adapter: ILLMProvider = GroqLLMAdapter(api_key=api_key)
+    else:
+        base_adapter = DeterministicMockLLMProvider()
+    return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+
+
+# Initialize core architectural components
+target_url = os.getenv("TARGET_BASE_URL", "http://target-app:3000")
 http_client = HTTPClient(target_base_url=target_url)
 evidence_repo = EvidenceRepository()
 audit_observer = AuditObserver()
+gate_pipeline = VerificationGatePipeline(observers=[audit_observer])
+llm_provider = _build_llm_provider()
 
-# Coordinatore centrale della pipeline di sicurezza
+# Central pipeline mediator coordinating Reasoning, Gate, Execution, and Evidence Store
 mediator = PipelineMediator(
     execution_client=http_client,
     evidence_repo=evidence_repo,
-    audit_observer=audit_observer
+    audit_observer=audit_observer,
+    gate_pipeline=gate_pipeline,
+    llm_provider=llm_provider,
 )
 
+
+# Parse a dictionary into a validated ActionProposal domain object
+def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
+    raw_action_type = data.get("action_type", "RECON")
+    raw_vuln_class = data.get("vuln_class", "NONE")
+    action_type = (
+        raw_action_type
+        if isinstance(raw_action_type, ActionType)
+        else ActionType(str(raw_action_type).upper())
+    )
+    vuln_class = (
+        raw_vuln_class
+        if isinstance(raw_vuln_class, VulnClass)
+        else VulnClass(str(raw_vuln_class).upper())
+    )
+    return ActionProposal(
+        proposal_id=str(
+            data.get("proposal_id") or data.get("action_id") or "prop-api"
+        ),
+        action_type=action_type,
+        vuln_class=vuln_class,
+        target_url=str(
+            data.get("target_url")
+            or data.get("target_endpoint")
+            or "http://localhost:3000/"
+        ),
+        http_method=str(data.get("http_method") or data.get("method") or "GET"),
+        parameter=str(data.get("parameter", "")),
+        payload=data.get("payload", ""),
+        cited_evidence_ids=list(data.get("cited_evidence_ids", [])),
+        reasoning_note=str(data.get("reasoning_note", "")),
+    )
+
+
 @app.post("/api/v1/evaluate-and-execute")
-def evaluate_and_execute(proposal: ActionProposal, verdict: GateVerdict):
+def evaluate_and_execute(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     """
-    Riceve la proposta di azione e il verdetto del gate, coordinando l'esecuzione
-    verso la target-app e registrando l'evidenza persistente su file.
+    Evaluate an ActionProposal through the 5-stage Verification Gate (or accept an
+    explicit verdict payload for backward compatibility), execute approved requests
+    against the target application, and persist audit evidence on disk.
     """
-    result = mediator.process_proposal(proposal, verdict)
-    return result
+    try:
+        if "proposal" in body and isinstance(body["proposal"], dict):
+            proposal = _parse_proposal(body["proposal"])
+            if "verdict" in body and isinstance(body["verdict"], dict):
+                v_data = body["verdict"]
+                verdict = GateVerdict(
+                    approved=bool(v_data.get("approved", False)),
+                    reason=str(v_data.get("reason", "")),
+                    proposal_id=proposal.proposal_id,
+                    failed_stage=v_data.get("failed_stage"),
+                )
+                return mediator.process_proposal(proposal=proposal, verdict=verdict)
+            return mediator.evaluate_and_execute(proposal)
+
+        proposal = _parse_proposal(body)
+        return mediator.evaluate_and_execute(proposal)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/autonomous-turn")
+def autonomous_turn() -> Dict[str, Any]:
+    """
+    Execute one full closed-loop autonomous turn:
+    LLM Reasoning -> 5-Stage Verification Gate -> HTTP Execution -> Evidence Store.
+    """
+    return mediator.run_autonomous_turn()
+
 
 @app.get("/api/v1/evidences")
-def get_evidences():
+def get_evidences() -> Dict[str, Any]:
     """
-    Endpoint per il recupero di tutte le evidenze di audit registrate.
+    Retrieve all persisted audit logs and structured EvidenceRecords.
     """
-    return {"evidences": evidence_repo.get_all_evidences()}
+    return {
+        "evidences": evidence_repo.get_all_evidences(),
+        "evidence_records": [
+            _to_serializable(r) for r in evidence_repo.get_evidence_records()
+        ],
+    }
+
 
 @app.get("/health")
-def health_check():
+def health_check() -> Dict[str, Any]:
     """
-    Verifica lo stato di salute e l'operatività del modulo SentinelGate.
+    Verify service operational health and active configuration.
     """
-    return {"status": "healthy", "module": "SentinelGate Member 2"}
+    return {
+        "status": "healthy",
+        "module": "SentinelGate Core",
+        "target_url": target_url,
+        "stored_evidence_count": len(evidence_repo.get_evidence_records()),
+    }

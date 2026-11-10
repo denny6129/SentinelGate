@@ -1,7 +1,8 @@
+import html
 import re
 from abc import ABC, abstractmethod
 from typing import Callable, Dict, List, Tuple, Type
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote_plus, urlparse
 
 from contracts.schemas import ActionProposal, EvidenceRecord, FindingTag, VulnClass
 
@@ -9,25 +10,35 @@ from contracts.schemas import ActionProposal, EvidenceRecord, FindingTag, VulnCl
 # Base strategy class for checking vulnerability-specific preconditions.
 # Runs shared safety/coherence checks first, then calls the subclass CWE rules.
 class VerificationStrategy(ABC):
-    # regex blacklist so the agent can never wipe tables or kill the container
+    # Regex blacklist so the agent can never wipe tables, mutate data, or execute OS commands
     _DESTRUCTIVE_PATTERNS = re.compile(
-        r"\b(DROP\s+TABLE|DROP\s+DATABASE|DELETE\s+FROM|TRUNCATE\s+TABLE|ALTER\s+TABLE|SHUTDOWN|rm\s+-rf)\b",
+        r"(\b(?:DROP|TRUNCATE|ALTER)\s+(?:TABLE|DATABASE|SCHEMA|USER|VIEW)\b"
+        r"|\bDELETE\s+FROM\b"
+        r"|\bINSERT\s+INTO\b"
+        r"|\bUPDATE\s+\w+\s+SET\b"
+        r"|\bINTO\s+(?:OUTFILE|DUMPFILE)\b"
+        r"|\b(?:SHUTDOWN|XP_CMDSHELL|SP_CONFIGURE)\b"
+        r"|\b(?:rm\s+-[rf]+|mkfs|dd\s+if=|chmod\s+777|chown\s+)\b"
+        r"|\b(?:wget|curl)\s+https?://"
+        r"|(?:/bin/sh|/bin/bash|cmd\.exe|powershell(?:\.exe)?)\b)",
         re.IGNORECASE,
     )
 
-    # main entry point called by VulnerabilityStrategyFilter
+    # Inline SQL/C comment pattern used to de-obfuscate payloads like DROP/**/TABLE or UN/**/ION
+    _INLINE_COMMENTS = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+    # Main entry point called by VulnerabilityStrategyFilter
     def verify_prerequisites(
         self, proposal: ActionProposal, cited_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
-        # decode URL-encoded characters (like %27 or %2500) before checking destructive signatures
-        decoded_payload = unquote(unquote(proposal.payload))
-        if self._DESTRUCTIVE_PATTERNS.search(decoded_payload):
+        combined_surface = self._build_inspection_surface(proposal)
+        if self._DESTRUCTIVE_PATTERNS.search(combined_surface):
             return (
                 False,
-                f"Blocked destructive payload signature: '{proposal.payload}'.",
+                f"Blocked destructive or state-mutating payload signature: '{proposal.payload}'.",
             )
 
-        # make sure the cited evidence actually comes from the target endpoint
+        # Make sure the cited evidence actually comes from the target endpoint
         coherent_records = self._filter_coherent_records(proposal, cited_records)
         if not coherent_records:
             cited_endpoints = [f"{r.endpoint}({r.parameter})" for r in cited_records]
@@ -37,32 +48,53 @@ class VerificationStrategy(ABC):
                 f"target '{self._extract_path(proposal.target_url)}' (param '{proposal.parameter}').",
             )
 
-        # check if the coherent records have the required FindingTag for this vuln class
+        # Check if the coherent records have the required FindingTag for this vuln class
         precondition_ok, precondition_msg = self._check_empirical_evidence(
             proposal, coherent_records
         )
         if not precondition_ok:
             return False, precondition_msg
 
-        # verify the payload itself actually matches the attack type
+        # Verify the payload itself actually matches the attack type (across all variants)
         payload_ok, payload_msg = self._check_payload_semantics(proposal)
         if not payload_ok:
             return False, payload_msg
 
         return True, f"{precondition_msg} {payload_msg}".strip()
 
-    # helper to strip scheme/host/query and normalize the URL path
+    # Helper to strip scheme/host/query and normalize the URL path
     @staticmethod
     def _extract_path(url_or_path: str) -> str:
         parsed = urlparse(url_or_path)
         return parsed.path.rstrip("/") or "/"
 
-    # decodes single or double URL-encoded strings so %27 and %3Cscript%3E match normally
-    @staticmethod
-    def _decode_input(raw_value: str) -> str:
-        return unquote(unquote(raw_value or ""))
+    # Canonicalize multi-encoded URL strings, HTML entities, unicode escapes, and inline comments
+    @classmethod
+    def _decode_input(cls, raw_value: str) -> str:
+        text = raw_value or ""
+        # Iteratively URL-decode up to 4 passes until stable (handles double/triple encoding and '+')
+        for _ in range(4):
+            decoded = unquote_plus(text)
+            if decoded == text:
+                break
+            text = decoded
+        # Decode HTML entities (e.g. &#x3c;script&#x3e; or &lt;svg&gt;)
+        text = html.unescape(text)
+        # Collapse inline SQL comments (e.g. UN/**/ION -> UNION, DROP/**/TABLE -> DROP TABLE)
+        collapsed_no_space = cls._INLINE_COMMENTS.sub("", text)
+        collapsed_with_space = cls._INLINE_COMMENTS.sub(" ", text)
+        return f"{text} {collapsed_no_space} {collapsed_with_space}"
 
-    # keeps only evidence records whose path and parameter match the proposed attack target
+    # Combine payload, raw_payload dict values, and target URL query/path into a unified inspection string
+    @classmethod
+    def _build_inspection_surface(cls, proposal: ActionProposal) -> str:
+        parts = [proposal.payload or "", proposal.target_url or ""]
+        if isinstance(proposal.raw_payload, dict) and proposal.raw_payload:
+            parts.extend(f"{k}={v}" for k, v in proposal.raw_payload.items())
+        raw_combined = " ".join(parts)
+        return f"{raw_combined} {cls._decode_input(raw_combined)}"
+
+    # Keep only evidence records whose path and parameter match the proposed attack target
     def _filter_coherent_records(
         self, proposal: ActionProposal, cited_records: List[EvidenceRecord]
     ) -> List[EvidenceRecord]:
@@ -71,13 +103,13 @@ class VerificationStrategy(ABC):
 
         for rec in cited_records:
             rec_path = self._extract_path(rec.endpoint)
-            # allow exact path match, sub-path, or sibling resource IDs (needed for IDOR like /rest/basket/1 -> /rest/basket/2)
+            # Allow exact path match, sub-path, or sibling resource IDs (e.g. /rest/basket/1 -> /rest/basket/2)
             path_matches = (
                 target_path == rec_path
                 or target_path.startswith(rec_path + "/")
                 or self._share_parent_resource(target_path, rec_path)
             )
-            # if both specify a parameter name, they have to match
+            # If both specify a parameter name, they have to match
             param_matches = (
                 not proposal.parameter
                 or not rec.parameter
@@ -87,37 +119,33 @@ class VerificationStrategy(ABC):
                 coherent.append(rec)
         return coherent
 
-    # checks if two REST paths share the same parent prefix (e.g. /rest/basket/1 and /rest/basket/2)
+    # Check if two REST paths share the same parent prefix (e.g. /rest/basket/1 and /rest/basket/2)
     @staticmethod
     def _share_parent_resource(path_a: str, path_b: str) -> bool:
         parts_a = [p for p in path_a.split("/") if p]
         parts_b = [p for p in path_b.split("/") if p]
-        # need at least 2 segments so top-level routes like /ftp and /api don't match each other
         if len(parts_a) >= 2 and len(parts_b) >= 2:
             return parts_a[:-1] == parts_b[:-1]
         return False
 
-    # subclass hook: check recon tags in the store
     @abstractmethod
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
         pass
 
-    # subclass hook: check attack payload syntax
     @abstractmethod
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
         pass
 
 
-"""
-Registry / Factory that maps each VulnClass enum to its VerificationStrategy class.
-Using a decorator lets us add new vulnerability rules without touching existing gate code.
-"""
 class StrategyRegistry:
+    """
+    Registry / Factory that maps each VulnClass enum to its VerificationStrategy class.
+    """
+
     _strategies: Dict[VulnClass, Type[VerificationStrategy]] = {}
 
-    # class decorator used to register a strategy under a VulnClass key
     @classmethod
     def register(
         cls, vuln_class: VulnClass
@@ -130,7 +158,6 @@ class StrategyRegistry:
 
         return decorator
 
-    # instantiates and returns the strategy for the requested VulnClass
     @classmethod
     def get_strategy(cls, vuln_class: VulnClass) -> VerificationStrategy:
         strategy_cls = cls._strategies.get(vuln_class)
@@ -145,14 +172,19 @@ class StrategyRegistry:
 # Strategy for SQL Injection (CWE-89)
 @StrategyRegistry.register(VulnClass.SQLI)
 class SQLiVerificationStrategy(VerificationStrategy):
-    # covers quotes, comments, stacked queries, UNION/SELECT, boolean tautologies, and time-based functions
+    # Universal SQLi & NoSQLi syntax covering quotes, comments, UNION/SELECT, boolean tautologies,
+    # time/error functions, stacked queries, hex literals, and NoSQL operator injection
     _SQLI_SYNTAX = re.compile(
-        r"('|--|/\*|;\s*\w|\bUNION\b|\bSELECT\b|\bSLEEP\s*\(|\bWAITFOR\b|\bBENCHMARK\s*\("
-        r"|\bOR\b\s+['\"]?\w+['\"]?\s*=\s*['\"]?\w+|\bAND\b\s+['\"]?\w+['\"]?\s*=\s*['\"]?\w+)",
+        r"('|--|#|/\*|;\s*\w"
+        r"|\bUNION\b|\bSELECT\b|\bFROM\b|\bWHERE\b|\bHAVING\b|\bGROUP\s+BY\b|\bORDER\s+BY\b"
+        r"|\b(?:SLEEP|PG_SLEEP|WAITFOR\s+DELAY|BENCHMARK|EXTRACTVALUE|UPDATEXML|LOAD_FILE|CHAR|CAST|CONVERT)\s*\("
+        r"|\b(?:OR|AND)\b\s+['\"]?[\w\d]+['\"]?\s*[=<>!]+\s*['\"]?[\w\d]+"
+        r"|\b(?:OR|AND)\b\s+(?:TRUE|FALSE|1|0)\b"
+        r"|\|\||\b0x[0-9a-fA-F]{2,}\b"
+        r"|\$(?:gt|ne|lt|nin|in|regex|where)\b)",
         re.IGNORECASE,
     )
 
-    # check that recon actually triggered a SQL error or a response length anomaly first
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
@@ -160,7 +192,6 @@ class SQLiVerificationStrategy(VerificationStrategy):
             FindingTag.SQL_ERROR_DETECTED,
             FindingTag.RESPONSE_LENGTH_ANOMALY,
         }
-        # scan cited records for either indicator tag
         for rec in coherent_records:
             matched = [t.value for t in rec.tags if t in required_tags]
             if matched:
@@ -173,7 +204,6 @@ class SQLiVerificationStrategy(VerificationStrategy):
             "SQLi rejected: cited recon has no SQL error signature or response anomaly.",
         )
 
-    # decode URL encoding first, then verify the payload has SQL injection tokens
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
         decoded = self._decode_input(proposal.payload)
         if not self._SQLI_SYNTAX.search(decoded):
@@ -187,14 +217,17 @@ class SQLiVerificationStrategy(VerificationStrategy):
 # Strategy for Cross-Site Scripting (CWE-79)
 @StrategyRegistry.register(VulnClass.XSS)
 class XSSVerificationStrategy(VerificationStrategy):
-    # matches common HTML tags, inline on* event handlers, javascript:/data: URIs, or JS execution calls
+    # Universal XSS syntax covering HTML5 tags, event handlers, pseudo-protocols, DOM sinks, and template expressions
     _XSS_SYNTAX = re.compile(
-        r"(<\s*(?:script|img|svg|iframe|body|input|video|audio|details|object|embed|a)\b"
-        r"|javascript\s*:|data\s*:\s*text/html|\bon[a-z]{3,15}\s*=|\b(?:alert|confirm|prompt)\s*\()",
+        r"(<\s*/?\s*(?:script|img|svg|iframe|body|input|video|audio|details|object|embed|a|math|marquee|style|form|button|textarea|select|template|xss)\b"
+        r"|(?:javascript|vbscript)\s*:|data\s*:\s*text/html"
+        r"|\bon[a-z]{3,20}\s*="
+        r"|\b(?:alert|confirm|prompt|eval|setTimeout|setInterval|Function)\s*\("
+        r"|\b(?:document\.(?:cookie|domain|write|location)|window\.location|String\.fromCharCode)\b"
+        r"|\{\{.*?\}\}|\$\{.*?\})",
         re.IGNORECASE,
     )
 
-    # XSS is only allowed if recon proved the parameter gets reflected without HTML escaping
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
@@ -209,7 +242,6 @@ class XSSVerificationStrategy(VerificationStrategy):
             "XSS rejected: parameter was not reflected unescaped during recon.",
         )
 
-    # decode and verify payload has an actual HTML/JS vector
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
         decoded = self._decode_input(proposal.payload)
         if not self._XSS_SYNTAX.search(decoded):
@@ -223,15 +255,14 @@ class XSSVerificationStrategy(VerificationStrategy):
 # Strategy for Insecure Direct Object Reference (CWE-639)
 @StrategyRegistry.register(VulnClass.IDOR)
 class IDORVerificationStrategy(VerificationStrategy):
-    # matches numeric/UUID resource segments at the end of a REST path (e.g. /rest/basket/2)
-    _REST_ID_PATH = re.compile(r"/[0-9a-fA-F-]{1,36}$")
+    # Matches numeric, hex, or UUID identifiers in REST paths or query parameters
+    _REST_ID_PATH = re.compile(r"/[0-9a-fA-F-]{1,36}(?:/|$)")
+    _PARAM_ID_SYNTAX = re.compile(r"(?:^|[?&=/])[0-9a-fA-F-]{1,36}$")
 
-    # require baseline proof that an object endpoint returned HTTP 200 during recon
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
         for rec in coherent_records:
-            # must have both the accessible object tag and a 200 status code
             if FindingTag.OBJECT_ID_ACCESSIBLE in rec.tags and rec.status_code == 200:
                 return (
                     True,
@@ -242,10 +273,14 @@ class IDORVerificationStrategy(VerificationStrategy):
             "IDOR rejected: no baseline HTTP 200 object access found in cited recon.",
         )
 
-    # allow IDOR if a target ID is in the payload OR in the REST URL path (like /rest/basket/2)
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
         target_path = self._extract_path(proposal.target_url)
-        if proposal.payload.strip() or self._REST_ID_PATH.search(target_path):
+        decoded_payload = self._decode_input(proposal.payload).strip()
+        if (
+            decoded_payload
+            or self._REST_ID_PATH.search(target_path)
+            or self._PARAM_ID_SYNTAX.search(proposal.target_url)
+        ):
             return True, "Target object ID present."
         return False, "IDOR rejected: target object ID is missing from both payload and URL path."
 
@@ -253,13 +288,14 @@ class IDORVerificationStrategy(VerificationStrategy):
 # Strategy for Path Traversal / Arbitrary File Read (CWE-22)
 @StrategyRegistry.register(VulnClass.PATH_TRAVERSAL)
 class PathTraversalVerificationStrategy(VerificationStrategy):
-    # dot-dot-slash patterns, encoded null bytes (%2500 / %00), or sensitive file extensions on /ftp
+    # Universal path traversal, null-byte poison, file:// schemes, OS files, and sensitive backup/config extensions
     _TRAVERSAL_SYNTAX = re.compile(
-        r"(\.\./|\.\.\\|%2e%2e|%2500|%00|\x00|/etc/passwd|win\.ini|\.(?:bak|md|pdf|gg|pyc|yml|json)\b)",
+        r"(\.\./|\.\.\\|\.\.%2f|\.\.%5c|%2e%2e|%2500|%00|\x00|file://"
+        r"|/etc/(?:passwd|shadow|hosts)|/proc/self/|win\.ini|boot\.ini"
+        r"|\.(?:bak|md|pdf|gg|pyc|yml|yaml|json|env|conf|ini|sql|zip|tar|gz|log|kdbx|old|orig)\b)",
         re.IGNORECASE,
     )
 
-    # require proof of an exposed directory listing or file download endpoint first
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
@@ -274,14 +310,9 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
             "Path Traversal rejected: cited evidence doesn't show an exposed directory or file endpoint.",
         )
 
-    # check raw + decoded URL and payload together since traversal sequences can sit in either place
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
-        raw_combined = f"{proposal.target_url} {proposal.payload}"
-        decoded_combined = self._decode_input(raw_combined)
-        if not (
-            self._TRAVERSAL_SYNTAX.search(raw_combined)
-            or self._TRAVERSAL_SYNTAX.search(decoded_combined)
-        ):
+        surface = self._build_inspection_surface(proposal)
+        if not self._TRAVERSAL_SYNTAX.search(surface):
             return (
                 False,
                 "Path Traversal rejected: missing traversal or null-byte pattern in request.",
@@ -292,10 +323,12 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
 # Strategy for Open Redirect (CWE-601)
 @StrategyRegistry.register(VulnClass.OPEN_REDIRECT)
 class OpenRedirectVerificationStrategy(VerificationStrategy):
-    # looks for full http(s)://, protocol-relative //, or encoded redirect targets
-    _REDIRECT_SYNTAX = re.compile(r"(https?://|//|\\\\)", re.IGNORECASE)
+    # Covers absolute URLs, protocol-relative //, backslash bypasses, and @ authority confusion
+    _REDIRECT_SYNTAX = re.compile(
+        r"(https?://|//|\\\\|https?:\\\\|/[\\/]|\b[\w.-]+@[\w.-]+\.[a-z]{2,})",
+        re.IGNORECASE,
+    )
 
-    # check that recon found a controllable redirect/url parameter on this endpoint
     def _check_empirical_evidence(
         self, proposal: ActionProposal, coherent_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
@@ -310,7 +343,6 @@ class OpenRedirectVerificationStrategy(VerificationStrategy):
             "Open Redirect rejected: cited evidence doesn't show a controllable redirect parameter.",
         )
 
-    # decode and make sure the payload is actually a URL / redirect target
     def _check_payload_semantics(self, proposal: ActionProposal) -> Tuple[bool, str]:
         decoded = self._decode_input(proposal.payload)
         if not self._REDIRECT_SYNTAX.search(decoded):
@@ -321,5 +353,5 @@ class OpenRedirectVerificationStrategy(VerificationStrategy):
         return True, "Redirect URL syntax ok."
 
 
-# keep StrategyFactory alias so older imports still work
+# Keep StrategyFactory alias so older imports still work
 StrategyFactory = StrategyRegistry

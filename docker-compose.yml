@@ -8,8 +8,9 @@ services:
     environment:
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-https://api.groq.com/openai/v1}
-      - LLM_MODEL=${LLM_MODEL:-llama-3.3-70b-versatile}
+      - LLM_MODEL=${LLM_MODEL:-openai/gpt-oss-120b}
       - TARGET_BASE_URL=http://target-app:3000
+      - AUDIT_LOG_DIR=/app/audit_logs
     volumes:
       - ./audit_logs:/app/audit_logs
     networks:
