@@ -20,7 +20,7 @@ class HTTPClient:
         re.IGNORECASE,
     )
 
-    # configure base target URL, timeout, and reusable requests Session
+    #configure base target URL, timeout, and reusable requests Session
     def __init__(
         self,
         target_base_url: Optional[str] = None,
