@@ -194,4 +194,4 @@ class PipelineMediator:
         )
         outcome = self.evaluate_and_execute(proposal)
         outcome["proposal"] = _proposal_to_dict(proposal)
-        return outcome
+        return outcome 

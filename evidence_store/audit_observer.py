@@ -59,4 +59,4 @@ def on_verdict_issued(
                 "reason": verdict.reason,
                 "stages_evaluated": len(verdict.filter_traces),
             },
-        )
+        ) 

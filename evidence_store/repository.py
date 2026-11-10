@@ -154,4 +154,4 @@ class EvidenceRepository:
                         evidences.append(json.load(f))
                 except (OSError, json.JSONDecodeError):
                     continue
-        return evidences
+        return evidences 
