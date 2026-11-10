@@ -156,7 +156,7 @@ class PipelineMediator:
             tags=detected_tags,
         )
 
-        # Save both the typed EvidenceRecord in memory and the JSON audit entry on disk
+        #Save both the typed EvidenceRecord in memory and the JSON audit entry on disk
         self.evidence_repo._records[evidence_id] = evidence_record
         audit_record = {
             "evidence_id": evidence_id,
