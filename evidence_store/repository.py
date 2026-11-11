@@ -1,4 +1,3 @@
-# SentinelGate
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -154,4 +153,4 @@ class EvidenceRepository:
                         evidences.append(json.load(f))
                 except (OSError, json.JSONDecodeError):
                     continue
-        return evidences 
+        return evidences

@@ -1,10 +1,7 @@
+.git
+.env
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
-.git/
-.gitignore
-venv/
 .venv/
-data/
-tests/
-README_MEMBRO2.md
+venv/

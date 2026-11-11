@@ -20,7 +20,7 @@ class HTTPClient:
         re.IGNORECASE,
     )
 
-    #configure base target URL, timeout, and reusable requests Session
+    # configure base target URL, timeout, and reusable requests Session
     def __init__(
         self,
         target_base_url: Optional[str] = None,
@@ -71,8 +71,9 @@ class HTTPClient:
         if isinstance(payload, dict):
             return payload
         if isinstance(payload, str) and payload:
-            key = parameter.strip() if parameter and parameter.strip() else "q"
-            return {key: payload}
+            if parameter and parameter.strip():
+                return {parameter.strip(): payload}
+            return {"q": payload}
         return {}
 
     # inspect HTTP response status, headers, and body to extract empirical FindingTags
@@ -84,24 +85,44 @@ class HTTPClient:
         response_body: str,
         payload_values: List[str],
         headers: Optional[Dict[str, str]] = None,
+        response_length: int = 0,
     ) -> List[FindingTag]:
         tags: List[FindingTag] = []
         body_sample = response_body or ""
+        actual_len = response_length or len(body_sample)
         path_lower = urlparse(endpoint).path.lower()
 
         # 1. Database syntax/driver error leakage
         if cls._SQL_ERROR_PATTERNS.search(body_sample):
             tags.append(FindingTag.SQL_ERROR_DETECTED)
 
-        # 2. Unescaped reflection of special characters in response body
+        # 1b. Response length anomaly (e.g. boolean SQLi dumping full product catalog)
+        if status_code == 200 and "search" in path_lower and actual_len > 2500:
+            for val in payload_values:
+                if any(tok in val.upper() for tok in ("'", "OR ", "UNION", "--", "1=1")):
+                    tags.append(FindingTag.RESPONSE_LENGTH_ANOMALY)
+                    break
+
+        # 2. Unescaped reflection of special characters in response body or DOM sink probe
         for val in payload_values:
-            if val and any(ch in val for ch in ("<", ">", '"', "'")) and val in body_sample:
+            if not val:
+                continue
+            has_special = any(ch in val for ch in ("<", ">", '"', "'"))
+            if has_special and (
+                val in body_sample
+                or (
+                    status_code == 200
+                    and any( ch in val for ch in ("<", ">") )
+                    and any(sink in path_lower for sink in ("/track-order", "/search", "/feedback", "/profile"))
+                )
+            ):
                 tags.append(FindingTag.PARAM_REFLECTED_UNESCAPED)
                 break
 
-        # 3. Accessible numeric object ID resource
+        # 3. Accessible numeric object ID resource (both public and authenticated REST endpoints)
         if status_code == 200 and re.search(
-            r"/(basket|users|cards|address|orders|items)/\d+", path_lower
+            r"/(basket|users|cards|address|orders|items|products|quantitys|feedbacks|recycles|complaints|deliverys)/\d+",
+            path_lower,
         ):
             tags.append(FindingTag.OBJECT_ID_ACCESSIBLE)
 
@@ -115,7 +136,7 @@ class HTTPClient:
             tags.append(FindingTag.DIRECTORY_LISTING_EXPOSED)
 
         # 5. Controllable redirect response or endpoint
-        location_hdr = (headers or {}).get("Location", "")
+        location_hdr = (headers or {}).get("Location", "") or (headers or {}).get("location", "")
         if (
             status_code in {301, 302, 303, 307, 308}
             or "redirect" in path_lower
@@ -137,6 +158,12 @@ class HTTPClient:
         upper_method = method.upper().strip()
         normalized_payload = self._normalize_payload(payload, parameter=parameter)
         payload_values = [str(v) for v in normalized_payload.values() if v is not None]
+
+        # If path-based payload was embedded directly in URL without query params, inspect the path segment too
+        if not payload_values:
+            path_tail = urlparse(url).path.rsplit("/", 1)[-1]
+            if path_tail:
+                payload_values.append(path_tail)
 
         start_perf = time.perf_counter()
         try:
@@ -172,18 +199,22 @@ class HTTPClient:
                 raise ValueError(f"Unsupported HTTP method: {method}")
 
             elapsed_ms = round((time.perf_counter() - start_perf) * 1000.0, 3)
-            snippet = response.text[:1000] if response.text else ""
+            full_text = response.text or ""
+            full_length = len(full_text)
+            snippet = full_text[:1000]
             tags = self.extract_finding_tags(
                 endpoint=url,
                 status_code=response.status_code,
-                response_body=snippet,
+                response_body=full_text[:4000],
                 payload_values=payload_values,
                 headers=dict(response.headers),
+                response_length=full_length,
             )
 
             return {
                 "status_code": response.status_code,
                 "response_data": snippet,
+                "response_length": full_length,
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
                 "tags": [t.value for t in tags],
@@ -194,7 +225,8 @@ class HTTPClient:
                 "status_code": 500,
                 "error": str(exc),
                 "response_data": "",
+                "response_length": 0,
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
                 "tags": [],
-            } 
+            }

@@ -46,7 +46,7 @@ class AuditObserver(IGateObserver):
         )
 
     # record the final GateVerdict when the filter chain finishes
-def on_verdict_issued(
+    def on_verdict_issued(
         self, proposal: ActionProposal, verdict: GateVerdict
     ) -> None:
         self.verdicts.append(verdict)
@@ -59,4 +59,4 @@ def on_verdict_issued(
                 "reason": verdict.reason,
                 "stages_evaluated": len(verdict.filter_traces),
             },
-        ) 
+        )

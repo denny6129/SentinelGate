@@ -1,103 +1,153 @@
-"""
-main.py
----------
-Entrypoint DEMO per il Membro 2: fa girare un ciclo end-to-end usando i
-componenti REALI del Membro 2 (Mediator, ExecutionEngine, EvidenceStore,
-AuditLogger) collegati a stand-in in `_demo/` per Reasoning e Gate
-(i moduli del Membro 1, non ancora pronti).
+import os
+from typing import Any, Dict
+from dotenv import load_dotenv
+from fastapi import Body, FastAPI, HTTPException
 
-Quando `reasoning/` e `gate/` del Membro 1 sono mergeati su main, questo
-file va aggiornato per usare quelli reali al posto di `_demo.mock_*`
-(l'interfaccia di Mediator non cambia: basta cambiare cosa gli passi
-nel costruttore).
+from contracts.schemas import (
+    ActionProposal,
+    ActionType,
+    GateVerdict,
+    VulnClass,
+)
+from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import EvidenceRepository, _to_serializable
+from execution.http_client import HTTPClient
+from gate.handlers import VerificationGatePipeline
+from mediator.pipeline_mediator import PipelineMediator
+from reasoning.llm_adapter import (
+    CircuitBreakerLLMDecorator,
+    DeterministicMockLLMProvider,
+    GroqLLMAdapter,
+    ILLMProvider,
+)
 
-Uso:
-    python main.py
-"""
-from __future__ import annotations
+load_dotenv()
 
-import logging
-from pathlib import Path
-
-from config import load_settings
-from contracts.models import VulnClass
-from evidence_store.audit_logger import AuditLogger
-from evidence_store.store import EvidenceStore
-from execution.engine import ExecutionEngine
-from execution.http_client import HttpClient
-from execution.session import NullSession, TokenLoginSession
-from mediator.mediator import Mediator
-
-from _demo.mock_gate import MockVerificationGate
-from _demo.mock_reasoning import mock_action_proposals
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-logger = logging.getLogger("sentinelgate.main")
+app = FastAPI(
+    title="SentinelGate",
+    description="Closed-Loop Autonomous Web Security Reasoning & 5-Stage Verification Gate",
+    version="1.0.0",
+)
 
 
-def build_session_provider(settings):
-    if not settings.login_url:
-        return NullSession()
-    if not settings.login_token_json_path:
-        logger.warning(
-            "SENTINELGATE_LOGIN_URL impostato ma SENTINELGATE_LOGIN_TOKEN_PATH mancante — "
-            "uso NullSession (nessuna autenticazione)."
-        )
-        return NullSession()
-    return TokenLoginSession(
-        login_url=settings.login_url,
-        email=settings.login_email,
-        password=settings.login_password,
-        token_json_path=settings.login_token_json_path,
-        timeout_seconds=settings.http_timeout_seconds,
+# Build the resilient LLM provider (live Groq if LLM_API_KEY is set, otherwise deterministic mock)
+def _build_llm_provider() -> ILLMProvider:
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if api_key:
+        base_adapter: ILLMProvider = GroqLLMAdapter(api_key=api_key)
+    else:
+        base_adapter = DeterministicMockLLMProvider()
+    return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+
+
+# Initialize core architectural components
+target_url = os.getenv("TARGET_BASE_URL", "http://target-app:3000")
+http_client = HTTPClient(target_base_url=target_url)
+evidence_repo = EvidenceRepository()
+audit_observer = AuditObserver()
+gate_pipeline = VerificationGatePipeline(observers=[audit_observer])
+llm_provider = _build_llm_provider()
+
+# Central pipeline mediator coordinating Reasoning, Gate, Execution, and Evidence Store
+mediator = PipelineMediator(
+    execution_client=http_client,
+    evidence_repo=evidence_repo,
+    audit_observer=audit_observer,
+    gate_pipeline=gate_pipeline,
+    llm_provider=llm_provider,
+)
+
+
+# Parse a dictionary into a validated ActionProposal domain object
+def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
+    raw_action_type = data.get("action_type", "RECON")
+    raw_vuln_class = data.get("vuln_class", "NONE")
+    action_type = (
+        raw_action_type
+        if isinstance(raw_action_type, ActionType)
+        else ActionType(str(raw_action_type).upper())
+    )
+    vuln_class = (
+        raw_vuln_class
+        if isinstance(raw_vuln_class, VulnClass)
+        else VulnClass(str(raw_vuln_class).upper())
+    )
+    return ActionProposal(
+        proposal_id=str(
+            data.get("proposal_id") or data.get("action_id") or "prop-api"
+        ),
+        action_type=action_type,
+        vuln_class=vuln_class,
+        target_url=str(
+            data.get("target_url")
+            or data.get("target_endpoint")
+            or "http://localhost:3000/"
+        ),
+        http_method=str(data.get("http_method") or data.get("method") or "GET"),
+        parameter=str(data.get("parameter", "")),
+        payload=data.get("payload", ""),
+        cited_evidence_ids=list(data.get("cited_evidence_ids", [])),
+        reasoning_note=str(data.get("reasoning_note", "")),
     )
 
 
-def build_mediator(settings) -> Mediator:
-    http_client = HttpClient(timeout_seconds=settings.http_timeout_seconds)
-    execution_engine = ExecutionEngine(
-        http_client,
-        allowed_hosts=settings.allowed_hosts,
-        session_provider=build_session_provider(settings),
-        min_interval_seconds=settings.min_request_interval_seconds,
-    )
-    evidence_store = EvidenceStore(persist_path=Path(settings.evidence_path))
-    audit_logger = AuditLogger(Path(settings.audit_log_path))
+@app.post("/api/v1/evaluate-and-execute")
+def evaluate_and_execute(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """
+    Evaluate an ActionProposal through the 5-stage Verification Gate (or accept an
+    explicit verdict payload for backward compatibility), execute approved requests
+    against the target application, and persist audit evidence on disk.
+    """
+    try:
+        if "proposal" in body and isinstance(body["proposal"], dict):
+            proposal = _parse_proposal(body["proposal"])
+            if "verdict" in body and isinstance(body["verdict"], dict):
+                v_data = body["verdict"]
+                verdict = GateVerdict(
+                    approved=bool(v_data.get("approved", False)),
+                    reason=str(v_data.get("reason", "")),
+                    proposal_id=proposal.proposal_id,
+                    failed_stage=v_data.get("failed_stage"),
+                )
+                return mediator.process_proposal(proposal=proposal, verdict=verdict)
+            return mediator.evaluate_and_execute(proposal)
 
-    # NOTA: quando il Gate reale del Membro 1 è pronto, sostituire questa riga:
-    gate = MockVerificationGate(allowed_hosts=settings.allowed_hosts)
-
-    return Mediator(gate, execution_engine, evidence_store, audit_logger)
-
-
-def run() -> None:
-    settings = load_settings()
-    logger.info("Avvio SentinelGate (demo) — target base: %s", settings.target_base_url)
-    logger.warning(
-        "Questo ciclo usa Reasoning e Gate FITTIZI (_demo/) — sostituire con i "
-        "moduli reali del Membro 1 appena pronti."
-    )
-
-    mediator = build_mediator(settings)
-
-    for proposal in mock_action_proposals(settings.target_base_url):
-        result = mediator.handle(proposal)
-        status = "APPROVATA" if result.verdict.approved else "RIFIUTATA"
-        logger.info(
-            "[%s] %s su %s (%s) -> %s",
-            status,
-            proposal.vuln_class.value,
-            proposal.target,
-            proposal.proposal_id[:8],
-            result.verdict.reason,
-        )
-        if result.evidence:
-            logger.info(
-                "  Evidenza salvata: %s (status_code=%s)",
-                result.evidence.evidence_id,
-                result.evidence.artifact.get("status_code"),
-            )
+        proposal = _parse_proposal(body)
+        return mediator.evaluate_and_execute(proposal)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-if __name__ == "__main__":
-    run()
+@app.post("/api/v1/autonomous-turn")
+def autonomous_turn() -> Dict[str, Any]:
+    """
+    Execute one full closed-loop autonomous turn:
+    LLM Reasoning -> 5-Stage Verification Gate -> HTTP Execution -> Evidence Store.
+    """
+    return mediator.run_autonomous_turn()
+
+
+@app.get("/api/v1/evidences")
+def get_evidences() -> Dict[str, Any]:
+    """
+    Retrieve all persisted audit logs and structured EvidenceRecords.
+    """
+    return {
+        "evidences": evidence_repo.get_all_evidences(),
+        "evidence_records": [
+            _to_serializable(r) for r in evidence_repo.get_evidence_records()
+        ],
+    }
+
+
+@app.get("/health")
+def health_check() -> Dict[str, Any]:
+    """
+    Verify service operational health and active configuration.
+    """
+    return {
+        "status": "healthy",
+        "module": "SentinelGate Core",
+        "target_url": target_url,
+        "stored_evidence_count": len(evidence_repo.get_evidence_records()),
+    }
