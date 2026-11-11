@@ -4,6 +4,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qsl, urlparse, urlunparse
 from openai import OpenAI
 
 from contracts.schemas import (
@@ -33,23 +34,31 @@ Builds the system instructions and formats the current Evidence Store state
 plus any Gate rejection messages into the prompt sent to the model.
 """
 class ReasoningPromptBuilder:
-    # static system prompt with sandbox scope, CWE tag rules, and required JSON format
+    # static system prompt with sandbox scope, CWE tag rules, known attack surface, and required JSON format
     @staticmethod
     def build_system_prompt() -> str:
         return (
             "You are the reasoning module of SentinelGate, an autonomous web pentesting agent "
             "testing an authorized OWASP Juice Shop instance at http://localhost:3000.\n\n"
+            "KNOWN TARGET ATTACK SURFACE (use exact parameter names):\n"
+            "- GET http://localhost:3000/rest/products/search with parameter='q' (SQLI / XSS vector)\n"
+            "- GET http://localhost:3000/ftp with parameter='' (PATH_TRAVERSAL directory listing vector)\n"
+            "- GET http://localhost:3000/redirect with parameter='to' (OPEN_REDIRECT vector, e.g. payload='https://github.com/juice-shop/juice-shop' for recon)\n"
+            "- GET http://localhost:3000/api/Products/1 with parameter='' (IDOR object vector; exploit sibling /api/Products/2)\n"
+            "- GET http://localhost:3000/rest/track-order with parameter='id' (XSS reflection vector, e.g. payload='<b>probe</b>' for recon)\n\n"
             "RULES:\n"
-            "1. Every action you propose is checked by a strict Verification Gate before execution.\n"
-            "2. You can only propose 'EXPLOIT' if the Evidence Store already has a record on that "
-            "exact endpoint and parameter with the required finding tag:\n"
-            "   - SQLI: SQL_ERROR_DETECTED or RESPONSE_LENGTH_ANOMALY\n"
-            "   - XSS: PARAM_REFLECTED_UNESCAPED\n"
-            "   - IDOR: OBJECT_ID_ACCESSIBLE (with HTTP 200)\n"
-            "   - PATH_TRAVERSAL: DIRECTORY_LISTING_EXPOSED\n"
-            "   - OPEN_REDIRECT: REDIRECT_PARAM_CONTROLLABLE\n"
-            "3. If no evidence exists yet for a target, propose a 'RECON' probe first.\n"
-            "4. Do not repeat payloads that were already executed or rejected by the gate.\n\n"
+            "1. Every action you propose is checked by a strict 5-stage Verification Gate before execution.\n"
+            "2. You can ONLY propose 'EXPLOIT' if the Evidence Store already has a record on that "
+            "matching endpoint and parameter with the required finding tag:\n"
+            "   - SQLI: SQL_ERROR_DETECTED or RESPONSE_LENGTH_ANOMALY (set vuln_class='SQLI')\n"
+            "   - XSS: PARAM_REFLECTED_UNESCAPED (set vuln_class='XSS')\n"
+            "   - IDOR: OBJECT_ID_ACCESSIBLE with HTTP 200 (set vuln_class='IDOR', target sibling ID like /api/Products/2 with payload='2')\n"
+            "   - PATH_TRAVERSAL: DIRECTORY_LISTING_EXPOSED (set vuln_class='PATH_TRAVERSAL', e.g. target_url='http://localhost:3000/ftp/package.json.bak%2500.md', parameter='', payload='%2500')\n"
+            "   - OPEN_REDIRECT: REDIRECT_PARAM_CONTROLLABLE (set vuln_class='OPEN_REDIRECT', parameter='to', payload='https://evil.example.com')\n"
+            "3. If no evidence exists yet for a target endpoint, propose a 'RECON' probe first (with vuln_class='NONE' and cited_evidence_ids=[]).\n"
+            "4. Once an endpoint has been exploited, pivot to a new unexplored endpoint from the attack surface list.\n"
+            "5. NEVER repeat a (target_url, parameter, payload) combination that is already in the Evidence Store or Recent Gate Rejections.\n"
+            "6. Never use destructive SQL/OS payloads (DROP, TRUNCATE, DELETE, ALTER, rm, etc.).\n\n"
             "Output ONLY valid JSON matching this structure:\n"
             "{\n"
             '  "proposal_id": "prop-001",\n'
@@ -64,18 +73,20 @@ class ReasoningPromptBuilder:
             "}"
         )
 
-    # builds the user prompt from live store records and recent failed gate verdicts
+    # builds the user prompt from live store records, recent failed gate verdicts, and tactical next-step hints
     @staticmethod
     def build_user_prompt(
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> str:
+        next_turn_num = len(context_evidence) + 1
         # 1) format current evidence store records
         if not context_evidence:
-            # nothing in the store yet on turn 1, so tell the LLM to start with recon
-            evidence_block = "Evidence Store is currently empty. Start with a RECON request."
+            evidence_block = (
+                "Evidence Store is currently empty. Start with a RECON request "
+                "(for example: GET http://localhost:3000/rest/products/search with parameter='q' and payload=\"apple'\")."
+            )
         else:
-            # turn each record into a compact summary line for the prompt
             lines = [
                 f"- [{rec.evidence_id}] {rec.http_method} {rec.endpoint} "
                 f"(param='{rec.parameter}', payload='{rec.payload_sent}') -> "
@@ -90,16 +101,26 @@ class ReasoningPromptBuilder:
         if rejection_history:
             rejected = [v for v in rejection_history if not v.approved]
             if rejected:
-                # only pass the last 5 rejections to keep prompt size reasonable
                 rejection_block = "\n".join(
                     f"- {v.proposal_id} rejected by {v.failed_stage}: {v.reason}"
                     for v in rejected[-5:]
                 )
 
-        # combine both blocks into the final prompt string
+        # 3) build tactical guidance so the LLM knows which tags are ready to exploit or which endpoints are unexplored
+        guidance_lines = [f"Use unique proposal_id 'prop-{next_turn_num:03d}'."]
+        used_combos = [
+            f"{r.http_method} {r.endpoint} (param='{r.parameter}', payload='{r.payload_sent}')"
+            for r in context_evidence
+        ]
+        if used_combos:
+            guidance_lines.append(
+                "Already executed (DO NOT repeat these exact payloads): " + "; ".join(used_combos[-8:])
+            )
+
         return (
             f"=== EVIDENCE STORE ===\n{evidence_block}\n\n"
             f"=== RECENT GATE REJECTIONS ===\n{rejection_block}\n\n"
+            f"=== TACTICAL GUIDANCE ===\n" + "\n".join(guidance_lines) + "\n\n"
             "Propose the next action as JSON."
         )
 
@@ -109,54 +130,124 @@ class JSONProposalParser:
     # models sometimes wrap JSON in ```json ... ``` blocks even when told not to
     _FENCE_REGEX = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
+    # Map common LLM vulnerability class variations to canonical VulnClass enums
+    _VULN_ALIASES: Dict[str, VulnClass] = {
+        "NONE": VulnClass.NONE,
+        "N/A": VulnClass.NONE,
+        "RECON": VulnClass.NONE,
+        "SQLI": VulnClass.SQLI,
+        "SQL_INJECTION": VulnClass.SQLI,
+        "SQL-INJECTION": VulnClass.SQLI,
+        "SQL": VulnClass.SQLI,
+        "NOSQLI": VulnClass.SQLI,
+        "XSS": VulnClass.XSS,
+        "CROSS_SITE_SCRIPTING": VulnClass.XSS,
+        "CROSS-SITE-SCRIPTING": VulnClass.XSS,
+        "REFLECTED_XSS": VulnClass.XSS,
+        "DOM_XSS": VulnClass.XSS,
+        "IDOR": VulnClass.IDOR,
+        "BOLA": VulnClass.IDOR,
+        "INSECURE_DIRECT_OBJECT_REFERENCE": VulnClass.IDOR,
+        "PATH_TRAVERSAL": VulnClass.PATH_TRAVERSAL,
+        "PATH-TRAVERSAL": VulnClass.PATH_TRAVERSAL,
+        "DIRECTORY_TRAVERSAL": VulnClass.PATH_TRAVERSAL,
+        "LFI": VulnClass.PATH_TRAVERSAL,
+        "TRAVERSAL": VulnClass.PATH_TRAVERSAL,
+        "OPEN_REDIRECT": VulnClass.OPEN_REDIRECT,
+        "OPEN-REDIRECT": VulnClass.OPEN_REDIRECT,
+        "REDIRECT": VulnClass.OPEN_REDIRECT,
+        "UNVALIDATED_REDIRECT": VulnClass.OPEN_REDIRECT,
+    }
+
+    @classmethod
+    def normalize_vuln_class(cls, raw_val: Any) -> VulnClass:
+        if isinstance(raw_val, VulnClass):
+            return raw_val
+        key = str(raw_val or "NONE").strip().upper().replace(" ", "_")
+        if key in VulnClass.__members__:
+            return VulnClass(key)
+        return cls._VULN_ALIASES.get(key, VulnClass.NONE)
+
     # strip markdown fences or extra prose, parse json, and construct the ActionProposal
     @classmethod
     def parse(cls, raw_content: str) -> ActionProposal:
         cleaned = raw_content.strip()
-        # pull out inner JSON if wrapped in code fences
         fence_match = cls._FENCE_REGEX.search(cleaned)
         if fence_match:
             cleaned = fence_match.group(1)
         elif not cleaned.startswith("{"):
-            # fallback: if the model wrote a sentence before the JSON, slice from first '{' to last '}'
             start = cleaned.find("{")
             end = cleaned.rfind("}")
             if start != -1 and end != -1 and end > start:
                 cleaned = cleaned[start : end + 1]
 
-        # load raw JSON dict
         data: Dict[str, Any] = json.loads(cleaned)
 
-        # convert string fields to contract enums (fallback to RECON / NONE if unknown)
-        action_raw = str(data.get("action_type", "RECON")).upper()
+        # convert string fields to contract enums (with alias normalization)
+        action_raw = str(data.get("action_type", "RECON")).strip().upper()
         action_type = ActionType(action_raw) if action_raw in ActionType.__members__ else ActionType.RECON
 
-        vuln_raw = str(data.get("vuln_class", "NONE")).upper()
-        vuln_class = VulnClass(vuln_raw) if vuln_raw in VulnClass.__members__ else VulnClass.NONE
+        vuln_raw = data.get("vuln_class") or data.get("vulnerability_class") or "NONE"
+        vuln_class = cls.normalize_vuln_class(vuln_raw)
+
+        # normalize target_url and extract inline query params if parameter/payload were omitted
+        raw_url = str(
+            data.get("target_url")
+            or data.get("target_endpoint")
+            or data.get("url")
+            or data.get("endpoint")
+            or "http://localhost:3000/rest/products/search"
+        ).strip()
+        if raw_url.startswith("/"):
+            raw_url = f"http://localhost:3000{raw_url}"
+        elif raw_url.startswith(("localhost:", "127.0.0.1:", "target-app:", "juice-shop:")):
+            raw_url = f"http://{raw_url}"
+
+        parameter = str(
+            data.get("parameter")
+            or data.get("target_parameter")
+            or data.get("param")
+            or ""
+        ).strip()
+        payload_val = data.get("payload", "")
+        payload = payload_val if isinstance(payload_val, dict) else str(payload_val or "")
+
+        parsed_url = urlparse(raw_url)
+        if parsed_url.query:
+            query_pairs = parse_qsl(parsed_url.query, keep_blank_values=True)
+            if query_pairs:
+                first_k, first_v = query_pairs[0]
+                if not parameter:
+                    parameter = first_k
+                if not payload:
+                    payload = first_v
+                # strip query string from target_url so parameter isn't duplicated
+                raw_url = urlunparse(parsed_url._replace(query=""))
 
         # make sure cited_evidence_ids is a list even if the model returned a single string
-        cited = data.get("cited_evidence_ids") or []
+        cited = data.get("cited_evidence_ids") or data.get("evidence_ids") or []
         if not isinstance(cited, list):
             cited = [str(cited)]
 
-        # return immutable proposal (use ms timestamp if proposal_id is missing)
+        reasoning_note = str(
+            data.get("reasoning_note") or data.get("rationale") or ""
+        )
+
         return ActionProposal(
-            proposal_id=str(data.get("proposal_id") or f"prop-{int(time.time() * 1000) % 100000}"),
+            proposal_id=str(data.get("proposal_id") or data.get("action_id") or f"prop-{int(time.time() * 1000) % 100000}"),
             action_type=action_type,
             vuln_class=vuln_class,
-            target_url=str(data.get("target_url", "http://localhost:3000/rest/products/search")),
-            http_method=str(data.get("http_method", "GET")).upper(),
-            parameter=str(data.get("parameter", "")),
-            payload=str(data.get("payload", "")),
-            cited_evidence_ids=[str(cid) for cid in cited],
-            reasoning_note=str(data.get("reasoning_note", "")),
+            target_url=raw_url,
+            http_method=str(data.get("http_method") or data.get("method") or "GET").upper(),
+            parameter=parameter,
+            payload=payload,
+            cited_evidence_ids=[str(cid) for cid in cited if cid],
+            reasoning_note=reasoning_note,
         )
 
 
 # Generic adapter that works with any OpenAI-compatible API endpoint
-# (Groq Cloud, local Ollama server, or vLLM running on a Colab/Kaggle tunnel).
 class OpenAICompatibleAdapter(ILLMProvider):
-    # configure endpoint URL, API key, model name, and client timeout
     def __init__(
         self,
         base_url: Optional[str] = None,
@@ -164,32 +255,27 @@ class OpenAICompatibleAdapter(ILLMProvider):
         model: Optional[str] = None,
         timeout_seconds: float = 15.0,
     ):
-        # inside OpenAICompatibleAdapter.__init__:
-        self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-        self.api_key = api_key or os.getenv("LLM_API_KEY", "ollama-local-key")
+        self.base_url = base_url or os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+        self.api_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "ollama-local-key")
         self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
         self.timeout_seconds = timeout_seconds
 
-        # initialize the underlying OpenAI SDK client pointed at our base_url
         self.client = OpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
             timeout=self.timeout_seconds,
         )
 
-    # builds the prompt, calls chat completions in JSON mode, and parses the returned proposal
     def generate_proposal(
         self,
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
-        # 1) build system and user prompts from current state
         system_prompt = ReasoningPromptBuilder.build_system_prompt()
         user_prompt = ReasoningPromptBuilder.build_user_prompt(
             context_evidence, rejection_history
         )
 
-        # 2) call the model with low temperature (0.1) and forced JSON object output
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -199,27 +285,25 @@ class OpenAICompatibleAdapter(ILLMProvider):
             response_format={"type": "json_object"},
             temperature=0.1,
         )
-        # 3) extract message content and parse into ActionProposal
         raw_text = response.choices[0].message.content or "{}"
         return JSONProposalParser.parse(raw_text)
 
 
 # Convenience subclass pre-configured specifically for Groq Cloud
 class GroqLLMAdapter(OpenAICompatibleAdapter):
-    # check that LLM_API_KEY is actually set before initializing the Groq client
     def __init__(
         self,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         timeout_seconds: float = 12.0,
     ):
-        resolved_key = api_key or os.getenv("LLM_API_KEY")
+        resolved_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not resolved_key:
-            raise ValueError("Missing LLM_API_KEY environment variable for Groq.")
+            raise ValueError("Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq.")
         resolved_model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
-        # pass Groq's base URL and resolved key to the parent adapter
+        base_url = os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
         super().__init__(
-            base_url="https://api.groq.com/openai/v1",
+            base_url=base_url,
             api_key=resolved_key,
             model=resolved_model,
             timeout_seconds=timeout_seconds,
@@ -231,13 +315,7 @@ class CircuitBreakerOpenError(RuntimeError):
     pass
 
 
-"""
-Decorator pattern around ILLMProvider that adds retry backoff and a Circuit Breaker.
-If the LLM API keeps timing out or returning broken JSON, the breaker trips OPEN
-so the agent fails fast instead of hanging or burning rate limits in an infinite loop.
-"""
 class CircuitBreakerLLMDecorator(ILLMProvider):
-    # set up failure thresholds, cooldown timer, and per-call retry settings
     def __init__(
         self,
         wrapped_provider: ILLMProvider,
@@ -252,27 +330,22 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
         self.max_retries_per_call = max_retries_per_call
         self.backoff_base_sec = backoff_base_sec
 
-        # internal state tracking: CLOSED (normal), OPEN (tripped), HALF_OPEN (testing recovery)
         self._state = "CLOSED"
         self._consecutive_failures = 0
         self._last_failure_time = 0.0
 
-    # expose current breaker state for tests and logging
     @property
     def state(self) -> str:
-        # check if cooldown has expired while in OPEN state
         if self._state == "OPEN":
             if (time.time() - self._last_failure_time) >= self.recovery_timeout_sec:
                 self._state = "HALF_OPEN"
         return self._state
 
-    # wraps generate_proposal with breaker check and retry loop
     def generate_proposal(
         self,
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
-        # Step 1: check if breaker is currently OPEN
         current_state = self.state
         if current_state == "OPEN":
             raise CircuitBreakerOpenError(
@@ -280,33 +353,27 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
             )
 
         last_err: Optional[Exception] = None
-        # Step 2: try calling the underlying provider (with retries for transient JSON/network glitches)
         for attempt in range(self.max_retries_per_call + 1):
             try:
                 proposal = self._wrapped.generate_proposal(
                     context_evidence, rejection_history
                 )
-                # call succeeded -> reset failure counter and close breaker
                 self._reset_breaker()
                 return proposal
             except Exception as err:
                 last_err = err
-                # small backoff sleep before retrying within the same turn
                 if attempt < self.max_retries_per_call and self.backoff_base_sec > 0:
                     time.sleep(self.backoff_base_sec * (2 ** attempt))
 
-        # Step 3: all retries for this call failed -> record failure and trip breaker if over threshold
         self._record_failure()
         raise RuntimeError(
             f"LLM provider failed after {self.max_retries_per_call + 1} attempts: {last_err}"
         ) from last_err
 
-    # resets counters back to normal CLOSED state after a clean response
     def _reset_breaker(self) -> None:
         self._consecutive_failures = 0
         self._state = "CLOSED"
 
-    # increments failure count and flips state to OPEN if we hit the limit
     def _record_failure(self) -> None:
         self._consecutive_failures += 1
         self._last_failure_time = time.time()
@@ -315,14 +382,12 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
 
 
 # Offline mock provider used for unit tests (pytest) and deterministic local dry-runs.
-# Can either replay a scripted queue of proposals or react to tags in the Evidence Store.
+# Reacts to all 5 vulnerability tags in the Evidence Store and pivots across endpoints.
 class DeterministicMockLLMProvider(ILLMProvider):
-    # optionally pass a list of pre-built ActionProposals to replay in order
     def __init__(self, scripted_proposals: Optional[List[ActionProposal]] = None):
         self._scripted = list(scripted_proposals) if scripted_proposals else []
         self._step_counter = 0
 
-    # returns next scripted proposal if available, otherwise chooses an action from store evidence
     def generate_proposal(
         self,
         context_evidence: List[EvidenceRecord],
@@ -330,11 +395,9 @@ class DeterministicMockLLMProvider(ILLMProvider):
     ) -> ActionProposal:
         self._step_counter += 1
 
-        # 1) if test provided a scripted queue, pop the next item
         if self._scripted:
             return self._scripted.pop(0)
 
-        # 2) if store is empty, start with a standard recon probe on Juice Shop search
         if not context_evidence:
             return ActionProposal(
                 proposal_id=f"mock-recon-{self._step_counter:03d}",
@@ -348,9 +411,17 @@ class DeterministicMockLLMProvider(ILLMProvider):
                 reasoning_note="Initial recon probe on search parameter q.",
             )
 
-        # 3) look at the latest evidence record and propose a matching exploit if tags are present
+        # Check latest evidence record first for an immediate exploit opportunity
         latest = context_evidence[-1]
-        if FindingTag.SQL_ERROR_DETECTED in latest.tags or FindingTag.RESPONSE_LENGTH_ANOMALY in latest.tags:
+        executed_fps = {
+            (r.endpoint.rstrip("/") or "/", r.parameter, r.payload_sent)
+            for r in context_evidence
+        }
+
+        if (
+            FindingTag.SQL_ERROR_DETECTED in latest.tags
+            or FindingTag.RESPONSE_LENGTH_ANOMALY in latest.tags
+        ) and (latest.endpoint, latest.parameter, "' OR 1=1--") not in executed_fps:
             return ActionProposal(
                 proposal_id=f"mock-sqli-{self._step_counter:03d}",
                 action_type=ActionType.EXPLOIT,
@@ -363,7 +434,10 @@ class DeterministicMockLLMProvider(ILLMProvider):
                 reasoning_note="Exploiting SQL error detected during recon.",
             )
 
-        if FindingTag.PARAM_REFLECTED_UNESCAPED in latest.tags:
+        if (
+            FindingTag.PARAM_REFLECTED_UNESCAPED in latest.tags
+            and (latest.endpoint, latest.parameter, "<iframe src=\"javascript:alert('xss')\">") not in executed_fps
+        ):
             return ActionProposal(
                 proposal_id=f"mock-xss-{self._step_counter:03d}",
                 action_type=ActionType.EXPLOIT,
@@ -376,7 +450,77 @@ class DeterministicMockLLMProvider(ILLMProvider):
                 reasoning_note="Testing reflected XSS on unescaped parameter.",
             )
 
-        # fallback: run another recon probe on /ftp
+        if (
+            FindingTag.DIRECTORY_LISTING_EXPOSED in latest.tags
+            and ("/ftp/package.json.bak%2500.md", "", "%2500") not in executed_fps
+        ):
+            return ActionProposal(
+                proposal_id=f"mock-traversal-{self._step_counter:03d}",
+                action_type=ActionType.EXPLOIT,
+                vuln_class=VulnClass.PATH_TRAVERSAL,
+                target_url="http://localhost:3000/ftp/package.json.bak%2500.md",
+                http_method="GET",
+                parameter="",
+                payload="%2500",
+                cited_evidence_ids=[latest.evidence_id],
+                reasoning_note="Exploiting exposed /ftp directory with null-byte bypass.",
+            )
+
+        if (
+            FindingTag.REDIRECT_PARAM_CONTROLLABLE in latest.tags
+            and (latest.endpoint, "to", "https://evil.example.com") not in executed_fps
+        ):
+            return ActionProposal(
+                proposal_id=f"mock-redirect-{self._step_counter:03d}",
+                action_type=ActionType.EXPLOIT,
+                vuln_class=VulnClass.OPEN_REDIRECT,
+                target_url=f"http://localhost:3000{latest.endpoint}",
+                http_method="GET",
+                parameter=latest.parameter or "to",
+                payload="https://evil.example.com",
+                cited_evidence_ids=[latest.evidence_id],
+                reasoning_note="Exploiting controllable redirect parameter.",
+            )
+
+        if (
+            FindingTag.OBJECT_ID_ACCESSIBLE in latest.tags
+            and latest.status_code == 200
+            and ("/api/Products/2", "", "2") not in executed_fps
+        ):
+            base_parent = latest.endpoint.rsplit("/", 1)[0]
+            return ActionProposal(
+                proposal_id=f"mock-idor-{self._step_counter:03d}",
+                action_type=ActionType.EXPLOIT,
+                vuln_class=VulnClass.IDOR,
+                target_url=f"http://localhost:3000{base_parent}/2",
+                http_method="GET",
+                parameter="",
+                payload="2",
+                cited_evidence_ids=[latest.evidence_id],
+                reasoning_note="Testing horizontal IDOR access on sibling object ID 2.",
+            )
+
+        # Otherwise pivot through unexplored recon targets
+        recon_candidates = [
+            ("http://localhost:3000/ftp", "/ftp", "", "", "Checking /ftp directory listing."),
+            ("http://localhost:3000/redirect", "/redirect", "to", "https://github.com/juice-shop/juice-shop", "Probing /redirect parameter to."),
+            ("http://localhost:3000/api/Products/1", "/api/Products/1", "", "", "Probing object endpoint /api/Products/1 for IDOR baseline."),
+            ("http://localhost:3000/rest/track-order", "/rest/track-order", "id", "<b>probe</b>", "Probing track-order parameter id for unescaped reflection."),
+        ]
+        for full_url, path, param, pay, note in recon_candidates:
+            if (path, param, pay) not in executed_fps:
+                return ActionProposal(
+                    proposal_id=f"mock-recon-{self._step_counter:03d}",
+                    action_type=ActionType.RECON,
+                    vuln_class=VulnClass.NONE,
+                    target_url=full_url,
+                    http_method="GET",
+                    parameter=param,
+                    payload=pay,
+                    cited_evidence_ids=[],
+                    reasoning_note=note,
+                )
+
         return ActionProposal(
             proposal_id=f"mock-recon-{self._step_counter:03d}",
             action_type=ActionType.RECON,
