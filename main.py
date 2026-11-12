@@ -1,4 +1,4 @@
-import os
+﻿import os
 from typing import Any, Dict
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException
@@ -7,7 +7,6 @@ from contracts.schemas import (
     ActionProposal,
     ActionType,
     GateVerdict,
-    VulnClass,
 )
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
@@ -19,6 +18,7 @@ from reasoning.llm_adapter import (
     DeterministicMockLLMProvider,
     GroqLLMAdapter,
     ILLMProvider,
+    JSONProposalParser,
 )
 
 load_dotenv()
@@ -30,9 +30,9 @@ app = FastAPI(
 )
 
 
-# Build the resilient LLM provider (live Groq if LLM_API_KEY is set, otherwise deterministic mock)
+# Build the resilient LLM provider (live Groq/OpenAI-compatible if API key is set, otherwise deterministic mock)
 def _build_llm_provider() -> ILLMProvider:
-    api_key = os.getenv("LLM_API_KEY", "").strip()
+    api_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
     if api_key:
         base_adapter: ILLMProvider = GroqLLMAdapter(api_key=api_key)
     else:
@@ -61,17 +61,14 @@ mediator = PipelineMediator(
 # Parse a dictionary into a validated ActionProposal domain object
 def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
     raw_action_type = data.get("action_type", "RECON")
-    raw_vuln_class = data.get("vuln_class", "NONE")
+    raw_vuln_class = data.get("vuln_class") or data.get("vulnerability_class") or "NONE"
     action_type = (
         raw_action_type
         if isinstance(raw_action_type, ActionType)
-        else ActionType(str(raw_action_type).upper())
+        else ActionType(str(raw_action_type).strip().upper())
     )
-    vuln_class = (
-        raw_vuln_class
-        if isinstance(raw_vuln_class, VulnClass)
-        else VulnClass(str(raw_vuln_class).upper())
-    )
+    vuln_class = JSONProposalParser.normalize_vuln_class(raw_vuln_class)
+
     return ActionProposal(
         proposal_id=str(
             data.get("proposal_id") or data.get("action_id") or "prop-api"
@@ -84,10 +81,14 @@ def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
             or "http://localhost:3000/"
         ),
         http_method=str(data.get("http_method") or data.get("method") or "GET"),
-        parameter=str(data.get("parameter", "")),
+        parameter=str(
+            data.get("parameter") or data.get("target_parameter") or ""
+        ),
         payload=data.get("payload", ""),
         cited_evidence_ids=list(data.get("cited_evidence_ids", [])),
-        reasoning_note=str(data.get("reasoning_note", "")),
+        reasoning_note=str(
+            data.get("reasoning_note") or data.get("rationale") or ""
+        ),
     )
 
 

@@ -54,7 +54,7 @@ class EvidenceRecord:
 """
 Candidate action proposed by the LLM reasoning module to be evaluated by the Gate.
 Supports both the full Gate contract fields and shorthand aliases
-(action_id, target_endpoint, method, and dict payloads).
+(action_id, target_endpoint, method, target_parameter, vulnerability_class, rationale, and dict payloads).
 """
 class ActionProposal:
     def __init__(
@@ -68,39 +68,45 @@ class ActionProposal:
         payload: Union[str, Dict[str, Any]] = "",
         cited_evidence_ids: Optional[List[str]] = None,
         reasoning_note: str = "",
-        # Member 2 compatibility keyword arguments:
+        # Compatibility keyword arguments:
         action_id: Optional[str] = None,
         target_endpoint: Optional[str] = None,
         method: Optional[str] = None,
+        target_parameter: Optional[str] = None,
+        vulnerability_class: Optional[Union[VulnClass, str]] = None,
+        rationale: Optional[str] = None,
     ):
         resolved_id = proposal_id or action_id or "prop-000"
         resolved_url = target_url or target_endpoint or "http://localhost:3000/"
         resolved_method = (http_method or method or "GET").upper()
+        resolved_param = parameter if parameter else (target_parameter or "")
+        resolved_vuln = vulnerability_class if (vuln_class == VulnClass.NONE and vulnerability_class) else vuln_class
+        resolved_note = reasoning_note if reasoning_note else (rationale or "")
 
-        # if Member 2 passes a dict payload, keep raw_payload and serialize a string version for Gate regexes
+        # Keep raw_payload for dict bodies and serialize a string version for Gate regexes
         if isinstance(payload, dict):
             raw_payload = payload
             payload_str = json.dumps(payload, sort_keys=True) if payload else ""
         else:
-            raw_payload = {"raw": payload} if payload else {}
-            payload_str = str(payload)
+            raw_payload = {}
+            payload_str = str(payload) if payload is not None else ""
 
         object.__setattr__(self, "proposal_id", resolved_id)
         object.__setattr__(self, "action_type", ActionType(action_type))
-        object.__setattr__(self, "vuln_class", VulnClass(vuln_class))
+        object.__setattr__(self, "vuln_class", VulnClass(resolved_vuln))
         object.__setattr__(self, "target_url", resolved_url)
         object.__setattr__(self, "http_method", resolved_method)
-        object.__setattr__(self, "parameter", parameter)
+        object.__setattr__(self, "parameter", resolved_param)
         object.__setattr__(self, "payload", payload_str)
         object.__setattr__(self, "raw_payload", raw_payload)
         object.__setattr__(self, "cited_evidence_ids", list(cited_evidence_ids or []))
-        object.__setattr__(self, "reasoning_note", reasoning_note)
+        object.__setattr__(self, "reasoning_note", resolved_note)
 
     # prevent accidental mutation after initialization (behaves like frozen dataclass)
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("ActionProposal is immutable.")
 
-    # Member 2 compatibility aliases
+    # Compatibility aliases
     @property
     def action_id(self) -> str:
         return self.proposal_id
