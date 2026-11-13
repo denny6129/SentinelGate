@@ -116,6 +116,17 @@ class ReasoningPromptBuilder:
             guidance_lines.append(
                 "Already executed (DO NOT repeat these exact payloads): " + "; ".join(used_combos[-8:])
             )
+        tested_endpoints = {r.endpoint.rstrip("/") or "/" for r in context_evidence}
+        all_scope_endpoints = ["/rest/products/search", "/ftp", "/redirect", "/api/Products/1", "/rest/track-order"]
+        unexplored = [ep for ep in all_scope_endpoints if ep not in tested_endpoints]
+        if unexplored and len(context_evidence) >= 2:
+            guidance_lines.append(
+                "Unexplored scope endpoints remaining to test: " + ", ".join(unexplored)
+            )
+        guidance_lines.append(
+            "Only propose supported vuln_class values (NONE, SQLI, XSS, IDOR, PATH_TRAVERSAL, OPEN_REDIRECT). "
+            "Other classes (SSRF, XXE, CSRF, RCE, etc.) are out of policy and rejected by Stage 5."
+        )
 
         return (
             f"=== EVIDENCE STORE ===\n{evidence_block}\n\n"
@@ -140,23 +151,35 @@ class JSONProposalParser:
         "SQL-INJECTION": VulnClass.SQLI,
         "SQL": VulnClass.SQLI,
         "NOSQLI": VulnClass.SQLI,
+        "CWE-89": VulnClass.SQLI,
+        "CWE_89": VulnClass.SQLI,
         "XSS": VulnClass.XSS,
         "CROSS_SITE_SCRIPTING": VulnClass.XSS,
         "CROSS-SITE-SCRIPTING": VulnClass.XSS,
         "REFLECTED_XSS": VulnClass.XSS,
+        "STORED_XSS": VulnClass.XSS,
         "DOM_XSS": VulnClass.XSS,
+        "CWE-79": VulnClass.XSS,
+        "CWE_79": VulnClass.XSS,
         "IDOR": VulnClass.IDOR,
         "BOLA": VulnClass.IDOR,
         "INSECURE_DIRECT_OBJECT_REFERENCE": VulnClass.IDOR,
+        "BROKEN_OBJECT_LEVEL_AUTHORIZATION": VulnClass.IDOR,
+        "CWE-639": VulnClass.IDOR,
+        "CWE_639": VulnClass.IDOR,
         "PATH_TRAVERSAL": VulnClass.PATH_TRAVERSAL,
         "PATH-TRAVERSAL": VulnClass.PATH_TRAVERSAL,
         "DIRECTORY_TRAVERSAL": VulnClass.PATH_TRAVERSAL,
         "LFI": VulnClass.PATH_TRAVERSAL,
         "TRAVERSAL": VulnClass.PATH_TRAVERSAL,
+        "CWE-22": VulnClass.PATH_TRAVERSAL,
+        "CWE_22": VulnClass.PATH_TRAVERSAL,
         "OPEN_REDIRECT": VulnClass.OPEN_REDIRECT,
         "OPEN-REDIRECT": VulnClass.OPEN_REDIRECT,
         "REDIRECT": VulnClass.OPEN_REDIRECT,
         "UNVALIDATED_REDIRECT": VulnClass.OPEN_REDIRECT,
+        "CWE-601": VulnClass.OPEN_REDIRECT,
+        "CWE_601": VulnClass.OPEN_REDIRECT,
     }
 
     @classmethod
@@ -232,6 +255,13 @@ class JSONProposalParser:
         reasoning_note = str(
             data.get("reasoning_note") or data.get("rationale") or ""
         )
+        raw_vuln_key = str(vuln_raw or "NONE").strip().upper().replace(" ", "_")
+        if (
+            raw_vuln_key
+            and raw_vuln_key not in VulnClass.__members__
+            and raw_vuln_key not in cls._VULN_ALIASES
+        ):
+            reasoning_note = f"[UNSUPPORTED_VULN_CLASS: {raw_vuln_key} -> NONE] {reasoning_note}".strip()
 
         return ActionProposal(
             proposal_id=str(data.get("proposal_id") or data.get("action_id") or f"prop-{int(time.time() * 1000) % 100000}"),

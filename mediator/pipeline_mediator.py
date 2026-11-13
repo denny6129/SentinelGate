@@ -8,6 +8,7 @@ from contracts.schemas import (
     EvidenceRecord,
     FindingTag,
     GateVerdict,
+    VulnClass,
 )
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
@@ -69,16 +70,42 @@ class PipelineMediator:
         self.llm_provider = llm_provider
         self.rejection_history: List[GateVerdict] = []
 
-    # build the outbound request payload dictionary from an ActionProposal
+    # build the outbound request endpoint and payload dictionary from an ActionProposal
     @staticmethod
-    def _extract_request_payload(proposal: ActionProposal) -> Dict[str, Any]:
+    def _prepare_execution_target(proposal: ActionProposal) -> tuple[str, Dict[str, Any]]:
+        endpoint = proposal.target_endpoint
+        parsed_path = urlparse(endpoint).path.rstrip("/") or "/"
+
+        # 1. Explicit parameter + payload
         if proposal.parameter and proposal.payload:
-            return {proposal.parameter: proposal.payload}
+            if proposal.http_method.upper() == "POST" and "/login" in parsed_path.lower():
+                body = {proposal.parameter: proposal.payload}
+                body.setdefault("password", "password123")
+                return endpoint, body
+            return endpoint, {proposal.parameter: proposal.payload}
+
+        # 2. Dictionary payload (e.g. POST JSON body)
         if isinstance(proposal.raw_payload, dict) and proposal.raw_payload:
-            return proposal.raw_payload
+            return endpoint, proposal.raw_payload
+
+        # 3. Parameter is empty, payload is a string
         if proposal.payload:
-            return {"q": proposal.payload}
-        return {}
+            payload_str = proposal.payload.strip()
+            # If payload is already part of the URL path (e.g. /ftp/file.bak%2500.md or /rest/basket/2), send no query params
+            if payload_str in endpoint:
+                return endpoint, {}
+            # If this is a path-based endpoint (/ftp, /api/Products, /rest/basket) or PATH_TRAVERSAL/IDOR, append to path
+            if (
+                proposal.vuln_class in {VulnClass.PATH_TRAVERSAL, VulnClass.IDOR}
+                or parsed_path.lower().startswith(("/ftp", "/api/", "/rest/basket"))
+            ):
+                clean_base = endpoint.rstrip("/")
+                clean_seg = payload_str.lstrip("/")
+                return f"{clean_base}/{clean_seg}", {}
+            # Default fallback for search-like endpoints when parameter was omitted
+            return endpoint, {"q": proposal.payload}
+
+        return endpoint, {}
 
     # evaluate a proposal through the 5-stage Verification Gate and execute it if approved
     def evaluate_and_execute(self, proposal: ActionProposal) -> Dict[str, Any]:
@@ -104,7 +131,20 @@ class PipelineMediator:
         )
 
         if not verdict.approved:
-            self.rejection_history.append(verdict)
+            detailed_reason = (
+                f"{verdict.reason or 'Blocked by the Security Verification Gate.'} "
+                f"[Attempted: {proposal.http_method} {proposal.target_url} "
+                f"param='{proposal.parameter}' payload='{proposal.payload}']"
+            )
+            enriched_verdict = GateVerdict(
+                approved=False,
+                reason=detailed_reason,
+                proposal_id=proposal.proposal_id,
+                failed_stage=verdict.failed_stage,
+                filter_traces=verdict.filter_traces,
+                risk_score=verdict.risk_score,
+            )
+            self.rejection_history.append(enriched_verdict)
             reason = verdict.reason or "Blocked by the Security Verification Gate."
             rejection_entry = {
                 "action_id": proposal.action_id,
@@ -125,9 +165,9 @@ class PipelineMediator:
             }
 
         # Execute the approved proposal against the target application
-        request_payload = self._extract_request_payload(proposal)
+        exec_endpoint, request_payload = self._prepare_execution_target(proposal)
         exec_result = self.execution_client.send_request(
-            endpoint=proposal.target_endpoint,
+            endpoint=exec_endpoint,
             method=proposal.method,
             payload=request_payload,
             parameter=proposal.parameter,
@@ -143,6 +183,10 @@ class PipelineMediator:
 
         parsed_path = urlparse(proposal.target_url).path or "/"
         evidence_id = self.evidence_repo.next_evidence_id()
+        resp_text = str(
+            exec_result.get("response_data") or exec_result.get("error") or ""
+        )
+        resp_len = int(exec_result.get("response_length", len(resp_text)))
         evidence_record = EvidenceRecord(
             evidence_id=evidence_id,
             endpoint=parsed_path,
@@ -150,10 +194,9 @@ class PipelineMediator:
             parameter=proposal.parameter,
             payload_sent=proposal.payload,
             status_code=int(exec_result.get("status_code", 200)),
-            response_snippet=str(
-                exec_result.get("response_data") or exec_result.get("error") or ""
-            )[:500],
+            response_snippet=resp_text[:500],
             tags=detected_tags,
+            response_length=resp_len,
         )
 
         # Save both the typed EvidenceRecord in memory and the JSON audit entry on disk
@@ -168,6 +211,7 @@ class PipelineMediator:
             "parameter": evidence_record.parameter,
             "payload_sent": evidence_record.payload_sent,
             "tags": [t.value for t in detected_tags],
+            "response_length": resp_len,
             "execution_result": exec_result,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
