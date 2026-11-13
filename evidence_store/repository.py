@@ -1,9 +1,11 @@
-from dataclasses import asdict, is_dataclass
+﻿from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import urlparse
 
 from contracts.schemas import EvidenceRecord, FindingTag
 
@@ -23,26 +25,105 @@ def _to_serializable(obj: Any) -> Any:
     return obj
 
 
+# Sanitize a string into a filesystem-safe slug
+def _slugify(value: str, max_len: int = 48) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_.")
+    return (cleaned or "session")[:max_len]
+
+
 # Repository managing both typed EvidenceRecords in memory and JSON audit logs on disk
 class EvidenceRepository:
-    # initialize storage folder and load any existing evidence records from disk
-    def __init__(self, storage_dir: Optional[str] = None) -> None:
+    # initialize base storage folder and resolve session/test subfolder
+    def __init__(
+        self,
+        storage_dir: Optional[str] = None,
+        session_label: Optional[str] = None,
+    ) -> None:
         resolved_dir = storage_dir or os.getenv("AUDIT_LOG_DIR", "audit_logs")
         if resolved_dir == "/app/audit_logs" and os.name == "nt" and not os.path.exists("/app"):
             resolved_dir = "audit_logs"
-        self.storage_dir = resolved_dir
-        os.makedirs(self.storage_dir, exist_ok=True)
+
+        self._base_dir = resolved_dir
+        self._explicit_custom_dir = (
+            storage_dir is not None
+            and os.path.basename(os.path.normpath(storage_dir)) != "audit_logs"
+        )
+        self._custom_label = session_label or os.getenv("AUDIT_RUN_LABEL", "")
+        self._session_timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        self._active_context_key: Optional[str] = None
+        self._context_dirs: Dict[str, str] = {}
+
+        os.makedirs(self._base_dir, exist_ok=True)
+        self.storage_dir = self._base_dir
         self._records: Dict[str, EvidenceRecord] = {}
         self._counter: int = 0
-        self._load_existing_records()
 
-    # rebuild in-memory EvidenceRecord objects from existing JSON files on startup
+        if self._explicit_custom_dir:
+            os.makedirs(self.storage_dir, exist_ok=True)
+            self._load_existing_records()
+        elif os.getenv("PYTEST_CURRENT_TEST"):
+            self._ensure_session_dir()
+
+    # build a descriptive subfolder name from pytest context or live runtime configuration
+    def _build_subfolder_name(self, context_key: str) -> str:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        if context_key.startswith("pytest:"):
+            raw_test = context_key.split("pytest:", 1)[1]
+            node_part = raw_test.split(" ")[0]
+            parts = node_part.replace("\\", "/").split("::")
+            module_name = os.path.splitext(os.path.basename(parts[0]))[0]
+            func_name = parts[-1] if len(parts) > 1 else "test"
+            return f"{ts}_pytest_{_slugify(module_name, 24)}_{_slugify(func_name, 42)}"
+
+        has_api_key = bool(
+            (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+        )
+        llm_mode = "live-llm" if has_api_key else "mock-llm"
+        target_raw = os.getenv("TARGET_BASE_URL", "http://localhost:3000")
+        parsed_target = urlparse(target_raw)
+        host_slug = _slugify(parsed_target.netloc or parsed_target.path or "localhost", 24)
+        label_slug = _slugify(self._custom_label or "autonomous-campaign", 28)
+        return f"{self._session_timestamp}_{llm_mode}_{label_slug}_{host_slug}"
+
+    # ensure the active test or campaign session has its dedicated subfolder
+    def _ensure_session_dir(self) -> str:
+        if self._explicit_custom_dir:
+            os.makedirs(self.storage_dir, exist_ok=True)
+            return self.storage_dir
+
+        pytest_current = os.getenv("PYTEST_CURRENT_TEST")
+        context_key = f"pytest:{pytest_current}" if pytest_current else "runtime:default"
+
+        if context_key != self._active_context_key:
+            self._active_context_key = context_key
+            if context_key not in self._context_dirs:
+                subfolder = self._build_subfolder_name(context_key)
+                self._context_dirs[context_key] = os.path.join(self._base_dir, subfolder)
+            self.storage_dir = self._context_dirs[context_key]
+            os.makedirs(self.storage_dir, exist_ok=True)
+            self._records = {}
+            self._counter = 0
+            self._load_existing_records()
+
+        return self.storage_dir
+
+    # rebuild in-memory EvidenceRecord objects from existing JSON files in the active folder
     def _load_existing_records(self) -> None:
-        for item in self.get_all_evidences():
-            record = self._dict_to_evidence_record(item)
-            if record is not None:
-                self._records[record.evidence_id] = record
-                self._counter = max(self._counter, len(self._records))
+        if not os.path.exists(self.storage_dir):
+            return
+        for filename in sorted(os.listdir(self.storage_dir)):
+            if filename.endswith(".json"):
+                filepath = os.path.join(self.storage_dir, filename)
+                try:
+                    with open(filepath, "r", encoding="utf-8") as f:
+                        item = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                record = self._dict_to_evidence_record(item)
+                if record is not None:
+                    self._records[record.evidence_id] = record
+                    self._counter = max(self._counter, len(self._records))
 
     # convert a stored dictionary into a validated EvidenceRecord when execution data is present
     @staticmethod
@@ -95,19 +176,23 @@ class EvidenceRepository:
 
     # generate sequential evidence IDs (ev-001, ev-002, ...)
     def next_evidence_id(self) -> str:
+        self._ensure_session_dir()
         self._counter += 1
         return f"ev-{self._counter:03d}"
 
     # store a validated EvidenceRecord in memory and write it to disk
     def save_record(self, record: EvidenceRecord) -> EvidenceRecord:
+        self._ensure_session_dir()
         self._records[record.evidence_id] = record
         payload = _to_serializable(record)
         payload["status"] = "EXECUTED"
         self.save_evidence(payload)
         return record
 
-    # save an evidence dictionary or EvidenceRecord as a timestamped JSON file
+    # save an evidence dictionary or EvidenceRecord as a descriptive JSON file in the session subfolder
     def save_evidence(self, evidence: Union[EvidenceRecord, Dict[str, Any]]) -> str:
+        target_dir = self._ensure_session_dir()
+
         if isinstance(evidence, EvidenceRecord):
             self._records[evidence.evidence_id] = evidence
             serialized = _to_serializable(evidence)
@@ -126,9 +211,18 @@ class EvidenceRepository:
             or serialized.get("proposal_id")
             or "trace"
         )
-        safe_key = "".join(c for c in action_key if c.isalnum() or c in ("-", "_"))[:24]
-        filename = f"evidence_{timestamp}_{safe_key}.json"
-        filepath = os.path.join(self.storage_dir, filename)
+        status_label = _slugify(str(serialized.get("status", "RECORD")), 12)
+        detail_raw = (
+            serialized.get("failed_stage")
+            or serialized.get("endpoint")
+            or (serialized.get("tags") or [""])[0]
+            or "step"
+        )
+        detail_slug = _slugify(str(detail_raw), 24)
+        safe_key = _slugify(action_key, 20)
+
+        filename = f"evidence_{timestamp}_{safe_key}_{status_label}_{detail_slug}.json"
+        filepath = os.path.join(target_dir, filename)
 
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(serialized, f, indent=2)
@@ -137,17 +231,19 @@ class EvidenceRepository:
 
     # return typed EvidenceRecord list for VerificationGatePipeline and ReasoningPromptBuilder
     def get_evidence_records(self) -> List[EvidenceRecord]:
+        self._ensure_session_dir()
         return list(self._records.values())
 
-    # read and return all historical JSON audit logs from disk
+    # read and return all JSON audit logs from the active session subfolder
     def get_all_evidences(self) -> List[Dict[str, Any]]:
+        target_dir = self._ensure_session_dir()
         evidences: List[Dict[str, Any]] = []
-        if not os.path.exists(self.storage_dir):
+        if not os.path.exists(target_dir):
             return evidences
 
-        for filename in sorted(os.listdir(self.storage_dir)):
+        for filename in sorted(os.listdir(target_dir)):
             if filename.endswith(".json"):
-                filepath = os.path.join(self.storage_dir, filename)
+                filepath = os.path.join(target_dir, filename)
                 try:
                     with open(filepath, "r", encoding="utf-8") as f:
                         evidences.append(json.load(f))

@@ -1,3 +1,9 @@
+﻿import pathlib
+import sys
+
+ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 import argparse
 import os
 from typing import List
@@ -121,7 +127,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print("=" * 88)
-    print(" SENTINELGATE — REASONING ADAPTER & 5-STAGE VERIFICATION GATE BENCHMARK")
+    print(" SENTINELGATE â€” REASONING ADAPTER & 5-STAGE VERIFICATION GATE BENCHMARK")
     print("=" * 88)
 
     observer = ConsoleTelemetryObserver()
