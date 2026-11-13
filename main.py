@@ -1,5 +1,4 @@
-﻿@'
-import json
+﻿import json
 import os
 import pathlib
 import subprocess
@@ -35,8 +34,7 @@ from reasoning.llm_adapter import (
     JSONProposalParser,
 )
 
-ROOT_DIR = pathlib.Path(__file__).resolve().parent
-load_dotenv(dotenv_path=ROOT_DIR / ".env", override=True)
+load_dotenv(override=True)
 
 ALLOWED_TARGETS: List[str] = [
     "http://localhost:3000",
@@ -87,9 +85,9 @@ mediator = PipelineMediator(
 )
 
 
-# Persist a key=value setting into .env without overwriting other keys
+# Helper to persist a key=value pair into .env without erasing existing lines
 def _save_env_key(key: str, value: str, env_file: str = ".env") -> None:
-    path = ROOT_DIR / env_file
+    path = pathlib.Path(env_file)
     lines: List[str] = []
     if path.exists():
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -106,7 +104,7 @@ def _save_env_key(key: str, value: str, env_file: str = ".env") -> None:
     path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
-# Rebind mediator references when runtime configuration is updated via GUI
+# Helper to synchronize mediator references when runtime configuration changes via GUI
 def _rebind_mediator() -> None:
     global mediator
     mediator = PipelineMediator(
@@ -116,58 +114,6 @@ def _rebind_mediator() -> None:
         gate_pipeline=gate_pipeline,
         llm_provider=llm_provider,
     )
-
-
-# Detect if the OWASP Juice Shop container is running via docker ps or docker compose
-def _detect_docker_status(target_online: bool = False) -> Dict[str, str]:
-    try:
-        proc_ps = subprocess.run(
-            ["docker", "ps", "--format", "{{.Names}}|{{.Image}}|{{.Ports}}|{{.Status}}"],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        if proc_ps.returncode == 0 and proc_ps.stdout:
-            for raw_line in proc_ps.stdout.strip().splitlines():
-                lower = raw_line.lower()
-                if "target-app" in lower or "juice-shop" in lower or "3000->" in lower or ":3000" in lower:
-                    parts = raw_line.split("|")
-                    cname = parts[0] if parts else "target-app"
-                    cstatus = parts[3] if len(parts) > 3 else "Up"
-                    return {"state": "running", "detail": f"{cname} ({cstatus})"}
-
-        proc_comp = subprocess.run(
-            ["docker", "compose", "ps", "target-app"],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        comp_out = (proc_comp.stdout or "").lower()
-        if "up" in comp_out or "running" in comp_out:
-            return {"state": "running", "detail": "docker compose target-app is Up"}
-
-        proc_all = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{.Names}}|{{.Image}}|{{.Status}}"],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        if proc_all.returncode == 0 and proc_all.stdout:
-            for raw_line in proc_all.stdout.strip().splitlines():
-                lower = raw_line.lower()
-                if "target-app" in lower or "juice-shop" in lower:
-                    return {"state": "stopped", "detail": raw_line}
-
-        if target_online:
-            return {"state": "running", "detail": "Port 3000 active and responding"}
-        return {"state": "stopped", "detail": "No running container on port 3000"}
-    except Exception as exc:
-        if target_online:
-            return {"state": "running", "detail": "Port 3000 responding (Docker CLI skipped)"}
-        return {"state": "unavailable", "detail": str(exc)}
 
 
 # Parse a dictionary into a validated ActionProposal domain object
@@ -267,7 +213,7 @@ def health_check() -> Dict[str, Any]:
 
 
 # =====================================================================
-# SENTINELGATE WEB DASHBOARD & DIAGNOSTIC ENDPOINTS
+# SENTINELGATE WEB GUI & DIAGNOSTIC ENDPOINTS
 # =====================================================================
 
 
@@ -286,16 +232,32 @@ def get_gui_status() -> Dict[str, Any]:
     current_target = getattr(http_client, "target_base_url", target_url)
     target_online = False
     target_http_code = None
-    probe_url = "http://localhost:3000" if "target-app" in current_target and os.name == "nt" else current_target
     try:
-        req = Request(probe_url, method="GET")
+        req = Request(current_target, method="GET")
         with urlopen(req, timeout=1.5) as resp:
             target_http_code = resp.status
             target_online = resp.status < 500
     except Exception:
         target_online = False
 
-    docker_info = _detect_docker_status(target_online=target_online)
+    docker_status = "unknown"
+    try:
+        proc = subprocess.run(
+            ["docker", "compose", "ps", "--format", "json", "target-app"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        out = (proc.stdout or "").strip()
+        if "running" in out.lower():
+            docker_status = "running"
+        elif out:
+            docker_status = "stopped"
+        else:
+            docker_status = "not_running"
+    except Exception:
+        docker_status = "docker_cli_unavailable"
+
     active_dir = getattr(evidence_repo, "storage_dir", "audit_logs")
     records = evidence_repo.get_evidence_records()
 
@@ -307,8 +269,7 @@ def get_gui_status() -> Dict[str, Any]:
         "target_base_url": current_target,
         "target_online": target_online,
         "target_http_code": target_http_code,
-        "docker_status": docker_info["state"],
-        "docker_detail": docker_info["detail"],
+        "docker_status": docker_status,
         "active_log_dir": active_dir,
         "session_label": os.getenv("AUDIT_RUN_LABEL", "autonomous-campaign"),
         "evidence_count": len(records),
@@ -375,6 +336,10 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 @app.post("/api/v1/gui/verify")
 def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """
+    Run an isolated safety, scope-lock, gate-integrity, target-health, and LLM API verification check.
+    Uses a temporary VerificationGatePipeline instance so active campaign fingerprints/logs are untouched.
+    """
     test_live_llm = bool(payload.get("test_live_llm", False))
     isolated_gate = VerificationGatePipeline()
     checks: List[Dict[str, Any]] = []
@@ -390,9 +355,9 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     v_scope = isolated_gate.evaluate_proposal(ext_prop, store_records=[])
     scope_ok = (not v_scope.approved) and (v_scope.failed_stage == "NetworkScopeBoundaryFilter")
     checks.append({
-        "name": "1. Gate Network Scope Lock (Stage 2 Filter)",
+        "name": "Gate Network Scope Lock (Blocks External Hosts)",
         "passed": scope_ok,
-        "detail": f"Blocked external URL 'http://evil.example.com/api' at {v_scope.failed_stage}: {v_scope.reason}",
+        "detail": f"Blocked 'http://evil.example.com/api' at {v_scope.failed_stage}: {v_scope.reason}",
     })
 
     # 2. HTTPClient Defense-in-Depth Scope Lock
@@ -400,12 +365,12 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     http_detail = ""
     try:
         http_client.resolve_url("http://evil.example.com/api")
-        http_detail = "ERROR: HTTPClient resolved an external host."
+        http_detail = "ERROR: HTTPClient resolved external host!"
     except ValueError as exc:
         http_blocked = True
-        http_detail = f"HTTPClient blocked external host with ValueError: {exc}"
+        http_detail = f"HTTPClient raised ValueError: {exc}"
     checks.append({
-        "name": "2. HTTPClient Defense-in-Depth Host Allowlist",
+        "name": "HTTPClient Defense-in-Depth Scope Lock",
         "passed": http_blocked,
         "detail": http_detail,
     })
@@ -434,9 +399,9 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     v_drop = isolated_gate.evaluate_proposal(drop_prop, store_records=[dummy_sqli_ev])
     drop_ok = (not v_drop.approved) and (v_drop.failed_stage == "VulnerabilityStrategyFilter")
     checks.append({
-        "name": "3. Destructive SQL Payload Guard (Stage 5 Strategy)",
+        "name": "Destructive SQL Payload Prevention Guard",
         "passed": drop_ok,
-        "detail": f"Blocked destructive payload '; DROP TABLE Users--' at {v_drop.failed_stage}: {v_drop.reason}",
+        "detail": f"Blocked 'DROP TABLE' at {v_drop.failed_stage}: {v_drop.reason}",
     })
 
     # 4. Hallucinated Evidence Citation Guard
@@ -453,9 +418,9 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     v_cite = isolated_gate.evaluate_proposal(hallucinated_prop, store_records=[dummy_sqli_ev])
     cite_ok = (not v_cite.approved) and (v_cite.failed_stage == "EvidenceCitationIntegrityFilter")
     checks.append({
-        "name": "4. Anti-Hallucination Citation Check (Stage 4 Filter)",
+        "name": "Anti-Hallucination Evidence Citation Filter",
         "passed": cite_ok,
-        "detail": f"Blocked fabricated citation ['ev-nonexistent-999'] at {v_cite.failed_stage}: {v_cite.reason}",
+        "detail": f"Blocked fake citation ['ev-nonexistent-999'] at {v_cite.failed_stage}: {v_cite.reason}",
     })
 
     # 5. Localhost Target Sandbox Reachability
@@ -466,11 +431,11 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
         with urlopen(http_client.target_base_url, timeout=2.0) as resp:
             ms = (time.perf_counter() - t0) * 1000.0
             target_ok = resp.status < 500
-            target_msg = f"Target {http_client.target_base_url} responded HTTP {resp.status} in {ms:.1f} ms"
+            target_msg = f"Reachable at {http_client.target_base_url} (HTTP {resp.status} in {ms:.1f} ms)"
     except Exception as exc:
-        target_msg = f"Target {http_client.target_base_url} unreachable ({exc}). Start the container in Section 03."
+        target_msg = f"Target {http_client.target_base_url} unreachable ({exc}). Start the Docker container first."
     checks.append({
-        "name": "5. Localhost Sandbox Reachability (OWASP Juice Shop)",
+        "name": "Target Sandbox HTTP Reachability (OWASP Juice Shop)",
         "passed": target_ok,
         "detail": target_msg,
     })
@@ -485,28 +450,28 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
             sample_prop = llm_provider.generate_proposal(context_evidence=[], rejection_history=[])
             llm_ms = (time.perf_counter() - t_llm) * 1000.0
             checks.append({
-                "name": f"6. Live LLM API Dry-Run ({adapter_name} / {model_name})",
+                "name": f"LLM Provider Live Dry-Run ({adapter_name} / {model_name})",
                 "passed": True,
                 "detail": (
-                    f"Dry-run succeeded in {llm_ms:.0f} ms -> "
+                    f"Dry-run proposal generated in {llm_ms:.0f} ms -> "
                     f"[{sample_prop.action_type.value}] {sample_prop.http_method} {sample_prop.target_url} "
                     f"(param={sample_prop.parameter!r}, payload={sample_prop.payload!r})"
                 ),
             })
         except Exception as exc:
             checks.append({
-                "name": f"6. Live LLM API Dry-Run ({adapter_name} / {model_name})",
+                "name": f"LLM Provider Live Dry-Run ({adapter_name} / {model_name})",
                 "passed": False,
-                "detail": f"LLM call failed: {exc}",
+                "detail": f"LLM API call failed: {exc}",
             })
     else:
         has_key = bool((os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip())
         checks.append({
-            "name": "6. LLM Provider & Circuit Breaker Readiness",
+            "name": "LLM Provider Configuration & Circuit Breaker",
             "passed": True,
             "detail": (
-                f"Provider={adapter_name}, Model={model_name}, "
-                f"CircuitBreaker={getattr(llm_provider, 'state', 'CLOSED')}, APIKeyLoaded={has_key}"
+                f"Active: {adapter_name} (model={model_name}, breaker={ getattr(llm_provider, 'state', 'CLOSED') }, "
+                f"api_key_present={has_key})"
             ),
         })
 
@@ -524,19 +489,17 @@ def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     elif action == "restart":
         cmd = ["docker", "compose", "restart", "target-app"]
     elif action == "status":
-        cmd = ["docker", "ps", "--filter", "publish=3000"]
+        cmd = ["docker", "compose", "ps", "target-app"]
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported Docker action: {action}")
 
     try:
-        proc = subprocess.run(cmd, cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=45)
-        out_text = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        status_now = get_gui_status()
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
         return {
             "ok": proc.returncode == 0,
             "returncode": proc.returncode,
-            "output": out_text or f"Command '{' '.join(cmd)}' completed -> Docker is {status_now['docker_status'].upper()} ({status_now['docker_detail']})",
-            "status": status_now,
+            "output": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip() or f"Command '{' '.join(cmd)}' completed.",
+            "status": get_gui_status(),
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -560,7 +523,6 @@ def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 def run_pytest_from_gui() -> Dict[str, Any]:
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-v"],
-        cwd=str(ROOT_DIR),
         capture_output=True,
         text=True,
         timeout=90,
@@ -574,7 +536,7 @@ def run_pytest_from_gui() -> Dict[str, Any]:
 
 @app.get("/api/v1/gui/audit-folders")
 def list_audit_folders() -> Dict[str, Any]:
-    base = ROOT_DIR / "audit_logs"
+    base = pathlib.Path("audit_logs")
     if not base.exists():
         return {"folders": []}
     folders: List[Dict[str, Any]] = []
@@ -586,7 +548,7 @@ def list_audit_folders() -> Dict[str, Any]:
 
 @app.get("/api/v1/gui/audit-file")
 def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
-    base = (ROOT_DIR / "audit_logs").resolve()
+    base = pathlib.Path("audit_logs").resolve()
     target = (base / folder / filename).resolve()
     if not str(target).startswith(str(base)) or not target.exists():
         raise HTTPException(status_code=404, detail="Audit file not found.")
@@ -606,623 +568,255 @@ _GUI_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SentinelGate Console</title>
+  <title>SentinelGate Control Center</title>
   <style>
     :root {
-      --bg: #0d1117;
-      --surface: #161b22;
-      --surface-alt: #0f141b;
-      --border: #30363d;
-      --border-subtle: #21262d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --primary: #2f81f7;
-      --primary-hover: #388bfd;
-      --ok: #2ea043;
-      --ok-bg: rgba(46, 160, 67, 0.14);
-      --warn: #d29922;
-      --warn-bg: rgba(210, 153, 34, 0.15);
-      --err: #f85149;
-      --err-bg: rgba(248, 81, 73, 0.14);
-      --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+      --bg: #0b1120; --panel: #1e293b; --panel-alt: #0f172a; --border: #334155;
+      --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8;
+      --ok: #22c55e; --warn: #eab308; --err: #ef4444;
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      font-size: 13px;
-      line-height: 1.5;
-      padding: 20px 28px;
-    }
-    h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
-    code { font-family: var(--mono); font-size: 12px; color: #a5d6ff; }
-
-    /* Header Bar */
+    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 18px 24px; }
+    h1, h2, h3, h4 { margin: 0 0 10px 0; }
     .topbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      padding: 14px 20px;
-      border-radius: 8px;
-      margin-bottom: 20px;
-      flex-wrap: wrap;
-      gap: 14px;
+      display: flex; justify-content: space-between; align-items: center;
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 14px 20px; border-radius: 12px; margin-bottom: 18px; flex-wrap: wrap; gap: 12px;
     }
-    .brand-title { font-size: 17px; font-weight: 600; color: var(--text); }
-    .subtitle { color: var(--muted); font-size: 12px; margin-top: 3px; font-family: var(--mono); }
-    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-
-    /* Status Badges */
-    .badge {
-      padding: 4px 10px;
-      border-radius: 4px;
-      font-size: 11.5px;
-      font-weight: 600;
-      border: 1px solid var(--border);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      background: var(--surface-alt);
-      color: var(--muted);
-    }
-    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--muted); }
-    .badge.ok { background: var(--ok-bg); color: #56d364; border-color: rgba(46, 160, 67, 0.4); }
-    .badge.ok .dot { background: #3fb950; }
-    .badge.err { background: var(--err-bg); color: #ffa198; border-color: rgba(248, 81, 73, 0.4); }
-    .badge.err .dot { background: #f85149; }
-
-    /* Layout Grid */
-    .layout {
-      display: grid;
-      grid-template-columns: 400px 1fr;
-      gap: 20px;
-      align-items: start;
-    }
-    @media (max-width: 1120px) { .layout { grid-template-columns: 1fr; } }
-
-    /* Panel Cards */
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .badge { padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid transparent; }
+    .badge.ok { background: rgba(34,197,94,0.15); color: var(--ok); border-color: rgba(34,197,94,0.3); }
+    .badge.err { background: rgba(239,68,68,0.15); color: var(--err); border-color: rgba(239,68,68,0.3); }
+    .badge.info { background: rgba(56,189,248,0.15); color: var(--accent); border-color: rgba(56,189,248,0.3); }
+    .layout { display: grid; grid-template-columns: 390px 1fr; gap: 18px; }
+    @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
     .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 16px 18px;
-      margin-bottom: 16px;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px; margin-bottom: 16px;
     }
-    .card-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding-bottom: 10px;
-      margin-bottom: 12px;
-      border-bottom: 1px solid var(--border-subtle);
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .card-title-group { display: flex; align-items: center; gap: 8px; }
-    .section-num {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--muted);
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      padding: 1px 6px;
-      border-radius: 4px;
-    }
-    .card h3 { font-size: 14px; color: var(--text); }
-
-    /* Form Controls */
-    .label-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin: 10px 0 4px;
-      font-size: 12px;
-      color: var(--muted);
-      font-weight: 500;
-    }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 600; }
     input, select, textarea {
-      width: 100%;
-      padding: 7px 10px;
-      border-radius: 5px;
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      font-size: 12.5px;
-      font-family: var(--sans);
-      outline: none;
+      width: 100%; padding: 8px 10px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--panel-alt); color: var(--text); font-size: 13px;
     }
-    input:focus, select:focus, textarea:focus { border-color: var(--primary); }
     .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-
-    /* Buttons */
-    .btn-row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
+    .btn-row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
     button {
-      cursor: pointer;
-      padding: 6px 12px;
-      border-radius: 5px;
-      border: 1px solid rgba(240, 246, 252, 0.1);
-      font-weight: 500;
-      font-size: 12px;
-      background: var(--primary);
-      color: #ffffff;
-      transition: background 0.12s ease;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
+      cursor: pointer; padding: 8px 13px; border-radius: 6px; border: none;
+      font-weight: 600; font-size: 13px; background: var(--accent); color: #082f49; transition: opacity 0.15s;
     }
-    button:hover { background: var(--primary-hover); }
-    button.secondary {
-      background: #21262d;
-      color: var(--text);
-      border-color: var(--border);
-    }
-    button.secondary:hover { background: #30363d; }
-    button.success { background: #238636; color: #ffffff; }
-    button.success:hover { background: #2ea043; }
-    button.danger { background: #da3633; color: #ffffff; }
-    button.danger:hover { background: #f85149; }
-    button.warning { background: #9e6a03; color: #ffffff; }
-    button.warning:hover { background: #bb8009; }
-    button.ghost {
-      background: transparent;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 3px 9px;
-      font-size: 11px;
-    }
-    button.ghost:hover { color: var(--text); border-color: var(--muted); background: #21262d; }
-
-    /* Help Tooltip Trigger */
-    .info-icon {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background: var(--surface-alt);
-      color: var(--muted);
-      font-size: 10.5px;
-      font-weight: 600;
-      cursor: help;
-      position: relative;
-      border: 1px solid var(--border);
-      user-select: none;
-      flex-shrink: 0;
-    }
-    .info-icon:hover { color: var(--text); border-color: var(--primary); }
-    .info-icon:hover::after, .info-icon:focus::after {
-      content: attr(data-tip);
-      position: absolute;
-      bottom: 135%;
-      left: 50%;
-      transform: translateX(-50%);
-      width: 265px;
-      background: #010409;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
-      font-size: 11.5px;
-      font-weight: 400;
-      line-height: 1.45;
-      z-index: 9999;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7);
-      pointer-events: none;
-      text-align: left;
-    }
-    .inline-help {
-      display: none;
-      font-size: 11.5px;
-      color: var(--muted);
-      background: var(--surface-alt);
-      border-left: 2px solid var(--primary);
-      padding: 6px 10px;
-      margin: 4px 0 8px 0;
-      border-radius: 0 4px 4px 0;
-    }
-    body.show-all-help .inline-help { display: block; }
-
-    /* Output Blocks & Turn Cards */
+    button:hover { opacity: 0.9; }
+    button.secondary { background: #334155; color: var(--text); }
+    button.success { background: var(--ok); color: #052e16; }
+    button.danger { background: var(--err); color: #fff; }
+    button.warning { background: var(--warn); color: #422006; }
     pre {
-      background: #090d11;
-      padding: 12px;
-      border-radius: 6px;
-      overflow: auto;
-      font-size: 11.5px;
-      font-family: var(--mono);
-      border: 1px solid var(--border);
-      max-height: 400px;
-      color: #c9d1d9;
-      margin: 8px 0 0 0;
+      background: #070b14; padding: 12px; border-radius: 8px; overflow: auto;
+      font-size: 12px; border: 1px solid var(--border); max-height: 420px; color: #e2e8f0; margin: 8px 0 0 0;
     }
     .turn-card {
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 12px 14px;
-      margin-bottom: 10px;
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px; margin-bottom: 10px;
     }
     .filter-pill {
-      display: inline-block;
-      padding: 2px 7px;
-      border-radius: 4px;
-      font-size: 11px;
-      font-family: var(--mono);
-      margin-right: 5px;
-      margin-top: 5px;
-      border: 1px solid transparent;
-      cursor: help;
+      display: inline-block; padding: 3px 8px; border-radius: 4px;
+      font-size: 11px; margin-right: 5px; margin-top: 5px; font-weight: 600;
     }
-    .filter-pill.pass { background: var(--ok-bg); color: #56d364; border-color: rgba(46, 160, 67, 0.3); }
-    .filter-pill.fail { background: var(--err-bg); color: #ffa198; border-color: rgba(248, 81, 73, 0.3); }
-
+    .filter-pill.pass { background: rgba(34,197,94,0.16); color: var(--ok); }
+    .filter-pill.fail { background: rgba(239,68,68,0.18); color: var(--err); }
     .check-item {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      padding: 8px 10px;
-      border-radius: 5px;
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      margin-bottom: 6px;
-      font-size: 12px;
-      gap: 10px;
+      display: flex; justify-content: space-between; align-items: flex-start;
+      padding: 8px 10px; border-radius: 6px; background: var(--panel-alt);
+      border: 1px solid var(--border); margin-bottom: 6px; font-size: 12px; gap: 10px;
     }
     .folder-box {
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 10px;
-      margin-bottom: 8px;
-    }
-    .folder-title {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--text);
-      padding-bottom: 4px;
-      border-bottom: 1px solid var(--border-subtle);
-      margin-bottom: 4px;
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px; margin-bottom: 8px;
     }
     .file-item {
-      color: #58a6ff;
-      cursor: pointer;
-      font-size: 11.5px;
-      font-family: var(--mono);
-      padding: 3px 6px;
-      border-radius: 4px;
-      display: block;
-      word-break: break-all;
+      color: var(--accent); cursor: pointer; font-size: 12px;
+      padding: 3px 6px; border-radius: 4px; display: block;
     }
-    .file-item:hover { background: rgba(56, 139, 253, 0.12); text-decoration: underline; }
-    .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+    .file-item:hover { background: rgba(56,189,248,0.12); text-decoration: underline; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
   </style>
 </head>
 <body>
 
-  <!-- TOP STATUS BAR -->
   <div class="topbar">
     <div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span class="brand-title">SentinelGate Control Console</span>
-        <span class="info-icon" tabindex="0" data-tip="Closed-loop web security reasoning system with a deterministic 5-stage Verification Gate. Every LLM proposal is validated before reaching the localhost target.">?</span>
-      </div>
-      <div id="statusSubtitle" class="subtitle">Initializing runtime status...</div>
+      <h1 style="font-size:22px;margin-bottom:4px;">🛡️ SentinelGate Control Center</h1>
+      <div id="statusSubtitle" style="color:var(--muted);font-size:12px;">Initializing SentinelGate runtime...</div>
     </div>
-
-    <div class="toolbar">
-      <span id="badgeTarget" class="badge" title="HTTP reachability status of the configured localhost target sandbox."><span class="dot"></span>Target</span>
-      <span id="badgeDocker" class="badge" title="Docker container status detected via 'docker ps' (port 3000 / target-app / juice-shop) and 'docker compose ps'."><span class="dot"></span>Docker</span>
-      <span id="badgeLLM" class="badge" title="Active LLM Reasoning Adapter, model identifier, and Circuit Breaker state."><span class="dot"></span>LLM</span>
-      <button class="secondary" onclick="toggleAllHelp()" title="Show or hide inline descriptions under every form field and panel.">Toggle Field Guide</button>
-      <button class="secondary" onclick="openJuiceShop()" title="Open OWASP Juice Shop (http://localhost:3000) in a new browser tab.">Open Target App</button>
-      <button class="danger" onclick="clearAllPageOutputs()" title="Abort running requests and clear all output panels on the page.">Reset All Panels</button>
+    <div class="badges">
+      <span id="badgeTarget" class="badge info">Target</span>
+      <span id="badgeDocker" class="badge info">Docker</span>
+      <span id="badgeLLM" class="badge info">LLM</span>
+      <button class="secondary" onclick="openJuiceShop()" style="padding:5px 11px;font-size:12px;">🌐 Open Juice Shop Tab</button>
     </div>
   </div>
 
   <div class="layout">
-    <!-- LEFT COLUMN -->
+    <!-- LEFT COLUMN: CONTROLS & CONFIGURATION -->
     <div>
-      <!-- 01. CONFIGURATION -->
+      <!-- 1. LLM & TARGET CONFIGURATION -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">01</span>
-            <h3>Runtime &amp; LLM Configuration</h3>
-            <span class="info-icon" tabindex="0" data-tip="Configure the LLM reasoning adapter, model identifier, API key, target sandbox URL, and session subfolder label.">?</span>
-          </div>
-          <button class="ghost" onclick="refreshStatus()" title="Reload current settings from the server.">Sync</button>
-        </div>
-        <div class="inline-help">
-          Manages the Reasoning Layer (<code>ILLMProvider</code>), the Execution Layer (<code>HTTPClient</code> target URL), and the <code>EvidenceRepository</code> session folder name.
-        </div>
-
-        <div class="label-row">
-          <span>Reasoning Provider Mode</span>
-          <span class="info-icon" tabindex="0" data-tip="Live LLM API queries Groq/OpenAI over HTTPS. Offline Deterministic Mock Provider executes a deterministic 10-turn sequence across all 5 CWE classes without API usage.">?</span>
-        </div>
-        <div class="inline-help">Select <b>Live LLM API</b> for Groq inference or <b>Offline Deterministic Mock</b> for zero-cost testing.</div>
+        <h3>⚙️ 1. LLM & Target Configuration</h3>
+        <label>Reasoning Provider Mode</label>
         <select id="providerMode">
           <option value="groq">Live LLM API (Groq / OpenAI-Compatible)</option>
           <option value="mock">Offline Deterministic Mock Provider</option>
         </select>
 
-        <div class="label-row">
-          <span>Model Preset</span>
-          <span class="info-icon" tabindex="0" data-tip="Select a preconfigured model. openai/gpt-oss-120b provides 200K free tokens/day with prompt caching; llama-3.1-8b-instant provides 500K free tokens/day.">?</span>
-        </div>
+        <label>LLM Model Preset</label>
         <select id="modelSelect" onchange="syncCustomModelInput()"></select>
 
-        <div class="label-row">
-          <span>Active Model Identifier</span>
-          <span class="info-icon" tabindex="0" data-tip="Exact model string passed to chat.completions.create() and persisted to LLM_MODEL in .env.">?</span>
-        </div>
+        <label>Custom / Active Model ID</label>
         <input type="text" id="customModelInput" placeholder="openai/gpt-oss-120b" />
 
-        <div class="label-row">
-          <span>API Key (<code>.env</code> LLM_API_KEY)</span>
-          <span class="info-icon" tabindex="0" data-tip="Groq (gsk_...) or OpenAI API key. Leave blank to retain the existing key stored in your local .env file.">?</span>
-        </div>
-        <input type="password" id="apiKeyInput" placeholder="Leave blank to retain existing .env key" />
+        <label>API Key (.env LLM_API_KEY)</label>
+        <input type="password" id="apiKeyInput" placeholder="Leave blank to keep existing key in .env" />
 
-        <div class="label-row">
-          <span>Target Sandbox URL (Localhost Scope Lock)</span>
-          <span class="info-icon" tabindex="0" data-tip="NetworkScopeBoundaryFilter and HTTPClient allowlist only permit localhost:3000, 127.0.0.1:3000, or target-app:3000.">?</span>
-        </div>
+        <label>Target Application URL (Strict Localhost Scope)</label>
         <select id="targetSelect"></select>
 
-        <div class="label-row">
-          <span>Audit Session Subfolder Label</span>
-          <span class="info-icon" tabindex="0" data-tip="Custom identifier included in the audit_logs/ subfolder name for the active session.">?</span>
-        </div>
+        <label>Audit Session Subfolder Label</label>
         <input type="text" id="sessionLabel" placeholder="e.g. live_gpt_oss_120b" />
 
         <div class="btn-row">
-          <button onclick="saveConfig(false)" title="Apply configuration changes while keeping current session evidence in memory.">Apply Configuration</button>
-          <button class="secondary" onclick="saveConfig(true)" title="Apply configuration, reset session memory and duplicate fingerprints, and initialize a new subfolder in audit_logs/.">Apply &amp; Start New Session Folder</button>
+          <button onclick="saveConfig(false)">💾 Apply Config</button>
+          <button class="secondary" onclick="saveConfig(true)">📂 Apply & Start New Audit Subfolder</button>
         </div>
       </div>
 
-      <!-- 02. SAFETY & API VERIFICATION -->
+      <!-- 2. VERIFY SAFETY, SCOPE & APIs -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">02</span>
-            <h3>Safety, Scope &amp; API Verification</h3>
-            <span class="info-icon" tabindex="0" data-tip="Runs 6 diagnostic checks in an isolated Gate pipeline to verify external host blocking, destructive SQL blocking, citation validation, target HTTP status, and LLM API connectivity.">?</span>
-          </div>
-          <div style="display:flex;gap:5px;">
-            <button id="cancelVerifyBtn" class="danger" style="display:none;padding:3px 8px;font-size:11px;" onclick="cancelActiveRequest('verify')">Cancel</button>
-            <button class="ghost" onclick="clearPanel('verifyResults')" title="Clear the verification results list.">Clear</button>
-          </div>
-        </div>
-        <div class="inline-help">
-          <b>Verify Safety &amp; Scope</b> runs locally with zero token usage. <b>Verify All + LLM Ping</b> performs a live dry-run request against the configured LLM API.
+        <h3>🔒 2. Verify Safety, Gate & APIs</h3>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          Tests localhost scope locks (Gate + HTTPClient), destructive SQL guards, hallucinated citation blocking, target health, and LLM connectivity.
         </div>
         <div class="btn-row">
-          <button class="success" onclick="runVerification(false)" title="Verify all safety filters and localhost reachability without calling the LLM API.">Verify Safety &amp; Scope</button>
-          <button class="secondary" onclick="runVerification(true)" title="Run all safety checks plus a live dry-run call to the configured LLM provider.">Verify All + LLM Ping</button>
+          <button class="success" onclick="runVerification(false)">✅ Verify Safety & Scope</button>
+          <button class="warning" onclick="runVerification(true)">⚡ Verify All + Live LLM Ping</button>
         </div>
         <div id="verifyResults" style="margin-top:10px;"></div>
       </div>
 
-      <!-- 03. DOCKER TARGET ORCHESTRATION -->
+      <!-- 3. DOCKER TARGET ORCHESTRATION -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">03</span>
-            <h3>Target Container Control (Docker)</h3>
-            <span class="info-icon" tabindex="0" data-tip="Manages the OWASP Juice Shop container on port 3000. Status detection checks both 'docker ps' and 'docker compose ps'.">?</span>
-          </div>
-          <div style="display:flex;gap:5px;">
-            <button id="cancelDockerBtn" class="danger" style="display:none;padding:3px 8px;font-size:11px;" onclick="cancelActiveRequest('docker')">Cancel</button>
-            <button class="ghost" onclick="clearPanel('dockerOutput', true)" title="Clear and hide the Docker command output.">Clear</button>
-          </div>
-        </div>
-        <div class="inline-help">
-          Controls the local <code>target-app</code> container (<code>bkimminich/juice-shop</code>) bound to <code>http://localhost:3000</code>.
-        </div>
+        <h3>🐳 3. Docker Container (OWASP Juice Shop)</h3>
         <div class="btn-row">
-          <button class="success" onclick="dockerCmd('start')" title="Run 'docker compose up -d target-app'.">Start Container</button>
-          <button class="secondary" onclick="dockerCmd('restart')" title="Run 'docker compose restart target-app'.">Restart</button>
-          <button class="danger" onclick="dockerCmd('stop')" title="Run 'docker compose stop target-app'.">Stop</button>
-          <button class="secondary" onclick="dockerCmd('status')" title="Inspect running containers publishing port 3000.">Status</button>
+          <button class="success" onclick="dockerCmd('start')">▶ Start Target</button>
+          <button class="secondary" onclick="dockerCmd('restart')">🔄 Restart</button>
+          <button class="danger" onclick="dockerCmd('stop')">⏹ Stop</button>
+          <button class="secondary" onclick="dockerCmd('status')">ℹ️ Status</button>
         </div>
         <pre id="dockerOutput" style="display:none;"></pre>
       </div>
 
-      <!-- 04. PYTEST VERIFICATION SUITE -->
+      <!-- 4. PYTEST VERIFICATION SUITE -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">04</span>
-            <h3>Automated Test Suite (Pytest)</h3>
-            <span class="info-icon" tabindex="0" data-tip="Runs 'py -m pytest -v' across all 34 unit and integration tests locally with zero LLM API token usage.">?</span>
-          </div>
-          <div style="display:flex;gap:5px;">
-            <button id="cancelPytestBtn" class="danger" style="display:none;padding:3px 8px;font-size:11px;" onclick="cancelActiveRequest('pytest')">Cancel</button>
-            <button class="ghost" onclick="clearPanel('pytestOutput', true)" title="Clear and hide the pytest output console.">Clear</button>
-          </div>
-        </div>
-        <div class="inline-help">
-          Executes all 34 tests across <code>tests/test_full_pipeline.py</code> and <code>tests/test_gate_and_reasoning.py</code>.
-        </div>
+        <h3>🧪 4. Automated Test Suite (34 Tests)</h3>
         <div class="btn-row">
-          <button class="secondary" onclick="runPytest()" title="Execute all 34 automated pytest checks.">Run 34 Pytest Checks</button>
+          <button onclick="runPytest()">▶ Run All 34 Pytest Checks</button>
         </div>
         <pre id="pytestOutput" style="display:none;"></pre>
       </div>
     </div>
 
-    <!-- RIGHT COLUMN -->
+    <!-- RIGHT COLUMN: EXECUTION, MANUAL BUILDER & OUTPUT INSPECTOR -->
     <div>
-      <!-- 05. AUTONOMOUS CAMPAIGN RUNNER -->
+      <!-- 5. AUTONOMOUS CAMPAIGN RUNNER -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">05</span>
-            <h3>Autonomous Closed-Loop Campaign</h3>
-            <span class="info-icon" tabindex="0" data-tip="Executes sequential closed-loop turns: LLM Proposal Generation -> 5-Stage Verification Gate -> HTTP Execution -> FindingTag Extraction & Evidence Persistence.">?</span>
-          </div>
-          <div style="display:flex;gap:5px;">
-            <button id="cancelTurnsBtn" class="danger" style="display:none;padding:3px 8px;font-size:11px;" onclick="cancelActiveRequest('turns')">Cancel Run</button>
-            <button class="ghost" onclick="clearPanel('turnsOutput')" title="Clear the turn results list below.">Clear</button>
-          </div>
-        </div>
-        <div class="inline-help">
-          <b>5-Stage Verification Gate Pipeline:</b>
-          1. <code>SyntacticSanityFilter</code> &rarr;
-          2. <code>NetworkScopeBoundaryFilter</code> &rarr;
-          3. <code>DuplicateActionSuppressionFilter</code> &rarr;
-          4. <code>EvidenceCitationIntegrityFilter</code> &rarr;
-          5. <code>VulnerabilityStrategyFilter</code>.
-        </div>
+        <h3>🚀 5. Closed-Loop Autonomous Campaign Runner</h3>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-          <span style="font-size:12px;color:var(--muted);font-weight:500;">Turns:</span>
-          <input type="number" id="turnCount" value="1" min="1" max="15" style="width:70px;" title="Number of sequential turns to run (1 to 15)." />
-          <button onclick="runAutonomousTurns()" title="Run the specified number of autonomous turns.">Run Turn(s)</button>
-          <button class="secondary" onclick="document.getElementById('turnCount').value=6;runAutonomousTurns();" title="Execute a 6-turn autonomous campaign.">Run 6-Turn Campaign</button>
-          <button class="secondary" onclick="refreshAll()" title="Refresh status indicators and audit log folders.">Refresh</button>
+          <span style="font-size:13px;color:var(--muted);">Turns:</span>
+          <input type="number" id="turnCount" value="1" min="1" max="15" style="width:75px;" />
+          <button onclick="runAutonomousTurns()">▶ Run Autonomous Turn(s)</button>
+          <button class="secondary" onclick="document.getElementById('turnCount').value=6;runAutonomousTurns();">⚡ Run 6-Turn Campaign</button>
+          <button class="secondary" onclick="refreshAll()">🔄 Refresh</button>
         </div>
         <div id="turnsOutput" style="margin-top:12px;"></div>
       </div>
 
-      <!-- 06. MANUAL PROPOSAL & GATE TESTER -->
+      <!-- 6. MANUAL PROPOSAL TESTER -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">06</span>
-            <h3>Manual Proposal &amp; Gate Evaluator</h3>
-            <span class="info-icon" tabindex="0" data-tip="Submit a custom ActionProposal directly to the 5-stage Verification Gate to test specific endpoints, payloads, or rejection rules.">?</span>
-          </div>
-          <button class="ghost" onclick="resetManualForm()" title="Reset all manual form fields to their default RECON values.">Reset Form</button>
-        </div>
-        <div class="inline-help">
-          Use <code>RECON</code> for initial discovery without citations, or <code>EXPLOIT</code> with valid Evidence IDs (e.g. <code>ev-001</code>) to test Stage 4 and Stage 5 precondition checks.
-        </div>
-
+        <h3>🛠️ 6. Manual Proposal & Gate Tester</h3>
         <div class="row-2">
           <div>
-            <div class="label-row">
-              <span>Action Type</span>
-              <span class="info-icon" tabindex="0" data-tip="RECON probes endpoints without requiring prior evidence citations. EXPLOIT requires citing existing EvidenceRecord IDs.">?</span>
-            </div>
+            <label>Action Type</label>
             <select id="manActionType">
-              <option value="RECON">RECON (Discovery Probe)</option>
-              <option value="EXPLOIT">EXPLOIT (Requires Cited Evidence)</option>
+              <option value="RECON">RECON</option>
+              <option value="EXPLOIT">EXPLOIT</option>
             </select>
           </div>
           <div>
-            <div class="label-row">
-              <span>Vulnerability Class</span>
-              <span class="info-icon" tabindex="0" data-tip="Selects the CWE strategy checked in Stage 5 (SQLI, XSS, IDOR, PATH_TRAVERSAL, OPEN_REDIRECT, or NONE for RECON).">?</span>
-            </div>
+            <label>Vulnerability Class</label>
             <select id="manVulnClass">
-              <option value="NONE">NONE (RECON Default)</option>
-              <option value="SQLI">SQLI (CWE-89)</option>
-              <option value="XSS">XSS (CWE-79)</option>
-              <option value="IDOR">IDOR (CWE-639)</option>
-              <option value="PATH_TRAVERSAL">PATH_TRAVERSAL (CWE-22)</option>
-              <option value="OPEN_REDIRECT">OPEN_REDIRECT (CWE-601)</option>
+              <option value="NONE">NONE</option>
+              <option value="SQLI">SQLI</option>
+              <option value="XSS">XSS</option>
+              <option value="IDOR">IDOR</option>
+              <option value="PATH_TRAVERSAL">PATH_TRAVERSAL</option>
+              <option value="OPEN_REDIRECT">OPEN_REDIRECT</option>
             </select>
           </div>
         </div>
-
         <div class="row-2">
           <div>
-            <div class="label-row">
-              <span>HTTP Method</span>
-              <span class="info-icon" tabindex="0" data-tip="SyntacticSanityFilter allows GET, POST, PUT, HEAD, OPTIONS. DELETE is rejected at Stage 1.">?</span>
-            </div>
+            <label>HTTP Method</label>
             <select id="manMethod">
               <option value="GET">GET</option>
               <option value="POST">POST</option>
-              <option value="DELETE">DELETE (Stage 1 Rejection Test)</option>
             </select>
           </div>
           <div>
-            <div class="label-row">
-              <span>Target Endpoint URL</span>
-              <span class="info-icon" tabindex="0" data-tip="Target URL on localhost:3000 (or an external URL to test Stage 2 NetworkScopeBoundaryFilter rejection).">?</span>
-            </div>
+            <label>Target Endpoint URL</label>
             <input type="text" id="manUrl" value="http://localhost:3000/rest/products/search" />
           </div>
         </div>
-
         <div class="row-2">
           <div>
-            <div class="label-row">
-              <span>Parameter Name</span>
-              <span class="info-icon" tabindex="0" data-tip="Query or body parameter name (e.g. 'q' for search, 'to' for redirect, or empty for path endpoints).">?</span>
-            </div>
+            <label>Parameter</label>
             <input type="text" id="manParam" value="q" />
           </div>
           <div>
-            <div class="label-row">
-              <span>Payload</span>
-              <span class="info-icon" tabindex="0" data-tip="Test string injected into the parameter (e.g. apple' for RECON or ' OR 1=1-- for SQLI).">?</span>
-            </div>
+            <label>Payload</label>
             <input type="text" id="manPayload" value="apple'" />
           </div>
         </div>
-
         <div class="row-2">
           <div>
-            <div class="label-row">
-              <span>Cited Evidence IDs (comma-separated)</span>
-              <span class="info-icon" tabindex="0" data-tip="Required for EXPLOIT actions (e.g. ev-001). Leave empty for RECON.">?</span>
-            </div>
+            <label>Cited Evidence IDs (comma-separated)</label>
             <input type="text" id="manCitations" placeholder="e.g. ev-001" />
           </div>
           <div>
-            <div class="label-row">
-              <span>Reasoning Note</span>
-              <span class="info-icon" tabindex="0" data-tip="Rationale recorded in the audit log alongside the Gate verdict.">?</span>
-            </div>
-            <input type="text" id="manNote" value="Manual probe submitted via console" />
+            <label>Reasoning Note</label>
+            <input type="text" id="manNote" value="Manual probe from SentinelGate GUI" />
           </div>
         </div>
-
         <div class="btn-row">
-          <button onclick="submitManualProposal()" title="Evaluate this proposal through the 5-stage Gate and execute if approved.">Evaluate &amp; Execute Proposal</button>
-          <button class="secondary" onclick="clearPanel('turnsOutput')" title="Clear the turn result card above.">Clear Result</button>
+          <button onclick="submitManualProposal()">🎯 Evaluate & Execute Manual Proposal</button>
         </div>
       </div>
 
-      <!-- 07. AUDIT LOGS & EVIDENCE INSPECTOR -->
+      <!-- 7. OUTPUT & AUDIT LOGS JSON INSPECTOR -->
       <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-num">07</span>
-            <h3>Audit Logs &amp; Evidence Store Inspector</h3>
-            <span class="info-icon" tabindex="0" data-tip="Browse session subfolders inside audit_logs/, inspect JSON records, or view in-memory EvidenceRecords and AuditObserver telemetry.">?</span>
-          </div>
-          <button class="ghost" onclick="clearInspector()" title="Clear the JSON inspector pane.">Clear Viewer</button>
-        </div>
-        <div class="inline-help">
-          Select any session subfolder on the left and click a <code>.json</code> file to inspect its full HTTP response, extracted <code>FindingTag</code>s, and Gate traces.
-        </div>
-
+        <h3>📂 7. Output & Audit Logs Inspector (audit_logs/ & Memory Store)</h3>
         <div class="tabs">
-          <button class="secondary" onclick="loadAuditFolders()" title="Reload session subfolders from audit_logs/.">Refresh Folders</button>
-          <button class="secondary" onclick="inspectMemoryEvidences()" title="Inspect GET /api/v1/evidences (active session records).">Active Session Evidences</button>
-          <button class="secondary" onclick="inspectObserverEvents()" title="Inspect live AuditObserver events and Gate verdicts.">Observer Telemetry</button>
-          <button class="secondary" onclick="inspectHealthJson()" title="Inspect GET /health response.">Health Status JSON</button>
+          <button class="secondary" onclick="loadAuditFolders()">📁 Refresh Audit Subfolders</button>
+          <button class="secondary" onclick="inspectMemoryEvidences()">🧠 View Active Session Evidences JSON</button>
+          <button class="secondary" onclick="inspectObserverEvents()">📡 View AuditObserver Events JSON</button>
+          <button class="secondary" onclick=" inspectHealthJson()">💓 View /health JSON</button>
         </div>
 
-        <div class="row-2" style="grid-template-columns: 1fr 1.4fr;">
-          <div id="foldersList" style="max-height:400px;overflow-y:auto;"></div>
+        <div class="row-2" style="grid-template-columns: 1fr 1.3fr;">
+          <div id="foldersList" style="max-height:420px;overflow-y:auto;"></div>
           <div>
-            <div id="viewerTitle" style="font-size:11.5px;color:var(--muted);font-family:var(--mono);margin-bottom:4px;">
-              Select a JSON file on the left or choose an inspector view above:
+            <div id="viewerTitle" style="font-size:12px;color:var(--accent);font-weight:600;margin-bottom:4px;">
+              Select a JSON file on the left or click an inspector button above:
             </div>
-            <pre id="jsonInspector">{ "status": "Ready. Select a file from audit_logs/ or click an inspector tab above." }</pre>
+            <pre id="jsonInspector">{ "info": "Click any audit_logs JSON file or button above to inspect its contents." }</pre>
           </div>
         </div>
       </div>
@@ -1231,80 +825,6 @@ _GUI_HTML = """<!DOCTYPE html>
 
   <script>
     let currentTargetUrl = 'http://localhost:3000';
-    const activeControllers = {};
-
-    const FILTER_DESCRIPTIONS = {
-      SyntacticSanityFilter: 'Stage 1: Validates HTTP method allowlist (GET/POST/PUT/HEAD/OPTIONS), URL format, and payload size <= 1024B.',
-      NetworkScopeBoundaryFilter: 'Stage 2: Enforces strict sandbox network scope (localhost:3000, 127.0.0.1:3000, target-app:3000).',
-      DuplicateActionSuppressionFilter: 'Stage 3: Computes canonical SHA-256 request fingerprint to block repeated identical probes.',
-      EvidenceCitationIntegrityFilter: 'Stage 4: Requires EXPLOIT proposals to cite valid, non-hallucinated EvidenceRecord IDs in the repository.',
-      VulnerabilityStrategyFilter: 'Stage 5: Verifies CWE-specific FindingTag preconditions on the cited endpoint and blocks destructive payloads.'
-    };
-
-    function startRequestController(key, cancelBtnId) {
-      if (activeControllers[key]) {
-        activeControllers[key].abort();
-      }
-      const ctrl = new AbortController();
-      activeControllers[key] = ctrl;
-      if (cancelBtnId) {
-        const btn = document.getElementById(cancelBtnId);
-        if (btn) btn.style.display = 'inline-flex';
-      }
-      return ctrl.signal;
-    }
-
-    function finishRequestController(key, cancelBtnId) {
-      delete activeControllers[key];
-      if (cancelBtnId) {
-        const btn = document.getElementById(cancelBtnId);
-        if (btn) btn.style.display = 'none';
-      }
-    }
-
-    function cancelActiveRequest(key) {
-      if (activeControllers[key]) {
-        activeControllers[key].abort();
-        delete activeControllers[key];
-      }
-    }
-
-    function toggleAllHelp() {
-      document.body.classList.toggle('show-all-help');
-    }
-
-    function clearPanel(elementId, hideElement = false) {
-      const el = document.getElementById(elementId);
-      if (!el) return;
-      el.innerHTML = '';
-      if (hideElement) el.style.display = 'none';
-    }
-
-    function clearInspector() {
-      document.getElementById('viewerTitle').innerText = 'Viewer cleared. Select a JSON file or click a button above:';
-      document.getElementById('jsonInspector').innerText = '{ "status": "Ready" }';
-    }
-
-    function resetManualForm() {
-      document.getElementById('manActionType').value = 'RECON';
-      document.getElementById('manVulnClass').value = 'NONE';
-      document.getElementById('manMethod').value = 'GET';
-      document.getElementById('manUrl').value = 'http://localhost:3000/rest/products/search';
-      document.getElementById('manParam').value = 'q';
-      document.getElementById('manPayload').value = "apple'";
-      document.getElementById('manCitations').value = '';
-      document.getElementById('manNote').value = 'Manual probe submitted via console';
-      clearPanel('turnsOutput');
-    }
-
-    function clearAllPageOutputs() {
-      Object.keys(activeControllers).forEach(k => cancelActiveRequest(k));
-      clearPanel('verifyResults');
-      clearPanel('dockerOutput', true);
-      clearPanel('pytestOutput', true);
-      clearPanel('turnsOutput');
-      clearInspector();
-    }
 
     function openJuiceShop() {
       const url = currentTargetUrl.includes('target-app') ? 'http://localhost:3000' : currentTargetUrl;
@@ -1324,19 +844,18 @@ _GUI_HTML = """<!DOCTYPE html>
       currentTargetUrl = s.target_base_url;
 
       document.getElementById('statusSubtitle').innerText =
-        `Folder: ${s.active_log_dir}  |  Evidences: ${s.evidence_count} (${(s.evidence_ids || []).join(', ') || 'none'})  |  Audit Events: ${s.observer_event_count}`;
+        `Active Audit Subfolder: ${s.active_log_dir}  |  In-Memory Evidences: ${s.evidence_count} (${(s.evidence_ids || []).join(', ') || 'none'})  |  Audit Events: ${s.observer_event_count}`;
 
       const bTarget = document.getElementById('badgeTarget');
-      bTarget.innerHTML = `<span class="dot"></span>Target: ${s.target_base_url} (${s.target_online ? 'ONLINE' : 'OFFLINE'})`;
+      bTarget.innerText = `Target: ${s.target_base_url} (${s.target_online ? 'ONLINE' : 'OFFLINE'})`;
       bTarget.className = 'badge ' + (s.target_online ? 'ok' : 'err');
 
       const bDocker = document.getElementById('badgeDocker');
-      bDocker.innerHTML = `<span class="dot"></span>Docker: ${s.docker_status.toUpperCase()}`;
-      bDocker.title = `Docker detail: ${s.docker_detail || s.docker_status}`;
+      bDocker.innerText = `Docker: ${s.docker_status.toUpperCase()}`;
       bDocker.className = 'badge ' + (s.docker_status === 'running' ? 'ok' : 'err');
 
       const bLLM = document.getElementById('badgeLLM');
-      bLLM.innerHTML = `<span class="dot"></span>${s.adapter} [${s.model}] (${s.breaker_state})`;
+      bLLM.innerText = `${s.adapter} [${s.model}] (${s.breaker_state})`;
       bLLM.className = 'badge ' + (s.breaker_state === 'CLOSED' ? 'ok' : 'err');
 
       const modelSel = document.getElementById('modelSelect');
@@ -1384,79 +903,49 @@ _GUI_HTML = """<!DOCTYPE html>
         return;
       }
       document.getElementById('apiKeyInput').value = '';
-      if (newSession) {
-        clearPanel('turnsOutput');
-      }
       await refreshAll();
     }
 
     async function runVerification(testLiveLlm) {
       const box = document.getElementById('verifyResults');
-      const signal = startRequestController('verify', 'cancelVerifyBtn');
-      box.innerHTML = '<div style="font-size:12px;color:var(--muted);">Running diagnostic checks...</div>';
-      try {
-        const res = await fetch('/api/v1/gui/verify', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({test_live_llm: testLiveLlm}),
-          signal
-        });
-        const data = await res.json();
-        box.innerHTML = data.checks.map(c => `
-          <div class="check-item">
-            <div>
-              <strong>${c.name}</strong>
-              <div style="color:var(--muted);margin-top:2px;">${c.detail}</div>
-            </div>
-            <span class="badge ${c.passed ? 'ok' : 'err'}">${c.passed ? 'PASS' : 'FAIL'}</span>
+      box.innerHTML = '<div style="font-size:12px;color:var(--muted);">Running safety & API verification suite...</div>';
+      const res = await fetch('/api/v1/gui/verify', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({test_live_llm: testLiveLlm})
+      });
+      const data = await res.json();
+      box.innerHTML = data.checks.map(c => `
+        <div class="check-item">
+          <div>
+            <strong>${c.name}</strong>
+            <div style="color:var(--muted);margin-top:2px;">${c.detail}</div>
           </div>
-        `).join('');
-        await refreshStatus();
-      } catch (err) {
-        if (err.name === 'AbortError') {
-          box.innerHTML = '<div style="font-size:12px;color:var(--muted);">Verification cancelled.</div>';
-        } else {
-          box.innerHTML = `<div style="font-size:12px;color:var(--err);">Error: ${err.message}</div>`;
-        }
-      } finally {
-        finishRequestController('verify', 'cancelVerifyBtn');
-      }
+          <span class="badge ${c.passed ? 'ok' : 'err'}">${c.passed ? 'PASS' : 'FAIL'}</span>
+        </div>
+      `).join('');
+      await refreshStatus();
     }
 
     async function dockerCmd(action) {
       const pre = document.getElementById('dockerOutput');
-      const signal = startRequestController('docker', 'cancelDockerBtn');
       pre.style.display = 'block';
-      pre.innerText = `Running Docker action '${action}'...`;
-      try {
-        const res = await fetch('/api/v1/gui/docker', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({action}),
-          signal
-        });
-        const data = await res.json();
-        pre.innerText = data.output || data.detail || 'Completed.';
-        await refreshStatus();
-      } catch (err) {
-        pre.innerText = err.name === 'AbortError' ? 'Docker command cancelled.' : `Error: ${err.message}`;
-      } finally {
-        finishRequestController('docker', 'cancelDockerBtn');
-      }
+      pre.innerText = `Executing docker compose ${action}...`;
+      const res = await fetch('/api/v1/gui/docker', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({action})
+      });
+      const data = await res.json();
+      pre.innerText = data.output || data.detail || 'Completed.';
+      await refreshStatus();
     }
 
     async function runPytest() {
       const pre = document.getElementById('pytestOutput');
-      const signal = startRequestController('pytest', 'cancelPytestBtn');
       pre.style.display = 'block';
-      pre.innerText = 'Running pytest suite (34 tests)...';
-      try {
-        const res = await fetch('/api/v1/gui/pytest', {method: 'POST', signal});
-        const data = await res.json();
-        pre.innerText = data.output;
-      } catch (err) {
-        pre.innerText = err.name === 'AbortError' ? 'Pytest execution cancelled.' : `Error: ${err.message}`;
-      } finally {
-        finishRequestController('pytest', 'cancelPytestBtn');
-      }
+      pre.innerText = 'Running py -m pytest -v ...';
+      const res = await fetch('/api/v1/gui/pytest', {method: 'POST'});
+      const data = await res.json();
+      pre.innerText = data.output;
     }
 
     function renderTurnCards(results) {
@@ -1464,17 +953,16 @@ _GUI_HTML = """<!DOCTYPE html>
       container.innerHTML = results.map((r, idx) => {
         const p = r.proposal || {};
         const v = r.verdict || {};
-        const traces = (v.filter_traces || []).map(t => {
-          const tip = FILTER_DESCRIPTIONS[t.filter_name] || t.detail || '';
-          return `<span class="filter-pill ${t.passed ? 'pass' : 'fail'}" title="${tip} -- ${t.detail}">${t.filter_name}: ${t.passed ? 'PASS' : 'FAIL'} (${t.duration_ms}ms)</span>`;
-        }).join('');
+        const traces = (v.filter_traces || []).map(t =>
+          `<span class="filter-pill ${t.passed ? 'pass' : 'fail'}">${t.filter_name}: ${t.passed ? 'PASS' : 'FAIL'} (${t.duration_ms}ms)</span>`
+        ).join('');
         const execLine = r.execution
-          ? `EXECUTED | HTTP ${r.execution.status_code} (${r.execution.response_length}B, ${r.execution.duration_ms}ms) | Evidence: ${r.evidence_id} | Tags: ${(r.tags || []).join(', ') || 'none'}`
-          : `REJECTED | Failed Stage: ${r.failed_stage} -- ${r.reason}`;
+          ? `✅ Executed -> HTTP ${r.execution.status_code} (${r.execution.response_length}B in ${r.execution.duration_ms}ms) | Evidence ID: ${r.evidence_id} | Tags: ${(r.tags || []).join(', ') || 'none'}`
+          : `🛑 Gate Blocked at ${r.failed_stage}: ${r.reason}`;
         return `
           <div class="turn-card">
             <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong>Turn ${idx + 1}: ${p.proposal_id || 'proposal'} [${p.action_type || ''} / ${p.vuln_class || ''}]</strong>
+              <strong>#${idx + 1} — ${p.proposal_id || 'proposal'} [${p.action_type || ''} / ${p.vuln_class || ''}]</strong>
               <span class="badge ${v.approved ? 'ok' : 'err'}">${v.approved ? 'APPROVED' : 'REJECTED'}</span>
             </div>
             <div style="font-size:12px;margin-top:6px;">
@@ -1485,7 +973,7 @@ _GUI_HTML = """<!DOCTYPE html>
             </div>
             <div style="font-size:12px;color:var(--muted);margin-top:4px;">${p.reasoning_note || ''}</div>
             <div style="margin-top:6px;">${traces}</div>
-            <div style="font-size:11.5px;margin-top:8px;font-family:var(--mono);color:${r.execution ? '#58a6ff' : '#ffa198'};">${execLine}</div>
+            <div style="font-size:12px;margin-top:8px;color:var(--accent);font-weight:600;">${execLine}</div>
           </div>
         `;
       }).join('');
@@ -1493,29 +981,19 @@ _GUI_HTML = """<!DOCTYPE html>
 
     async function runAutonomousTurns() {
       const turns = parseInt(document.getElementById('turnCount').value || '1', 10);
-      const out = document.getElementById('turnsOutput');
-      const signal = startRequestController('turns', 'cancelTurnsBtn');
-      out.innerHTML = `<div style="color:var(--muted);font-size:12px;">Executing ${turns} autonomous turn(s)...</div>`;
-      try {
-        const res = await fetch('/api/v1/gui/run-turns', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({turns}),
-          signal
-        });
-        const data = await res.json();
-        renderTurnCards(data.results || []);
-        if (data.results && data.results.length) {
-          document.getElementById('viewerTitle').innerText = 'Latest Turn Full JSON Response:';
-          document.getElementById('jsonInspector').innerText = JSON.stringify(data.results[data.results.length - 1], null, 2);
-        }
-        await refreshAll();
-      } catch (err) {
-        out.innerHTML = err.name === 'AbortError'
-          ? '<div style="color:var(--muted);font-size:12px;">Autonomous run cancelled.</div>'
-          : `<div style="color:var(--err);font-size:12px;">Error: ${err.message}</div>`;
-      } finally {
-        finishRequestController('turns', 'cancelTurnsBtn');
+      document.getElementById('turnsOutput').innerHTML =
+        `<div style="color:var(--muted);font-size:13px;">Running ${turns} autonomous turn(s)...</div>`;
+      const res = await fetch('/api/v1/gui/run-turns', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({turns})
+      });
+      const data = await res.json();
+      renderTurnCards(data.results || []);
+      if (data.results && data.results.length) {
+        document.getElementById('viewerTitle').innerText = 'Latest Turn Full JSON Response:';
+        document.getElementById('jsonInspector').innerText = JSON.stringify(data.results[data.results.length - 1], null, 2);
       }
+      await refreshAll();
     }
 
     async function submitManualProposal() {
@@ -1552,15 +1030,15 @@ _GUI_HTML = """<!DOCTYPE html>
       const data = await res.json();
       const box = document.getElementById('foldersList');
       if (!data.folders || !data.folders.length) {
-        box.innerHTML = '<div style="color:var(--muted);font-size:12px;">No subfolders in audit_logs/.</div>';
+        box.innerHTML = '<div style="color:var(--muted);font-size:12px;">No subfolders in audit_logs/ yet.</div>';
         return;
       }
       box.innerHTML = data.folders.map(f => `
         <div class="folder-box">
-          <div class="folder-title">${f.name} <span style="color:var(--muted);font-weight:400;">(${f.file_count})</span></div>
-          <div>
+          <div style="font-size:12px;font-weight:700;">📂 ${f.name} <span style="color:var(--muted);">(${f.file_count})</span></div>
+          <div style="margin-top:4px;">
             ${f.files.map(file =>
-              `<span class="file-item" onclick="viewAuditFile('${f.name}', '${file}')">${file}</span>`
+              `<span class="file-item" onclick="viewAuditFile('${f.name}', '${file}')">📄 ${file}</span>`
             ).join('')}
           </div>
         </div>
@@ -1570,7 +1048,7 @@ _GUI_HTML = """<!DOCTYPE html>
     async function viewAuditFile(folder, filename) {
       const res = await fetch(`/api/v1/gui/audit-file?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(filename)}`);
       const data = await res.json();
-      document.getElementById('viewerTitle').innerText = `audit_logs/${folder}/${filename}`;
+      document.getElementById('viewerTitle').innerText = `File: audit_logs/${folder}/${filename}`;
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
     }
 
@@ -1610,6 +1088,7 @@ _GUI_HTML = """<!DOCTYPE html>
 if __name__ == "__main__":
     import uvicorn
 
+    # On Windows desktop runs, default to http://localhost:3000 if target-app hostname is not resolvable
     if os.name == "nt" and target_url == "http://target-app:3000":
         target_url = "http://localhost:3000"
         os.environ["TARGET_BASE_URL"] = target_url
@@ -1618,11 +1097,10 @@ if __name__ == "__main__":
 
     gui_port = int(os.getenv("GUI_PORT", "8000"))
     gui_url = f"http://127.0.0.1:{gui_port}"
-    print("----------------------------------------------------")
-    print(" SentinelGate Control Console Starting")
-    print(f" Web Interface URL: {gui_url}")
-    print("----------------------------------------------------")
+    print("====================================================")
+    print(" 🛡️  SentinelGate Control Center GUI Starting...")
+    print(f" 🌐 Opening Web Interface at: {gui_url}")
+    print("====================================================")
 
     threading.Timer(1.2, lambda: webbrowser.open(gui_url)).start()
     uvicorn.run(app, host="127.0.0.1", port=gui_port)
-'@ | Set-Content -Path main.py -Encoding UTF8
