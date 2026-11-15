@@ -16,7 +16,10 @@ class HTTPClient:
 
     # regex patterns used to detect database error leakage in HTTP responses
     _SQL_ERROR_PATTERNS = re.compile(
-        r"(SQLITE_ERROR|syntax error|mysql_fetch|ORA-\d{5}|PostgreSQL.*ERROR|SequelizeDatabaseError|unrecognized token)",
+        r"(SQLITE_ERROR|SQLite3::|syntax error|mysql_fetch|You have an error in your SQL syntax"
+        r"|ORA-\d{5}|PostgreSQL.*ERROR|PSQLException|unterminated quoted string"
+        r"|Driver.*SQL[\-\_\ ]*Server|Unclosed quotation mark|SequelizeDatabaseError"
+        r"|unrecognized token|incomplete input|MongoError|SQLGrammarException)",
         re.IGNORECASE,
     )
 
@@ -109,7 +112,7 @@ class HTTPClient:
             tags.append(FindingTag.SQL_ERROR_DETECTED)
 
         # 1b. Response length anomaly (e.g. boolean SQLi dumping full product catalog)
-        if status_code == 200 and "search" in path_lower and actual_len > 2500:
+        if status_code == 200 and actual_len > 2500:
             for val in payload_values:
                 if any(tok in val.upper() for tok in ("'", "OR ", "UNION", "--", "1=1")):
                     tags.append(FindingTag.RESPONSE_LENGTH_ANOMALY)
@@ -131,10 +134,13 @@ class HTTPClient:
                 tags.append(FindingTag.PARAM_REFLECTED_UNESCAPED)
                 break
 
-        # 3. Accessible numeric object ID resource (both public and authenticated REST endpoints)
-        if status_code == 200 and re.search(
-            r"/(basket|users|cards|address|orders|items|products|quantitys|feedbacks|recycles|complaints|deliverys)/\d+",
-            path_lower,
+        # 3. Accessible object ID resource (any REST path with numeric/UUID segment or ID query param)
+        if status_code == 200 and (
+            re.search(
+                r"/[a-z0-9_-]+/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{13,28})(?:/|$)",
+                path_lower,
+            )
+            or re.search(r"[?&](?:id|user_id|basket_id|order_id|account_id|product_id)=\w+", endpoint.lower())
         ):
             tags.append(FindingTag.OBJECT_ID_ACCESSIBLE)
 
