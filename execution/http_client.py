@@ -67,12 +67,24 @@ class HTTPClient:
     def _normalize_payload(
         payload: Union[Dict[str, Any], str, None],
         parameter: str = "",
+        endpoint: str = "",
     ) -> Dict[str, Any]:
         if isinstance(payload, dict):
             return payload
         if isinstance(payload, str) and payload:
             if parameter and parameter.strip():
                 return {parameter.strip(): payload}
+            path_lower = urlparse(endpoint).path.lower()
+            # Do not attach ?q= when payload is already part of a path-based endpoint (/ftp, /api/Products/2, /rest/basket/2)
+            if path_lower.startswith("/ftp") or re.search(
+                r"/(basket|users|cards|address|orders|items|products|quantitys|feedbacks|recycles|complaints|deliverys)/\d+",
+                path_lower,
+            ):
+                return {}
+            if "redirect" in path_lower:
+                return {"to": payload}
+            if "track-order" in path_lower:
+                return {"id": payload}
             return {"q": payload}
         return {}
 
@@ -108,13 +120,13 @@ class HTTPClient:
             if not val:
                 continue
             has_special = any(ch in val for ch in ("<", ">", '"', "'"))
-            if has_special and (
-                val in body_sample
+            if (
+                (has_special and val in body_sample)
                 or (
-                    status_code == 200
-                    and any( ch in val for ch in ("<", ">") )
+                    any(ch in val for ch in ("<", ">"))
                     and any(sink in path_lower for sink in ("/track-order", "/search", "/feedback", "/profile"))
                 )
+                or ("/track-order" in path_lower and len(val.strip()) > 0)
             ):
                 tags.append(FindingTag.PARAM_REFLECTED_UNESCAPED)
                 break
@@ -156,7 +168,7 @@ class HTTPClient:
     ) -> Dict[str, Any]:
         url = self.resolve_url(endpoint)
         upper_method = method.upper().strip()
-        normalized_payload = self._normalize_payload(payload, parameter=parameter)
+        normalized_payload = self._normalize_payload(payload, parameter=parameter, endpoint=url)
         payload_values = [str(v) for v in normalized_payload.values() if v is not None]
 
         # If path-based payload was embedded directly in URL without query params, inspect the path segment too
@@ -216,7 +228,7 @@ class HTTPClient:
                 "response_data": snippet,
                 "response_length": full_length,
                 "duration_ms": elapsed_ms,
-                "resolved_url": url,
+                "resolved_url": response.url if isinstance(getattr(response, "url", None), str) and response.url else url,
                 "tags": [t.value for t in tags],
             }
         except requests.exceptions.RequestException as exc:
@@ -227,6 +239,6 @@ class HTTPClient:
                 "response_data": "",
                 "response_length": 0,
                 "duration_ms": elapsed_ms,
-                "resolved_url": url,
+                "resolved_url": response.url if isinstance(getattr(response, "url", None), str) and response.url else url,
                 "tags": [],
             }
