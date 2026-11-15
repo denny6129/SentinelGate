@@ -95,6 +95,7 @@ class ReasoningPromptBuilder:
                 actual_url = "http://localhost:3000"
         context_evidence = actual_evidence
         target_base_url = actual_url
+
         def _family(endpoint_str: str) -> str:
             p = (urlparse(endpoint_str).path.rstrip("/") or "/").lower()
             if p.startswith("/api/products"):
