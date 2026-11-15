@@ -707,14 +707,25 @@ _GUI_HTML = """<!DOCTYPE html>
     .badge.err { background: var(--err-bg); color: var(--err-text); border-color: var(--err-border); }
     .badge.err .dot { background: var(--err-text); }
 
-    /* Main Grid Layout */
+    /* Main Grid Layout (minmax(0, 1fr) prevents horizontal page overflow) */
+    html, body {
+      max-width: 100%;
+      overflow-x: hidden;
+    }
     .layout {
       display: grid;
-      grid-template-columns: 460px 1fr;
-      gap: 24px;
+      grid-template-columns: 440px minmax(0, 1fr);
+      gap: 22px;
       align-items: start;
+      width: 100%;
     }
-    @media (max-width: 1220px) { .layout { grid-template-columns: 1fr; } }
+    .layout > div, .row-2 > div, .card, .turn-card {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    @media (max-width: 1220px) { .layout { grid-template-columns: minmax(0, 1fr); } }
 
     /* Cards & Distinct Colored Section Numbers */
     .card {
@@ -789,7 +800,7 @@ _GUI_HTML = """<!DOCTYPE html>
       border-color: var(--primary);
       box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
     }
-    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .row-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
 
     /* Buttons */
     .btn-row { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; align-items: center; }
@@ -884,7 +895,11 @@ _GUI_HTML = """<!DOCTYPE html>
       background: var(--code-bg);
       padding: 14px;
       border-radius: 8px;
-      overflow: auto;
+      overflow-x: auto;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-width: 100%;
       font-size: 13px;
       font-family: var(--mono);
       border: 1px solid var(--border);
@@ -954,6 +969,74 @@ _GUI_HTML = """<!DOCTYPE html>
     }
     .file-item:hover { background: rgba(37, 99, 235, 0.12); text-decoration: underline; }
     .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+
+    /* Toast Notifications & Button Feedback States */
+    .toast-container {
+      position: fixed;
+      top: 20px;
+      right: 24px;
+      z-index: 9999;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-width: 420px;
+      pointer-events: none;
+    }
+    .toast-item {
+      background-color: #0f172a !important;
+      color: #f8fafc !important;
+      opacity: 1 !important;
+      backdrop-filter: none !important;
+      border: 1px solid #334155;
+      border-left: 5px solid var(--accent);
+      padding: 14px 18px;
+      border-radius: 10px;
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.85);
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.45;
+      pointer-events: auto;
+      animation: toastSlideIn 0.2s ease-out;
+    }
+    [data-theme="light"] .toast-item {
+      background-color: #ffffff !important;
+      color: #0f172a !important;
+      border: 1px solid #cbd5e1;
+      box-shadow: 0 12px 28px rgba(15, 23, 42, 0.22);
+    }
+    .toast-item.ok { border-left-color: var(--ok); }
+    .toast-item.err { border-left-color: var(--err); }
+    .toast-item.warn { border-left-color: var(--warn); }
+    @keyframes toastSlideIn {
+      from { opacity: 0; transform: translateY(-10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    button.btn-busy {
+      opacity: 0.8;
+      cursor: wait !important;
+      pointer-events: none;
+    }
+    button.btn-done {
+      background: var(--ok) !important;
+      border-color: var(--ok) !important;
+      color: #ffffff !important;
+    }
+    .action-confirm-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      display: none;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.12);
+      color: #34d399;
+    }
+    [data-theme="light"] .action-confirm-box {
+      color: #047857;
+      background: rgba(16, 185, 129, 0.15);
+    }
+
   </style>
 </head>
 <body>
@@ -1149,6 +1232,7 @@ _GUI_HTML = """<!DOCTYPE html>
           <input type="number" id="turnCount" value="1" min="1" max="15" style="width:85px;" />
           <button onclick="runAutonomousTurns()" data-i18n="btnRunTurns">Run Turn(s)</button>
           <button class="secondary" onclick="document.getElementById('turnCount').value=6;runAutonomousTurns();" data-i18n="btnRun6Turns">Run 6-Turn Campaign</button>
+          <button class="success" onclick="document.getElementById('turnCount').value=10;runAutonomousTurns();" data-i18n="btnRun10Turns">Run 10-Turn Full Campaign (All 5 CWEs)</button>
           <button class="secondary" onclick="refreshAll()" data-i18n="btnRefresh">Refresh</button>
         </div>
         <div id="turnsOutput" style="margin-top:14px;"></div>
@@ -1277,7 +1361,7 @@ _GUI_HTML = """<!DOCTYPE html>
           <button class="secondary" onclick="inspectHealthJson()" data-i18n="btnTabHealth">Health Status JSON</button>
         </div>
 
-        <div class="row-2" style="grid-template-columns: 1fr 1.45fr;">
+        <div class="row-2" style="grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);">
           <div id="foldersList" style="max-height:440px;overflow-y:auto;"></div>
           <div>
             <div id="viewerTitle" style="font-size:13px;color:var(--muted);font-family:var(--mono);margin-bottom:6px;" data-i18n="lblViewerReady">
@@ -1291,6 +1375,14 @@ _GUI_HTML = """<!DOCTYPE html>
   </div>
 
   <script>
+    function escapeHtml(val) {
+      return String(val === undefined || val === null ? '' : val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
     let currentTargetUrl = 'http://localhost:3000';
     let currentLang = localStorage.getItem('sg_lang') || 'en';
     let currentTheme = localStorage.getItem('sg_theme') || 'dark';
@@ -1339,6 +1431,7 @@ _GUI_HTML = """<!DOCTYPE html>
         lblTurnsCount: 'Turns to Execute:',
         btnRunTurns: 'Run Turn(s)',
         btnRun6Turns: 'Run 6-Turn Campaign',
+        btnRun10Turns: 'Run 10-Turn Full Campaign (All 5 CWEs)',
         btnRefresh: 'Refresh',
         sec6Title: 'Manual Proposal & Gate Evaluator',
         btnResetForm: 'Reset Form',
@@ -1385,7 +1478,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipManMethod: 'SyntacticSanityFilter allows GET, POST, PUT, HEAD, OPTIONS. DELETE is rejected at Stage 1.',
         tipManUrl: 'Target URL on localhost:3000 (or an external URL to test Stage 2 NetworkScopeBoundaryFilter rejection).',
         tipManParam: 'Query or body parameter name (e.g. q for search, to for redirect, or empty for path endpoints).',
-        tipManPayload: 'Test string injected into the parameter (e.g. apple\' for RECON or \' OR 1=1-- for SQLI).',
+        tipManPayload: "Test string injected into the parameter (e.g. apple' for RECON or ' OR 1=1-- for SQLI).",
         tipManCitations: 'Required for EXPLOIT actions (e.g. ev-001). Leave empty for RECON.',
         tipManNote: 'Rationale recorded in the audit log alongside the Gate verdict.',
         tipSec7: 'Browse session subfolders inside audit_logs/, inspect JSON records, or view in-memory EvidenceRecords and AuditObserver telemetry.'
@@ -1432,6 +1525,7 @@ _GUI_HTML = """<!DOCTYPE html>
         lblTurnsCount: 'Turni da Eseguire:',
         btnRunTurns: 'Esegui Turni',
         btnRun6Turns: 'Esegui Campagna (6 Turni)',
+        btnRun10Turns: 'Campagna Completa 10 Turni (Tutte le 5 CWE)',
         btnRefresh: 'Aggiorna',
         sec6Title: 'Valutatore Manuale Proposte & Gate',
         btnResetForm: 'Ripristina Campi',
@@ -1459,8 +1553,8 @@ _GUI_HTML = """<!DOCTYPE html>
         tipAppTitle: 'Sistema autonomo closed-loop di sicurezza web protetto da un Verification Gate deterministico a 5 stadi.',
         tipBadgeTarget: 'Indica se la WebApp target su localhost:3000 risponde correttamente via HTTP.',
         tipBadgeDocker: 'Stato del container Docker rilevato tramite docker ps (porta 3000 / target-app / juice-shop) e docker compose ps.',
-        tipBadgeLLM: 'Mostra l\'adattatore LLM attivo, il modello selezionato e lo stato del Circuit Breaker (CLOSED = operativo).',
-        tipSec1: 'Configura l\'adattatore LLM, il modello, la chiave API, l\'URL target locale e l\'etichetta della sottocartella in audit_logs/.',
+        tipBadgeLLM: "Mostra l'adattatore LLM attivo, il modello selezionato e lo stato del Circuit Breaker (CLOSED = operativo).",
+        tipSec1: "Configura l'adattatore LLM, il modello, la chiave API, l'URL target locale e l'etichetta della sottocartella in audit_logs/.",
         tipProviderMode: 'API LLM Live chiama Groq/OpenAI via HTTPS. Il Provider Mock Offline esegue 10 turni deterministici su tutte le 5 classi CWE senza consumare token.',
         tipModelPreset: 'Seleziona un modello Groq preconfigurato. openai/gpt-oss-120b offre 200K token/giorno gratuiti; llama-3.1-8b-instant offre 500K token/giorno.',
         tipCustomModel: 'Identificativo esatto del modello inviato a chat.completions.create() e salvato in LLM_MODEL nel file .env.',
@@ -1478,7 +1572,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipManMethod: 'SyntacticSanityFilter accetta GET, POST, PUT, HEAD, OPTIONS. Il metodo DELETE viene bloccato allo Stadio 1.',
         tipManUrl: 'URL completo su localhost:3000 (oppure un URL esterno per testare il blocco dello Stadio 2 NetworkScopeBoundaryFilter).',
         tipManParam: 'Nome del parametro query o body (es. q per la ricerca, to per il redirect, o vuoto per endpoint su path).',
-        tipManPayload: 'Stringa di test iniettata nel parametro (es. apple\' per RECON oppure \' OR 1=1-- per SQLI).',
+        tipManPayload: "Stringa di test iniettata nel parametro (es. apple' per RECON oppure ' OR 1=1-- per SQLI).",
         tipManCitations: 'Obbligatorio per azioni EXPLOIT (es. ev-001). Lasciare vuoto per azioni RECON.',
         tipManNote: 'Motivazione registrata nel file di audit insieme al verdetto del Gate.',
         tipSec7: 'Esplora le sottocartelle in audit_logs/, visualizza i file JSON o ispeziona le evidenze in memoria e gli eventi AuditObserver.'
@@ -1774,11 +1868,11 @@ _GUI_HTML = """<!DOCTYPE html>
             </div>
             <div style="font-size:13.5px;margin-top:8px;">
               <code>${p.http_method || 'GET'} ${p.target_url || ''}</code> |
-              param: <code>${p.parameter || '-'}</code> |
+              param: <code>${escapeHtml(p.parameter || '-')}</code> |
               payload: <code>${typeof p.payload === 'object' ? JSON.stringify(p.payload) : (p.payload || '-')}</code> |
               citations: <code>${(p.cited_evidence_ids || []).join(', ') || 'none'}</code>
             </div>
-            <div style="font-size:13px;color:var(--muted);margin-top:6px;">${p.reasoning_note || ''}</div>
+            <div style="font-size:13px;color:var(--muted);margin-top:6px;">${escapeHtml(p.reasoning_note || '')}</div>
             <div style="margin-top:8px;">${traces}</div>
             <div style="font-size:13px;margin-top:10px;font-family:var(--mono);font-weight:600;color:${r.execution ? 'var(--ok-text)' : 'var(--err-text)'};">${execLine}</div>
           </div>
@@ -1892,11 +1986,164 @@ _GUI_HTML = """<!DOCTYPE html>
 
     async function refreshAll() {
       applyThemeAndLanguage();
-      await refreshStatus();
-      await loadAuditFolders();
+      try {
+        await refreshStatus();
+      } catch (err) {
+        document.getElementById('statusSubtitle').innerText = 'Status error: ' + err.message;
+      }
+      try {
+        await loadAuditFolders();
+      } catch (err) {
+        console.error(err);
+      }
     }
 
     refreshAll();
+
+    // === Visual Confirmation Toast & Button Feedback System ===
+    function ensureToastContainer() {
+      let c = document.getElementById('toastContainer');
+      if (!c) {
+        c = document.createElement('div');
+        c.id = 'toastContainer';
+        c.className = 'toast-container';
+        document.body.appendChild(c);
+      }
+      return c;
+    }
+
+    function showToast(msg, type = 'ok', durationMs = 3400) {
+      const container = ensureToastContainer();
+      const el = document.createElement('div');
+      el.className = 'toast-item ' + type;
+      el.innerText = msg;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transition = 'opacity 0.25s ease';
+        setTimeout(() => el.remove(), 260);
+      }, durationMs);
+    }
+
+    function showInlineConfirm(targetId, msg) {
+      let box = document.getElementById(targetId);
+      if (!box) return;
+      const now = new Date().toLocaleTimeString();
+      box.style.display = 'block';
+      box.innerText = '[' + now + '] ' + msg;
+    }
+
+    let _lastClickedBtn = null;
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (btn) _lastClickedBtn = btn;
+    }, true);
+
+    function wrapAsyncWithFeedback(fnName, getStartMsg, getDoneMsg, inlineBoxId = null) {
+      const origFn = window[fnName];
+      if (typeof origFn !== 'function') return;
+      window[fnName] = async function(...args) {
+        const btn = _lastClickedBtn;
+        const origText = btn ? btn.innerText : '';
+        if (btn) {
+          btn.classList.add('btn-busy');
+          btn.innerText = currentLang === 'it' ? 'In corso...' : 'Working...';
+        }
+        const startMsg = getStartMsg(...args);
+        if (startMsg) showToast(startMsg, 'warn', 2200);
+        try {
+          const res = await origFn.apply(this, args);
+          const doneMsg = getDoneMsg(...args);
+          if (doneMsg) {
+            showToast(doneMsg, 'ok', 3800);
+            if (inlineBoxId) showInlineConfirm(inlineBoxId, doneMsg);
+          }
+          if (btn) {
+            btn.classList.remove('btn-busy');
+            btn.classList.add('btn-done');
+            btn.innerText = currentLang === 'it' ? 'Completato' : 'Applied';
+            setTimeout(() => {
+              btn.classList.remove('btn-done');
+              btn.innerText = origText;
+            }, 1500);
+          }
+          return res;
+        } catch (err) {
+          if (btn) {
+            btn.classList.remove('btn-busy');
+            btn.innerText = origText;
+          }
+          showToast('[ERROR] ' + (err.message || err), 'err', 4500);
+          throw err;
+        }
+      };
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      const applyBtn = document.querySelector('[data-i18n="btnApplyConfig"]');
+      if (applyBtn && !document.getElementById('sec1ConfirmBox')) {
+        const box = document.createElement('div');
+        box.id = 'sec1ConfirmBox';
+        box.className = 'action-confirm-box';
+        applyBtn.parentElement.appendChild(box);
+      }
+
+      wrapAsyncWithFeedback(
+        'applyConfig',
+        () => currentLang === 'it' ? '[INFO] Applicazione configurazione...' : '[INFO] Applying configuration and starting new session folder...',
+        () => {
+          const mode = document.getElementById('providerMode').value;
+          const model = document.getElementById('llmModel').value;
+          return currentLang === 'it'
+            ? '[OK] Configurazione applicata: ' + mode.toUpperCase() + ' (' + model + ')'
+            : '[OK] Settings applied: ' + mode.toUpperCase() + ' (' + model + ') - New session folder active.';
+        },
+        'sec1ConfirmBox'
+      );
+
+      wrapAsyncWithFeedback(
+        'runSafetyVerification',
+        () => currentLang === 'it' ? '[INFO] Verifica di sicurezza e scope in corso...' : '[INFO] Running 5-stage safety and scope verification...',
+        () => currentLang === 'it' ? '[OK] Verifica di sicurezza completata.' : '[OK] Safety and scope verification completed.'
+      );
+
+      wrapAsyncWithFeedback(
+        'controlDocker',
+        (action) => currentLang === 'it' ? '[INFO] Docker: comando ' + action + ' in corso...' : '[INFO] Docker: executing ' + action + ' on target-app...',
+        (action) => currentLang === 'it' ? '[OK] Comando Docker ' + action + ' completato.' : '[OK] Docker ' + action + ' command completed.'
+      );
+
+      wrapAsyncWithFeedback(
+        'runAutonomousTurns',
+        () => {
+          const n = document.getElementById('turnCount').value || 1;
+          return currentLang === 'it' ? '[INFO] Avvio campagna autonoma (' + n + ' turni)...' : '[INFO] Running autonomous campaign (' + n + ' turn(s))...';
+        },
+        () => {
+          const n = document.getElementById('turnCount').value || 1;
+          return currentLang === 'it' ? '[OK] Campagna completata (' + n + ' turni eseguiti).' : '[OK] Campaign completed (' + n + ' turn(s) executed).';
+        }
+      );
+
+      wrapAsyncWithFeedback(
+        'submitManualProposal',
+        () => currentLang === 'it' ? '[INFO] Valutazione proposta tramite il Gate a 5 stadi...' : '[INFO] Evaluating proposal through 5-stage Gate...',
+        () => currentLang === 'it' ? '[OK] Proposta manuale valutata.' : '[OK] Manual proposal evaluated.'
+      );
+
+      wrapAsyncWithFeedback(
+        'resetAllPanels',
+        () => currentLang === 'it' ? '[INFO] Ripristino di tutti i pannelli in corso...' : '[INFO] Resetting all panels and clearing Evidence Store...',
+        () => currentLang === 'it' ? '[OK] Tutti i pannelli sono stati azzerati.' : '[OK] All panels and session state have been reset.',
+        'sec1ConfirmBox'
+      );
+
+      wrapAsyncWithFeedback(
+        'refreshAll',
+        () => null,
+        () => currentLang === 'it' ? '[OK] Stato runtime sincronizzato.' : '[OK] Runtime status synchronized.'
+      );
+    });
   </script>
 </body>
 </html>

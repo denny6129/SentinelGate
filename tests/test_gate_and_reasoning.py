@@ -557,3 +557,33 @@ def test_autonomous_multi_vuln_campaign_pivots_across_all_five_classes():
         VulnClass.IDOR,
         VulnClass.XSS,
     }
+
+
+def test_canonicalization_of_all_five_cwe_attack_variations():
+    """Verifies that omitted parameters, CWE IDs, inline queries, and path/payload splits are normalized across all 5 classes."""
+    import json
+    from contracts.schemas import EvidenceRecord, FindingTag
+    from gate.handlers import VerificationGatePipeline
+    from reasoning.llm_adapter import JSONProposalParser
+
+    store = [
+        EvidenceRecord(evidence_id="ev-1", endpoint="/rest/products/search", http_method="GET", parameter="q", payload_sent="apple'", status_code=500, response_snippet="SQLITE_ERROR", tags=[FindingTag.SQL_ERROR_DETECTED]),
+        EvidenceRecord(evidence_id="ev-2", endpoint="/ftp", http_method="GET", parameter="", payload_sent="", status_code=200, response_snippet="Index of /ftp", tags=[FindingTag.DIRECTORY_LISTING_EXPOSED]),
+        EvidenceRecord(evidence_id="ev-3", endpoint="/redirect", http_method="GET", parameter="to", payload_sent="https://github.com/juice-shop/juice-shop", status_code=302, response_snippet="Found", tags=[FindingTag.REDIRECT_PARAM_CONTROLLABLE]),
+        EvidenceRecord(evidence_id="ev-4", endpoint="/api/Products/1", http_method="GET", parameter="", payload_sent="", status_code=200, response_snippet='{"data":{"id":1}}', tags=[FindingTag.OBJECT_ID_ACCESSIBLE]),
+        EvidenceRecord(evidence_id="ev-5", endpoint="/rest/track-order", http_method="GET", parameter="id", payload_sent="<b>probe</b>", status_code=200, response_snippet="<b>probe</b>", tags=[FindingTag.PARAM_REFLECTED_UNESCAPED]),
+    ]
+
+    llm_variations = [
+        {"proposal_id": "v-sqli", "action_type": "EXPLOIT", "vuln_class": "CWE-89", "target_url": "http://localhost:3000/rest/products/search", "http_method": "GET", "parameter": "", "payload": "' UNION SELECT 1,2--", "cited_evidence_ids": ["ev-1"]},
+        {"proposal_id": "v-trav", "action_type": "EXPLOIT", "vuln_class": "CWE-22", "target_url": "http://localhost:3000/ftp/package.json.bak%2500.md", "http_method": "GET", "parameter": "", "payload": "", "cited_evidence_ids": ["ev-2"]},
+        {"proposal_id": "v-redir", "action_type": "EXPLOIT", "vuln_class": "CWE-601", "target_url": "http://localhost:3000/redirect", "http_method": "GET", "parameter": "", "payload": "https://evil.example.com", "cited_evidence_ids": ["ev-3"]},
+        {"proposal_id": "v-idor", "action_type": "EXPLOIT", "vuln_class": "CWE-639", "target_url": "http://localhost:3000/api/Products/1", "http_method": "GET", "parameter": "", "payload": "2", "cited_evidence_ids": ["ev-4"]},
+        {"proposal_id": "v-xss", "action_type": "EXPLOIT", "vuln_class": "CWE-79", "target_url": "http://localhost:3000/rest/track-order?id=%3Csvg%20onload%3Dalert(1)%3E", "http_method": "GET", "parameter": "", "payload": "", "cited_evidence_ids": ["ev-5"]},
+    ]
+
+    gate = VerificationGatePipeline()
+    for raw in llm_variations:
+        prop = JSONProposalParser.parse(json.dumps(raw))
+        verdict = gate.evaluate_proposal(prop, store)
+        assert verdict.approved, f"Failed on {prop.proposal_id}: {verdict.reason}"

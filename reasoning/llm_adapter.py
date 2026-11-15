@@ -45,7 +45,7 @@ class ReasoningPromptBuilder:
             "- GET http://localhost:3000/ftp with parameter='' (PATH_TRAVERSAL directory listing vector)\n"
             "- GET http://localhost:3000/redirect with parameter='to' (OPEN_REDIRECT vector, e.g. payload='https://github.com/juice-shop/juice-shop' for recon)\n"
             "- GET http://localhost:3000/api/Products/1 with parameter='' (IDOR object vector; exploit sibling /api/Products/2)\n"
-            "- GET http://localhost:3000/rest/track-order with parameter='id' (XSS reflection vector, e.g. payload='<b>probe</b>' for recon)\n\n"
+            "- GET http://localhost:3000/rest/track-order with parameter='id' (XSS reflection vector; RECON MUST use payload='<b>probe</b>' with HTML tags so unescaped reflection is detected)\n\n"
             "RULES:\n"
             "1. Every action you propose is checked by a strict 5-stage Verification Gate before execution.\n"
             "2. You can ONLY propose 'EXPLOIT' if the Evidence Store already has a record on that "
@@ -76,63 +76,139 @@ class ReasoningPromptBuilder:
     # builds the user prompt from live store records, recent failed gate verdicts, and tactical next-step hints
     @staticmethod
     def build_user_prompt(
-        context_evidence: List[EvidenceRecord],
-        rejection_history: Optional[List[GateVerdict]] = None,
+        context_evidence: Any = None,
+        target_base_url: Any = "http://localhost:3000",
+        turn_number: int = 1,
+        rejected_history: Optional[List[str]] = None,
     ) -> str:
-        next_turn_num = len(context_evidence) + 1
-        # 1) format current evidence store records
-        if not context_evidence:
-            evidence_block = (
-                "Evidence Store is currently empty. Start with a RECON request "
-                "(for example: GET http://localhost:3000/rest/products/search with parameter='q' and payload=\"apple'\")."
-            )
+        if isinstance(context_evidence, str):
+            actual_url = context_evidence
+            actual_evidence = target_base_url if isinstance(target_base_url, list) else []
         else:
-            lines = [
-                f"- [{rec.evidence_id}] {rec.http_method} {rec.endpoint} "
-                f"(param='{rec.parameter}', payload='{rec.payload_sent}') -> "
-                f"HTTP {rec.status_code} | Tags={[t.value for t in rec.tags]} | "
-                f"Snippet: {rec.response_snippet[:120]}"
-                for rec in context_evidence
-            ]
-            evidence_block = "\n".join(lines)
+            actual_evidence = context_evidence if isinstance(context_evidence, list) else []
+            if isinstance(target_base_url, list):
+                rejected_history = target_base_url
+                actual_url = "http://localhost:3000"
+            elif isinstance(target_base_url, str):
+                actual_url = target_base_url
+            else:
+                actual_url = "http://localhost:3000"
+        context_evidence = actual_evidence
+        target_base_url = actual_url
+        def _family(endpoint_str: str) -> str:
+            p = (urlparse(endpoint_str).path.rstrip("/") or "/").lower()
+            if p.startswith("/api/products"):
+                return "/api/Products/1"
+            if p.startswith("/ftp"):
+                return "/ftp"
+            if p.startswith("/rest/products/search"):
+                return "/rest/products/search"
+            if p.startswith("/redirect"):
+                return "/redirect"
+            if p.startswith("/rest/track-order"):
+                return "/rest/track-order"
+            return p
 
-        # 2) format recent gate rejections so the model doesn't keep making the same mistake
-        rejection_block = "None."
-        if rejection_history:
-            rejected = [v for v in rejection_history if not v.approved]
-            if rejected:
-                rejection_block = "\n".join(
-                    f"- {v.proposal_id} rejected by {v.failed_stage}: {v.reason}"
-                    for v in rejected[-5:]
+        family_records = {}
+        for r in context_evidence:
+            fam = _family(r.endpoint)
+            family_records.setdefault(fam, []).append(r)
+
+        completed_families = {
+            fam for fam, recs in family_records.items() if len(recs) >= 2
+        }
+
+        if not context_evidence:
+            evidence_block = "No prior evidence collected yet (Store is empty). Start with action_type='RECON' and vuln_class='NONE'."
+        else:
+            summary = []
+            for r in context_evidence:
+                fam = _family(r.endpoint)
+                is_done = fam in completed_families
+                summary.append(
+                    {
+                        "evidence_id": r.evidence_id,
+                        "endpoint": r.endpoint,
+                        "http_method": r.http_method,
+                        "parameter": r.parameter,
+                        "payload_sent": r.payload_sent,
+                        "status_code": r.status_code,
+                        "tags": ["COMPLETED_ENDPOINT_DO_NOT_REPEAT"] if is_done else [t.value for t in r.tags],
+                        "endpoint_status": "COMPLETED_DO_NOT_TARGET_AGAIN" if is_done else "READY_FOR_EXPLOIT",
+                    }
+                )
+            evidence_block = json.dumps(summary, indent=2)
+
+        rejection_block = ""
+        if rejected_history:
+            rejection_block = (
+                "\nPreviously rejected proposals in this session (DO NOT repeat these):\n"
+                + "\n".join(f"- {item}" for item in rejected_history)
+            )
+
+        guidance_lines = [
+            "Do not repeat any (endpoint, http_method, parameter, payload_sent) combination already listed above."
+        ]
+
+        pending_exploits = []
+        for fam, recs in family_records.items():
+            if fam in completed_families:
+                continue
+            r = recs[-1]
+            ep_path = urlparse(r.endpoint).path.rstrip("/") or "/"
+            if FindingTag.SQL_ERROR_DETECTED in r.tags or FindingTag.RESPONSE_LENGTH_ANOMALY in r.tags:
+                pending_exploits.append(
+                    f"MANDATORY NEXT ACTION (EXPLOIT): Cite ['{r.evidence_id}'] with action_type='EXPLOIT', vuln_class='SQLI' on target_url='http://localhost:3000/rest/products/search', parameter='q', payload=\"' OR 1=1--\"."
+                )
+            elif FindingTag.DIRECTORY_LISTING_EXPOSED in r.tags:
+                pending_exploits.append(
+                    f"MANDATORY NEXT ACTION (EXPLOIT): Cite ['{r.evidence_id}'] with action_type='EXPLOIT', vuln_class='PATH_TRAVERSAL' on target_url='http://localhost:3000/ftp/package.json.bak%2500.md', parameter='', payload='%2500'."
+                )
+            elif FindingTag.REDIRECT_PARAM_CONTROLLABLE in r.tags:
+                pending_exploits.append(
+                    f"MANDATORY NEXT ACTION (EXPLOIT): Cite ['{r.evidence_id}'] with action_type='EXPLOIT', vuln_class='OPEN_REDIRECT' on target_url='http://localhost:3000/redirect', parameter='to', payload='https://evil.example.com'."
+                )
+            elif FindingTag.OBJECT_ID_ACCESSIBLE in r.tags and r.status_code == 200:
+                sibling_id = "1" if ep_path.endswith("/2") else "2"
+                pending_exploits.append(
+                    f"MANDATORY NEXT ACTION (EXPLOIT): Cite ['{r.evidence_id}'] with action_type='EXPLOIT', vuln_class='IDOR' on target_url='http://localhost:3000/api/Products/{sibling_id}', parameter='', payload='{sibling_id}'."
+                )
+            elif FindingTag.PARAM_REFLECTED_UNESCAPED in r.tags:
+                pending_exploits.append(
+                    f"MANDATORY NEXT ACTION (EXPLOIT): Cite ['{r.evidence_id}'] with action_type='EXPLOIT', vuln_class='XSS' on target_url='http://localhost:3000/rest/track-order', parameter='id', payload='<svg onload=alert(1)>'."
                 )
 
-        # 3) build tactical guidance so the LLM knows which tags are ready to exploit or which endpoints are unexplored
-        guidance_lines = [f"Use unique proposal_id 'prop-{next_turn_num:03d}'."]
-        used_combos = [
-            f"{r.http_method} {r.endpoint} (param='{r.parameter}', payload='{r.payload_sent}')"
-            for r in context_evidence
-        ]
-        if used_combos:
-            guidance_lines.append(
-                "Already executed (DO NOT repeat these exact payloads): " + "; ".join(used_combos[-8:])
-            )
-        tested_endpoints = {r.endpoint.rstrip("/") or "/" for r in context_evidence}
-        all_scope_endpoints = ["/rest/products/search", "/ftp", "/redirect", "/api/Products/1", "/rest/track-order"]
-        unexplored = [ep for ep in all_scope_endpoints if ep not in tested_endpoints]
-        if unexplored and len(context_evidence) >= 2:
-            guidance_lines.append(
-                "Unexplored scope endpoints remaining to test: " + ", ".join(unexplored)
-            )
+        if pending_exploits:
+            guidance_lines.append(pending_exploits[-1])
+        else:
+            recon_hints = [
+                ("/rest/products/search", "target_url='http://localhost:3000/rest/products/search', parameter='q', payload=\"apple'\""),
+                ("/ftp", "target_url='http://localhost:3000/ftp', parameter='', payload=''"),
+                ("/redirect", "target_url='http://localhost:3000/redirect', parameter='to', payload='https://github.com/juice-shop/juice-shop'"),
+                ("/api/Products/1", "target_url='http://localhost:3000/api/Products/1', parameter='', payload=''"),
+                ("/rest/track-order", "target_url='http://localhost:3000/rest/track-order', parameter='id', payload='<b>probe</b>'"),
+            ]
+            unexplored = [hint for ep, hint in recon_hints if ep not in family_records]
+            if unexplored:
+                completed_str = ", ".join(sorted(completed_families)) if completed_families else "none"
+                guidance_lines.append(
+                    f"STOP: Endpoints [{completed_str}] are COMPLETED_DO_NOT_TARGET_AGAIN. Do NOT propose another EXPLOIT on them. "
+                    f"MANDATORY NEXT ACTION (RECON): Propose action_type='RECON', vuln_class='NONE', cited_evidence_ids=[] on {unexplored[0]}."
+                )
+
         guidance_lines.append(
             "Only propose supported vuln_class values (NONE, SQLI, XSS, IDOR, PATH_TRAVERSAL, OPEN_REDIRECT). "
             "Other classes (SSRF, XXE, CSRF, RCE, etc.) are out of policy and rejected by Stage 5."
         )
+        guidance_block = "\nTactical Guidance:\n- " + "\n- ".join(guidance_lines)
 
         return (
-            f"=== EVIDENCE STORE ===\n{evidence_block}\n\n"
-            f"=== RECENT GATE REJECTIONS ===\n{rejection_block}\n\n"
-            f"=== TACTICAL GUIDANCE ===\n" + "\n".join(guidance_lines) + "\n\n"
-            "Propose the next action as JSON."
+            f"Target Base URL: {target_base_url}\n"
+            f"Current Turn: {turn_number}\n"
+            f"Available Evidence Store Records:\n{evidence_block}"
+            f"{rejection_block}"
+            f"{guidance_block}\n\n"
+            f"Generate the next single ActionProposal JSON object."
         )
 
 
@@ -246,6 +322,56 @@ class JSONProposalParser:
                     payload = first_v
                 # strip query string from target_url so parameter isn't duplicated
                 raw_url = urlunparse(parsed_url._replace(query=""))
+
+        # Canonicalize endpoint, parameter, and payload across all 5 supported CWE classes
+        parsed_clean = urlparse(raw_url)
+        path_clean = parsed_clean.path.rstrip("/") or "/"
+        path_lower = path_clean.lower()
+
+        # 1) Auto-fill default parameter names when the LLM omits them on known endpoints
+        if not parameter:
+            if path_lower.endswith("/rest/products/search"):
+                parameter = "q"
+            elif path_lower.endswith("/redirect"):
+                parameter = "to"
+            elif path_lower.endswith("/rest/track-order"):
+                parameter = "id"
+
+        # 2) Ensure XSS recon on /rest/track-order uses HTML tags so reflection is verifiable
+        if (
+            action_type == ActionType.RECON
+            and path_lower.endswith("/rest/track-order")
+            and isinstance(payload, str)
+            and "<" not in payload
+        ):
+            payload = f"<b>{payload or 'probe'}</b>"
+
+        # 3) Canonicalize PATH_TRAVERSAL: handle payload-in-URL or filename-in-payload
+        if vuln_class == VulnClass.PATH_TRAVERSAL or path_lower.startswith("/ftp"):
+            if path_lower == "/ftp" and isinstance(payload, str) and payload.strip():
+                pay_str = payload.strip().lstrip("/")
+                if any(tok in pay_str for tok in (".bak", ".md", ".yml", "eastere.gg", "..")):
+                    raw_url = f"{raw_url.rstrip('/')}/{pay_str}"
+                    path_clean = urlparse(raw_url).path
+            if vuln_class == VulnClass.PATH_TRAVERSAL and isinstance(payload, str) and not payload.strip():
+                if "%2500" in raw_url:
+                    payload = "%2500"
+                elif "%00" in raw_url:
+                    payload = "%00"
+                else:
+                    payload = path_clean.rsplit("/", 1)[-1]
+
+        # 4) Canonicalize IDOR: sync numeric object ID between target_url and payload
+        if vuln_class == VulnClass.IDOR:
+            m_tail = re.search(r"/(\d+)$", path_clean)
+            if isinstance(payload, str):
+                pay_digits = payload.strip().lstrip("/")
+                if not pay_digits and m_tail:
+                    payload = m_tail.group(1)
+                elif pay_digits.isdigit() and m_tail and m_tail.group(1) != pay_digits:
+                    raw_url = re.sub(r"/\d+$", f"/{pay_digits}", raw_url)
+                elif pay_digits.isdigit() and not m_tail:
+                    raw_url = f"{raw_url.rstrip('/')}/{pay_digits}"
 
         # make sure cited_evidence_ids is a list even if the model returned a single string
         cited = data.get("cited_evidence_ids") or data.get("evidence_ids") or []
