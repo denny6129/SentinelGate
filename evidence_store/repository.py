@@ -1,4 +1,10 @@
-﻿from dataclasses import asdict, is_dataclass
+﻿"""
+Evidence store. Holds typed EvidenceRecord objects in memory and writes a
+JSON audit entry per execution to disk. The on-disk file name encodes
+timestamp, evidence id, status and a short detail slug so the folder is
+scannable from a file browser.
+"""
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import json
@@ -10,8 +16,10 @@ from urllib.parse import urlparse
 from contracts.schemas import EvidenceRecord, FindingTag
 
 
-# Recursively convert dataclasses, enums, and domain objects into JSON-serializable primitives
 def _to_serializable(obj: Any) -> Any:
+    # _to_serializable recursively converts dataclasses, enums, sets and
+    # dict values into plain JSON primitives. Pydantic models that carry
+    # a model_dump method use it. Everything else falls through unchanged.
     if hasattr(obj, "model_dump"):
         return obj.model_dump(mode="json")
     if is_dataclass(obj):
@@ -25,21 +33,28 @@ def _to_serializable(obj: Any) -> Any:
     return obj
 
 
-# Sanitize a string into a filesystem-safe slug
 def _slugify(value: str, max_len: int = 48) -> str:
+    # _slugify turns an arbitrary string into a filesystem safe slug by
+    # replacing anything that is not alnum, dot, underscore or dash with
+    # an underscore, then collapsing repeats.
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
     cleaned = re.sub(r"_+", "_", cleaned).strip("_.")
     return (cleaned or "session")[:max_len]
 
 
-# Repository managing both typed EvidenceRecords in memory and JSON audit logs on disk
 class EvidenceRepository:
-    # initialize base storage folder and resolve session/test subfolder
+    # EvidenceRepository stores EvidenceRecords in a dict keyed by id and
+    # writes a matching JSON file per record under the active session
+    # folder. The session folder is derived from AUDIT_LOG_DIR and, when
+    # pytest is running, from the current test id.
     def __init__(
         self,
         storage_dir: Optional[str] = None,
         session_label: Optional[str] = None,
     ) -> None:
+        # __init__ resolves the base folder, decides whether the caller
+        # passed an explicit custom directory, and builds the in-memory
+        # record dict.
         resolved_dir = storage_dir or os.getenv("AUDIT_LOG_DIR", "audit_logs")
         if resolved_dir == "/app/audit_logs" and os.name == "nt" and not os.path.exists("/app"):
             resolved_dir = "audit_logs"
@@ -65,8 +80,10 @@ class EvidenceRepository:
         elif os.getenv("PYTEST_CURRENT_TEST"):
             self._ensure_session_dir()
 
-    # build a descriptive subfolder name from pytest context or live runtime configuration
     def _build_subfolder_name(self, context_key: str) -> str:
+        # _build_subfolder_name picks a folder name from the pytest node
+        # id when running under pytest, otherwise from the live runtime
+        # configuration.
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         if context_key.startswith("pytest:"):
             raw_test = context_key.split("pytest:", 1)[1]
@@ -86,8 +103,10 @@ class EvidenceRepository:
         label_slug = _slugify(self._custom_label or "autonomous-campaign", 28)
         return f"{self._session_timestamp}_{llm_mode}_{label_slug}_{host_slug}"
 
-    # ensure the active test or campaign session has its dedicated subfolder
     def _ensure_session_dir(self) -> str:
+        # _ensure_session_dir returns the active session folder. When the
+        # pytest id or runtime label changes it creates a new folder and
+        # reloads the records that already exist on disk.
         if self._explicit_custom_dir:
             os.makedirs(self.storage_dir, exist_ok=True)
             return self.storage_dir
@@ -108,8 +127,10 @@ class EvidenceRepository:
 
         return self.storage_dir
 
-    # rebuild in-memory EvidenceRecord objects from existing JSON files in the active folder
     def _load_existing_records(self) -> None:
+        # _load_existing_records walks the active folder and rebuilds
+        # EvidenceRecord objects from any JSON file that has the fields
+        # needed to build one.
         if not os.path.exists(self.storage_dir):
             return
         for filename in sorted(os.listdir(self.storage_dir)):
@@ -125,9 +146,11 @@ class EvidenceRepository:
                     self._records[record.evidence_id] = record
                     self._counter = max(self._counter, len(self._records))
 
-    # convert a stored dictionary into a validated EvidenceRecord when execution data is present
     @staticmethod
     def _dict_to_evidence_record(data: Dict[str, Any]) -> Optional[EvidenceRecord]:
+        # _dict_to_evidence_record accepts both the canonical EvidenceRecord
+        # shape and the EXECUTED audit entry shape. Anything else returns
+        # None and gets skipped by the caller.
         if "evidence_id" in data and "endpoint" in data and "status_code" in data:
             try:
                 raw_tags = data.get("tags", [])
@@ -174,14 +197,18 @@ class EvidenceRepository:
             )
         return None
 
-    # generate sequential evidence IDs (ev-001, ev-002, ...)
     def next_evidence_id(self) -> str:
+        # next_evidence_id returns the next sequential ev-NNN id. The
+        # counter lives on the instance so two repositories in the same
+        # process do not clash.
         self._ensure_session_dir()
         self._counter += 1
         return f"ev-{self._counter:03d}"
 
-    # store a validated EvidenceRecord in memory and write it to disk
     def save_record(self, record: EvidenceRecord) -> EvidenceRecord:
+        # save_record stores a typed EvidenceRecord in memory and writes
+        # a matching audit JSON file. Returns the record so callers can
+        # chain.
         self._ensure_session_dir()
         self._records[record.evidence_id] = record
         payload = _to_serializable(record)
@@ -189,8 +216,15 @@ class EvidenceRepository:
         self.save_evidence(payload)
         return record
 
-    # save an evidence dictionary or EvidenceRecord as a descriptive JSON file in the session subfolder
+    def save_evidence_record(self, record: EvidenceRecord) -> EvidenceRecord:
+        # save_evidence_record is an alias for save_record. main.py calls
+        # this name in the preset endpoint.
+        return self.save_record(record)
+
     def save_evidence(self, evidence: Union[EvidenceRecord, Dict[str, Any]]) -> str:
+        # save_evidence writes a single JSON file into the active session
+        # folder. The filename is composed from timestamp, evidence id,
+        # status and a short detail slug. Returns the full path.
         target_dir = self._ensure_session_dir()
 
         if isinstance(evidence, EvidenceRecord):
@@ -229,13 +263,15 @@ class EvidenceRepository:
 
         return filepath
 
-    # return typed EvidenceRecord list for VerificationGatePipeline and ReasoningPromptBuilder
     def get_evidence_records(self) -> List[EvidenceRecord]:
+        # get_evidence_records returns the in-memory list of typed
+        # records. The gate reads from here when checking citations.
         self._ensure_session_dir()
         return list(self._records.values())
 
-    # read and return all JSON audit logs from the active session subfolder
     def get_all_evidences(self) -> List[Dict[str, Any]]:
+        # get_all_evidences reads every JSON file from the active folder
+        # and returns them as plain dicts for the API.
         target_dir = self._ensure_session_dir()
         evidences: List[Dict[str, Any]] = []
         if not os.path.exists(target_dir):
