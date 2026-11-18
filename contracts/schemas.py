@@ -63,26 +63,36 @@ class FindingTag(str, Enum):
 
 VULN_CLASS_ALIASES: Dict[str, str] = {
     # VULN_CLASS_ALIASES maps every string an LLM has ever produced for a
-    # CWE onto the five canonical VulnClass values. SQL_INJECTION, NOSQLI,
-    # BOLA, DOM_XSS and friends all collapse onto the same five buckets.
+    # CWE onto the five canonical VulnClass values. Keys are uppercase and
+    # underscore-separated after normalize_vuln_class has done its hyphens
+    # and slashes cleanup. So "CWE-89" arrives here as "CWE_89".
     "NONE": "NONE",
+    "N_A": "NONE", "NA": "NONE", "RECON": "NONE",
     "SQLI": "SQLI", "SQL_INJECTION": "SQLI", "SQL": "SQLI",
     "NOSQLI": "SQLI", "NOSQL": "SQLI", "NOSQL_INJECTION": "SQLI",
+    "CWE_89": "SQLI", "CWE89": "SQLI",
     "XSS": "XSS", "CROSS_SITE_SCRIPTING": "XSS", "DOM_XSS": "XSS",
     "STORED_XSS": "XSS", "REFLECTED_XSS": "XSS",
-    "IDOR": "IDOR", "BOLA": "IDOR", "INSECURE_DIRECT_OBJECT_REFERENCE": "IDOR",
+    "CWE_79": "XSS", "CWE79": "XSS",
+    "IDOR": "IDOR", "BOLA": "IDOR",
+    "INSECURE_DIRECT_OBJECT_REFERENCE": "IDOR",
+    "BROKEN_OBJECT_LEVEL_AUTHORIZATION": "IDOR",
+    "CWE_639": "IDOR", "CWE639": "IDOR",
     "PATH_TRAVERSAL": "PATH_TRAVERSAL", "DIRECTORY_TRAVERSAL": "PATH_TRAVERSAL",
-    "LFI": "PATH_TRAVERSAL", "FILE_INCLUSION": "PATH_TRAVERSAL", "TRAVERSAL": "PATH_TRAVERSAL",
+    "LFI": "PATH_TRAVERSAL", "FILE_INCLUSION": "PATH_TRAVERSAL",
+    "TRAVERSAL": "PATH_TRAVERSAL",
+    "CWE_22": "PATH_TRAVERSAL", "CWE22": "PATH_TRAVERSAL",
     "OPEN_REDIRECT": "OPEN_REDIRECT", "UNVALIDATED_REDIRECT": "OPEN_REDIRECT",
     "URL_REDIRECT": "OPEN_REDIRECT", "REDIRECT": "OPEN_REDIRECT",
+    "CWE_601": "OPEN_REDIRECT", "CWE601": "OPEN_REDIRECT",
 }
 
 
 def normalize_vuln_class(raw: Any) -> VulnClass:
     # normalize_vuln_class maps any LLM-provided string to a VulnClass by
-    # uppercasing, collapsing spaces and hyphens to underscores, then
-    # looking the result up in VULN_CLASS_ALIASES. Unknown strings return
-    # NONE instead of raising, so a bad field never kills a turn.
+    # uppercasing, collapsing spaces, hyphens and slashes to underscores,
+    # then looking the result up in VULN_CLASS_ALIASES. Unknown strings
+    # return NONE instead of raising, so a bad field never kills a turn.
     if isinstance(raw, VulnClass):
         return raw
     text = str(raw or "NONE").strip().upper()
@@ -100,7 +110,9 @@ class TargetProfile:
     # TargetProfile holds the scope rules for one authorized target. The
     # scope filter and the HTTP client both read the same profile before
     # any packet leaves, so adding a target is a config change and nothing
-    # else. Adding a new target means adding an entry to TARGET_PROFILES.
+    # else. attack_surface lists the endpoints the prompt builder shows
+    # the LLM as known vectors, each entry is (path, method, parameter,
+    # hint). Empty tuple means no known surface.
     target_id: str
     base_url: str
     allowed_hosts: FrozenSet[str]
@@ -110,6 +122,7 @@ class TargetProfile:
     max_payload_length: int = 1024
     docker_container: Optional[str] = None
     tech_stack: Tuple[str, ...] = ()
+    attack_surface: Tuple[Tuple[str, str, str, str], ...] = ()
 
     def is_host_allowed(self, host: str) -> bool:
         # is_host_allowed compares the given host against allowed_hosts by
@@ -135,6 +148,13 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
         max_payload_length=1024,
         docker_container="target-app",
         tech_stack=("nodejs", "express", "sqlite"),
+        attack_surface=(
+            ("/rest/products/search", "GET", "q", "SQLi / XSS vector"),
+            ("/ftp", "GET", "", "Directory listing vector"),
+            ("/redirect", "GET", "to", "Open redirect vector"),
+            ("/api/Products/1", "GET", "", "IDOR object vector; exploit sibling /api/Products/2"),
+            ("/rest/track-order", "GET", "id", "XSS reflection vector"),
+        ),
     ),
     "dvwa-local": TargetProfile(
         target_id="dvwa-local",
@@ -146,6 +166,11 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
         max_payload_length=2048,
         docker_container="dvwa",
         tech_stack=("php", "mysql", "apache"),
+        attack_surface=(
+            ("/vulnerabilities/sqli/", "GET", "id", "SQLi numeric vector"),
+            ("/vulnerabilities/xss_r/", "GET", "name", "Reflected XSS vector"),
+            ("/vulnerabilities/fi/", "GET", "page", "File inclusion vector"),
+        ),
     ),
 }
 
