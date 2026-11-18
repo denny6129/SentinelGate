@@ -1,9 +1,13 @@
 """
-Shared data contracts. Every other package depends on these types and not
-on each other. If a domain package imports another domain package, move
-the shared type here instead. Bumped SCHEMA_VERSION to 2 when TargetProfile,
-ParamLocation and vuln_id landed. Old tests still pass because
-ActionProposal accepts the legacy aliases.
+Central data contracts for the whole project.
+
+This acts as the shared dictionary. No package imports another package
+directly. If you need a type from a sibling module, define it here first. 
+That's how we keep the gate, reasoning, and execution layers decoupled.
+
+Bumped SCHEMA_VERSION to 2 when TargetProfile, ParamLocation and vuln_id
+were added. Kept the old ActionProposal aliases around so the existing 
+tests didn't break.
 """
 from __future__ import annotations
 
