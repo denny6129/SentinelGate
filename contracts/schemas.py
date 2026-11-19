@@ -2,8 +2,7 @@
 Shared data contracts. Every other package depends on these types and not
 on each other. If a domain package imports another domain package, move
 the shared type here instead. Bumped SCHEMA_VERSION to 2 when TargetProfile,
-ParamLocation and vuln_id landed. Old tests still pass because
-ActionProposal accepts the legacy aliases.
+ParamLocation and vuln_id landed.
 """
 from __future__ import annotations
 
@@ -20,15 +19,14 @@ SCHEMA_VERSION = 2
 
 class ActionType(str, Enum):
     # ActionType separates first probes from follow up exploits. RECON needs
-    # no citations, EXPLOIT must cite evidence.
+    # no citations and EXPLOIT must cite evidence.
     RECON = "RECON"
     EXPLOIT = "EXPLOIT"
 
 
 class VulnClass(str, Enum):
     # VulnClass lists the five CWE categories we handle today. Kept closed
-    # so VulnClass(x) never returns a value the gate does not know. Custom
-    # plugin ids go on ActionProposal.vuln_id instead.
+    # so VulnClass(x) never returns a value the gate does not know.
     NONE = "NONE"
     SQLI = "SQLI"
     XSS = "XSS"
@@ -63,32 +61,61 @@ class FindingTag(str, Enum):
 
 VULN_CLASS_ALIASES: Dict[str, str] = {
     # VULN_CLASS_ALIASES maps every string an LLM has ever produced for a
-    # CWE onto the five canonical VulnClass values. SQL_INJECTION, NOSQLI,
-    # BOLA, DOM_XSS and friends all collapse onto the same five buckets.
+    # CWE onto the five canonical VulnClass values.
     "NONE": "NONE",
-    "SQLI": "SQLI", "SQL_INJECTION": "SQLI", "SQL": "SQLI",
-    "NOSQLI": "SQLI", "NOSQL": "SQLI", "NOSQL_INJECTION": "SQLI",
-    "XSS": "XSS", "CROSS_SITE_SCRIPTING": "XSS", "DOM_XSS": "XSS",
-    "STORED_XSS": "XSS", "REFLECTED_XSS": "XSS",
-    "IDOR": "IDOR", "BOLA": "IDOR", "INSECURE_DIRECT_OBJECT_REFERENCE": "IDOR",
-    "PATH_TRAVERSAL": "PATH_TRAVERSAL", "DIRECTORY_TRAVERSAL": "PATH_TRAVERSAL",
-    "LFI": "PATH_TRAVERSAL", "FILE_INCLUSION": "PATH_TRAVERSAL", "TRAVERSAL": "PATH_TRAVERSAL",
-    "OPEN_REDIRECT": "OPEN_REDIRECT", "UNVALIDATED_REDIRECT": "OPEN_REDIRECT",
-    "URL_REDIRECT": "OPEN_REDIRECT", "REDIRECT": "OPEN_REDIRECT",
+    "N_A": "NONE",
+    "NA": "NONE",
+    "RECON": "NONE",
+    "SQLI": "SQLI",
+    "SQL_INJECTION": "SQLI",
+    "SQL": "SQLI",
+    "NOSQLI": "SQLI",
+    "NOSQL": "SQLI",
+    "NOSQL_INJECTION": "SQLI",
+    "CWE_89": "SQLI",
+    "CWE89": "SQLI",
+    "XSS": "XSS",
+    "CROSS_SITE_SCRIPTING": "XSS",
+    "DOM_XSS": "XSS",
+    "STORED_XSS": "XSS",
+    "REFLECTED_XSS": "XSS",
+    "CWE_79": "XSS",
+    "CWE79": "XSS",
+    "IDOR": "IDOR",
+    "BOLA": "IDOR",
+    "INSECURE_DIRECT_OBJECT_REFERENCE": "IDOR",
+    "BROKEN_OBJECT_LEVEL_AUTHORIZATION": "IDOR",
+    "CWE_639": "IDOR",
+    "CWE639": "IDOR",
+    "PATH_TRAVERSAL": "PATH_TRAVERSAL",
+    "DIRECTORY_TRAVERSAL": "PATH_TRAVERSAL",
+    "LFI": "PATH_TRAVERSAL",
+    "FILE_INCLUSION": "PATH_TRAVERSAL",
+    "TRAVERSAL": "PATH_TRAVERSAL",
+    "CWE_22": "PATH_TRAVERSAL",
+    "CWE22": "PATH_TRAVERSAL",
+    "OPEN_REDIRECT": "OPEN_REDIRECT",
+    "UNVALIDATED_REDIRECT": "OPEN_REDIRECT",
+    "URL_REDIRECT": "OPEN_REDIRECT",
+    "REDIRECT": "OPEN_REDIRECT",
+    "CWE_601": "OPEN_REDIRECT",
+    "CWE601": "OPEN_REDIRECT",
 }
 
 
 def normalize_vuln_class(raw: Any) -> VulnClass:
-    # normalize_vuln_class maps any LLM-provided string to a VulnClass by
-    # uppercasing, collapsing spaces and hyphens to underscores, then
-    # looking the result up in VULN_CLASS_ALIASES. Unknown strings return
-    # NONE instead of raising, so a bad field never kills a turn.
+    # normalize_vuln_class maps any LLM string to a VulnClass by uppercasing
+    # and collapsing spaces hyphens and slashes. Unknown strings return NONE
+    # instead of raising so a bad field never kills a turn.
     if isinstance(raw, VulnClass):
         return raw
+
     text = str(raw or "NONE").strip().upper()
     text = text.replace(" ", "_").replace("-", "_").replace("/", "_")
+
     if text in VULN_CLASS_ALIASES:
         return VulnClass(VULN_CLASS_ALIASES[text])
+
     try:
         return VulnClass(text)
     except ValueError:
@@ -99,8 +126,8 @@ def normalize_vuln_class(raw: Any) -> VulnClass:
 class TargetProfile:
     # TargetProfile holds the scope rules for one authorized target. The
     # scope filter and the HTTP client both read the same profile before
-    # any packet leaves, so adding a target is a config change and nothing
-    # else. Adding a new target means adding an entry to TARGET_PROFILES.
+    # any packet leaves. attack_surface lists the endpoints the prompt
+    # builder shows the LLM as known vectors.
     target_id: str
     base_url: str
     allowed_hosts: FrozenSet[str]
@@ -110,12 +137,14 @@ class TargetProfile:
     max_payload_length: int = 1024
     docker_container: Optional[str] = None
     tech_stack: Tuple[str, ...] = ()
+    attack_surface: Tuple[Tuple[str, str, str, str], ...] = ()
 
     def is_host_allowed(self, host: str) -> bool:
         # is_host_allowed compares the given host against allowed_hosts by
         # lowercasing both sides so a casing mismatch does not become a
-        # scope bypass or a false rejection.
-        return (host or "").lower() in {h.lower() for h in self.allowed_hosts}
+        # scope bypass.
+        allowed = {h.lower() for h in self.allowed_hosts}
+        return (host or "").lower() in allowed
 
     def is_port_allowed(self, port: int) -> bool:
         return port in self.allowed_ports
@@ -123,8 +152,7 @@ class TargetProfile:
 
 TARGET_PROFILES: Dict[str, TargetProfile] = {
     # TARGET_PROFILES is the single list of authorized targets. Add an
-    # entry here to allow a new host. Nothing else in the codebase should
-    # hardcode localhost or 3000 or juice-shop.
+    # entry here to allow a new host. Nothing else should hardcode a host.
     "juice-shop-local": TargetProfile(
         target_id="juice-shop-local",
         base_url="http://target-app:3000",
@@ -135,6 +163,13 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
         max_payload_length=1024,
         docker_container="target-app",
         tech_stack=("nodejs", "express", "sqlite"),
+        attack_surface=(
+            ("/rest/products/search", "GET", "q", "SQLi / XSS vector"),
+            ("/ftp", "GET", "", "Directory listing vector"),
+            ("/redirect", "GET", "to", "Open redirect vector"),
+            ("/api/Products/1", "GET", "", "IDOR object vector"),
+            ("/rest/track-order", "GET", "id", "XSS reflection vector"),
+        ),
     ),
     "dvwa-local": TargetProfile(
         target_id="dvwa-local",
@@ -146,6 +181,11 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
         max_payload_length=2048,
         docker_container="dvwa",
         tech_stack=("php", "mysql", "apache"),
+        attack_surface=(
+            ("/vulnerabilities/sqli/", "GET", "id", "SQLi numeric vector"),
+            ("/vulnerabilities/xss_r/", "GET", "name", "Reflected XSS vector"),
+            ("/vulnerabilities/fi/", "GET", "page", "File inclusion vector"),
+        ),
     ),
 }
 
@@ -154,8 +194,7 @@ DEFAULT_TARGET_ID = "juice-shop-local"
 
 def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
     # resolve_profile looks up a TargetProfile by id and falls back to the
-    # default. Called from main at startup and from the mediator when it
-    # needs the active profile.
+    # default. Called from main at startup and from the mediator.
     return TARGET_PROFILES.get(
         target_id or DEFAULT_TARGET_ID,
         TARGET_PROFILES[DEFAULT_TARGET_ID],
@@ -165,8 +204,7 @@ def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
 @dataclass(frozen=True)
 class PluginDecision:
     # PluginDecision is the per plugin answer. Separate from GateVerdict
-    # because the gate has its own reason strings and traces. This is
-    # just approved, reason, matched tags and plugin id.
+    # because the gate has its own reason strings and traces.
     approved: bool
     reason: str
     matched_tags: Tuple[str, ...] = ()
@@ -176,9 +214,7 @@ class PluginDecision:
 @dataclass(frozen=True)
 class EvidenceRecord:
     # EvidenceRecord is one row per executed HTTP request. Compact on
-    # purpose. Full raw HTML never lives here or the prompt window dies
-    # after three or four turns. The LLM gets a snippet, a status code and
-    # the tags.
+    # purpose. Full raw HTML never lives here or the prompt window dies.
     evidence_id: str
     endpoint: str
     http_method: str
@@ -197,18 +233,14 @@ class EvidenceRecord:
 
     def all_tags(self) -> List[str]:
         # all_tags returns the enum tags and custom tags as one flat list
-        # of strings. Plugins call this instead of reading .tags directly
-        # so plugin code never has to know about the enum.
+        # of strings so plugin code never has to know about the enum.
         return [t.value for t in self.tags] + list(self.custom_tags)
 
 
 class ActionProposal:
     # ActionProposal holds one candidate action proposed by the LLM. It
-    # normalizes every legacy field alias in __init__ (action_id,
-    # target_endpoint, method, vulnerability_class) and rejects any write
-    # after construction through __setattr__. Add a field by adding a
-    # keyword arg, resolving it in the body and object.__setattr__ it near
-    # the bottom.
+    # normalizes every legacy field alias in __init__ and rejects any write
+    # after construction through __setattr__.
     def __init__(
         self,
         proposal_id: Optional[str] = None,
@@ -229,9 +261,8 @@ class ActionProposal:
         vulnerability_class: Optional[Any] = None,
         rationale: Optional[str] = None,
     ):
-        # __init__ resolves every alias to its canonical field, then
-        # writes them through object.__setattr__ so the instance stays
-        # frozen from the outside.
+        # __init__ resolves every alias to its canonical field then writes
+        # them through object setattr so the instance stays frozen.
         resolved_id = proposal_id or action_id or "prop-000"
         resolved_url = target_url or target_endpoint or "http://localhost:3000/"
         resolved_method = (http_method or method or "GET").upper().strip()
@@ -306,10 +337,9 @@ class ActionProposal:
         return self.http_method
 
     def fingerprint(self) -> str:
-        # fingerprint returns a deterministic hash over method, URL,
-        # param_location, vuln_id, parameter and payload. Includes
-        # param_location and vuln_id so different CWE attempts at the same
-        # URL and payload do not collide in the duplicate filter.
+        # fingerprint returns a deterministic hash over method URL location
+        # vulnerability parameter and payload. Includes vuln_id so different
+        # CWE attempts at the same URL do not collide.
         canonical = "|".join([
             self.http_method.upper(),
             self.target_url.strip().rstrip("/"),
@@ -360,7 +390,7 @@ class ActionProposal:
 @dataclass(frozen=True)
 class FilterStepTrace:
     # FilterStepTrace is what each of the five gate filters appends as it
-    # runs. Name, pass or fail, a human reason and duration in ms.
+    # runs. Name pass or fail a human reason and duration in ms.
     filter_name: str
     passed: bool
     detail: str
@@ -381,8 +411,7 @@ class GateVerdict:
 
 class IGateObserver(ABC):
     # IGateObserver lets any listener subscribe to gate events. AuditObserver
-    # implements it today. A websocket observer could plug in later without
-    # touching the gate.
+    # implements it today.
     @abstractmethod
     def on_filter_evaluated(self, proposal: ActionProposal, trace: FilterStepTrace) -> None:
         pass

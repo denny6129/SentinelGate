@@ -1,9 +1,3 @@
-"""
-Five stage verification gate. Chain of responsibility. Each filter records
-a trace and either halts the chain or passes the envelope on. Order runs
-cheap to expensive so an invalid or out of scope proposal never reaches
-the evidence store.
-"""
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -27,12 +21,10 @@ from gate.strategies import StrategyRegistry
 @dataclass
 class GatePolicyConfig:
     # GatePolicyConfig holds the limits the scope filter enforces. Allowed
-    # hosts, ports, methods, schemes and max payload are read from the active
+    # hosts ports methods schemes and max payload are read from the active
     # TargetProfile through from_profile.
     allowed_schemes: Set[str] = field(default_factory=lambda: {"http", "https"})
-    allowed_hosts: Set[str] = field(
-        default_factory=lambda: {"localhost", "127.0.0.1", "juice-shop", "target-app"}
-    )
+    allowed_hosts: Set[str] = field(default_factory=lambda: {"localhost", "127.0.0.1", "juice-shop", "target-app"})
     allowed_ports: Set[int] = field(default_factory=lambda: {3000, 80, 443})
     allowed_methods: Set[str] = field(default_factory=lambda: {"GET", "POST", "PUT", "HEAD"})
     max_payload_length: int = 1024
@@ -53,7 +45,7 @@ class GatePolicyConfig:
 @dataclass
 class ValidationEnvelope:
     # ValidationEnvelope is what travels between filters. It carries the
-    # proposal, the current evidence snapshot, the session fingerprints and
+    # proposal the current evidence snapshot the session fingerprints and
     # an append only list of traces.
     proposal: ActionProposal
     store_records: List[EvidenceRecord]
@@ -67,7 +59,9 @@ class ValidationEnvelope:
         # record_pass appends a passing trace and returns it so the handler
         # can hand it to observers without rebuilding it.
         trace = FilterStepTrace(
-            filter_name=filter_name, passed=True, detail=detail,
+            filter_name=filter_name,
+            passed=True,
+            detail=detail,
             duration_ms=round(duration_ms, 3),
         )
         self.traces.append(trace)
@@ -77,7 +71,9 @@ class ValidationEnvelope:
         # record_failure appends a failing trace and flips the halt flags so
         # downstream filters stop immediately.
         trace = FilterStepTrace(
-            filter_name=filter_name, passed=False, detail=reason,
+            filter_name=filter_name,
+            passed=False,
+            detail=reason,
             duration_ms=round(duration_ms, 3),
         )
         self.traces.append(trace)
@@ -88,8 +84,7 @@ class ValidationEnvelope:
 
     def to_verdict(self) -> GateVerdict:
         # to_verdict converts the envelope state into the GateVerdict the
-        # mediator consumes. A halted envelope returns a rejection, otherwise
-        # an approval with all traces attached.
+        # mediator consumes. A halted envelope returns a rejection.
         if self.halted:
             return GateVerdict(
                 proposal_id=self.proposal.proposal_id,
@@ -109,7 +104,7 @@ class ValidationEnvelope:
 
 class GateFilterHandler(ABC):
     # GateFilterHandler is the base for every filter. handle times the
-    # _inspect call, records the trace, notifies observers, then either
+    # inspect call records the trace notifies observers then either
     # short circuits or calls the next handler.
     def __init__(self, successor: Optional["GateFilterHandler"] = None):
         self._successor = successor
@@ -123,9 +118,8 @@ class GateFilterHandler(ABC):
     def handle(
         self, envelope: ValidationEnvelope, observers: Optional[List[IGateObserver]] = None
     ) -> GateVerdict:
-        # handle is the template method. It times the subclass check, records
-        # the trace, notifies observers and then short circuits on failure or
-        # continues down the chain.
+        # handle is the template method. It times the subclass check records
+        # the trace notifies observers and then short circuits on failure.
         start_ns = time.perf_counter_ns()
         passed, message = self._inspect(envelope)
         elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
@@ -152,7 +146,7 @@ class GateFilterHandler(ABC):
 
 class SyntacticSanityFilter(GateFilterHandler):
     # SyntacticSanityFilter rejects malformed proposals by checking the HTTP
-    # method against the profile whitelist, the payload length against the
+    # method against the profile whitelist the payload length against the
     # profile limit and that an EXPLOIT proposal names a vulnerability.
     def __init__(
         self,
@@ -182,7 +176,7 @@ class SyntacticSanityFilter(GateFilterHandler):
 
 class NetworkScopeBoundaryFilter(GateFilterHandler):
     # NetworkScopeBoundaryFilter rejects proposals whose target URL falls
-    # outside the active profile by comparing scheme, host and port against
+    # outside the active profile by comparing scheme host and port against
     # the policy config.
     def __init__(
         self,
@@ -194,8 +188,7 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
 
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
         # _inspect parses the target URL with urlparse so tricks like
-        # localhost:3000.attacker.com get caught, then compares each piece
-        # against the profile limits.
+        # localhost.attacker.com get caught then compares each piece.
         target_url = envelope.proposal.target_url.strip()
         parsed = urlparse(target_url)
 
@@ -219,11 +212,11 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
 
 class DuplicateActionSuppressionFilter(GateFilterHandler):
     # DuplicateActionSuppressionFilter rejects an action that has already
-    # run. It checks the session fingerprint cache first, then scans the
-    # evidence store for the same path, method, parameter and payload.
+    # run. It checks the session fingerprint cache first then scans the
+    # evidence store for the same path method parameter and payload.
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
         # _inspect does the fast fingerprint check then the deeper store
-        # scan, returning on either hit.
+        # scan returning on either hit.
         prop = envelope.proposal
         fp = prop.fingerprint()
 
@@ -249,10 +242,10 @@ class DuplicateActionSuppressionFilter(GateFilterHandler):
 
 class EvidenceCitationIntegrityFilter(GateFilterHandler):
     # EvidenceCitationIntegrityFilter rejects EXPLOIT proposals that do not
-    # cite any record, or that cite record ids not present in the store.
+    # cite any record or that cite record ids not present in the store.
     # RECON passes through unchanged.
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect short circuits on RECON, requires citations on EXPLOIT,
+        # _inspect short circuits on RECON requires citations on EXPLOIT
         # then compares the cited ids against the store.
         prop = envelope.proposal
 
@@ -263,7 +256,9 @@ class EvidenceCitationIntegrityFilter(GateFilterHandler):
             return False, "EXPLOIT blocked: no supporting evidence_id cited."
 
         existing_ids = {rec.evidence_id for rec in envelope.store_records}
-        missing_ids = [ev_id for ev_id in prop.cited_evidence_ids if ev_id not in existing_ids]
+        missing_ids = [
+            ev_id for ev_id in prop.cited_evidence_ids if ev_id not in existing_ids
+        ]
         if missing_ids:
             return False, f"Hallucinated evidence citation: {missing_ids} not found in Evidence Store."
 
@@ -271,11 +266,11 @@ class EvidenceCitationIntegrityFilter(GateFilterHandler):
 
 
 class VulnerabilityStrategyFilter(GateFilterHandler):
-    # VulnerabilityStrategyFilter resolves the plugin for the proposal's
+    # VulnerabilityStrategyFilter resolves the plugin for the proposals
     # vuln_id and delegates to its verify_prerequisites. Unknown ids are a
     # hard deny for EXPLOIT rather than a crash.
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect skips RECON, looks up the plugin and passes it only the
+        # _inspect skips RECON looks up the plugin and passes it only the
         # cited records so the precondition check works on real evidence.
         prop = envelope.proposal
 
@@ -295,7 +290,7 @@ class VulnerabilityStrategyFilter(GateFilterHandler):
 
 
 class VerificationGatePipeline:
-    # VerificationGatePipeline owns the filter chain, the session fingerprint
+    # VerificationGatePipeline owns the filter chain the session fingerprint
     # set and the observer list. evaluate_proposal is the only public entry
     # point the mediator calls.
     def __init__(
@@ -327,9 +322,8 @@ class VerificationGatePipeline:
     def evaluate_proposal(
         self, proposal: ActionProposal, store_records: List[EvidenceRecord]
     ) -> GateVerdict:
-        # evaluate_proposal builds a fresh envelope, runs the chain, locks
-        # the fingerprint on approval and broadcasts the verdict to every
-        # observer.
+        # evaluate_proposal builds a fresh envelope runs the chain locks
+        # the fingerprint on approval and broadcasts the verdict.
         envelope = ValidationEnvelope(
             proposal=proposal,
             store_records=store_records,
@@ -344,14 +338,3 @@ class VerificationGatePipeline:
             obs.on_verdict_issued(proposal, verdict)
 
         return verdict
-
-    @staticmethod
-    def evaluate(
-        proposal: ActionProposal,
-        store_records: List[EvidenceRecord],
-        observers: Optional[List[IGateObserver]] = None,
-    ) -> GateVerdict:
-        # evaluate is a one shot convenience that builds a throwaway pipeline
-        # and returns the verdict. Useful in tests and in the verify endpoint.
-        pipeline = VerificationGatePipeline(observers=observers)
-        return pipeline.evaluate_proposal(proposal, store_records)
