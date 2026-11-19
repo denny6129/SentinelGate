@@ -21,7 +21,6 @@ from contracts.schemas import FindingTag, ParamLocation, TargetProfile, resolve_
 class TagExtractor(ABC):
     # TagExtractor is the interface every extractor implements. Each one
     # receives the raw response and returns the FindingTags it detected.
-    # applies_to_tech_stacks empty means run for any profile.
     name: str = ""
     applies_to_tech_stacks: tuple = ()
 
@@ -60,15 +59,7 @@ class SqlErrorTagExtractor(TagExtractor):
         re.IGNORECASE,
     )
 
-    def extract(
-        self, 
-        status_code: int, 
-        body: str, 
-        headers: Dict[str, str], 
-        endpoint: str, 
-        payload_values: List[str], 
-        response_length: int
-    ) -> List[FindingTag]:
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
         # extract checks the body for any of the DB error patterns and
         # returns SQL_ERROR_DETECTED when one matches.
         if self._PATTERNS.search(body or ""):
@@ -84,15 +75,7 @@ class ResponseLengthAnomalyExtractor(TagExtractor):
 
     _SQL_TOKENS = ("'", "OR ", "UNION", "--", "1=1")
 
-    def extract(
-        self, 
-        status_code: int, 
-        body: str, 
-        headers: Dict[str, str], 
-        endpoint: str, 
-        payload_values: List[str], 
-        response_length: int
-    ) -> List[FindingTag]:
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
         # extract returns RESPONSE_LENGTH_ANOMALY only when status is 200,
         # the body is over 2500 chars and at least one payload value looks
         # like an SQLi token.
@@ -112,15 +95,7 @@ class ReflectionTagExtractor(TagExtractor):
 
     _SINK_PATHS = ("/track-order", "/search", "/feedback", "/profile")
 
-    def extract(
-        self, 
-        status_code: int, 
-        body: str, 
-        headers: Dict[str, str], 
-        endpoint: str, 
-        payload_values: List[str], 
-        response_length: int
-    ) -> List[FindingTag]:
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
         # extract checks each payload value against the response body and
         # the sink path list.
         path_lower = urlparse(endpoint).path.lower()
@@ -149,15 +124,7 @@ class ObjectIdTagExtractor(TagExtractor):
         re.IGNORECASE,
     )
 
-    def extract(
-        self, 
-        status_code: int, 
-        body: str, 
-        headers: Dict[str, str], 
-        endpoint: str, 
-        payload_values: List[str], 
-        response_length: int
-    ) -> List[FindingTag]:
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
         # extract returns OBJECT_ID_ACCESSIBLE when status is 200 and the
         # path or query matches an object id shape.
         if status_code != 200:
@@ -174,15 +141,7 @@ class DirectoryListingTagExtractor(TagExtractor):
     # served straight back. Used as the path traversal precondition.
     name = "directory_listing"
 
-    def extract(
-        self, 
-        status_code: int, 
-        body: str, 
-        headers: Dict[str, str], 
-        endpoint: str, 
-        payload_values: List[str], 
-        response_length: int
-    ) -> List[FindingTag]:
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
         # extract checks the path prefix and common listing markers.
         if status_code != 200:
             return []
@@ -203,15 +162,7 @@ class RedirectTagExtractor(TagExtractor):
     # either by status, by a Location header or by a redirect-shaped path.
     name = "redirect"
 
-    def extract(
-        self, 
-        status_code: int, 
-        body: str, 
-        headers: Dict[str, str], 
-        endpoint: str, 
-        payload_values: List[str], 
-        response_length: int
-    ) -> List[FindingTag]:
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
         # extract checks status, Location header and the path segment.
         path_lower = urlparse(endpoint).path.lower()
         location = (headers or {}).get("Location", "") or (headers or {}).get("location", "")
@@ -228,7 +179,7 @@ class FindingTagExtractorRegistry:
     # FindingTagExtractorRegistry holds every extractor and runs them for
     # a given response. Deduplicates tags so two extractors returning the
     # same tag only surface once.
-    def __init__(self) -> None:
+    def __init__(self):
         self._extractors: List[TagExtractor] = []
 
     def register(self, extractor: TagExtractor) -> "FindingTagExtractorRegistry":
@@ -286,7 +237,7 @@ class HTTPClient:
         timeout_seconds: float = 5.0,
         session: Optional[requests.Session] = None,
         profile: Optional[TargetProfile] = None,
-    ) -> None:
+    ):
         # __init__ keeps the profile, the base URL, the timeout and a
         # reusable requests session. Profile defaults to the one resolved
         # from env or the built in default.
@@ -352,8 +303,8 @@ class HTTPClient:
     ) -> Dict[str, Any]:
         # _normalize_payload turns the proposal payload into a dict keyed
         # by parameter. Dict payloads pass through. A string payload keys
-        # under the given parameter when one exists. No URL pattern
-        # guessing, the mediator already decided param_location.
+        # under the given parameter when one exists. No more URL pattern
+        # guessing.
         if isinstance(payload, dict):
             return payload
         if isinstance(payload, str) and payload:
