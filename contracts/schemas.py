@@ -284,7 +284,11 @@ class ActionProposal:
                 else str(vulnerability_class).strip().lower()
             )
         elif vuln_class != VulnClass.NONE:
-            resolved_vuln_id = vuln_class.value.lower()
+            resolved_vuln_id = (
+                resolved_vuln.value.lower()
+                if resolved_vuln != VulnClass.NONE
+                else str(vuln_class).strip().lower()
+            )
         else:
             resolved_vuln_id = "none"
 
