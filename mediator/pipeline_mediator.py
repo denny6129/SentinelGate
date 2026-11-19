@@ -252,7 +252,7 @@ class PipelineMediator:
         }
 
     def run_autonomous_turn(self) -> Dict[str, Any]:
-        # run_autonomous_turn pulls the current evidence, asks the LLM for
+        # run_autonomous_turn pulls the current evidence,  asks the LLM for
         # a proposal, runs it through evaluate_and_execute and attaches
         # the proposal to the response so the caller can see what was
         # attempted.
