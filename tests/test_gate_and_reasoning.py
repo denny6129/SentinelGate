@@ -440,7 +440,7 @@ def test_contract_schema_execution_aliases_and_dict_payload():
     assert proposal.method == "POST"
     assert proposal.raw_payload["email"] == "admin@juice-sh.op"
 
-    verdict = VerificationGatePipeline.evaluate(proposal, store_records=[])
+    verdict = VerificationGatePipeline().evaluate_proposal(proposal, store_records=[])
     assert verdict.approved is True
 
 
