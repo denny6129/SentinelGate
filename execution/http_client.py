@@ -21,7 +21,6 @@ from contracts.schemas import FindingTag, ParamLocation, TargetProfile, resolve_
 class TagExtractor(ABC):
     # TagExtractor is the interface every extractor implements. Each one
     # receives the raw response and returns the FindingTags it detected.
-    # applies_to_tech_stacks empty means run for any profile.
     name: str = ""
     applies_to_tech_stacks: tuple = ()
 
@@ -48,8 +47,8 @@ class TagExtractor(ABC):
 
 class SqlErrorTagExtractor(TagExtractor):
     # SqlErrorTagExtractor flags responses that contain a database error
-    # signature. Same patterns as before, covers SQLite, MySQL, Postgres,
-    # MSSQL, Oracle, Sequelize, Mongo and generic syntax errors.
+    # signature. Covers SQLite, MySQL, Postgres, MSSQL, Oracle, Sequelize,
+    # Mongo and generic syntax errors.
     name = "sql_error"
 
     _PATTERNS = re.compile(
