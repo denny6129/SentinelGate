@@ -1,3 +1,5 @@
+"""Vulnerability-specific evidence and payload checks registered with the gate."""
+
 import html
 import re
 from abc import ABC, abstractmethod
@@ -15,17 +17,15 @@ from contracts.schemas import (
 
 
 class VerificationStrategy(ABC):
-    # VerificationStrategy is the base for every plugin. It runs the shared
-    # destructive blacklist checks endpoint coherence and then hands control
-    # to the subclass for the per CWE precondition and payload checks.
+    # Run the common safety checks before the CWE-specific rules.
     plugin_id: str = ""
     cwe_ids: Tuple[str, ...] = ()
     allowed_locations: FrozenSet[str] = frozenset({"query", "json_body", "form", "path"})
     required_evidence_tags: FrozenSet[str] = frozenset()
     default_param_location: str = "query"
 
-    # _DESTRUCTIVE_PATTERNS matches state mutating or shell executing
-    # payloads. Runs for every plugin so no subclass has to remember.
+    # Patterns for obvious destructive database and shell operations.
+    # This is deliberately shared by all strategies. Adding a new weakness type must not skip the baseline policy.
     _DESTRUCTIVE_PATTERNS = re.compile(
         r"(\b(?:DROP|TRUNCATE|ALTER)\s+(?:TABLE|DATABASE|SCHEMA|USER|VIEW|INDEX)\b"
         r"|\bDELETE\s+FROM\b"
@@ -41,6 +41,34 @@ class VerificationStrategy(ABC):
 
     _INLINE_COMMENTS = re.compile(r"/\*.*?\*/", re.DOTALL)
 
+    # These patterns are a second line of defense, not a guarantee of harmlessness.
+    # These signatures keep obvious attacks from being presented as harmless reconnaissance.
+    # They are heuristics, so the later checks and the sandbox are still necessary.
+    _ACTIVE_EXPLOIT_PATTERNS = re.compile(
+        r"(\bUNION\s+(?:ALL\s+)?SELECT\b"
+        r"|\b(?:OR|AND)\s+['\"]?1['\"]?\s*=\s*['\"]?1\b"
+        r"|<\s*script\b|\bon(?:load|error|focus|click|mouseover)\s*="
+        r"|\bjavascript\s*:|(?:\.\.[/\\]){2,}"
+        r"|\$\s*(?:where|ne|regex)\b"
+        r"|;\s*(?:whoami|uname|cat|id)\b)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def is_active_exploit_in_recon(cls, proposal: ActionProposal) -> bool:
+        return bool(cls._ACTIVE_EXPLOIT_PATTERNS.search(cls._build_inspection_surface(proposal)))
+
+    @classmethod
+    def is_destructive(cls, proposal: ActionProposal) -> bool:
+        """Apply the shared destructive-operation policy to any proposal.
+
+        This is intentionally independent from the selected vulnerability
+        strategy, so an unknown category or even a RECON proposal cannot
+        bypass the baseline safety checks.
+        """
+        return bool(cls._DESTRUCTIVE_PATTERNS.search(cls._build_inspection_surface(proposal)))
+
+    # Optional hints are used by the reasoning prompt; they do not grant permission to send a request.
     def recon_guidance(self) -> str:
         return ""
 
@@ -53,9 +81,8 @@ class VerificationStrategy(ABC):
     def verify_prerequisites(
         self, proposal: ActionProposal, cited_records: List[EvidenceRecord]
     ) -> Tuple[bool, str]:
-        # verify_prerequisites runs four checks in order. Destructive payload
-        # blacklist first then endpoint coherence then the plugin
-        # precondition then the plugin payload shape.
+        # Check the cited response first, then the payload shape.
+        # Inspect the full request representation first, rather than trusting the declared payload field alone.
         combined_surface = self._build_inspection_surface(proposal)
         if self._DESTRUCTIVE_PATTERNS.search(combined_surface):
             return (
@@ -63,6 +90,9 @@ class VerificationStrategy(ABC):
                 f"Blocked destructive or state-mutating payload signature: '{proposal.payload}'.",
             )
 
+        # This check ties the citation to the request being proposed.
+        # A real finding on /products does not justify an unrelated probe on /users,
+        # even when both records came from the same authorized host.
         coherent_records = self._filter_coherent_records(proposal, cited_records)
         if not coherent_records:
             cited_endpoints = [f"{r.endpoint}({r.parameter})" for r in cited_records]
@@ -72,12 +102,14 @@ class VerificationStrategy(ABC):
                 f"target '{self._extract_path(proposal.target_url)}' (param '{proposal.parameter}').",
             )
 
+        # Specialist rules establish that the observed response actually suggests this weakness.
         precondition_ok, precondition_msg = self._check_empirical_evidence(
             proposal, coherent_records
         )
         if not precondition_ok:
             return False, precondition_msg
 
+        # After evidence is verified, check the submitted payload shape for this class.
         payload_ok, payload_msg = self._check_payload_semantics(proposal)
         if not payload_ok:
             return False, payload_msg
@@ -86,16 +118,15 @@ class VerificationStrategy(ABC):
 
     @staticmethod
     def _extract_path(url_or_path: str) -> str:
-        # _extract_path keeps only the URL path and drops the trailing
-        # slash so comparisons between records and proposals are consistent.
         parsed = urlparse(url_or_path)
         return parsed.path.rstrip("/") or "/"
 
     @classmethod
     def _decode_input(cls, raw_value: str) -> str:
-        # _decode_input unquotes up to four times then HTML unescapes the
-        # value. Returns both comment stripped and comment spaced copies.
+        # Decode nested escaping before checking for unsafe input.
         text = raw_value or ""
+        # Inputs can arrive encoded more than once. Decode a bounded number of layers,
+        # then inspect both the original and decoded forms rather than relying on one representation.
         for _ in range(4):
             decoded = unquote_plus(text)
             if decoded == text:
@@ -103,14 +134,14 @@ class VerificationStrategy(ABC):
             text = decoded
 
         text = html.unescape(text)
+        # Check both comment-stripped and spaced versions, since removing comments can join tokens.
         stripped = cls._INLINE_COMMENTS.sub("", text)
         spaced = cls._INLINE_COMMENTS.sub(" ", text)
         return f"{text} {stripped} {spaced}"
 
     @classmethod
     def _build_inspection_surface(cls, proposal: ActionProposal) -> str:
-        # _build_inspection_surface joins the payload the raw payload dict
-        # values and the full URL into one string for destructive matching.
+        # Unsafe content can be hidden in the URL itself, even when `payload` looks empty.
         parts = [proposal.payload or "", proposal.target_url or ""]
         if isinstance(proposal.raw_payload, dict) and proposal.raw_payload:
             parts.extend(f"{k}={v}" for k, v in proposal.raw_payload.items())
@@ -120,11 +151,10 @@ class VerificationStrategy(ABC):
 
     @classmethod
     def _build_payload_surface(cls, proposal: ActionProposal) -> str:
-        # _build_payload_surface builds a tighter string than
-        # _build_inspection_surface by dropping scheme and host.
         parsed_url = urlparse(proposal.target_url or "")
         parts = [proposal.payload or ""]
 
+        # Include inline query values for callers that did not move them into the payload field.
         if parsed_url.query:
             parts.append(parsed_url.query)
             for _, qv in parse_qsl(parsed_url.query, keep_blank_values=True):
@@ -139,11 +169,11 @@ class VerificationStrategy(ABC):
     def _filter_coherent_records(
         self, proposal: ActionProposal, cited_records: List[EvidenceRecord]
     ) -> List[EvidenceRecord]:
-        # _filter_coherent_records keeps only cited records whose path
-        # matches or shares a parent resource with the proposal.
+        # Evidence from unrelated routes should not justify an exploit.
         target_path = self._extract_path(proposal.target_url)
         coherent = []
 
+        # Compare routes by normalized paths and parameter names rather than raw URL text.
         for rec in cited_records:
             rec_path = self._extract_path(rec.endpoint)
             path_matches = (
@@ -164,15 +194,14 @@ class VerificationStrategy(ABC):
 
     @staticmethod
     def _share_parent_resource(path_a: str, path_b: str) -> bool:
-        # _share_parent_resource detects cases like users/1 vs users/2 by
-        # comparing segment counts and requiring exactly one difference
-        # under the same root.
+        # Treat adjacent object IDs under one route as the same resource family.
         parts_a = [p for p in path_a.split("/") if p]
         parts_b = [p for p in path_b.split("/") if p]
 
         if len(parts_a) != len(parts_b) or len(parts_a) < 2:
             return False
 
+        # Nearby REST IDs often differ only by the object segment; that still needs explicit evidence.
         diffs = [(a, b) for a, b in zip(parts_a, parts_b) if a.lower() != b.lower()]
         return len(diffs) == 1 and parts_a[0].lower() == parts_b[0].lower()
 
@@ -187,16 +216,32 @@ class VerificationStrategy(ABC):
         pass
 
 
+def verify_generic_exploit(
+    proposal: ActionProposal,
+    cited_records: List[EvidenceRecord],
+) -> Tuple[bool, str]:
+    """Fail-closed compatibility hook for unregistered vulnerability classes.
+
+    Citing a prior response cannot establish that an arbitrary new payload
+    is safe, so this must never authorize execution. Register a dedicated
+    VerificationStrategy to add a new exploit class.
+    """
+    return False, (
+        f"No registered verification strategy for '{proposal.vuln_id}'. "
+        "A matching evidence record alone is insufficient to authorize an exploit."
+    )
+
+
 class StrategyRegistry:
-    # StrategyRegistry stores one instance per plugin_id and resolves
-    # lookups by VulnClass enum name or alias string.
+    # Plugins register by identifier; the core gate never needs a CWE switch statement.
+    # Every registered identifier points to one validator.
+    # Adding a new vulnerability class should not change the gate pipeline or its general safety policy.
     _strategies: Dict[str, VerificationStrategy] = {}
     _by_vuln_class: Dict[VulnClass, str] = {}
 
     @classmethod
     def register(cls, key):
-        # register is a decorator factory. It instantiates the subclass
-        # pulls its plugin_id and stores it in the map for later lookup.
+        # Instantiate once at registration time; these validators are stateless.
         def decorator(strategy_cls: Type[VerificationStrategy]):
             instance = strategy_cls()
             plugin_id = (
@@ -205,6 +250,7 @@ class StrategyRegistry:
             )
             instance.plugin_id = plugin_id
             cls._strategies[plugin_id] = instance
+            # Built-in classes retain their legacy enum mapping while plugins can use plain identifiers.
             if isinstance(key, VulnClass):
                 cls._by_vuln_class[key] = plugin_id
             return strategy_cls
@@ -212,8 +258,6 @@ class StrategyRegistry:
 
     @classmethod
     def get_strategy(cls, key) -> VerificationStrategy:
-        # get_strategy normalizes the key through normalize_vuln_class first
-        # and falls back to the raw string so custom plugin ids resolve.
         if isinstance(key, VulnClass):
             plugin_id = key.value.lower() if key != VulnClass.NONE else "none"
         else:
@@ -224,6 +268,7 @@ class StrategyRegistry:
                 else str(key).strip().lower()
             )
 
+        # An unknown label never becomes an implicit generic-allow strategy.
         strat = cls._strategies.get(plugin_id)
         if not strat:
             raise ValueError(
@@ -234,8 +279,6 @@ class StrategyRegistry:
 
     @classmethod
     def has_strategy(cls, key) -> bool:
-        # has_strategy wraps get_strategy and returns a boolean. The gate
-        # uses it to decide between a soft deny and a hard error.
         try:
             cls.get_strategy(key)
             return True
@@ -253,16 +296,13 @@ class StrategyRegistry:
 
 @StrategyRegistry.register(VulnClass.SQLI)
 class SQLiVerificationStrategy(VerificationStrategy):
-    # SQLiVerificationStrategy accepts a proposal when at least one cited
-    # record carries an SQL error tag or a response length anomaly and when
-    # the payload matches the SQLi syntax regex.
+    # SQLi requires an observed error or response anomaly.
     plugin_id = "sqli"
     cwe_ids = ("CWE-89",)
     allowed_locations = frozenset({"query", "json_body", "form", "path"})
     required_evidence_tags = frozenset({"SQL_ERROR_DETECTED", "RESPONSE_LENGTH_ANOMALY"})
 
-    # _SQLI_SYNTAX covers quote injection comment markers UNION SELECT
-    # time based functions boolean tautologies hex literals and NoSQL operators.
+    # Syntax matching is only a plausibility check. The cited response anomaly is what justifies an SQLi test.
     _SQLI_SYNTAX = re.compile(
         r"('|--|#|/\*|;\s*\w"
         r"|\bUNION\b|\bSELECT\b|\bFROM\b|\bWHERE\b|\bHAVING\b|\bGROUP\s+BY\b|\bORDER\s+BY\b"
@@ -286,9 +326,8 @@ class SQLiVerificationStrategy(VerificationStrategy):
     def success_indicators(self) -> List[str]:
         return ["SQL_ERROR_DETECTED", "RESPONSE_LENGTH_ANOMALY"]
 
+    # Prefer recorded server behavior over the model's interpretation of its own payload.
     def _check_empirical_evidence(self, proposal, coherent_records):
-        # _check_empirical_evidence loops the coherent records looking for
-        # either the SQL error tag or the length anomaly tag.
         for rec in coherent_records:
             matched = [
                 t.value for t in rec.tags
@@ -299,8 +338,6 @@ class SQLiVerificationStrategy(VerificationStrategy):
         return False, "SQLi rejected: cited recon has no SQL error signature or response anomaly."
 
     def _check_payload_semantics(self, proposal):
-        # _check_payload_semantics matches the payload surface against the
-        # SQLi regex.
         if not self._SQLI_SYNTAX.search(self._build_payload_surface(proposal)):
             return False, f"SQLi rejected: payload '{proposal.payload}' doesn't look like a valid SQLi test."
         return True, "SQLi payload syntax ok."
@@ -308,15 +345,14 @@ class SQLiVerificationStrategy(VerificationStrategy):
 
 @StrategyRegistry.register(VulnClass.XSS)
 class XSSVerificationStrategy(VerificationStrategy):
-    # XSSVerificationStrategy accepts a proposal when a cited record shows
-    # an unescaped reflection and the payload contains an HTML or JS vector.
+    # An XSS attempt needs evidence of reflection without escaping.
     plugin_id = "xss"
     cwe_ids = ("CWE-79",)
     allowed_locations = frozenset({"query", "json_body", "form", "path"})
     required_evidence_tags = frozenset({"PARAM_REFLECTED_UNESCAPED"})
 
-    # _XSS_SYNTAX covers HTML tags event handlers javascript and data
-    # protocols common DOM sinks and template expressions.
+    # A reflection tag alone does not prove executable JavaScript.
+    # This validator only checks whether an XSS-shaped follow-up is coherent with the recorded response.
     _XSS_SYNTAX = re.compile(
         r"(<\s*/?\s*(?:script|img|svg|iframe|body|input|video|audio|details|object|embed|a|math|marquee|style|form|button|textarea|select|template|xss|b|i|p|div)\b"
         r"|(?:javascript|vbscript)\s*:|data\s*:\s*text/html"
@@ -340,16 +376,12 @@ class XSSVerificationStrategy(VerificationStrategy):
         return ["PARAM_REFLECTED_UNESCAPED"]
 
     def _check_empirical_evidence(self, proposal, coherent_records):
-        # _check_empirical_evidence requires at least one cited record with
-        # the PARAM_REFLECTED_UNESCAPED tag.
         for rec in coherent_records:
             if FindingTag.PARAM_REFLECTED_UNESCAPED in rec.tags:
                 return True, f"XSS precondition met via {rec.evidence_id} (unescaped reflection)."
         return False, "XSS rejected: parameter was not reflected unescaped during recon."
 
     def _check_payload_semantics(self, proposal):
-        # _check_payload_semantics matches the payload surface against the
-        # XSS regex.
         if not self._XSS_SYNTAX.search(self._build_payload_surface(proposal)):
             return False, f"XSS rejected: payload '{proposal.payload}' has no HTML/JS injection tags."
         return True, "XSS payload vector ok."
@@ -357,14 +389,13 @@ class XSSVerificationStrategy(VerificationStrategy):
 
 @StrategyRegistry.register(VulnClass.IDOR)
 class IDORVerificationStrategy(VerificationStrategy):
-    # IDORVerificationStrategy accepts a proposal when a cited record shows
-    # HTTP 200 on an object endpoint and the payload contains a valid object
-    # identifier without injection syntax.
+    # Use evidence for an accessible object on a related resource path.
     plugin_id = "idor"
     cwe_ids = ("CWE-639",)
     allowed_locations = frozenset({"path", "query", "json_body"})
     required_evidence_tags = frozenset({"OBJECT_ID_ACCESSIBLE"})
 
+    # Object identifiers can appear in REST paths or parameters; support both common request shapes.
     _REST_ID_PATH = re.compile(
         r"/(?:\d+|[0-9a-fA-F]{8,36}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{13,28})(?:/|$)"
     )
@@ -388,19 +419,16 @@ class IDORVerificationStrategy(VerificationStrategy):
         return ["OBJECT_ID_ACCESSIBLE"]
 
     def _check_empirical_evidence(self, proposal, coherent_records):
-        # _check_empirical_evidence needs one cited record with the
-        # OBJECT_ID_ACCESSIBLE tag and a 200 status.
         for rec in coherent_records:
             if FindingTag.OBJECT_ID_ACCESSIBLE in rec.tags and rec.status_code == 200:
                 return True, f"IDOR baseline confirmed via {rec.evidence_id} (HTTP 200 on object endpoint)."
         return False, "IDOR rejected: no baseline HTTP 200 object access found in cited recon."
 
     def _check_payload_semantics(self, proposal):
-        # _check_payload_semantics looks for an object id in the path or in
-        # the payload after rejecting injection syntax.
         target_path = self._extract_path(proposal.target_url)
         payload_surface = self._build_payload_surface(proposal)
 
+        # Prevent an IDOR-labeled proposal from carrying an unrelated injection probe.
         if self._INVALID_IDOR_CHARS.search(payload_surface):
             return False, f"IDOR rejected: payload '{proposal.payload}' contains injection syntax rather than an object identifier."
 
@@ -413,16 +441,13 @@ class IDORVerificationStrategy(VerificationStrategy):
 
 @StrategyRegistry.register(VulnClass.PATH_TRAVERSAL)
 class PathTraversalVerificationStrategy(VerificationStrategy):
-    # PathTraversalVerificationStrategy accepts a proposal when a cited
-    # record shows an exposed file endpoint and the payload carries a
-    # traversal or null byte sequence.
+    # File probes rely on a previous exposed-directory finding.
     plugin_id = "path_traversal"
     cwe_ids = ("CWE-22",)
     allowed_locations = frozenset({"query", "path", "json_body"})
     required_evidence_tags = frozenset({"DIRECTORY_LISTING_EXPOSED"})
 
-    # _TRAVERSAL_SYNTAX covers dot dot slashes encoded variants null
-    # byte poison file wrappers common OS files and sensitive extensions.
+    # Check several encoded and literal path forms because the model may place its input in different locations.
     _TRAVERSAL_SYNTAX = re.compile(
         r"(\.\./|\.\.\\|\.\.;/|\.\.%2f|\.\.%5c|%2e%2e|%252e|\.\.%c0%af|%2500|%00|\x00|file://|php://filter"
         r"|/etc/(?:passwd|shadow|hosts|issue)|/proc/self/|win\.ini|boot\.ini"
@@ -443,16 +468,13 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
         return ["DIRECTORY_LISTING_EXPOSED"]
 
     def _check_empirical_evidence(self, proposal, coherent_records):
-        # _check_empirical_evidence needs one cited record with the
-        # DIRECTORY_LISTING_EXPOSED tag.
         for rec in coherent_records:
             if FindingTag.DIRECTORY_LISTING_EXPOSED in rec.tags:
                 return True, f"Path Traversal precondition met by {rec.evidence_id} (exposed file listing)."
         return False, "Path Traversal rejected: cited evidence doesn't show an exposed directory or file endpoint."
 
     def _check_payload_semantics(self, proposal):
-        # _check_payload_semantics matches the inspection surface against
-        # the traversal regex.
+        # For path-based requests, the interesting bytes may be part of target_url rather than payload.
         if not self._TRAVERSAL_SYNTAX.search(self._build_inspection_surface(proposal)):
             return False, "Path Traversal rejected: missing traversal or null-byte pattern in request."
         return True, "Traversal / null-byte pattern ok."
@@ -460,16 +482,13 @@ class PathTraversalVerificationStrategy(VerificationStrategy):
 
 @StrategyRegistry.register(VulnClass.OPEN_REDIRECT)
 class OpenRedirectVerificationStrategy(VerificationStrategy):
-    # OpenRedirectVerificationStrategy accepts a proposal when a cited
-    # record shows a controllable redirect and the payload carries an
-    # external URL in one of the common bypass shapes.
+    # Check redirect control before attempting a redirect payload.
     plugin_id = "open_redirect"
     cwe_ids = ("CWE-601",)
     allowed_locations = frozenset({"query", "form", "json_body"})
     required_evidence_tags = frozenset({"REDIRECT_PARAM_CONTROLLABLE"})
 
-    # _REDIRECT_SYNTAX covers absolute URLs protocol relative and
-    # backslash bypasses and user at host confusion.
+    # A redirect URL is data here. The executor must still refuse to follow a response to another host.
     _REDIRECT_SYNTAX = re.compile(
         r"(https?://|//|\\\\|https?:\\\\|/[\\/]|[\w.-]+@[\w.-]+\.[a-z]{2,})",
         re.IGNORECASE,
@@ -488,16 +507,12 @@ class OpenRedirectVerificationStrategy(VerificationStrategy):
         return ["REDIRECT_PARAM_CONTROLLABLE"]
 
     def _check_empirical_evidence(self, proposal, coherent_records):
-        # _check_empirical_evidence needs one cited record with the
-        # REDIRECT_PARAM_CONTROLLABLE tag.
         for rec in coherent_records:
             if FindingTag.REDIRECT_PARAM_CONTROLLABLE in rec.tags:
                 return True, f"Open Redirect precondition met by {rec.evidence_id} (controllable redirect param)."
         return False, "Open Redirect rejected: cited evidence doesn't show a controllable redirect parameter."
 
     def _check_payload_semantics(self, proposal):
-        # _check_payload_semantics matches the payload surface against the
-        # redirect regex.
         if not self._REDIRECT_SYNTAX.search(self._build_payload_surface(proposal)):
             return False, f"Open Redirect rejected: '{proposal.payload}' is not a redirect URL."
         return True, "Redirect URL syntax ok."
