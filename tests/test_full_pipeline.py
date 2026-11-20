@@ -209,7 +209,7 @@ def test_universal_variant_canonicalization_and_obfuscated_safety(tmp_path):
 # Test 4: Defense-in-depth host lock inside HTTPClient blocks external domains even if called directly
 def test_http_client_defense_in_depth_blocks_external_hosts():
     client = HTTPClient(target_base_url="http://target-app:3000")
-    with pytest.raises(ValueError, match="Out-of-scope target host"):
+    with pytest.raises(ValueError, match="Out-of-scope request URL"):
         client.send_request(
             endpoint="https://evil.example.com/api",
             method="GET",

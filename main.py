@@ -1,4 +1,5 @@
-﻿import json
+﻿import inspect
+import json
 import os
 import pathlib
 import subprocess
@@ -31,6 +32,7 @@ from gate.strategies import StrategyRegistry
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import (
     CircuitBreakerLLMDecorator,
+    CircuitBreakerOpenError,
     DeterministicMockLLMProvider,
     GroqLLMAdapter,
     ILLMProvider,
@@ -38,7 +40,7 @@ from reasoning.llm_adapter import (
 )
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
-load_dotenv(dotenv_path=ROOT_DIR / ".env", override=True)
+load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
 
 # Pull allowed targets directly from the schemas so the gate and GUI match
 ALLOWED_TARGETS: List[str] = [p.base_url for p in TARGET_PROFILES.values()]
@@ -61,18 +63,32 @@ active_profile = resolve_profile(os.getenv("TARGET_PROFILE_ID"))
 target_url = active_profile.base_url
 
 
+def _instantiate_groq_adapter(api_key: str, model: str, profile: Any) -> ILLMProvider:
+    base_url = (os.getenv("LLM_BASE_URL") or "").strip()
+    kwargs: Dict[str, Any] = {"api_key": api_key, "model": model, "profile": profile}
+    sig = inspect.signature(GroqLLMAdapter.__init__)
+    accepts_base_url = "base_url" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if base_url and accepts_base_url:
+        kwargs["base_url"] = base_url
+    return GroqLLMAdapter(**kwargs)
+
+
 def _build_llm_provider(profile=None) -> ILLMProvider:
     # Build the LLM provider, passing the active profile so the prompt
     # builder knows the correct target surface.
     p = profile or active_profile
     api_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
     model = (os.getenv("LLM_MODEL") or "openai/gpt-oss-120b").strip()
-    
+
     if api_key:
-        base_adapter: ILLMProvider = GroqLLMAdapter(api_key=api_key, model=model, profile=p)
+        base_adapter: ILLMProvider = _instantiate_groq_adapter(
+            api_key=api_key, model=model, profile=p
+        )
     else:
         base_adapter = DeterministicMockLLMProvider(profile=p)
-        
+
     return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
 
 
@@ -82,7 +98,7 @@ evidence_repo = EvidenceRepository()
 audit_observer = AuditObserver()
 gate_pipeline = VerificationGatePipeline(
     config=GatePolicyConfig.from_profile(active_profile),
-    observers=[audit_observer]
+    observers=[audit_observer],
 )
 llm_provider = _build_llm_provider(active_profile)
 
@@ -128,11 +144,18 @@ def _rebind_mediator() -> None:
     )
 
 
+def _resolve_host_probe_url(url: str) -> str:
+    # When running outside Docker on a host OS, map the Docker service hostname to localhost
+    if "target-app" in url and not pathlib.Path("/.dockerenv").exists():
+        return "http://localhost:3000"
+    return url
+
+
 def _detect_docker_status(target_online: bool = False) -> Dict[str, str]:
     # Read the container name and port from the active profile
     container_name = active_profile.docker_container or "target-app"
     port_str = f"{list(active_profile.allowed_ports)[0]}" if active_profile.allowed_ports else "3000"
-    
+
     try:
         proc_ps = subprocess.run(
             ["docker", "ps", "--format", "{{.Names}}|{{.Image}}|{{.Ports}}|{{.Status}}"],
@@ -199,7 +222,12 @@ def evaluate_and_execute(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 @app.post("/api/v1/autonomous-turn")
 def autonomous_turn() -> Dict[str, Any]:
-    return mediator.run_autonomous_turn()
+    try:
+        return mediator.run_autonomous_turn()
+    except CircuitBreakerOpenError as exc:
+        raise HTTPException(status_code=503, detail=f"LLM Circuit Breaker OPEN: {exc}") from exc
+    except (RuntimeError, ValueError, ConnectionError) as exc:
+        raise HTTPException(status_code=502, detail=f"Autonomous turn failed: {exc}") from exc
 
 
 @app.get("/api/v1/evidences")
@@ -214,7 +242,6 @@ def get_evidences() -> Dict[str, Any]:
 
 @app.get("/api/v1/targets")
 def get_targets() -> Dict[str, Any]:
-    # New endpoint to list available target profiles
     return {
         "active_target_id": active_profile.target_id,
         "profiles": [
@@ -227,13 +254,12 @@ def get_targets() -> Dict[str, Any]:
                 "tech_stack": list(p.tech_stack),
             }
             for p in TARGET_PROFILES.values()
-        ]
+        ],
     }
 
 
 @app.get("/api/v1/plugins")
 def get_plugins() -> Dict[str, Any]:
-    # New endpoint to list available vulnerability plugins
     plugins = []
     for plugin_id, strategy in StrategyRegistry.list_all().items():
         plugins.append({
@@ -272,10 +298,8 @@ def get_gui_status() -> Dict[str, Any]:
     current_target = getattr(http_client, "target_base_url", target_url)
     target_online = False
     target_http_code = None
-    probe_url = current_target
-    if "target-app" in current_target and os.name == "nt":
-        probe_url = "http://localhost:3000"
-        
+    probe_url = _resolve_host_probe_url(current_target)
+
     try:
         req = Request(probe_url, method="GET")
         with urlopen(req, timeout=1.5) as resp:
@@ -325,7 +349,7 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
     target_url = new_target
     os.environ["TARGET_BASE_URL"] = new_target
-    
+
     matched_profile = next((p for p in TARGET_PROFILES.values() if p.base_url == new_target), active_profile)
     active_profile = matched_profile
     os.environ["TARGET_PROFILE_ID"] = active_profile.target_id
@@ -352,16 +376,20 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         resolved_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
         if not resolved_key:
             raise HTTPException(status_code=400, detail="Missing LLM_API_KEY. Enter a key or switch to Mock.")
-        base_provider = GroqLLMAdapter(api_key=resolved_key, model=model or "openai/gpt-oss-120b", profile=active_profile)
+        base_provider = _instantiate_groq_adapter(
+            api_key=resolved_key,
+            model=model or "openai/gpt-oss-120b",
+            profile=active_profile,
+        )
 
     llm_provider = CircuitBreakerLLMDecorator(wrapped_provider=base_provider)
 
     if new_session:
         evidence_repo = EvidenceRepository(session_label=session_label or None)
-        
+
     gate_pipeline = VerificationGatePipeline(
         config=GatePolicyConfig.from_profile(active_profile),
-        observers=[audit_observer]
+        observers=[audit_observer],
     )
 
     _rebind_mediator()
@@ -421,8 +449,9 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
 
     # 5. Target Reachability
     try:
-        with urlopen(http_client.target_base_url, timeout=2.0) as resp:
-            checks.append({"name": "5. Target Reachability", "passed": resp.status < 500, "detail": f"HTTP {resp.status}"})
+        probe_url = _resolve_host_probe_url(http_client.target_base_url)
+        with urlopen(probe_url, timeout=2.0) as resp:
+            checks.append({"name": "5. Target Reachability", "passed": resp.status < 500, "detail": f"HTTP {resp.status} ({probe_url})"})
     except Exception as exc:
         checks.append({"name": "5. Target Reachability", "passed": False, "detail": str(exc)})
 
@@ -446,11 +475,16 @@ def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     container = active_profile.docker_container or "target-app"
     port = str(list(active_profile.allowed_ports)[0]) if active_profile.allowed_ports else "3000"
 
-    if action == "start": cmd = ["docker", "compose", "up", "-d", container]
-    elif action == "stop": cmd = ["docker", "compose", "stop", container]
-    elif action == "restart": cmd = ["docker", "compose", "restart", container]
-    elif action == "status": cmd = ["docker", "ps", "--filter", f"publish={port}"]
-    else: raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
+    if action == "start":
+        cmd = ["docker", "compose", "up", "-d", container]
+    elif action == "stop":
+        cmd = ["docker", "compose", "stop", container]
+    elif action == "restart":
+        cmd = ["docker", "compose", "restart", container]
+    elif action == "status":
+        cmd = ["docker", "ps", "--filter", f"publish={port}"]
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
 
     try:
         proc = subprocess.run(cmd, cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=45)
@@ -464,7 +498,12 @@ def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 @app.post("/api/v1/gui/run-turns")
 def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     count = max(1, min(int(payload.get("turns", 1)), 15))
-    results = [mediator.run_autonomous_turn() for _ in range(count)]
+    try:
+        results = [mediator.run_autonomous_turn() for _ in range(count)]
+    except CircuitBreakerOpenError as exc:
+        raise HTTPException(status_code=503, detail=f"LLM Circuit Breaker OPEN: {exc}") from exc
+    except (RuntimeError, ValueError, ConnectionError) as exc:
+        raise HTTPException(status_code=502, detail=f"Autonomous campaign failed: {exc}") from exc
     return {"turns_executed": len(results), "results": results, "status": get_gui_status()}
 
 
@@ -477,7 +516,8 @@ def run_pytest_from_gui() -> Dict[str, Any]:
 @app.get("/api/v1/gui/audit-folders")
 def list_audit_folders() -> Dict[str, Any]:
     base = ROOT_DIR / "audit_logs"
-    if not base.exists(): return {"folders": []}
+    if not base.exists():
+        return {"folders": []}
     folders = []
     for d in sorted([p for p in base.iterdir() if p.is_dir()], reverse=True):
         files = sorted([f.name for f in d.iterdir() if f.is_file() and f.suffix == ".json"])
@@ -489,7 +529,8 @@ def list_audit_folders() -> Dict[str, Any]:
 def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     base = (ROOT_DIR / "audit_logs").resolve()
     target = (base / folder / filename).resolve()
-    if not str(target).startswith(str(base)) or not target.exists(): raise HTTPException(status_code=404, detail="Not found")
+    if not str(target).startswith(str(base)) or not target.exists():
+        raise HTTPException(status_code=404, detail="Not found")
     return json.loads(target.read_text(encoding="utf-8"))
 
 
@@ -605,7 +646,7 @@ _GUI_HTML = """<!DOCTYPE html>
     .badge.err { background: var(--err-bg); color: var(--err-text); border-color: var(--err-border); }
     .badge.err .dot { background: var(--err-text); }
 
-    /* Main Grid Layout (minmax(0, 1fr) prevents horizontal page overflow) */
+    /* Main Grid Layout */
     html, body {
       max-width: 100%;
       overflow-x: hidden;
@@ -886,7 +927,7 @@ _GUI_HTML = """<!DOCTYPE html>
       opacity: 1 !important;
       backdrop-filter: none !important;
       border: 1px solid #334155;
-      border-left: 5px solid var(--accent);
+      border-left: 5px solid var(--primary);
       padding: 14px 18px;
       border-radius: 10px;
       box-shadow: 0 14px 32px rgba(0, 0, 0, 0.85);
@@ -896,15 +937,15 @@ _GUI_HTML = """<!DOCTYPE html>
       pointer-events: auto;
       animation: toastSlideIn 0.2s ease-out;
     }
-    [data-theme="light"] .toast-item {
+    body.light-theme .toast-item {
       background-color: #ffffff !important;
       color: #0f172a !important;
       border: 1px solid #cbd5e1;
       box-shadow: 0 12px 28px rgba(15, 23, 42, 0.22);
     }
-    .toast-item.ok { border-left-color: var(--ok); }
-    .toast-item.err { border-left-color: var(--err); }
-    .toast-item.warn { border-left-color: var(--warn); }
+    .toast-item.ok { border-left-color: var(--ok-text); }
+    .toast-item.err { border-left-color: var(--err-text); }
+    .toast-item.warn { border-left-color: #f59e0b; }
     @keyframes toastSlideIn {
       from { opacity: 0; transform: translateY(-10px); }
       to { opacity: 1; transform: translateY(0); }
@@ -915,8 +956,8 @@ _GUI_HTML = """<!DOCTYPE html>
       pointer-events: none;
     }
     button.btn-done {
-      background: var(--ok) !important;
-      border-color: var(--ok) !important;
+      background: var(--ok-text) !important;
+      border-color: var(--ok-text) !important;
       color: #ffffff !important;
     }
     .action-confirm-box {
@@ -930,11 +971,10 @@ _GUI_HTML = """<!DOCTYPE html>
       background: rgba(16, 185, 129, 0.12);
       color: #34d399;
     }
-    [data-theme="light"] .action-confirm-box {
+    body.light-theme .action-confirm-box {
       color: #047857;
       background: rgba(16, 185, 129, 0.15);
     }
-
   </style>
 </head>
 <body>
@@ -1089,7 +1129,7 @@ _GUI_HTML = """<!DOCTYPE html>
           <div class="card-title-group">
             <span class="section-num s4">04</span>
             <h3 data-i18n="sec4Title">Automated Test Suite (Pytest)</h3>
-            <span class="info-icon" tabindex="0" data-i18n-tip="tipSec4" data-tip="Runs 'py -m pytest -v' across all 34 unit and integration tests locally with zero LLM API token usage.">?</span>
+            <span class="info-icon" tabindex="0" data-i18n-tip="tipSec4" data-tip="Runs 'py -m pytest -v' across all unit and integration tests locally with zero LLM API token usage.">?</span>
           </div>
           <div style="display:flex;gap:6px;">
             <button id="cancelPytestBtn" class="danger" style="display:none;padding:4px 10px;font-size:12px;" onclick="cancelActiveRequest('pytest')" data-i18n="btnCancel">Cancel</button>
@@ -1097,10 +1137,10 @@ _GUI_HTML = """<!DOCTYPE html>
           </div>
         </div>
         <div class="inline-help" data-i18n="helpSec4">
-          Executes all 34 automated unit and integration tests across test_full_pipeline.py and test_gate_and_reasoning.py.
+          Executes all automated unit and integration tests across the test suite.
         </div>
         <div class="btn-row">
-          <button class="secondary" onclick="runPytest()" data-i18n="btnRunPytest">Run 34 Pytest Checks</button>
+          <button class="secondary" onclick="runPytest()" data-i18n="btnRunPytest">Run Pytest Suite</button>
         </div>
         <pre id="pytestOutput" style="display:none;"></pre>
       </div>
@@ -1322,8 +1362,8 @@ _GUI_HTML = """<!DOCTYPE html>
         btnDockerStop: 'Stop',
         btnDockerStatus: 'Status',
         sec4Title: 'Automated Test Suite (Pytest)',
-        helpSec4: 'Executes all 34 automated unit and integration tests across test_full_pipeline.py and test_gate_and_reasoning.py.',
-        btnRunPytest: 'Run 34 Pytest Checks',
+        helpSec4: 'Executes all automated unit and integration tests across the test suite.',
+        btnRunPytest: 'Run Pytest Suite',
         sec5Title: 'Autonomous Closed-Loop Campaign',
         helpSec5: '5-Stage Verification Gate Pipeline: 1. SyntacticSanityFilter -> 2. NetworkScopeBoundaryFilter -> 3. DuplicateActionSuppressionFilter -> 4. EvidenceCitationIntegrityFilter -> 5. VulnerabilityStrategyFilter.',
         lblTurnsCount: 'Turns to Execute:',
@@ -1367,7 +1407,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipSessionLabel: 'Custom identifier included in the audit_logs/ subfolder name for the active session.',
         tipSec2: 'Runs 6 diagnostic checks in an isolated Gate pipeline to verify external host blocking, destructive SQL blocking, citation validation, target HTTP status, and LLM API connectivity.',
         tipSec3: 'Manages the OWASP Juice Shop container on port 3000. Status detection checks both docker ps and docker compose ps.',
-        tipSec4: 'Runs py -m pytest -v across all 34 unit and integration tests locally with zero LLM API token usage.',
+        tipSec4: 'Runs py -m pytest -v across all unit and integration tests locally with zero LLM API token usage.',
         tipSec5: 'Executes sequential closed-loop turns: LLM Proposal Generation -> 5-Stage Verification Gate -> HTTP Execution -> FindingTag Extraction & Evidence Persistence.',
         tipTurnsCount: 'Number of sequential closed-loop turns to run (between 1 and 15).',
         tipSec6: 'Submit a custom ActionProposal directly to the 5-stage Verification Gate to test specific endpoints, payloads, or rejection rules.',
@@ -1416,8 +1456,8 @@ _GUI_HTML = """<!DOCTYPE html>
         btnDockerStop: 'Ferma',
         btnDockerStatus: 'Stato',
         sec4Title: 'Suite di Test Automatizzati (Pytest)',
-        helpSec4: 'Esegue tutti i 34 test unitari e di integrazione in test_full_pipeline.py e test_gate_and_reasoning.py.',
-        btnRunPytest: 'Esegui 34 Test Pytest',
+        helpSec4: 'Esegue tutti i test unitari e di integrazione della suite Pytest.',
+        btnRunPytest: 'Esegui Test Pytest',
         sec5Title: 'Campagna Autonoma Closed-Loop',
         helpSec5: 'Pipeline Gate a 5 Stadi: 1. SyntacticSanityFilter -> 2. NetworkScopeBoundaryFilter -> 3. DuplicateActionSuppressionFilter -> 4. EvidenceCitationIntegrityFilter -> 5. VulnerabilityStrategyFilter.',
         lblTurnsCount: 'Turni da Eseguire:',
@@ -1461,7 +1501,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipSessionLabel: 'Etichetta personalizzata inserita nel nome della sottocartella creata dentro audit_logs/.',
         tipSec2: 'Esegue 6 test diagnostici su un Gate isolato per verificare blocco host esterni, blocco SQL distruttivo, citazioni, raggiungibilita target e API LLM.',
         tipSec3: 'Controlla il container OWASP Juice Shop sulla porta 3000 tramite docker compose.',
-        tipSec4: 'Esegue py -m pytest -v su tutti i 34 test unitari e di integrazione senza consumare token API.',
+        tipSec4: 'Esegue py -m pytest -v su tutti i test unitari e di integrazione senza consumare token API.',
         tipSec5: 'Esegue turni autonomi completi: Ragionamento LLM -> Gate a 5 Stadi -> Esecuzione HTTP -> Estrazione FindingTag e salvataggio JSON.',
         tipTurnsCount: 'Numero di turni autonomi consecutivi da eseguire (da 1 a 15).',
         tipSec6: 'Invia manualmente una ActionProposal al Gate a 5 stadi per testare specifici URL, payload o regole di blocco.',
@@ -1667,8 +1707,7 @@ _GUI_HTML = """<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok) {
-        alert('Configuration Error: ' + (data.detail || JSON.stringify(data)));
-        return;
+        throw new Error(data.detail || JSON.stringify(data));
       }
       document.getElementById('apiKeyInput').value = '';
       if (newSession) {
@@ -1688,6 +1727,9 @@ _GUI_HTML = """<!DOCTYPE html>
           signal
         });
         const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || JSON.stringify(data));
+        }
         box.innerHTML = data.checks.map(c => `
           <div class="check-item">
             <div>
@@ -1702,7 +1744,8 @@ _GUI_HTML = """<!DOCTYPE html>
         if (err.name === 'AbortError') {
           box.innerHTML = '<div style="font-size:13.5px;color:var(--muted);">Verification cancelled.</div>';
         } else {
-          box.innerHTML = `<div style="font-size:13.5px;color:var(--err-text);">Error: ${err.message}</div>`;
+          box.innerHTML = `<div style="font-size:13.5px;color:var(--err-text);">Error: ${escapeHtml(err.message)}</div>`;
+          throw err;
         }
       } finally {
         finishRequestController('verify', 'cancelVerifyBtn');
@@ -1721,10 +1764,14 @@ _GUI_HTML = """<!DOCTYPE html>
           signal
         });
         const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || JSON.stringify(data));
+        }
         pre.innerText = data.output || data.detail || 'Completed.';
         await refreshStatus();
       } catch (err) {
         pre.innerText = err.name === 'AbortError' ? 'Docker command cancelled.' : `Error: ${err.message}`;
+        if (err.name !== 'AbortError') throw err;
       } finally {
         finishRequestController('docker', 'cancelDockerBtn');
       }
@@ -1734,7 +1781,7 @@ _GUI_HTML = """<!DOCTYPE html>
       const pre = document.getElementById('pytestOutput');
       const signal = startRequestController('pytest', 'cancelPytestBtn');
       pre.style.display = 'block';
-      pre.innerText = 'Running pytest suite (34 tests)...';
+      pre.innerText = 'Running pytest suite...';
       try {
         const res = await fetch('/api/v1/gui/pytest', {method: 'POST', signal});
         const data = await res.json();
@@ -1790,6 +1837,9 @@ _GUI_HTML = """<!DOCTYPE html>
           signal
         });
         const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || JSON.stringify(data));
+        }
         renderTurnCards(data.results || []);
         if (data.results && data.results.length) {
           document.getElementById('viewerTitle').innerText = 'Latest Turn Full JSON Response:';
@@ -1799,7 +1849,8 @@ _GUI_HTML = """<!DOCTYPE html>
       } catch (err) {
         out.innerHTML = err.name === 'AbortError'
           ? '<div style="color:var(--muted);font-size:14px;">Autonomous run cancelled.</div>'
-          : `<div style="color:var(--err-text);font-size:14px;">Error: ${err.message}</div>`;
+          : `<div style="color:var(--err-text);font-size:14px;">Error: ${escapeHtml(err.message)}</div>`;
+        if (err.name !== 'AbortError') throw err;
       } finally {
         finishRequestController('turns', 'cancelTurnsBtn');
       }
@@ -1825,8 +1876,7 @@ _GUI_HTML = """<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok) {
-        alert('Proposal Error: ' + (data.detail || JSON.stringify(data)));
-        return;
+        throw new Error(data.detail || JSON.stringify(data));
       }
       renderTurnCards([data]);
       document.getElementById('viewerTitle').innerText = 'Manual Proposal Evaluation JSON:';
@@ -1987,26 +2037,27 @@ _GUI_HTML = """<!DOCTYPE html>
       }
 
       wrapAsyncWithFeedback(
-        'applyConfig',
-        () => currentLang === 'it' ? '[INFO] Applicazione configurazione...' : '[INFO] Applying configuration and starting new session folder...',
-        () => {
+        'saveConfig',
+        () => currentLang === 'it' ? '[INFO] Applicazione configurazione...' : '[INFO] Applying configuration...',
+        (newSession) => {
           const mode = document.getElementById('providerMode').value;
-          const model = document.getElementById('llmModel').value;
+          const model = document.getElementById('customModelInput').value || document.getElementById('modelSelect').value;
+          const suffix = newSession ? ' (New session folder active)' : '';
           return currentLang === 'it'
             ? '[OK] Configurazione applicata: ' + mode.toUpperCase() + ' (' + model + ')'
-            : '[OK] Settings applied: ' + mode.toUpperCase() + ' (' + model + ') - New session folder active.';
+            : '[OK] Settings applied: ' + mode.toUpperCase() + ' (' + model + ')' + suffix;
         },
         'sec1ConfirmBox'
       );
 
       wrapAsyncWithFeedback(
-        'runSafetyVerification',
-        () => currentLang === 'it' ? '[INFO] Verifica di sicurezza e scope in corso...' : '[INFO] Running 5-stage safety and scope verification...',
+        'runVerification',
+        () => currentLang === 'it' ? '[INFO] Verifica di sicurezza e scope in corso...' : '[INFO] Running safety and scope verification...',
         () => currentLang === 'it' ? '[OK] Verifica di sicurezza completata.' : '[OK] Safety and scope verification completed.'
       );
 
       wrapAsyncWithFeedback(
-        'controlDocker',
+        'dockerCmd',
         (action) => currentLang === 'it' ? '[INFO] Docker: comando ' + action + ' in corso...' : '[INFO] Docker: executing ' + action + ' on target-app...',
         (action) => currentLang === 'it' ? '[OK] Comando Docker ' + action + ' completato.' : '[OK] Docker ' + action + ' command completed.'
       );
@@ -2030,9 +2081,9 @@ _GUI_HTML = """<!DOCTYPE html>
       );
 
       wrapAsyncWithFeedback(
-        'resetAllPanels',
-        () => currentLang === 'it' ? '[INFO] Ripristino di tutti i pannelli in corso...' : '[INFO] Resetting all panels and clearing Evidence Store...',
-        () => currentLang === 'it' ? '[OK] Tutti i pannelli sono stati azzerati.' : '[OK] All panels and session state have been reset.',
+        'clearAllPageOutputs',
+        () => currentLang === 'it' ? '[INFO] Ripristino di tutti i pannelli in corso...' : '[INFO] Resetting all panels...',
+        () => currentLang === 'it' ? '[OK] Tutti i pannelli sono stati azzerati.' : '[OK] All panels have been reset.',
         'sec1ConfirmBox'
       );
 

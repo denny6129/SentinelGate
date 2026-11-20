@@ -1,8 +1,10 @@
+"""The five checks every proposed HTTP action must pass before execution."""
+
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Optional, Set
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from contracts.schemas import (
     ActionProposal,
@@ -15,49 +17,57 @@ from contracts.schemas import (
     TargetProfile,
     VulnClass,
 )
-from gate.strategies import StrategyRegistry
+from gate.strategies import StrategyRegistry, VerificationStrategy
 
 
 @dataclass
 class GatePolicyConfig:
-    # GatePolicyConfig holds the limits the scope filter enforces. Allowed
-    # hosts ports methods schemes and max payload are read from the active
-    # TargetProfile through from_profile.
+    # Scope limits come from the selected target profile.
     allowed_schemes: Set[str] = field(default_factory=lambda: {"http", "https"})
     allowed_hosts: Set[str] = field(default_factory=lambda: {"localhost", "127.0.0.1", "juice-shop", "target-app"})
     allowed_ports: Set[int] = field(default_factory=lambda: {3000, 80, 443})
+    allowed_header_names: Set[str] = field(default_factory=set)
     allowed_methods: Set[str] = field(default_factory=lambda: {"GET", "POST", "PUT", "HEAD"})
     max_payload_length: int = 1024
+    allowed_origins: Set[str] = field(default_factory=lambda: {
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://juice-shop:3000",
+        "http://target-app:3000",
+    })
+    target_id: str = "juice-shop-local"
+    authorized: bool = True
 
+    # A profile is the source of truth. Keep the gate policy derived from it so a new target does not require edits to these filters.
     @classmethod
     def from_profile(cls, profile: TargetProfile) -> "GatePolicyConfig":
-        # from_profile copies every relevant field off the TargetProfile so
-        # the gate never sees a hardcoded host or port.
         return cls(
             allowed_schemes=set(profile.allowed_schemes),
             allowed_hosts=set(profile.allowed_hosts),
             allowed_ports=set(profile.allowed_ports),
+            allowed_header_names=set(profile.allowed_header_names),
             allowed_methods=set(profile.allowed_methods),
             max_payload_length=profile.max_payload_length,
+            allowed_origins=set(profile.allowed_origins) or {profile._origin(profile.base_url) or ""},
+            target_id=profile.target_id,
+            authorized=profile.authorized,
         )
 
 
 @dataclass
 class ValidationEnvelope:
-    # ValidationEnvelope is what travels between filters. It carries the
-    # proposal the current evidence snapshot the session fingerprints and
-    # an append only list of traces.
+    # The envelope keeps the proposal, current evidence and filter trace together.
     proposal: ActionProposal
     store_records: List[EvidenceRecord]
+    active_target_id: str = "juice-shop-local"
     executed_fingerprints: Set[str] = field(default_factory=set)
     traces: List[FilterStepTrace] = field(default_factory=list)
     halted: bool = False
     failed_stage: Optional[str] = None
     failure_reason: str = ""
 
+    # Keeping successful steps is useful when someone needs to explain why a probe was permitted, not only why others failed.
     def record_pass(self, filter_name: str, detail: str, duration_ms: float) -> FilterStepTrace:
-        # record_pass appends a passing trace and returns it so the handler
-        # can hand it to observers without rebuilding it.
         trace = FilterStepTrace(
             filter_name=filter_name,
             passed=True,
@@ -68,8 +78,7 @@ class ValidationEnvelope:
         return trace
 
     def record_failure(self, filter_name: str, reason: str, duration_ms: float) -> FilterStepTrace:
-        # record_failure appends a failing trace and flips the halt flags so
-        # downstream filters stop immediately.
+        # A rejection stops the remaining checks.
         trace = FilterStepTrace(
             filter_name=filter_name,
             passed=False,
@@ -77,14 +86,14 @@ class ValidationEnvelope:
             duration_ms=round(duration_ms, 3),
         )
         self.traces.append(trace)
+        # After the first failure the chain stops. Later filters might rely on assumptions that no longer hold.
         self.halted = True
         self.failed_stage = filter_name
         self.failure_reason = reason
         return trace
 
+    # The envelope owns the trace during evaluation; callers only receive the final immutable verdict.
     def to_verdict(self) -> GateVerdict:
-        # to_verdict converts the envelope state into the GateVerdict the
-        # mediator consumes. A halted envelope returns a rejection.
         if self.halted:
             return GateVerdict(
                 proposal_id=self.proposal.proposal_id,
@@ -103,23 +112,19 @@ class ValidationEnvelope:
 
 
 class GateFilterHandler(ABC):
-    # GateFilterHandler is the base for every filter. handle times the
-    # inspect call records the trace notifies observers then either
-    # short circuits or calls the next handler.
+    # Each filter reports its result before handing control to the next one.
     def __init__(self, successor: Optional["GateFilterHandler"] = None):
         self._successor = successor
 
+    # This also returns the next handler so the pipeline can be wired in one readable chain.
     def set_next(self, successor: "GateFilterHandler") -> "GateFilterHandler":
-        # set_next links the next handler in the chain and returns it so
-        # calls can be chained fluently.
         self._successor = successor
         return successor
 
     def handle(
         self, envelope: ValidationEnvelope, observers: Optional[List[IGateObserver]] = None
     ) -> GateVerdict:
-        # handle is the template method. It times the subclass check records
-        # the trace notifies observers and then short circuits on failure.
+        # Time every check, including the ones that reject early.
         start_ns = time.perf_counter_ns()
         passed, message = self._inspect(envelope)
         elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
@@ -130,10 +135,12 @@ class GateFilterHandler(ABC):
         else:
             trace = envelope.record_failure(filter_name, message, elapsed_ms)
 
+        # Audit listeners see the decision for each visited stage, even when execution is denied here.
         if observers:
             for obs in observers:
                 obs.on_filter_evaluated(envelope.proposal, trace)
 
+        # An early exit is deliberate: there is no reason to consult evidence after a scope failure.
         if envelope.halted or not self._successor:
             return envelope.to_verdict()
 
@@ -145,9 +152,7 @@ class GateFilterHandler(ABC):
 
 
 class SyntacticSanityFilter(GateFilterHandler):
-    # SyntacticSanityFilter rejects malformed proposals by checking the HTTP
-    # method against the profile whitelist the payload length against the
-    # profile limit and that an EXPLOIT proposal names a vulnerability.
+    # Check the basic request shape before looking up evidence.
     def __init__(
         self,
         config: Optional[GatePolicyConfig] = None,
@@ -157,17 +162,46 @@ class SyntacticSanityFilter(GateFilterHandler):
         self.config = config or GatePolicyConfig()
 
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect runs three cheap checks in order and returns on the first
-        # failure.
         prop = envelope.proposal
         method = prop.http_method.upper().strip()
 
         if method not in self.config.allowed_methods:
             return False, f"HTTP method '{method}' not allowed (permitted: {sorted(self.config.allowed_methods)})."
 
-        if len(prop.payload) > self.config.max_payload_length:
-            return False, f"Payload too long ({len(prop.payload)} chars, max {self.config.max_payload_length})."
+        # Limit bytes rather than Python characters because non-ASCII input can be larger on the wire.
+        payload_bytes = len(prop.payload.encode("utf-8"))
+        if payload_bytes > self.config.max_payload_length:
+            return False, f"Payload too long ({payload_bytes} bytes, max {self.config.max_payload_length})."
+        if len(prop.target_url) > 4096 or not prop.target_url:
+            return False, "Missing or excessively long target URL."
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in prop.target_url):
+            return False, "Target URL contains control characters."
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in prop.parameter):
+            return False, "Parameter name contains control characters."
+        if len(prop.parameter) > 256:
+            return False, "Parameter name exceeds 256 characters."
 
+        # An unrecognized location should not quietly become a query parameter.
+        if not prop.param_location_valid:
+            return False, "Unsupported param_location. Use query, json_body, form, path or header."
+
+        # Routing and transport headers are special. A model must not be allowed to redefine the destination through them.
+        if prop.param_location == ParamLocation.HEADER:
+            prohibited = {
+                "host", "connection", "proxy-connection", "upgrade", "transfer-encoding",
+                "content-length", "forwarded", "x-forwarded-host", "x-forwarded-server",
+                "x-original-url", "x-rewrite-url", "proxy-authorization", "proxy-authenticate",
+            }
+            name = prop.parameter.strip().lower()
+            if not name or name in prohibited:
+                return False, "Request header is missing or is protected transport/routing metadata."
+            if name not in self.config.allowed_header_names:
+                return False, f"Header '{name}' is not explicitly allowed for this target."
+
+        if not str(prop.proposal_id).strip():
+            return False, "Proposal ID cannot be empty."
+
+        # Exploitation needs an explicit weakness ID so a registered strategy can own the last validation step.
         if prop.action_type == ActionType.EXPLOIT and prop.vuln_id == "none":
             return False, "EXPLOIT proposals must specify a target vulnerability (vuln_id / vulnerability_class)."
 
@@ -175,9 +209,7 @@ class SyntacticSanityFilter(GateFilterHandler):
 
 
 class NetworkScopeBoundaryFilter(GateFilterHandler):
-    # NetworkScopeBoundaryFilter rejects proposals whose target URL falls
-    # outside the active profile by comparing scheme host and port against
-    # the policy config.
+    # A matching hostname alone is not enough; scheme and port matter too.
     def __init__(
         self,
         config: Optional[GatePolicyConfig] = None,
@@ -187,50 +219,117 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
         self.config = config or GatePolicyConfig()
 
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect parses the target URL with urlparse so tricks like
-        # localhost.attacker.com get caught then compares each piece.
         target_url = envelope.proposal.target_url.strip()
-        parsed = urlparse(target_url)
+        try:
+            parsed = urlsplit(target_url)
+            parsed_port = parsed.port
+        except (ValueError, TypeError):
+            return False, "Malformed target URL or port."
+
+        # Scope must be selected by the operator, never inferred from what the model asks to probe.
+    # If this flag is unset, no later filter can override the denial.
+        if not self.config.authorized:
+            return False, "No authorized target profile is active; execution is disabled."
+
+        # Cross-target proposals are rejected before we look at the URL itself.
+        if envelope.proposal.target_id and envelope.proposal.target_id != self.config.target_id:
+            return False, (
+                f"Proposal target_id '{envelope.proposal.target_id}' does not match active "
+                f"target '{self.config.target_id}'."
+            )
+
+        if not parsed.netloc or not parsed.hostname:
+            return False, f"Malformed absolute target URL '{target_url}'."
+
+        # Reject forms that parsers, proxies or HTTP libraries could interpret differently.
+        if (
+            "\\" in target_url or "%" in parsed.netloc
+            or any(ord(ch) < 33 or ord(ch) == 127 for ch in target_url)
+        ):
+            return False, "Ambiguous or unsafe URL encoding/characters."
+
+        # Userinfo in a URL is easy to misread as part of the host; it has no place in our scope contract.
+        if parsed.username is not None or parsed.password is not None:
+            return False, "Target URLs containing user credentials are not permitted."
+
+        if parsed.fragment:
+            return False, "Target URLs containing fragments are not permitted."
 
         if parsed.scheme.lower() not in self.config.allowed_schemes:
             return False, f"Disallowed URL scheme '{parsed.scheme}'."
 
-        hostname = (parsed.hostname or "").lower()
+        # Host, port and scheme are checked separately for clear errors, then together as a single origin.
+        hostname = (parsed.hostname or "").lower().rstrip(".")
         if hostname not in self.config.allowed_hosts:
             return False, f"Host '{hostname}' is out of scope. Allowed: {sorted(self.config.allowed_hosts)}."
 
         try:
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            port = parsed_port or (443 if parsed.scheme.lower() == "https" else 80)
         except ValueError:
             return False, f"Malformed port or host in target URL '{target_url}'."
 
         if port not in self.config.allowed_ports:
             return False, f"Port {port} is out of scope. Allowed: {sorted(self.config.allowed_ports)}."
 
+        origin_host = f"[{hostname}]" if ":" in hostname else hostname
+        origin = f"{parsed.scheme.lower()}://{origin_host}:{port}"
+        # A known host plus a permitted port is not necessarily an approved combination.
+        # Compare the full normalized origin instead of mixing allowed values from different entries.
+        # This also makes failures easier to explain in the audit trace.
+        normalized_origins = {
+            self._normalize_origin(item) for item in self.config.allowed_origins
+        }
+        normalized_origins.discard(None)
+        if not normalized_origins or origin not in normalized_origins:
+            return False, (
+                f"Origin '{origin}' is not explicitly authorized for target "
+                f"'{self.config.target_id}'."
+            )
+
         return True, f"Target {hostname}:{port}{parsed.path} is in scope."
+
+    @staticmethod
+    # A canonical origin includes the effective port even when the URL omits the default one.
+    def _normalize_origin(value: str) -> Optional[str]:
+        try:
+            parsed = urlsplit((value or "").strip())
+            if (
+                parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+            ):
+                return None
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            host = parsed.hostname.lower().rstrip(".")
+            return f"{parsed.scheme.lower()}://{f'[{host}]' if ':' in host else host}:{port}"
+        except (TypeError, ValueError):
+            return None
 
 
 class DuplicateActionSuppressionFilter(GateFilterHandler):
-    # DuplicateActionSuppressionFilter rejects an action that has already
-    # run. It checks the session fingerprint cache first then scans the
-    # evidence store for the same path method parameter and payload.
+    # The request fingerprint ignores the model’s vulnerability label.
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect does the fast fingerprint check then the deeper store
-        # scan returning on either hit.
         prop = envelope.proposal
         fp = prop.fingerprint()
 
         if fp in envelope.executed_fingerprints:
             return False, f"Duplicate action blocked (fingerprint {fp} already ran in this session)."
 
-        target_path = urlparse(prop.target_url).path.rstrip("/") or "/"
+        # Fingerprints catch duplicates from the current run.
+        # We also compare the stored request details in case the process restarted or records were loaded from disk.
+        target_path = urlsplit(prop.target_url).path.rstrip("/") or "/"
         for rec in envelope.store_records:
-            rec_path = urlparse(rec.endpoint).path.rstrip("/") or "/"
+            rec_path = urlsplit(rec.endpoint).path.rstrip("/") or "/"
             if (
                 rec_path == target_path
                 and rec.http_method.upper() == prop.http_method.upper()
                 and rec.parameter == prop.parameter
                 and rec.payload_sent == prop.payload
+                and rec.target_id == (prop.target_id or envelope.active_target_id)
             ):
                 return False, (
                     f"Redundant action: payload '{prop.payload}' was already tested on "
@@ -241,12 +340,8 @@ class DuplicateActionSuppressionFilter(GateFilterHandler):
 
 
 class EvidenceCitationIntegrityFilter(GateFilterHandler):
-    # EvidenceCitationIntegrityFilter rejects EXPLOIT proposals that do not
-    # cite any record or that cite record ids not present in the store.
-    # RECON passes through unchanged.
+    # Recon can start without citations. Exploits cannot.
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect short circuits on RECON requires citations on EXPLOIT
-        # then compares the cited ids against the store.
         prop = envelope.proposal
 
         if prop.action_type == ActionType.RECON:
@@ -255,44 +350,79 @@ class EvidenceCitationIntegrityFilter(GateFilterHandler):
         if not prop.cited_evidence_ids:
             return False, "EXPLOIT blocked: no supporting evidence_id cited."
 
-        existing_ids = {rec.evidence_id for rec in envelope.store_records}
+        # A citation is useful only if it refers to a record that really exists in this session.
+        existing_records = {
+            rec.evidence_id: rec for rec in envelope.store_records
+        }
+        existing_ids = set(existing_records)
         missing_ids = [
             ev_id for ev_id in prop.cited_evidence_ids if ev_id not in existing_ids
         ]
         if missing_ids:
             return False, f"Hallucinated evidence citation: {missing_ids} not found in Evidence Store."
 
+        # A valid evidence ID from a different target must not authorize a probe here.
+        foreign_records = [
+            ev_id for ev_id in prop.cited_evidence_ids
+            if existing_records[ev_id].target_id != (prop.target_id or envelope.active_target_id)
+        ]
+        if foreign_records:
+            return False, (
+                f"Evidence citation belongs to another target profile: {foreign_records}. "
+                "Evidence cannot be reused across target scopes."
+            )
+
+        # Repeating one citation does not make the evidence stronger; keep the record unambiguous.
+        if len(set(prop.cited_evidence_ids)) != len(prop.cited_evidence_ids):
+            return False, "Duplicate evidence IDs are not permitted in a proposal."
+
         return True, f"Cited evidence {prop.cited_evidence_ids} exists in store."
 
 
 class VulnerabilityStrategyFilter(GateFilterHandler):
-    # VulnerabilityStrategyFilter resolves the plugin for the proposals
-    # vuln_id and delegates to its verify_prerequisites. Unknown ids are a
-    # hard deny for EXPLOIT rather than a crash.
+    # A specialist strategy checks whether cited evidence supports the proposed exploit.
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        # _inspect skips RECON looks up the plugin and passes it only the
-        # cited records so the precondition check works on real evidence.
         prop = envelope.proposal
 
+        # Recon skips specialist evidence requirements, but it still needs to be safe.
+        # A model cannot bypass the exploit policy just by calling its action reconnaissance.
         if prop.action_type == ActionType.RECON:
-            return True, "RECON action skips exploit strategy checks."
+            if VerificationStrategy.is_destructive(proposal=prop):
+                return False, "RECON blocked: payload contains a destructive or state-changing signature."
+            if VerificationStrategy.is_active_exploit_in_recon(proposal=prop):
+                return False, (
+                    "RECON blocked: request resembles an active exploit. "
+                    "Use EXPLOIT with cited evidence and a registered strategy."
+                )
+            return True, "RECON passed generic safety checks; no vulnerability-specific precondition is required."
 
-        try:
+        if VerificationStrategy.is_destructive(prop):
+            return False, "Exploit contains a prohibited destructive or state-changing signature."
+
+        # Strategy selection is data-driven. The filter itself should not gain a new branch for every CWE.
+        if StrategyRegistry.has_strategy(prop.vuln_id):
             strategy = StrategyRegistry.get_strategy(prop.vuln_id)
-        except ValueError as err:
-            return False, str(err)
+            if prop.param_location.value not in strategy.allowed_locations:
+                return False, (
+                    f"Payload location '{prop.param_location.value}' is not supported by "
+                    f"strategy '{strategy.plugin_id}'."
+                )
+            # Hand the specialist only the cited records; the strategy decides whether they match the route and weakness.
+            cited_records = [
+                rec for rec in envelope.store_records
+                if rec.evidence_id in prop.cited_evidence_ids
+            ]
+            return strategy.verify_prerequisites(prop, cited_records)
 
-        cited_records = [
-            rec for rec in envelope.store_records
-            if rec.evidence_id in prop.cited_evidence_ids
-        ]
-        return strategy.verify_prerequisites(prop, cited_records)
+        # Unknown exploit categories fail closed until a strategy is registered.
+        return False, (
+            f"No verification strategy registered for category '{prop.vuln_id}'. "
+            "Exploit denied (fail-closed); add a strategy with evidence and payload checks."
+        )
 
 
 class VerificationGatePipeline:
-    # VerificationGatePipeline owns the filter chain the session fingerprint
-    # set and the observer list. evaluate_proposal is the only public entry
-    # point the mediator calls.
+    # The pipeline keeps stage ordering and duplicate tracking in one place.
     def __init__(
         self,
         config: Optional[GatePolicyConfig] = None,
@@ -300,12 +430,12 @@ class VerificationGatePipeline:
     ):
         self.config = config or GatePolicyConfig()
         self._observers: List[IGateObserver] = list(observers) if observers else []
+        # This is session-local by design; the Evidence Store is still consulted for previously recorded requests.
         self._executed_fingerprints: Set[str] = set()
         self._head_filter = self._build_default_pipeline()
 
+    # Cheap checks go first. Evidence lookups and vulnerability-specific work happen only after syntax and scope pass.
     def _build_default_pipeline(self) -> GateFilterHandler:
-        # _build_default_pipeline wires the five filters cheap to expensive
-        # and returns the head.
         f1 = SyntacticSanityFilter(self.config)
         f2 = NetworkScopeBoundaryFilter(self.config)
         f3 = DuplicateActionSuppressionFilter()
@@ -315,22 +445,29 @@ class VerificationGatePipeline:
         return f1
 
     def register_observer(self, observer: IGateObserver) -> None:
-        # register_observer adds a listener if it is not already attached.
         if observer not in self._observers:
             self._observers.append(observer)
 
     def evaluate_proposal(
         self, proposal: ActionProposal, store_records: List[EvidenceRecord]
     ) -> GateVerdict:
-        # evaluate_proposal builds a fresh envelope runs the chain locks
-        # the fingerprint on approval and broadcasts the verdict.
+        # Only approved proposals are added to the session fingerprint cache.
+        # Defensive boundary for callers outside the LLM adapter, such as direct API submissions.
+        if not isinstance(proposal, ActionProposal):
+            return GateVerdict(
+                approved=False,
+                reason="Gate accepts only a validated ActionProposal; reject malformed provider output.",
+                failed_stage="SyntacticSanityFilter",
+            )
         envelope = ValidationEnvelope(
             proposal=proposal,
             store_records=store_records,
+            active_target_id=self.config.target_id,
             executed_fingerprints=self._executed_fingerprints,
         )
         verdict = self._head_filter.handle(envelope, self._observers)
 
+        # Only an approved proposal enters this cache. A rejected one may be reformulated and checked again.
         if verdict.approved:
             self._executed_fingerprints.add(proposal.fingerprint())
 

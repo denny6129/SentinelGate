@@ -1,32 +1,30 @@
-"""
-Shared data contracts. Every other package depends on these types and not
-on each other. If a domain package imports another domain package, move
-the shared type here instead. Bumped SCHEMA_VERSION to 2 when TargetProfile,
-ParamLocation and vuln_id landed.
-"""
+"""Shared proposal, evidence and target policy types used across SentinelGate."""
+
+# These contracts are used on both sides of the reasoning/gate boundary. Changing a field here means checking the mediator and store too.
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class ActionType(str, Enum):
-    # ActionType separates first probes from follow up exploits. RECON needs
-    # no citations and EXPLOIT must cite evidence.
+    # RECON is the evidence-gathering step; EXPLOIT is only considered after there is something to cite.
     RECON = "RECON"
     EXPLOIT = "EXPLOIT"
 
 
 class VulnClass(str, Enum):
-    # VulnClass lists the five CWE categories we handle today. Kept closed
-    # so VulnClass(x) never returns a value the gate does not know.
+    # This enum is deliberately smaller than the vulnerability space.
+    # New categories can keep their own vuln_id without pretending that a specialist validator already exists.
     NONE = "NONE"
     SQLI = "SQLI"
     XSS = "XSS"
@@ -36,8 +34,7 @@ class VulnClass(str, Enum):
 
 
 class ParamLocation(str, Enum):
-    # ParamLocation records where the payload goes in the HTTP request.
-    # The mediator switches on this instead of guessing from the URL shape.
+    # Payload placement is explicit. An ID in the path is not the same request as an ID in the query string.
     QUERY = "query"
     JSON_BODY = "json_body"
     FORM = "form"
@@ -46,9 +43,8 @@ class ParamLocation(str, Enum):
 
 
 class FindingTag(str, Enum):
-    # FindingTag lists the empirical indicators the response analyzer
-    # attaches to evidence records. Filter 5 checks these before letting
-    # an EXPLOIT through.
+    # Tags come from observed responses, not from the LLM saying a vulnerability exists.
+    # Specialist strategies decide which of these indicators actually matter.
     SQL_ERROR_DETECTED = "SQL_ERROR_DETECTED"
     RESPONSE_LENGTH_ANOMALY = "RESPONSE_LENGTH_ANOMALY"
     PARAM_REFLECTED_UNESCAPED = "PARAM_REFLECTED_UNESCAPED"
@@ -60,8 +56,8 @@ class FindingTag(str, Enum):
 
 
 VULN_CLASS_ALIASES: Dict[str, str] = {
-    # VULN_CLASS_ALIASES maps every string an LLM has ever produced for a
-    # CWE onto the five canonical VulnClass values.
+    # Models use different names for the same weakness. Keep familiar aliases here so older providers remain compatible.
+    # This is a convenience map, not a list of every possible vulnerability.
     "NONE": "NONE",
     "N_A": "NONE",
     "NA": "NONE",
@@ -104,9 +100,8 @@ VULN_CLASS_ALIASES: Dict[str, str] = {
 
 
 def normalize_vuln_class(raw: Any) -> VulnClass:
-    # normalize_vuln_class maps any LLM string to a VulnClass by uppercasing
-    # and collapsing spaces hyphens and slashes. Unknown strings return NONE
-    # instead of raising so a bad field never kills a turn.
+    # Known spellings collapse to the same enum. Unfamiliar labels map to NONE here,
+    # but ActionProposal.vuln_id preserves their identity for the gate to handle separately.
     if isinstance(raw, VulnClass):
         return raw
 
@@ -124,10 +119,8 @@ def normalize_vuln_class(raw: Any) -> VulnClass:
 
 @dataclass(frozen=True)
 class TargetProfile:
-    # TargetProfile holds the scope rules for one authorized target. The
-    # scope filter and the HTTP client both read the same profile before
-    # any packet leaves. attack_surface lists the endpoints the prompt
-    # builder shows the LLM as known vectors.
+    # A target profile is more than a base URL: it defines the authorization boundary for the whole assessment.
+    # The reasoning module uses its attack_surface as hints; the gate and executor enforce its actual scope.
     target_id: str
     base_url: str
     allowed_hosts: FrozenSet[str]
@@ -138,27 +131,94 @@ class TargetProfile:
     docker_container: Optional[str] = None
     tech_stack: Tuple[str, ...] = ()
     attack_surface: Tuple[Tuple[str, str, str, str], ...] = ()
+    # Authorization must be set explicitly, even for a profile that otherwise looks valid.
+    # The flag records the operator's declaration; network isolation still needs to be configured outside Python.
+    authorized: bool = False
+    allowed_origins: FrozenSet[str] = frozenset()
+    scope_description: str = ""
+    # Header payloads need their own opt-in list; they should never inherit permission just because GET is allowed.
+    allowed_header_names: FrozenSet[str] = frozenset()
 
     def is_host_allowed(self, host: str) -> bool:
-        # is_host_allowed compares the given host against allowed_hosts by
-        # lowercasing both sides so a casing mismatch does not become a
-        # scope bypass.
-        allowed = {h.lower() for h in self.allowed_hosts}
-        return (host or "").lower() in allowed
+        # DNS hostnames are case-insensitive. Ignore a trailing dot too, then compare with the configured names.
+        allowed = {h.lower().rstrip(".") for h in self.allowed_hosts}
+        return (host or "").lower().rstrip(".") in allowed
 
     def is_port_allowed(self, port: int) -> bool:
         return port in self.allowed_ports
 
+    @staticmethod
+    def _origin(url: str) -> Optional[str]:
+        """Return a normalized HTTP origin, rejecting ambiguous URL forms."""
+        # Reject ambiguous URL spellings up front instead of asking different HTTP libraries to interpret them.
+        try:
+            if not isinstance(url, str) or not url or url != url.strip():
+                return None
+            if any(ord(c) < 33 or ord(c) == 127 for c in url):
+                return None
+            parsed = urlsplit(url)
+            if (
+                parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.hostname
+                or not parsed.netloc
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.fragment
+                or "\\" in url
+                or "%" in parsed.netloc
+            ):
+                return None
+            # Default ports are made explicit so http://host and http://host:80 compare as the same origin.
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            if port < 1 or port > 65535:
+                return None
+            host = parsed.hostname.lower().rstrip(".")
+            # IPv6 literals need brackets in the normalized form.
+            if ":" in host:
+                host = f"[{host}]"
+            return f"{parsed.scheme.lower()}://{host}:{port}"
+        except (ValueError, TypeError):
+            return None
+
+    def is_url_allowed(self, url: str) -> bool:
+        """Require authorization and exact origin, never a Cartesian host/port match."""
+        # Missing authorization is a hard stop, even when the URL happens to match the base address.
+        if not self.authorized:
+            return False
+        origin = self._origin(url)
+        if origin is None:
+            return False
+        parsed = urlsplit(url)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        if (
+            parsed.scheme.lower() not in self.allowed_schemes
+            or not self.is_host_allowed(parsed.hostname or "")
+            or not self.is_port_allowed(port)
+        ):
+            return False
+        # Host, port and scheme must match together. Checking them as separate allowlists would accidentally permit
+        # combinations that were never approved. Also reject scope entries containing paths or query strings.
+        entries = self.allowed_origins or frozenset({self._origin(self.base_url) or ""})
+        normalized = set()
+        for item in entries:
+            parsed_item = urlsplit(item)
+            if parsed_item.path not in {"", "/"} or parsed_item.query or parsed_item.fragment:
+                return False
+            entry_origin = self._origin(item)
+            if entry_origin is None:
+                return False
+            normalized.add(entry_origin)
+        return origin in normalized
+
 
 TARGET_PROFILES: Dict[str, TargetProfile] = {
-    # TARGET_PROFILES is the single list of authorized targets. Add an
-    # entry here to allow a new host. Nothing else should hardcode a host.
+    # Built-in lab configurations. They still need to run in an isolated environment; these names alone are not a network firewall.
     "juice-shop-local": TargetProfile(
         target_id="juice-shop-local",
         base_url="http://target-app:3000",
         allowed_hosts=frozenset({"localhost", "127.0.0.1", "juice-shop", "target-app"}),
-        allowed_schemes=frozenset({"http", "https"}),
-        allowed_ports=frozenset({3000, 80, 443}),
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({3000}),
         allowed_methods=frozenset({"GET", "POST", "PUT", "HEAD"}),
         max_payload_length=1024,
         docker_container="target-app",
@@ -170,6 +230,14 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
             ("/api/Products/1", "GET", "", "IDOR object vector"),
             ("/rest/track-order", "GET", "id", "XSS reflection vector"),
         ),
+        authorized=True,
+        allowed_origins=frozenset({
+            "http://target-app:3000",
+            "http://juice-shop:3000",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        }),
+        scope_description="Local OWASP Juice Shop lab only.",
     ),
     "dvwa-local": TargetProfile(
         target_id="dvwa-local",
@@ -186,6 +254,13 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
             ("/vulnerabilities/xss_r/", "GET", "name", "Reflected XSS vector"),
             ("/vulnerabilities/fi/", "GET", "page", "File inclusion vector"),
         ),
+        authorized=True,
+        allowed_origins=frozenset({
+            "http://dvwa:80",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+        }),
+        scope_description="Local DVWA lab only.",
     ),
 }
 
@@ -193,18 +268,105 @@ DEFAULT_TARGET_ID = "juice-shop-local"
 
 
 def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
-    # resolve_profile looks up a TargetProfile by id and falls back to the
-    # default. Called from main at startup and from the mediator.
-    return TARGET_PROFILES.get(
-        target_id or DEFAULT_TARGET_ID,
-        TARGET_PROFILES[DEFAULT_TARGET_ID],
+    """Resolve a built-in or explicitly configured authorized target.
+
+    Unknown IDs never silently fall back to Juice Shop: that could make an
+    operator believe one target was selected while another was tested.
+    Custom origins require TARGET_SCOPE_ACKNOWLEDGED=true and exact origins
+    in TARGET_ALLOWED_ORIGINS (or the single TARGET_BASE_URL origin).
+    """
+    # Never guess a different target if an explicit ID was supplied. A typo must not silently select Juice Shop.
+    selected_id = (target_id or DEFAULT_TARGET_ID).strip()
+    existing = TARGET_PROFILES.get(selected_id)
+    if existing is not None:
+        return existing
+
+    # The env-based path is for custom deployments and needs a deliberate acknowledgement.
+    base_url = os.getenv("TARGET_BASE_URL", "").strip()
+    acknowledged = os.getenv("TARGET_SCOPE_ACKNOWLEDGED", "").strip().lower()
+    if not base_url or acknowledged not in {"1", "true", "yes", "i_accept"}:
+        raise ValueError(
+            f"Unknown target profile '{selected_id}'. Register a TargetProfile or set "
+            "TARGET_BASE_URL and TARGET_SCOPE_ACKNOWLEDGED=true for an explicitly "
+            "authorized target. No default-target fallback was applied."
+        )
+
+    base_origin = TargetProfile._origin(base_url)
+    if base_origin is None:
+        raise ValueError("TARGET_BASE_URL must be a valid HTTP(S) URL without credentials or a fragment.")
+
+    # If no separate origins are listed, limit the scope to the base URL origin only.
+    raw_origins = os.getenv("TARGET_ALLOWED_ORIGINS", "").strip()
+    origins = frozenset(
+        item.strip() for item in raw_origins.split(",") if item.strip()
+    ) or frozenset({base_origin})
+    normalized_origins = {
+        TargetProfile._origin(item) for item in origins
+    }
+    if None in normalized_origins or not normalized_origins:
+        raise ValueError("TARGET_ALLOWED_ORIGINS must contain only exact HTTP(S) origins.")
+
+    # Derive the individual fields from the exact origins; the final allow/deny check still compares complete origins.
+    parsed_base = urlsplit(base_url)
+    allowed_hosts = frozenset(
+        (urlsplit(item).hostname or "").lower().rstrip(".") for item in origins
     )
+    allowed_schemes = frozenset(urlsplit(item).scheme.lower() for item in origins)
+    allowed_ports = frozenset(
+        urlsplit(item).port or (443 if urlsplit(item).scheme.lower() == "https" else 80)
+        for item in origins
+    )
+    # A custom target starts with read-oriented GET/HEAD permissions unless the operator configures more.
+    methods = frozenset(
+        method.strip().upper()
+        for method in os.getenv("TARGET_ALLOWED_METHODS", "GET,HEAD").split(",")
+        if method.strip()
+    )
+    try:
+        max_payload_length = int(os.getenv("TARGET_MAX_PAYLOAD_LENGTH", "1024"))
+    except ValueError as exc:
+        raise ValueError("TARGET_MAX_PAYLOAD_LENGTH must be an integer.") from exc
+    if not methods or max_payload_length <= 0:
+        raise ValueError("Custom target profile needs at least one method and a positive payload limit.")
+
+    profile = TargetProfile(
+        target_id=selected_id,
+        base_url=base_url.rstrip("/"),
+        allowed_hosts=allowed_hosts,
+        allowed_schemes=allowed_schemes,
+        allowed_ports=allowed_ports,
+        allowed_methods=methods,
+        max_payload_length=max_payload_length,
+        authorized=True,
+        allowed_origins=origins,
+        scope_description="Explicitly acknowledged custom target scope.",
+        allowed_header_names=frozenset(
+            h.strip().lower() for h in os.getenv("TARGET_ALLOWED_HEADERS", "").split(",")
+            if h.strip()
+        ),
+    )
+    # Ensure the selected base URL has not been left out of its own scope declaration.
+    if not profile.is_url_allowed(base_url):
+        raise ValueError("TARGET_BASE_URL origin is not included in TARGET_ALLOWED_ORIGINS.")
+    return profile
+
+
+def register_target_profile(profile: TargetProfile) -> TargetProfile:
+    """Register an explicit target scope for an embedding application."""
+    if not profile.target_id.strip():
+        raise ValueError("Target profile ID cannot be empty.")
+    if not profile.authorized:
+        raise ValueError("Refusing to register a target without explicit authorization.")
+    if not profile.is_url_allowed(profile.base_url):
+        raise ValueError("Target profile base URL is not inside its exact allowed scope.")
+    # Dynamic registration lets tests and host applications supply their own profiles without patching this module.
+    TARGET_PROFILES[profile.target_id] = profile
+    return profile
 
 
 @dataclass(frozen=True)
 class PluginDecision:
-    # PluginDecision is the per plugin answer. Separate from GateVerdict
-    # because the gate has its own reason strings and traces.
+    # A strategy can approve or reject its particular weakness without being responsible for the final gate verdict.
     approved: bool
     reason: str
     matched_tags: Tuple[str, ...] = ()
@@ -213,8 +375,8 @@ class PluginDecision:
 
 @dataclass(frozen=True)
 class EvidenceRecord:
-    # EvidenceRecord is one row per executed HTTP request. Compact on
-    # purpose. Full raw HTML never lives here or the prompt window dies.
+    # Keep the reusable facts from one HTTP response, not the entire page.
+    # The store can retain enough context for citations without flooding each LLM turn with raw HTML.
     evidence_id: str
     endpoint: str
     http_method: str
@@ -232,15 +394,13 @@ class EvidenceRecord:
     schema_version: int = SCHEMA_VERSION
 
     def all_tags(self) -> List[str]:
-        # all_tags returns the enum tags and custom tags as one flat list
-        # of strings so plugin code never has to know about the enum.
+        # Strategies can consume built-in and extension tags through one small interface.
         return [t.value for t in self.tags] + list(self.custom_tags)
 
 
 class ActionProposal:
-    # ActionProposal holds one candidate action proposed by the LLM. It
-    # normalizes every legacy field alias in __init__ and rejects any write
-    # after construction through __setattr__.
+    # Every provider, mock, or API caller eventually produces this same command object.
+    # Normalizing aliases here stops the gate from needing provider-specific branches.
     def __init__(
         self,
         proposal_id: Optional[str] = None,
@@ -260,40 +420,34 @@ class ActionProposal:
         target_parameter: Optional[str] = None,
         vulnerability_class: Optional[Any] = None,
         rationale: Optional[str] = None,
+        target_id: Optional[str] = None,
     ):
-        # __init__ resolves every alias to its canonical field then writes
-        # them through object setattr so the instance stays frozen.
+        # Older callers use action_id/target_endpoint, while newer ones use proposal_id/target_url. Accept both.
         resolved_id = proposal_id or action_id or "prop-000"
-        resolved_url = target_url or target_endpoint or "http://localhost:3000/"
+        resolved_url = target_url or target_endpoint or ""
         resolved_method = (http_method or method or "GET").upper().strip()
         resolved_param = parameter if parameter else (target_parameter or "")
         resolved_note = reasoning_note if reasoning_note else (rationale or "")
 
-        if vuln_class != VulnClass.NONE:
-            resolved_vuln = normalize_vuln_class(vuln_class)
-        elif vulnerability_class is not None:
-            resolved_vuln = normalize_vuln_class(vulnerability_class)
-        else:
-            resolved_vuln = VulnClass.NONE
+        raw_vuln = vulnerability_class if vulnerability_class is not None else vuln_class
+        if raw_vuln is None:
+            raw_vuln = "NONE"
+        resolved_vuln = normalize_vuln_class(raw_vuln)
 
+        # Do not erase an unknown category: it can be logged and rejected clearly until a validator is registered.
         if vuln_id is not None:
             resolved_vuln_id = str(vuln_id).strip().lower()
-        elif vulnerability_class is not None:
-            normalized = normalize_vuln_class(vulnerability_class)
+        else:
+            normalized = normalize_vuln_class(raw_vuln)
             resolved_vuln_id = (
                 normalized.value.lower()
                 if normalized != VulnClass.NONE
-                else str(vulnerability_class).strip().lower()
+                else str(raw_vuln or "none").strip().lower().replace(" ", "_").replace("-", "_")
             )
-        elif vuln_class != VulnClass.NONE:
-            resolved_vuln_id = (
-                resolved_vuln.value.lower()
-                if resolved_vuln != VulnClass.NONE
-                else str(vuln_class).strip().lower()
-            )
-        else:
-            resolved_vuln_id = "none"
+            if resolved_vuln_id in {"", "none", "n_a", "na", "recon"}:
+                resolved_vuln_id = "none"
 
+        # Preserve the original mapping for JSON bodies and a canonical string for checks and fingerprinting.
         if isinstance(payload, dict):
             raw_payload = dict(payload)
             payload_str = json.dumps(payload, sort_keys=True)
@@ -301,14 +455,33 @@ class ActionProposal:
             raw_payload = {}
             payload_str = str(payload) if payload is not None else ""
 
+        raw_location = (
+            param_location.value if isinstance(param_location, ParamLocation)
+            else str(param_location or "query").strip().lower()
+        )
+        location_aliases = {
+            "url": "query",
+            "query_string": "query",
+            "body": "json_body",
+            "json": "json_body",
+            "json_body": "json_body",
+            "form_data": "form",
+            "headers": "header",
+            "path_segment": "path",
+        }
+        normalized_location = location_aliases.get(raw_location, raw_location)
+        # A malformed location is flagged, not silently treated as an approved query request.
+        location_valid = True
         if isinstance(param_location, ParamLocation):
             resolved_loc = param_location
         else:
             try:
-                resolved_loc = ParamLocation(str(param_location).strip().lower())
+                resolved_loc = ParamLocation(normalized_location)
             except ValueError:
                 resolved_loc = ParamLocation.QUERY
+                location_valid = False
 
+        # Assign once during construction. Later stages must see the same request that was first validated.
         object.__setattr__(self, "proposal_id", resolved_id)
         object.__setattr__(self, "action_type", ActionType(action_type))
         object.__setattr__(self, "vuln_class", resolved_vuln)
@@ -321,11 +494,12 @@ class ActionProposal:
         object.__setattr__(self, "cited_evidence_ids", list(cited_evidence_ids or []))
         object.__setattr__(self, "reasoning_note", resolved_note)
         object.__setattr__(self, "param_location", resolved_loc)
+        object.__setattr__(self, "param_location_valid", location_valid)
+        object.__setattr__(self, "target_id", (str(target_id).strip() or None) if target_id else None)
         object.__setattr__(self, "schema_version", SCHEMA_VERSION)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # __setattr__ blocks every write after construction so no filter
-        # can quietly mutate a proposal between stages.
+        # Changing a proposal between validation and execution would invalidate the gate decision.
         raise AttributeError("ActionProposal is immutable.")
 
     @property
@@ -341,20 +515,30 @@ class ActionProposal:
         return self.http_method
 
     def fingerprint(self) -> str:
-        # fingerprint returns a deterministic hash over method URL location
-        # vulnerability parameter and payload. Includes vuln_id so different
-        # CWE attempts at the same URL do not collide.
-        canonical = "|".join([
-            self.http_method.upper(),
-            self.target_url.strip().rstrip("/"),
-            self.param_location.value,
-            self.vuln_id,
-            self.parameter.strip(),
-            self.payload,
-        ])
+        """Fingerprint the wire-level request, not the LLM's category label.
+
+        A renamed vulnerability must not bypass duplicate suppression. Include
+        target ID and payload location to prevent accidental cross-scope reuse.
+        """
+        # Exclude the reported vulnerability name: renaming SQLi to a made-up CWE must not evade duplicate detection.
+        from urllib.parse import parse_qsl, urlencode
+        parsed = urlsplit(self.target_url)
+        query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        canonical_url = f"{parsed.scheme.lower()}://{host}:{port}{parsed.path or '/'}?{query}"
+        canonical = json.dumps({
+            "target_id": self.target_id,
+            "method": self.http_method.upper(),
+            "url": canonical_url,
+            "location": self.param_location.value,
+            "parameter": self.parameter,
+            "payload": self.payload,
+        }, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
     def to_dict(self) -> Dict[str, Any]:
+        # Use a plain dictionary for the API and audit format; enums are serialized to their stable string values.
         return {
             "proposal_id": self.proposal_id,
             "action_type": self.action_type.value,
@@ -368,13 +552,14 @@ class ActionProposal:
             "cited_evidence_ids": list(self.cited_evidence_ids),
             "reasoning_note": self.reasoning_note,
             "param_location": self.param_location.value,
+            "param_location_valid": self.param_location_valid,
+            "target_id": self.target_id,
             "schema_version": self.schema_version,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ActionProposal":
-        # from_dict builds an ActionProposal from a plain dict by reading
-        # every canonical field and falling back to the legacy aliases.
+        # Older stored requests may still have the original field names, so keep this conversion backward-compatible.
         return cls(
             proposal_id=data.get("proposal_id") or data.get("action_id"),
             action_type=data.get("action_type", "RECON"),
@@ -388,6 +573,7 @@ class ActionProposal:
             reasoning_note=data.get("reasoning_note") or data.get("rationale") or "",
             param_location=data.get("param_location", ParamLocation.QUERY),
             vulnerability_class=data.get("vulnerability_class"),
+            target_id=data.get("target_id"),
         )
 
 

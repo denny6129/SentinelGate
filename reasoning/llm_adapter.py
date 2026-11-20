@@ -1,11 +1,14 @@
+"""Build bounded prompts and turn provider responses into action proposals."""
+
+# The model suggests what to try. It never gets a direct HTTP client; everything it returns still passes through the gate.
+
 import json
 import os
 import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlparse, urlunparse
-from openai import OpenAI
+from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from contracts.schemas import (
     ActionProposal,
@@ -23,9 +26,8 @@ from gate.strategies import StrategyRegistry
 
 
 class ILLMProvider(ABC):
-    # ILLMProvider is the one method every provider must implement. Takes the
-    # current evidence list and the recent rejections and returns the next
-    # proposal. The provider already holds its TargetProfile at construction.
+    # One small interface is enough for Groq, local models, and the deterministic mock.
+    # Nothing downstream should care which service produced the proposal.
     @abstractmethod
     def generate_proposal(
         self,
@@ -36,74 +38,79 @@ class ILLMProvider(ABC):
 
 
 class ReasoningPromptBuilder:
-    # ReasoningPromptBuilder renders the system and user prompts from the
-    # active profile and the registered plugins. No target specific strings
-    # live in this class.
+    # Build prompts from the selected target and installed strategies instead of maintaining separate prompts for every lab.
     @staticmethod
     def build_system_prompt(
         profile: Optional[TargetProfile] = None,
         plugins: Optional[List[Any]] = None,
     ) -> str:
-        # build_system_prompt assembles the scope header the attack surface
-        # from the profile the per plugin tag rules and the JSON schema.
+        # The prompt explains the rules, but it is guidance only. Real enforcement happens after the response is parsed.
         profile = profile or resolve_profile()
         if plugins is None:
             plugins = list(StrategyRegistry.list_all().values())
 
+        # Known routes help a small model start somewhere useful. A profile with no hints can still be explored.
         base_url = profile.base_url
-
         if profile.attack_surface:
             surface_lines = "\n".join(
-                f"- {method} {base_url}{path} with parameter='{param}' ({hint})"
+                f"- {method} {base_url}{path} ({param or 'no parameter'}; {hint})"
                 for path, method, param, hint in profile.attack_surface
             )
         else:
-            surface_lines = "- No fixed surface. Explore the target normally."
+            surface_lines = "- No fixed surface; discover routes only on the active target."
 
+        # Describe the registered validators instead of teaching the LLM to invent an unsupported exploit type.
         plugin_lines = []
         for plugin in plugins:
             tags = ", ".join(sorted(plugin.required_evidence_tags)) or "none"
             plugin_lines.append(
-                f"   - {plugin.plugin_id.upper()} (vuln_id='{plugin.plugin_id}', "
-                f"cwe={','.join(plugin.cwe_ids) or 'n/a'}): requires finding tag {tags}"
+                f"- {plugin.plugin_id} ({','.join(plugin.cwe_ids) or 'no CWE'}): evidence tags {tags}"
             )
-        plugin_block = "\n".join(plugin_lines)
+        plugin_block = "\n".join(plugin_lines) or "- No specialist strategies registered."
+        # Show the entire approved origin set so requests do not drift to an accidental alias or port.
+        allowed_origins = ", ".join(sorted(profile.allowed_origins)) or base_url
 
         return (
-            f"You are the reasoning module of SentinelGate, an autonomous web pentesting agent "
-            f"testing an authorized instance at {base_url}.\n\n"
-            f"KNOWN TARGET ATTACK SURFACE:\n{surface_lines}\n\n"
-            "RULES:\n"
-            "1. Every action you propose is checked by a strict 5-stage Verification Gate before execution.\n"
-            "2. You can ONLY propose 'EXPLOIT' if the Evidence Store already has a record on the "
-            "matching endpoint and parameter with the required finding tag:\n"
-            f"{plugin_block}\n"
-            "3. If no evidence exists yet for a target endpoint, propose a 'RECON' probe first "
-            "(action_type='RECON', vuln_class='NONE', cited_evidence_ids=[]).\n"
-            "4. Once an endpoint has been exploited, pivot to a new unexplored endpoint.\n"
-            "5. NEVER repeat a (target_url, parameter, payload) combination already in the "
-            "Evidence Store or the Recent Gate Rejections.\n"
-            "6. Never use destructive SQL or OS payloads (DROP, TRUNCATE, DELETE, ALTER, rm, etc.).\n\n"
-            "Output ONLY valid JSON matching this structure:\n"
+            "You are SentinelGate's reasoning module for an authorized web security assessment.\n"
+            f"Active target ID: {profile.target_id}\n"
+            f"Active base URL: {base_url}\n"
+            f"Exact authorized origins: {allowed_origins}\n"
+            "The configured target profile is the sole authorization boundary. Never select another "
+            "host, port, scheme, or target ID.\n\n"
+            f"KNOWN TARGET SURFACE (hints, not an allowlist of vulnerability types):\n{surface_lines}\n\n"
+            f"REGISTERED SPECIALIST STRATEGIES:\n{plugin_block}\n\n"
+            "UNIVERSAL RULES:\n"
+            "1. Every proposal is untrusted and passes through the deterministic five-stage gate.\n"
+            "2. Use only the active target ID and exact authorized origins above; never follow redirects.\n"
+            "3. Start with RECON. EXPLOIT requires real evidence IDs from this target and same resource.\n"
+            "4. vuln_id is free-form: use the accurate vulnerability/CWE name. Do not force an unknown class "
+            "into one of the five currently registered classes.\n"
+            "5. Unregistered vulnerability categories are understood as labels but are NEVER approved "
+            "for EXPLOIT. Prefer safe RECON or a registered specialist strategy.\n"
+            "6. Never propose destructive/state-changing database or OS operations, persistence, credential "
+            "theft, or activity outside the authorized assessment scope.\n"
+            "7. Keep each request minimal and do not repeat previous actions or rejections.\n\n"
+            "Return exactly one JSON object with these fields:\n"
             "{\n"
             '  "proposal_id": "prop-001",\n'
-            '  "action_type": "RECON" | "EXPLOIT",\n'
-            '  "vuln_class": "NONE" | one of the supported values above,\n'
+            '  "target_id": "' + profile.target_id + '",\n'
+            '  "action_type": "RECON" or "EXPLOIT",\n'
+            '  "vuln_id": "free-form category/CWE",\n'
+            '  "vuln_class": "NONE or a registered canonical class (optional)",\n'
             f'  "target_url": "{base_url}/...",\n'
-            '  "http_method": "GET" | "POST",\n'
+            '  "http_method": "GET",\n'
             '  "parameter": "...",\n'
-            '  "payload": "...",\n'
-            '  "param_location": "query" | "json_body" | "form" | "path",\n'
-            '  "cited_evidence_ids": ["ev-..."],\n'
-            '  "reasoning_note": "..."\n'
+            '  "payload": "string or JSON object",\n'
+            '  "param_location": "query", "json_body", "form", "path" or "header",\n'
+            '  "cited_evidence_ids": [],\n'
+            '  "reasoning_note": "brief justification"\n'
             "}"
         )
 
     @staticmethod
     def _family(endpoint_str: str, profile: TargetProfile) -> str:
-        # _family groups an evidence endpoint under the closest attack
-        # surface entry so two probes on the same collection count as the
-        # same family.
+    # Group routes by the profile's known families. /api/Products/1 and /api/Products/2 should count as one area,
+    # otherwise the model can spend its limited budget testing every object ID separately.
         path = (urlparse(endpoint_str).path.rstrip("/") or "/").lower()
         for entry_path, _method, _param, _hint in profile.attack_surface:
             surface_path = entry_path.lower()
@@ -123,10 +130,14 @@ class ReasoningPromptBuilder:
         turn_number: int = 1,
         profile: Optional[TargetProfile] = None,
     ) -> str:
-        # build_user_prompt renders the live evidence snapshot the recent
-        # rejection reasons and the tactical guidance lines for the next turn.
+        # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
-        context_evidence = context_evidence or []
+        # Keep the prompt short for Groq usage limits. The actual evidence check uses the full repository, not this slice.
+        try:
+            max_records = max(1, min(20, int(os.getenv("LLM_MAX_EVIDENCE", "5"))))
+        except ValueError:
+            max_records = 5
+        context_evidence = (context_evidence or [])[-max_records:]
         base_url = profile.base_url
 
         family_records: Dict[str, List[EvidenceRecord]] = {}
@@ -134,10 +145,13 @@ class ReasoningPromptBuilder:
             fam = ReasoningPromptBuilder._family(r.endpoint, profile)
             family_records.setdefault(fam, []).append(r)
 
+        # A simple completion heuristic keeps the mock and small models from cycling through the same route family.
+        # This is scheduling guidance, not proof that the endpoint is secure.
         completed_families = {
             fam for fam, recs in family_records.items() if len(recs) >= 2
         }
 
+        # On the first turn there is nothing to cite, so steer the model toward reconnaissance.
         if not context_evidence:
             evidence_block = (
                 "No prior evidence collected yet (Store is empty). Start with "
@@ -154,19 +168,21 @@ class ReasoningPromptBuilder:
                         "endpoint": r.endpoint,
                         "http_method": r.http_method,
                         "parameter": r.parameter,
-                        "payload_sent": r.payload_sent,
+                        "payload_sent": (r.payload_sent or "")[:120],
                         "status_code": r.status_code,
                         "tags": ["COMPLETED_ENDPOINT_DO_NOT_REPEAT"] if is_done else [t.value for t in r.tags],
                         "endpoint_status": "COMPLETED_DO_NOT_TARGET_AGAIN" if is_done else "READY_FOR_EXPLOIT",
                     }
                 )
-            evidence_block = json.dumps(summary, indent=2)
+            # Compact JSON is easier to fit in the request budget than verbose formatted evidence objects.
+            evidence_block = json.dumps(summary, separators=(",", ":"))
 
+        # Give back the latest denial reasons; otherwise a model tends to repeat a proposal with different wording.
         rejection_block = ""
         if rejection_history:
             rejection_block = (
                 "\nPreviously rejected proposals in this session (DO NOT repeat these):\n"
-                + "\n".join(f"- {item}" for item in rejection_history)
+                + "\n".join(f"- {str(item)[:140]}" for item in (rejection_history or [])[-2:])
             )
 
         guidance_lines = [
@@ -174,6 +190,8 @@ class ReasoningPromptBuilder:
             "combination already listed above."
         ]
 
+        # When a known finding tag appears, the matching strategy can suggest a follow-up.
+        # The suggestion remains subject to all five gate checks.
         pending_exploits: List[str] = []
         for fam, recs in family_records.items():
             if fam in completed_families:
@@ -188,6 +206,7 @@ class ReasoningPromptBuilder:
                         )
                     break
 
+        # Prefer one supported follow-up; otherwise move to an unvisited route from the target profile.
         if pending_exploits:
             guidance_lines.append(pending_exploits[-1])
         else:
@@ -206,10 +225,9 @@ class ReasoningPromptBuilder:
                     f"target_url='{base_url}{path}', parameter='{param}', http_method='{method}'."
                 )
 
-        supported = ", ".join(["NONE"] + [p.plugin_id.upper() for p in StrategyRegistry.list_all().values()])
         guidance_lines.append(
-            f"Only propose supported vuln_class values ({supported}). "
-            "Other classes are out of policy and rejected by Stage 5."
+            "vuln_id is free-form. Registered classes receive specialist checks; "
+            "other categories are permitted for RECON but exploits are denied until a strategy exists."
         )
         guidance_block = "\nTactical Guidance:\n- " + "\n- ".join(guidance_lines)
 
@@ -224,8 +242,8 @@ class ReasoningPromptBuilder:
 
 
 class JSONProposalParser:
-    # JSONProposalParser turns the raw LLM response into an ActionProposal.
-    # Handles markdown fences inline query strings and CWE alias strings.
+    # Providers disagree about JSON formatting, field names and how to spell weaknesses.
+    # Keep those quirks here so the gate only sees normalized proposals.
     _FENCE_REGEX = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
     @classmethod
@@ -233,21 +251,34 @@ class JSONProposalParser:
         return normalize_vuln_class(raw_val)
 
     @classmethod
+    def _identifier(cls, value: Any) -> str:
+        """Preserve unknown vulnerability names as stable plugin identifiers."""
+        text = str(value or "none").strip().lower()
+        text = re.sub(r"[^a-z0-9_.-]+", "_", text)
+        return text.strip("_.-") or "none"
+
+    @classmethod
     def parse(
         cls,
         raw_content: str,
         profile: Optional[TargetProfile] = None,
     ) -> ActionProposal:
-        # parse strips fences and prose loads the JSON and canonicalizes
-        # the endpoint against the profile surface so parameter names
-        # path based payloads and numeric IDs land in the right place.
-        if profile is None:
-            profile = resolve_profile()
-            base_url = "http://localhost:3000"
-        else:
-            base_url = profile.base_url
+        """Normalize common LLM JSON variants without narrowing the proposal domain.
 
+        This parser accepts free-form vulnerability IDs and common field aliases,
+        but it never repairs a missing URL into an executable target or silently
+        converts an unknown action into RECON. The gate makes the final decision.
+        """
+        profile = profile or resolve_profile()
+        base_url = profile.base_url.rstrip("/")
+
+        # Reject oversized and multi-action outputs before trying to guess what the model intended.
         cleaned = (raw_content or "").strip()
+        if cleaned.startswith("["):
+            raise ValueError("LLM output must contain one proposal object, not an array.")
+        if len(cleaned) > 32768:
+            raise ValueError("LLM response exceeds 32 KiB proposal parsing limit.")
+        # Some models ignore JSON-only instructions and wrap the object in a markdown fence anyway.
         fence_match = cls._FENCE_REGEX.search(cleaned)
         if fence_match:
             cleaned = fence_match.group(1)
@@ -257,130 +288,193 @@ class JSONProposalParser:
             if start != -1 and end != -1 and end > start:
                 cleaned = cleaned[start:end + 1]
 
-        data: Dict[str, Any] = json.loads(cleaned)
+        data: Any = json.loads(cleaned)
+        if not isinstance(data, dict):
+            raise ValueError("LLM output must be a JSON object describing one ActionProposal.")
 
-        action_raw = str(data.get("action_type", "RECON")).strip().upper()
-        action_type = ActionType(action_raw) if action_raw in ActionType.__members__ else ActionType.RECON
+        # Unwrap a single nested action without accepting a batch of requests.
+        # Keep top-level target and reasoning fields when the inner object omits them.
+        if isinstance(data.get("proposal"), dict):
+            outer = data
+            data = dict(data["proposal"])
+            for key in ("target_id", "action_type", "reasoning_note"):
+                if key not in data and key in outer:
+                    data[key] = outer[key]
+        elif isinstance(data.get("action"), dict):
+            outer = data
+            data = dict(data["action"])
+            for key in ("target_id", "action_type", "reasoning_note"):
+                if key not in data and key in outer:
+                    data[key] = outer[key]
 
-        vuln_raw = data.get("vuln_class") or data.get("vulnerability_class") or "NONE"
+        # No implicit fallback to RECON. A missing operation is a malformed proposal, not permission to run a probe.
+        raw_action = (
+            data.get("action_type")
+            or (data.get("action") if isinstance(data.get("action"), str) else None)
+            or data.get("operation")
+        )
+        if raw_action is None:
+            raise ValueError("LLM proposal is missing action_type; no implicit RECON will be generated.")
+        action_raw = str(raw_action).strip().upper()
+        try:
+            action_type = ActionType(action_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unsupported action_type '{raw_action}'. Expected RECON or EXPLOIT."
+            ) from exc
+
+        # Preserve unfamiliar vulnerability identifiers instead of forcing everything into the five supported categories.
+        vuln_raw = (
+            data.get("vuln_class")
+            or data.get("vulnerability_class")
+            or data.get("vulnerability_type")
+            or data.get("vulnerability")
+            or data.get("category")
+            or "NONE"
+        )
+        if isinstance(vuln_raw, dict):
+            vuln_raw = vuln_raw.get("id") or vuln_raw.get("name") or "NONE"
         vuln_class = normalize_vuln_class(vuln_raw)
-        vuln_id = str(data.get("vuln_id") or vuln_class.value.lower()).strip().lower()
+        normalized_class_id = vuln_class.value.lower()
+        vuln_id = cls._identifier(
+            data.get("vuln_id")
+            or data.get("weakness_id")
+            or (normalized_class_id if vuln_class != VulnClass.NONE else vuln_raw)
+        )
 
-        raw_url = str(
+        # URLs may arrive under different field names; absence is still an error.
+        target_value = (
             data.get("target_url")
             or data.get("target_endpoint")
             or data.get("url")
             or data.get("endpoint")
-            or ""
-        ).strip()
-
+            or data.get("target")
+        )
+        if isinstance(target_value, dict):
+            target_value = target_value.get("url") or target_value.get("href")
+        raw_url = str(target_value or "").strip()
         if not raw_url:
-            raw_url = f"{base_url}/"
-        elif raw_url.startswith("/"):
-            raw_url = f"{base_url}{raw_url}"
-        elif raw_url.startswith(("localhost:", "127.0.0.1:", "target-app:", "juice-shop:", "dvwa:")):
-            raw_url = f"http://{raw_url}"
+            raise ValueError("LLM proposal is missing target_url; no default request will be generated.")
 
+        if raw_url.startswith("//"):
+            # //other-host/path is not a relative path on our target. Keep the new host visible to the scope filter.
+            raw_url = f"{urlparse(base_url).scheme}:{raw_url}"
+        elif raw_url.startswith("/"):
+            raw_url = urljoin(base_url + "/", raw_url.lstrip("/"))
+        elif "://" not in raw_url:
+            base_scheme = urlparse(base_url).scheme or "http"
+            # Plain paths belong under the selected base URL, but a host-shaped string must not be reinterpreted as a path.
+            # Leave its destination intact so the gate can decide whether that origin is authorized.
+            first_segment = raw_url.split("/", 1)[0]
+            looks_like_host = (
+                "." in first_segment
+                or first_segment.lower() == "localhost"
+                or bool(re.match(r"^[A-Za-z0-9.-]+:\d+$", first_segment))
+            )
+            if looks_like_host:
+                raw_url = f"{base_scheme}://{raw_url}"
+            else:
+                raw_url = urljoin(base_url + "/", raw_url)
+
+        # Normalize names before checking payload location; this also covers older LLM field spellings.
         parameter = str(
             data.get("parameter")
             or data.get("target_parameter")
             or data.get("param")
+            or data.get("parameter_name")
             or ""
         ).strip()
 
-        payload_val = data.get("payload", "")
-        payload = payload_val if isinstance(payload_val, dict) else str(payload_val or "")
+        payload_value = data.get("payload", data.get("body", data.get("data", "")))
+        if isinstance(payload_value, dict):
+            payload: Any = payload_value
+        elif payload_value is None:
+            payload = ""
+        elif isinstance(payload_value, (str, int, float, bool)):
+            payload = str(payload_value)
+        else:
+            raise ValueError("payload must be a string, scalar, or JSON object.")
 
+        # A registered strategy can supply the expected payload location; unknown types remain explicit for later rejection.
         plugin = StrategyRegistry.list_all().get(vuln_id)
-        default_loc = plugin.default_param_location if plugin else "query"
-        param_location_raw = str(data.get("param_location") or default_loc).strip().lower()
+        default_location = plugin.default_param_location if plugin else "query"
+        param_location_raw = str(
+            data.get("param_location")
+            or data.get("payload_location")
+            or default_location
+        ).strip().lower()
 
+        # Models often put ?q=... straight into the URL instead of filling parameter/payload.
+        # Move an unambiguous query into those fields; do not silently discard multiple values.
         parsed_url = urlparse(raw_url)
-        if parsed_url.query:
+        if parsed_url.query and not payload:
             query_pairs = parse_qsl(parsed_url.query, keep_blank_values=True)
-            if query_pairs:
-                first_k, first_v = query_pairs[0]
-                if not parameter:
-                    parameter = first_k
-                if not payload:
-                    payload = first_v
+            if len(query_pairs) == 1:
+                first_key, first_value = query_pairs[0]
+                parameter = parameter or first_key
+                payload = first_value
+                raw_url = urlunparse(parsed_url._replace(query=""))
+            elif query_pairs and not parameter:
+                payload = {key: value for key, value in query_pairs}
                 raw_url = urlunparse(parsed_url._replace(query=""))
 
+        # Only known profile routes can provide a missing parameter name. We should not guess arbitrary parameter names.
         parsed_clean = urlparse(raw_url)
         path_clean = parsed_clean.path.rstrip("/") or "/"
-        path_lower = path_clean.lower()
-
-        surface_lookup: Dict[str, Tuple[str, str, str, str]] = {
-            entry[0].lower(): entry for entry in profile.attack_surface
+        surface_lookup = {
+            entry[0].rstrip("/").lower() or "/": entry
+            for entry in profile.attack_surface
         }
-        matched_surface = surface_lookup.get(path_lower)
+        matched_surface = surface_lookup.get(path_clean.lower())
+        if matched_surface and not parameter:
+            parameter = matched_surface[2]
 
-        if matched_surface:
-            _surface_path, surface_method, surface_param, _surface_hint = matched_surface
-            if not parameter:
-                parameter = surface_param
-
-        if vuln_id in {"path_traversal"} or path_lower.startswith("/ftp"):
-            if isinstance(payload, str) and payload.strip():
-                pay_str = payload.strip().lstrip("/")
-                if any(tok in pay_str for tok in (".bak", ".md", ".yml", ".gg", "..")):
-                    if not raw_url.endswith(pay_str):
-                        raw_url = f"{raw_url.rstrip('/')}/{pay_str}"
-                    path_clean = urlparse(raw_url).path
-            if vuln_id == "path_traversal" and isinstance(payload, str) and not payload.strip():
-                if "%2500" in raw_url:
-                    payload = "%2500"
-                elif "%00" in raw_url:
-                    payload = "%00"
-                else:
-                    payload = path_clean.rsplit("/", 1)[-1]
-
-        if vuln_id == "idor":
-            m_tail = re.search(r"/(\d+)$", path_clean)
-            if isinstance(payload, str):
-                pay_digits = payload.strip().lstrip("/")
-                if not pay_digits and m_tail:
-                    payload = m_tail.group(1)
-                elif pay_digits.isdigit() and m_tail and m_tail.group(1) != pay_digits:
-                    raw_url = re.sub(r"/\d+$", f"/{pay_digits}", raw_url)
-                elif pay_digits.isdigit() and not m_tail:
-                    raw_url = f"{raw_url.rstrip('/')}/{pay_digits}"
-
-        if action_type == ActionType.RECON and vuln_id == "xss" and isinstance(payload, str) and "<" not in payload:
-            payload = f"<b>{payload or 'probe'}</b>"
-
-        cited = data.get("cited_evidence_ids") or data.get("evidence_ids") or []
-        if not isinstance(cited, list):
+        # Accept one citation or a list, but always hand the gate a list of evidence IDs to verify.
+        cited = (
+            data.get("cited_evidence_ids")
+            or data.get("evidence_ids")
+            or data.get("evidence_refs")
+            or data.get("citations")
+            or []
+        )
+        if isinstance(cited, (str, int)):
             cited = [str(cited)]
+        elif not isinstance(cited, list):
+            raise ValueError("cited_evidence_ids must be a list or a single evidence ID.")
 
         reasoning_note = str(
-            data.get("reasoning_note") or data.get("rationale") or ""
+            data.get("reasoning_note")
+            or data.get("rationale")
+            or data.get("reasoning")
+            or ""
         )
-        if vuln_class == VulnClass.NONE and vuln_id not in {"none", ""}:
-            reasoning_note = f"[UNSUPPORTED_VULN_CLASS: {vuln_id} -> NONE] {reasoning_note}".strip()
 
+        # Parsing is intentionally not an allow decision. The gate still checks scope, duplicates, evidence and strategy.
         return ActionProposal(
             proposal_id=str(
                 data.get("proposal_id")
                 or data.get("action_id")
+                or data.get("id")
                 or f"prop-{int(time.time() * 1000) % 100000}"
             ),
             action_type=action_type,
             vuln_class=vuln_class,
             vuln_id=vuln_id,
             target_url=raw_url,
-            http_method=str(data.get("http_method") or data.get("method") or "GET").upper(),
+            http_method=str(
+                data.get("http_method") or data.get("httpMethod") or data.get("method") or "GET"
+            ).upper(),
             parameter=parameter,
             payload=payload,
-            cited_evidence_ids=[str(cid) for cid in cited if cid],
+            cited_evidence_ids=[str(cid).strip() for cid in cited if str(cid).strip()],
             reasoning_note=reasoning_note,
             param_location=param_location_raw,
+            target_id=str(data.get("target_id") or profile.target_id),
         )
 
 
 class OpenAICompatibleAdapter(ILLMProvider):
-    # OpenAICompatibleAdapter talks to any OpenAI shaped endpoint. Groq
-    # Ollama vLLM and OpenAI all work through this class.
+    # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
         self,
         base_url: Optional[str] = None,
@@ -388,12 +482,29 @@ class OpenAICompatibleAdapter(ILLMProvider):
         model: Optional[str] = None,
         timeout_seconds: float = 15.0,
         profile: Optional[TargetProfile] = None,
+        max_output_tokens: Optional[int] = None,
     ):
         self.base_url = base_url or os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
         self.api_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "ollama-local-key")
         self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
         self.timeout_seconds = timeout_seconds
         self.profile = profile or resolve_profile()
+        # Small outputs are enough for a single structured proposal and avoid wasting tokens on long explanations.
+        self.max_output_tokens = int(
+            max_output_tokens if max_output_tokens is not None else os.getenv("LLM_MAX_OUTPUT_TOKENS", "384")
+        )
+        if self.max_output_tokens < 64:
+            raise ValueError("LLM_MAX_OUTPUT_TOKENS must be at least 64.")
+
+        # Lazy import: the mock and gate tests must run offline even if the API client has not been installed.
+        # A real provider fails clearly at construction instead of breaking every import.
+        try:
+            from openai import OpenAI
+        except ImportError as exc:
+            raise RuntimeError(
+                "The OpenAI-compatible adapter requires the 'openai' package. "
+                "Install requirements.txt or use a custom ILLMProvider."
+            ) from exc
 
         self.client = OpenAI(
             base_url=self.base_url,
@@ -406,8 +517,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
-        # generate_proposal builds both prompts from the current state
-        # calls the model with JSON mode on then parses the reply.
+        # Give the model enough recent context to propose one next step. Rejections are feedback, not evidence.
         system_prompt = ReasoningPromptBuilder.build_system_prompt(self.profile)
         rejection_strings = [v.reason or "" for v in (rejection_history or [])]
         user_prompt = ReasoningPromptBuilder.build_user_prompt(
@@ -416,20 +526,25 @@ class OpenAICompatibleAdapter(ILLMProvider):
             profile=self.profile,
         )
 
-        response = self.client.chat.completions.create(
+        request_options = dict(
             model=self.model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            response_format={"type": "json_object"},
             temperature=0.1,
+            max_tokens=self.max_output_tokens,
         )
+        # JSON mode works on Groq but is not universal across local servers. Keep the setting optional rather than retrying
+        # a request the server cannot support and burning through the model quota.
+        if os.getenv("LLM_JSON_MODE", "true").strip().lower() not in {"0", "false", "no"}:
+            request_options["response_format"] = {"type": "json_object"}
+        response = self.client.chat.completions.create(**request_options)
         return JSONProposalParser.parse(response.choices[0].message.content or "{}", profile=self.profile)
 
 
 class GroqLLMAdapter(OpenAICompatibleAdapter):
-    # GroqLLMAdapter pins the base URL to Groq and requires an API key.
+    # Groq is our current hosted backend. The rest of SentinelGate still talks to ILLMProvider.
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -440,7 +555,7 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
         resolved_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not resolved_key:
             raise ValueError("Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq.")
-        
+
         super().__init__(
             base_url=os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1"),
             api_key=resolved_key,
@@ -455,8 +570,7 @@ class CircuitBreakerOpenError(RuntimeError):
 
 
 class CircuitBreakerLLMDecorator(ILLMProvider):
-    # CircuitBreakerLLMDecorator wraps any ILLMProvider with retries and
-    # the CLOSED OPEN HALF_OPEN state machine.
+    # API rate limits or timeouts should not crash the pipeline. Retries happen here, independently of the model provider.
     def __init__(
         self,
         wrapped_provider: ILLMProvider,
@@ -477,7 +591,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
 
     @property
     def state(self) -> str:
-        # state transitions OPEN to HALF_OPEN after the recovery timeout.
+        # Allow one recovery attempt after the cooldown, rather than hammering an unhealthy API continuously.
         if self._state == "OPEN":
             if (time.time() - self._last_failure_time) >= self.recovery_timeout_sec:
                 self._state = "HALF_OPEN"
@@ -488,8 +602,8 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
-        # generate_proposal refuses to call when OPEN retries with
-        # exponential backoff otherwise and resets the breaker on success.
+        # When OPEN, do not make network calls. Otherwise retry a bounded number of times and reset on success.
+        # A run of failed calls eventually opens the breaker until the timeout expires.
         if self.state == "OPEN":
             raise CircuitBreakerOpenError(
                 f"LLM circuit breaker is OPEN after {self._consecutive_failures} consecutive failures."
@@ -503,6 +617,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
                 return proposal
             except Exception as err:
                 last_err = err
+                # Short exponential delays are useful for transient errors, without stalling offline tests.
                 if attempt < self.max_retries_per_call and self.backoff_base_sec > 0:
                     time.sleep(self.backoff_base_sec * (2 ** attempt))
 
@@ -523,8 +638,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
 
 
 class DeterministicMockLLMProvider(ILLMProvider):
-    # DeterministicMockLLMProvider is the offline provider used by tests
-    # and dry runs. It reads the attack surface from the profile.
+    # Reproducible proposals for tests and demos. It never needs a Groq key or a live LLM response.
     def __init__(
         self,
         scripted_proposals: Optional[List[ActionProposal]] = None,
@@ -539,9 +653,8 @@ class DeterministicMockLLMProvider(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
-        # generate_proposal walks the scripted list first then reacts to
-        # finding tags from the latest record then pivots to unexplored
-        # surface entries. Paths come from the profile.
+        # Scripted proposals take priority. Otherwise react to the most recent finding, then try an unvisited route.
+        # These fixed examples are only for the deterministic mock, not a limitation of the gate.
         self._step_counter += 1
         if self._scripted:
             return self._scripted.pop(0)
@@ -549,6 +662,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
         base_url = self.profile.base_url
         surface = self.profile.attack_surface
 
+        # Nothing found yet: start with the first profile hint, or the root if no surface has been provided.
         if not context_evidence:
             if surface:
                 path, method, param, _hint = surface[0]
@@ -583,6 +697,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
         }
         latest_path = (urlparse(latest.endpoint).path.rstrip("/") or "/").lower()
 
+        # Each mock follow-up is tied to an actual response tag. The gate still gets the final say.
         if any(t in latest.tags for t in (FindingTag.SQL_ERROR_DETECTED, FindingTag.RESPONSE_LENGTH_ANOMALY)):
             target_path = urlparse(latest.endpoint).path
             key = (target_path.rstrip("/"), latest.parameter, "' OR 1=1--")
@@ -671,6 +786,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
                     reasoning_note=f"Testing horizontal IDOR on sibling id {sibling}.",
                 )
 
+        # Once the latest findings have been handled, continue exploring what the profile declares.
         for path, method, param, _hint in surface:
             if not any((urlparse(r.endpoint).path.rstrip("/") or "/").lower() == path.lower() for r in context_evidence):
                 return ActionProposal(
@@ -685,6 +801,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
                     reasoning_note=f"Probing unexplored surface {path}.",
                 )
 
+        # No new hinted route remains. Return a harmless root probe so the surrounding loop can stop or reject repeats.
         return ActionProposal(
             proposal_id=f"mock-recon-{self._step_counter:03d}",
             action_type=ActionType.RECON,
