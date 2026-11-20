@@ -1,12 +1,14 @@
-﻿import pathlib
+﻿import argparse
+import inspect
+import os
+import pathlib
 import sys
+from typing import Any, Dict, List
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
-import argparse
-import os
-from typing import List
+
 from dotenv import load_dotenv
 
 from contracts.schemas import (
@@ -26,8 +28,8 @@ from reasoning.llm_adapter import (
     GroqLLMAdapter,
 )
 
-# automatically load LLM_API_KEY from local .env file
-load_dotenv()
+# Automatically load LLM_API_KEY and LLM_MODEL from local .env file
+load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
 
 
 # Console observer that prints real-time filter trace telemetry
@@ -127,21 +129,29 @@ def main() -> None:
     args = parser.parse_args()
 
     print("=" * 88)
-    print(" SENTINELGATE â€” REASONING ADAPTER & 5-STAGE VERIFICATION GATE BENCHMARK")
+    print(" SENTINELGATE -- REASONING ADAPTER & 5-STAGE VERIFICATION GATE BENCHMARK")
     print("=" * 88)
 
     observer = ConsoleTelemetryObserver()
     gate = VerificationGatePipeline(observers=[observer])
 
     if args.live:
-        api_key = os.getenv("LLM_API_KEY", "").strip()
+        api_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
         if not api_key:
             raise SystemExit(
                 "[Error] --live was requested, but LLM_API_KEY is missing or empty in your .env file."
             )
-        base_provider = GroqLLMAdapter(api_key=api_key)
+        model = (os.getenv("LLM_MODEL") or "openai/gpt-oss-120b").strip()
+        base_url = (os.getenv("LLM_BASE_URL") or "").strip()
+        kwargs: Dict[str, Any] = {"api_key": api_key, "model": model}
+        sig = inspect.signature(GroqLLMAdapter.__init__)
+        if base_url and ("base_url" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )):
+            kwargs["base_url"] = base_url
+        base_provider = GroqLLMAdapter(**kwargs)
         steps = 3
-        print("[Mode] Live Groq LLM (llama-3.3-70b-versatile) wrapped with CircuitBreakerLLMDecorator\n")
+        print(f"[Mode] Live Groq LLM ({model}) wrapped with CircuitBreakerLLMDecorator\n")
     else:
         base_provider = DeterministicMockLLMProvider(scripted_proposals=build_demo_scripted_proposals())
         steps = 6
@@ -162,7 +172,7 @@ def main() -> None:
         verdict = gate.evaluate_proposal(proposal, store_records=store)
 
         if verdict.approved and proposal.action_type == ActionType.RECON:
-            # simulate storing recon evidence discovered on Turn 1
+            # Simulate storing recon evidence discovered on Turn 1
             store.append(
                 EvidenceRecord(
                     evidence_id="ev-001",
