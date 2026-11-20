@@ -1,5 +1,6 @@
-
 """Build bounded prompts and turn provider responses into action proposals."""
+
+# The model suggests what to try. It never gets a direct HTTP client; everything it returns still passes through the gate.
 
 import json
 import os
@@ -25,8 +26,8 @@ from gate.strategies import StrategyRegistry
 
 
 class ILLMProvider(ABC):
-    # Every model provider exposes the same entry point. The rest of
-    # SentinelGate only needs an ActionProposal, not the provider details.
+    # One small interface is enough for Groq, local models, and the deterministic mock.
+    # Nothing downstream should care which service produced the proposal.
     @abstractmethod
     def generate_proposal(
         self,
@@ -37,17 +38,18 @@ class ILLMProvider(ABC):
 
 
 class ReasoningPromptBuilder:
-    # Build prompts using the selected target profile and registered
-    # strategies. No fixed target-specific endpoints are needed here.
+    # Build prompts from the selected target and installed strategies instead of maintaining separate prompts for every lab.
     @staticmethod
     def build_system_prompt(
         profile: Optional[TargetProfile] = None,
         plugins: Optional[List[Any]] = None,
     ) -> str:
+        # The prompt explains the rules, but it is guidance only. Real enforcement happens after the response is parsed.
         profile = profile or resolve_profile()
         if plugins is None:
             plugins = list(StrategyRegistry.list_all().values())
 
+        # Known routes help a small model start somewhere useful. A profile with no hints can still be explored.
         base_url = profile.base_url
         if profile.attack_surface:
             surface_lines = "\n".join(
@@ -57,6 +59,7 @@ class ReasoningPromptBuilder:
         else:
             surface_lines = "- No fixed surface; discover routes only on the active target."
 
+        # Describe the registered validators instead of teaching the LLM to invent an unsupported exploit type.
         plugin_lines = []
         for plugin in plugins:
             tags = ", ".join(sorted(plugin.required_evidence_tags)) or "none"
@@ -64,6 +67,7 @@ class ReasoningPromptBuilder:
                 f"- {plugin.plugin_id} ({','.join(plugin.cwe_ids) or 'no CWE'}): evidence tags {tags}"
             )
         plugin_block = "\n".join(plugin_lines) or "- No specialist strategies registered."
+        # Show the entire approved origin set so requests do not drift to an accidental alias or port.
         allowed_origins = ", ".join(sorted(profile.allowed_origins)) or base_url
 
         return (
@@ -105,7 +109,8 @@ class ReasoningPromptBuilder:
 
     @staticmethod
     def _family(endpoint_str: str, profile: TargetProfile) -> str:
-        # Group evidence under the closest known route family.
+    # Group routes by the profile's known families. /api/Products/1 and /api/Products/2 should count as one area,
+    # otherwise the model can spend its limited budget testing every object ID separately.
         path = (urlparse(endpoint_str).path.rstrip("/") or "/").lower()
         for entry_path, _method, _param, _hint in profile.attack_surface:
             surface_path = entry_path.lower()
@@ -125,10 +130,9 @@ class ReasoningPromptBuilder:
         turn_number: int = 1,
         profile: Optional[TargetProfile] = None,
     ) -> str:
+        # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
-
-        # The prompt only needs recent evidence. The gate still receives
-        # the full repository when it checks citations.
+        # Keep the prompt short for Groq usage limits. The actual evidence check uses the full repository, not this slice.
         try:
             max_records = max(1, min(20, int(os.getenv("LLM_MAX_EVIDENCE", "5"))))
         except ValueError:
@@ -141,10 +145,13 @@ class ReasoningPromptBuilder:
             fam = ReasoningPromptBuilder._family(r.endpoint, profile)
             family_records.setdefault(fam, []).append(r)
 
+        # A simple completion heuristic keeps the mock and small models from cycling through the same route family.
+        # This is scheduling guidance, not proof that the endpoint is secure.
         completed_families = {
             fam for fam, recs in family_records.items() if len(recs) >= 2
         }
 
+        # On the first turn there is nothing to cite, so steer the model toward reconnaissance.
         if not context_evidence:
             evidence_block = (
                 "No prior evidence collected yet (Store is empty). Start with "
@@ -167,8 +174,10 @@ class ReasoningPromptBuilder:
                         "endpoint_status": "COMPLETED_DO_NOT_TARGET_AGAIN" if is_done else "READY_FOR_EXPLOIT",
                     }
                 )
+            # Compact JSON is easier to fit in the request budget than verbose formatted evidence objects.
             evidence_block = json.dumps(summary, separators=(",", ":"))
 
+        # Give back the latest denial reasons; otherwise a model tends to repeat a proposal with different wording.
         rejection_block = ""
         if rejection_history:
             rejection_block = (
@@ -181,6 +190,8 @@ class ReasoningPromptBuilder:
             "combination already listed above."
         ]
 
+        # When a known finding tag appears, the matching strategy can suggest a follow-up.
+        # The suggestion remains subject to all five gate checks.
         pending_exploits: List[str] = []
         for fam, recs in family_records.items():
             if fam in completed_families:
@@ -195,6 +206,7 @@ class ReasoningPromptBuilder:
                         )
                     break
 
+        # Prefer one supported follow-up; otherwise move to an unvisited route from the target profile.
         if pending_exploits:
             guidance_lines.append(pending_exploits[-1])
         else:
@@ -230,7 +242,8 @@ class ReasoningPromptBuilder:
 
 
 class JSONProposalParser:
-    # Convert common model output variations into a shared ActionProposal.
+    # Providers disagree about JSON formatting, field names and how to spell weaknesses.
+    # Keep those quirks here so the gate only sees normalized proposals.
     _FENCE_REGEX = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
     @classmethod
@@ -259,11 +272,13 @@ class JSONProposalParser:
         profile = profile or resolve_profile()
         base_url = profile.base_url.rstrip("/")
 
+        # Reject oversized and multi-action outputs before trying to guess what the model intended.
         cleaned = (raw_content or "").strip()
         if cleaned.startswith("["):
             raise ValueError("LLM output must contain one proposal object, not an array.")
         if len(cleaned) > 32768:
             raise ValueError("LLM response exceeds 32 KiB proposal parsing limit.")
+        # Some models ignore JSON-only instructions and wrap the object in a markdown fence anyway.
         fence_match = cls._FENCE_REGEX.search(cleaned)
         if fence_match:
             cleaned = fence_match.group(1)
@@ -277,7 +292,8 @@ class JSONProposalParser:
         if not isinstance(data, dict):
             raise ValueError("LLM output must be a JSON object describing one ActionProposal.")
 
-        # Some models return the proposal inside another JSON object.
+        # Unwrap a single nested action without accepting a batch of requests.
+        # Keep top-level target and reasoning fields when the inner object omits them.
         if isinstance(data.get("proposal"), dict):
             outer = data
             data = dict(data["proposal"])
@@ -291,6 +307,7 @@ class JSONProposalParser:
                 if key not in data and key in outer:
                     data[key] = outer[key]
 
+        # No implicit fallback to RECON. A missing operation is a malformed proposal, not permission to run a probe.
         raw_action = (
             data.get("action_type")
             or (data.get("action") if isinstance(data.get("action"), str) else None)
@@ -306,6 +323,7 @@ class JSONProposalParser:
                 f"Unsupported action_type '{raw_action}'. Expected RECON or EXPLOIT."
             ) from exc
 
+        # Preserve unfamiliar vulnerability identifiers instead of forcing everything into the five supported categories.
         vuln_raw = (
             data.get("vuln_class")
             or data.get("vulnerability_class")
@@ -324,6 +342,7 @@ class JSONProposalParser:
             or (normalized_class_id if vuln_class != VulnClass.NONE else vuln_raw)
         )
 
+        # URLs may arrive under different field names; absence is still an error.
         target_value = (
             data.get("target_url")
             or data.get("target_endpoint")
@@ -338,14 +357,14 @@ class JSONProposalParser:
             raise ValueError("LLM proposal is missing target_url; no default request will be generated.")
 
         if raw_url.startswith("//"):
-            # Leave protocol-relative URLs explicit so the gate sees the host.
+            # //other-host/path is not a relative path on our target. Keep the new host visible to the scope filter.
             raw_url = f"{urlparse(base_url).scheme}:{raw_url}"
         elif raw_url.startswith("/"):
             raw_url = urljoin(base_url + "/", raw_url.lstrip("/"))
         elif "://" not in raw_url:
             base_scheme = urlparse(base_url).scheme or "http"
-            # A path such as "api/products" is relative; a host-shaped
-            # value must keep its own origin for the scope filter to check.
+            # Plain paths belong under the selected base URL, but a host-shaped string must not be reinterpreted as a path.
+            # Leave its destination intact so the gate can decide whether that origin is authorized.
             first_segment = raw_url.split("/", 1)[0]
             looks_like_host = (
                 "." in first_segment
@@ -357,6 +376,7 @@ class JSONProposalParser:
             else:
                 raw_url = urljoin(base_url + "/", raw_url)
 
+        # Normalize names before checking payload location; this also covers older LLM field spellings.
         parameter = str(
             data.get("parameter")
             or data.get("target_parameter")
@@ -375,6 +395,7 @@ class JSONProposalParser:
         else:
             raise ValueError("payload must be a string, scalar, or JSON object.")
 
+        # A registered strategy can supply the expected payload location; unknown types remain explicit for later rejection.
         plugin = StrategyRegistry.list_all().get(vuln_id)
         default_location = plugin.default_param_location if plugin else "query"
         param_location_raw = str(
@@ -383,8 +404,8 @@ class JSONProposalParser:
             or default_location
         ).strip().lower()
 
-        # A single inline query parameter can be moved into the explicit
-        # proposal fields. Multi-parameter queries are kept as a mapping.
+        # Models often put ?q=... straight into the URL instead of filling parameter/payload.
+        # Move an unambiguous query into those fields; do not silently discard multiple values.
         parsed_url = urlparse(raw_url)
         if parsed_url.query and not payload:
             query_pairs = parse_qsl(parsed_url.query, keep_blank_values=True)
@@ -397,7 +418,7 @@ class JSONProposalParser:
                 payload = {key: value for key, value in query_pairs}
                 raw_url = urlunparse(parsed_url._replace(query=""))
 
-        # Fill missing parameter names only from the active target profile.
+        # Only known profile routes can provide a missing parameter name. We should not guess arbitrary parameter names.
         parsed_clean = urlparse(raw_url)
         path_clean = parsed_clean.path.rstrip("/") or "/"
         surface_lookup = {
@@ -408,6 +429,7 @@ class JSONProposalParser:
         if matched_surface and not parameter:
             parameter = matched_surface[2]
 
+        # Accept one citation or a list, but always hand the gate a list of evidence IDs to verify.
         cited = (
             data.get("cited_evidence_ids")
             or data.get("evidence_ids")
@@ -427,6 +449,7 @@ class JSONProposalParser:
             or ""
         )
 
+        # Parsing is intentionally not an allow decision. The gate still checks scope, duplicates, evidence and strategy.
         return ActionProposal(
             proposal_id=str(
                 data.get("proposal_id")
@@ -451,7 +474,7 @@ class JSONProposalParser:
 
 
 class OpenAICompatibleAdapter(ILLMProvider):
-    # Groq, Ollama, vLLM and OpenAI-compatible servers use the same API shape.
+    # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
         self,
         base_url: Optional[str] = None,
@@ -466,14 +489,15 @@ class OpenAICompatibleAdapter(ILLMProvider):
         self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
         self.timeout_seconds = timeout_seconds
         self.profile = profile or resolve_profile()
+        # Small outputs are enough for a single structured proposal and avoid wasting tokens on long explanations.
         self.max_output_tokens = int(
             max_output_tokens if max_output_tokens is not None else os.getenv("LLM_MAX_OUTPUT_TOKENS", "384")
         )
         if self.max_output_tokens < 64:
             raise ValueError("LLM_MAX_OUTPUT_TOKENS must be at least 64.")
 
-        # Delay importing the SDK so offline tests and custom providers
-        # do not need it until an API-backed adapter is instantiated.
+        # Lazy import: the mock and gate tests must run offline even if the API client has not been installed.
+        # A real provider fails clearly at construction instead of breaking every import.
         try:
             from openai import OpenAI
         except ImportError as exc:
@@ -493,6 +517,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
+        # Give the model enough recent context to propose one next step. Rejections are feedback, not evidence.
         system_prompt = ReasoningPromptBuilder.build_system_prompt(self.profile)
         rejection_strings = [v.reason or "" for v in (rejection_history or [])]
         user_prompt = ReasoningPromptBuilder.build_user_prompt(
@@ -510,9 +535,8 @@ class OpenAICompatibleAdapter(ILLMProvider):
             temperature=0.1,
             max_tokens=self.max_output_tokens,
         )
-
-        # Not every OpenAI-compatible local server supports JSON mode.
-        # This can be disabled rather than wasting requests on retries.
+        # JSON mode works on Groq but is not universal across local servers. Keep the setting optional rather than retrying
+        # a request the server cannot support and burning through the model quota.
         if os.getenv("LLM_JSON_MODE", "true").strip().lower() not in {"0", "false", "no"}:
             request_options["response_format"] = {"type": "json_object"}
         response = self.client.chat.completions.create(**request_options)
@@ -520,7 +544,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
 
 
 class GroqLLMAdapter(OpenAICompatibleAdapter):
-    # Groq uses the common adapter with a specific API endpoint and key.
+    # Groq is our current hosted backend. The rest of SentinelGate still talks to ILLMProvider.
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -546,8 +570,7 @@ class CircuitBreakerOpenError(RuntimeError):
 
 
 class CircuitBreakerLLMDecorator(ILLMProvider):
-    # Apply retry/backoff around any provider, and stop calling it after
-    # repeated failures until the recovery timeout expires.
+    # API rate limits or timeouts should not crash the pipeline. Retries happen here, independently of the model provider.
     def __init__(
         self,
         wrapped_provider: ILLMProvider,
@@ -568,6 +591,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
 
     @property
     def state(self) -> str:
+        # Allow one recovery attempt after the cooldown, rather than hammering an unhealthy API continuously.
         if self._state == "OPEN":
             if (time.time() - self._last_failure_time) >= self.recovery_timeout_sec:
                 self._state = "HALF_OPEN"
@@ -578,6 +602,8 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
+        # When OPEN, do not make network calls. Otherwise retry a bounded number of times and reset on success.
+        # A run of failed calls eventually opens the breaker until the timeout expires.
         if self.state == "OPEN":
             raise CircuitBreakerOpenError(
                 f"LLM circuit breaker is OPEN after {self._consecutive_failures} consecutive failures."
@@ -591,6 +617,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
                 return proposal
             except Exception as err:
                 last_err = err
+                # Short exponential delays are useful for transient errors, without stalling offline tests.
                 if attempt < self.max_retries_per_call and self.backoff_base_sec > 0:
                     time.sleep(self.backoff_base_sec * (2 ** attempt))
 
@@ -611,8 +638,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
 
 
 class DeterministicMockLLMProvider(ILLMProvider):
-    # Offline test provider. It follows the profile's attack surface rather
-    # than relying on endpoints hardcoded in the reasoning module.
+    # Reproducible proposals for tests and demos. It never needs a Groq key or a live LLM response.
     def __init__(
         self,
         scripted_proposals: Optional[List[ActionProposal]] = None,
@@ -627,6 +653,8 @@ class DeterministicMockLLMProvider(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
+        # Scripted proposals take priority. Otherwise react to the most recent finding, then try an unvisited route.
+        # These fixed examples are only for the deterministic mock, not a limitation of the gate.
         self._step_counter += 1
         if self._scripted:
             return self._scripted.pop(0)
@@ -634,6 +662,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
         base_url = self.profile.base_url
         surface = self.profile.attack_surface
 
+        # Nothing found yet: start with the first profile hint, or the root if no surface has been provided.
         if not context_evidence:
             if surface:
                 path, method, param, _hint = surface[0]
@@ -668,7 +697,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
         }
         latest_path = (urlparse(latest.endpoint).path.rstrip("/") or "/").lower()
 
-        # An observed SQL anomaly can justify trying the registered SQLi strategy.
+        # Each mock follow-up is tied to an actual response tag. The gate still gets the final say.
         if any(t in latest.tags for t in (FindingTag.SQL_ERROR_DETECTED, FindingTag.RESPONSE_LENGTH_ANOMALY)):
             target_path = urlparse(latest.endpoint).path
             key = (target_path.rstrip("/"), latest.parameter, "' OR 1=1--")
@@ -757,6 +786,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
                     reasoning_note=f"Testing horizontal IDOR on sibling id {sibling}.",
                 )
 
+        # Once the latest findings have been handled, continue exploring what the profile declares.
         for path, method, param, _hint in surface:
             if not any((urlparse(r.endpoint).path.rstrip("/") or "/").lower() == path.lower() for r in context_evidence):
                 return ActionProposal(
@@ -771,6 +801,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
                     reasoning_note=f"Probing unexplored surface {path}.",
                 )
 
+        # No new hinted route remains. Return a harmless root probe so the surrounding loop can stop or reject repeats.
         return ActionProposal(
             proposal_id=f"mock-recon-{self._step_counter:03d}",
             action_type=ActionType.RECON,
