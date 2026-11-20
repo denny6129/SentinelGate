@@ -1,6 +1,8 @@
 from typing import List
 import pytest
 
+from contracts.schemas import resolve_profile
+
 from contracts.schemas import (
     ActionProposal,
     ActionType,
@@ -486,7 +488,7 @@ def test_json_parser_extracts_inline_query_and_normalizes_vuln_aliases():
     """
     proposal = JSONProposalParser.parse(raw_json)
     assert proposal.vuln_class == VulnClass.SQLI
-    assert proposal.target_url == "http://localhost:3000/rest/products/search"
+    assert proposal.target_url == f"{resolve_profile().base_url}/rest/products/search"
     assert proposal.parameter == "q"
     assert proposal.payload == "' OR 1=1--"
     assert proposal.cited_evidence_ids == ["ev-001"]
