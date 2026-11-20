@@ -1,17 +1,9 @@
-"""
-HTTP execution client. Sends only gate approved requests to the target,
-re-checks the profile allowlist right before opening a socket, and routes
-the payload to query, body, form, header or path based on param_location.
-Response tag extraction lives in a small registry at the top of the file
-so each indicator is its own class and new ones can be added without
-touching the client.
-"""
-import os
+"""Profile-scoped HTTP execution with independent, pluggable response tag extractors."""
 import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Union
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urljoin
 
 import requests
 
@@ -19,15 +11,11 @@ from contracts.schemas import FindingTag, ParamLocation, TargetProfile, resolve_
 
 
 class TagExtractor(ABC):
-    # TagExtractor is the interface every extractor implements. Each one
-    # receives the raw response and returns the FindingTags it detected.
     name: str = ""
     applies_to_tech_stacks: tuple = ()
 
+    # Most extractors work on any stack; specialized ones can opt into particular technologies.
     def matches_profile(self, profile: TargetProfile) -> bool:
-        # matches_profile checks whether the extractor should run for the
-        # active target by comparing its tech stack list against the
-        # profile's tech_stack. Empty list runs for every target.
         if not self.applies_to_tech_stacks:
             return True
         return bool(set(profile.tech_stack) & set(self.applies_to_tech_stacks))
@@ -45,10 +33,9 @@ class TagExtractor(ABC):
         pass
 
 
+# Error strings vary across database drivers.
+# Keep the matching logic in an extractor so it can evolve without changing how requests are sent.
 class SqlErrorTagExtractor(TagExtractor):
-    # SqlErrorTagExtractor flags responses that contain a database error
-    # signature. Covers SQLite, MySQL, Postgres, MSSQL, Oracle, Sequelize,
-    # Mongo and generic syntax errors.
     name = "sql_error"
 
     _PATTERNS = re.compile(
@@ -60,25 +47,20 @@ class SqlErrorTagExtractor(TagExtractor):
     )
 
     def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
-        # extract checks the body for any of the DB error patterns and
-        # returns SQL_ERROR_DETECTED when one matches.
+        # One clear signature is enough to flag the response for further reasoning, not to claim a confirmed exploit.
         if self._PATTERNS.search(body or ""):
             return [FindingTag.SQL_ERROR_DETECTED]
         return []
 
 
 class ResponseLengthAnomalyExtractor(TagExtractor):
-    # ResponseLengthAnomalyExtractor flags a 200 response that is much
-    # larger than usual after an SQLi style payload, which is what a UNION
-    # dump or a tautology that returns the whole table looks like.
     name = "response_length_anomaly"
 
+    # This heuristic is intentionally coarse; it should be treated as a lead, not a vulnerability verdict.
     _SQL_TOKENS = ("'", "OR ", "UNION", "--", "1=1")
 
     def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
-        # extract returns RESPONSE_LENGTH_ANOMALY only when status is 200,
-        # the body is over 2500 chars and at least one payload value looks
-        # like an SQLi token.
+        # Without a successful and reasonably large response there is no useful length signal here.
         if status_code != 200 or response_length <= 2500:
             return []
         for val in payload_values:
@@ -88,20 +70,17 @@ class ResponseLengthAnomalyExtractor(TagExtractor):
 
 
 class ReflectionTagExtractor(TagExtractor):
-    # ReflectionTagExtractor flags a payload value that comes back in the
-    # response without HTML escaping. Covers the direct reflection case,
-    # the known DOM sink paths and the track-order style endpoints.
     name = "reflection"
 
+    # Route hints supplement literal reflection checks for the local demo target.
     _SINK_PATHS = ("/track-order", "/search", "/feedback", "/profile")
 
     def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
-        # extract checks each payload value against the response body and
-        # the sink path list.
         path_lower = urlparse(endpoint).path.lower()
         for val in payload_values:
             if not val:
                 continue
+            # A raw echo of markup is interesting; the tag still needs to be interpreted alongside the route and response.
             has_special = any(ch in val for ch in ("<", ">", '"', "'"))
             if has_special and val in (body or ""):
                 return [FindingTag.PARAM_REFLECTED_UNESCAPED]
@@ -112,10 +91,8 @@ class ReflectionTagExtractor(TagExtractor):
         return []
 
 
+# Failed object requests are not a useful baseline for IDOR analysis.
 class ObjectIdTagExtractor(TagExtractor):
-    # ObjectIdTagExtractor flags a 200 response on a REST path that
-    # carries a numeric or UUID segment, or a query parameter that looks
-    # like an object id. Used as the IDOR precondition.
     name = "object_id"
 
     _PATH_PATTERN = re.compile(r"/[a-z0-9_-]+/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{13,28})(?:/|$)")
@@ -125,8 +102,6 @@ class ObjectIdTagExtractor(TagExtractor):
     )
 
     def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
-        # extract returns OBJECT_ID_ACCESSIBLE when status is 200 and the
-        # path or query matches an object id shape.
         if status_code != 200:
             return []
         path_lower = urlparse(endpoint).path.lower()
@@ -135,17 +110,15 @@ class ObjectIdTagExtractor(TagExtractor):
         return []
 
 
+# Keep file exposure detection isolated: different target stacks can provide their own extractor later.
 class DirectoryListingTagExtractor(TagExtractor):
-    # DirectoryListingTagExtractor flags a 200 response that looks like
-    # an exposed file endpoint, a directory listing or a backup file
-    # served straight back. Used as the path traversal precondition.
     name = "directory_listing"
 
     def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
-        # extract checks the path prefix and common listing markers.
         if status_code != 200:
             return []
         path_lower = urlparse(endpoint).path.lower()
+        # Look for directory index markers as well as a few file names used by the lab.
         body_lower = (body or "").lower()
         if (
             path_lower.startswith("/ftp")
@@ -158,13 +131,11 @@ class DirectoryListingTagExtractor(TagExtractor):
 
 
 class RedirectTagExtractor(TagExtractor):
-    # RedirectTagExtractor flags a response that looks like a redirect,
-    # either by status, by a Location header or by a redirect-shaped path.
     name = "redirect"
 
     def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
-        # extract checks status, Location header and the path segment.
         path_lower = urlparse(endpoint).path.lower()
+        # Do not resolve Location here. We only record an indicator; redirect following remains disabled in execution.
         location = (headers or {}).get("Location", "") or (headers or {}).get("location", "")
         if (
             status_code in {301, 302, 303, 307, 308}
@@ -176,15 +147,11 @@ class RedirectTagExtractor(TagExtractor):
 
 
 class FindingTagExtractorRegistry:
-    # FindingTagExtractorRegistry holds every extractor and runs them for
-    # a given response. Deduplicates tags so two extractors returning the
-    # same tag only surface once.
     def __init__(self):
         self._extractors: List[TagExtractor] = []
 
+    # Registration order controls output order, which helps keep test output stable.
     def register(self, extractor: TagExtractor) -> "FindingTagExtractorRegistry":
-        # register appends an extractor and returns self so setup can be
-        # chained.
         self._extractors.append(extractor)
         return self
 
@@ -198,23 +165,23 @@ class FindingTagExtractorRegistry:
         payload_values: List[str],
         response_length: int,
     ) -> List[FindingTag]:
-        # extract_all walks every extractor that matches the profile, then
-        # deduplicates and returns the combined list.
         tags: List[FindingTag] = []
         seen = set()
+        # Skip technology-specific logic when the active profile does not match.
         for ex in self._extractors:
             if not ex.matches_profile(profile):
                 continue
             for tag in ex.extract(status_code, body, headers, endpoint, payload_values, response_length):
+                # Different extractors can notice the same issue. Keep one copy of each tag.
                 if tag not in seen:
                     seen.add(tag)
                     tags.append(tag)
         return tags
 
 
+# Small detectors are easier to extend than one large response parser.
+# The client gets its own registry, and tests can add extractors without changing the HTTP request logic.
 def _default_registry() -> FindingTagExtractorRegistry:
-    # _default_registry builds the registry with all the built in
-    # extractors. Called once per HTTPClient instance.
     registry = FindingTagExtractorRegistry()
     registry.register(SqlErrorTagExtractor())
     registry.register(ResponseLengthAnomalyExtractor())
@@ -226,91 +193,77 @@ def _default_registry() -> FindingTagExtractorRegistry:
 
 
 class HTTPClient:
-    # HTTPClient is the only component that opens a socket. It resolves
-    # the request URL against the active profile, verifies the host and
-    # port one more time right before sending, then dispatches the payload
-    # to the right location and runs the extractor registry on the
-    # response.
+    """Dispatch approved requests while enforcing the active scope again at the socket boundary."""
+
     def __init__(
         self,
         target_base_url: Optional[str] = None,
         timeout_seconds: float = 5.0,
         session: Optional[requests.Session] = None,
         profile: Optional[TargetProfile] = None,
-    ):
-        # __init__ keeps the profile, the base URL, the timeout and a
-        # reusable requests session. Profile defaults to the one resolved
-        # from env or the built in default.
-        resolved_base = target_base_url or os.getenv("TARGET_BASE_URL", "http://localhost:3000")
-        self.target_base_url = resolved_base.rstrip("/")
+    ) -> None:
+        # A caller may select the profile explicitly; otherwise use the active application configuration.
         self.profile = profile or resolve_profile()
+        self.target_base_url = (target_base_url or self.profile.base_url).rstrip("/")
+        # Fail during construction rather than discovering a bad base URL on the first outbound call.
+        if not self.profile.is_url_allowed(self.target_base_url):
+            raise ValueError("Executor base URL is not authorized by the active target profile")
+
         self.timeout_seconds = timeout_seconds
-        self._session = session or requests.Session()
+        self._session = session if session is not None else requests.Session()
+        # A custom session is useful for tests, so only change proxy handling on sessions we create ourselves.
+        if session is None:
+            # Environment proxy settings could send lab traffic somewhere else.
+            self._session.trust_env = False
         self._session.headers.update({"User-Agent": "SentinelGate-Executor/1.0"})
         self._extractor_registry = _default_registry()
 
     def resolve_url(self, endpoint: str) -> str:
-        # resolve_url turns a relative path or full URL into the final
-        # request URL. Checks scheme, host and port against the profile
-        # before returning anything. Rewrites localhost to target-app
-        # when running inside the docker network.
+        """Only return URLs explicitly covered by the profile, including after a local Docker rewrite."""
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise ValueError("Out-of-scope: missing request endpoint")
         raw = endpoint.strip()
-        parsed_base = urlparse(self.target_base_url)
+        # Reject protocol-relative and backslash forms before joining a relative endpoint to the target base.
+        if raw.startswith("//") or "\\" in raw:
+            raise ValueError("Out-of-scope: ambiguous request URL")
 
-        if raw.startswith(("http://", "https://")):
-            parsed_target = urlparse(raw)
-            scheme = (parsed_target.scheme or "").lower()
-            if scheme not in self.profile.allowed_schemes:
-                raise ValueError(
-                    f"Out-of-scope scheme '{scheme}' blocked by HTTPClient safety guard."
-                )
-            if not self.profile.is_host_allowed(parsed_target.hostname or ""):
-                raise ValueError(
-                    f"Out-of-scope target host '{parsed_target.hostname}' blocked by HTTPClient safety guard."
-                )
-            try:
-                port = parsed_target.port or (443 if scheme == "https" else 80)
-            except ValueError:
-                raise ValueError(f"Malformed port in URL '{raw}'.")
-            if not self.profile.is_port_allowed(port):
-                raise ValueError(
-                    f"Out-of-scope port {port} blocked by HTTPClient safety guard."
-                )
+        parts = urlsplit(raw)
+        if parts.scheme or parts.netloc:
+            url = raw
+        else:
+            url = urljoin(self.target_base_url + "/", raw.lstrip("/"))
 
-            if (
-                parsed_target.hostname in {"localhost", "127.0.0.1"}
-                and parsed_base.hostname == "target-app"
-            ):
-                path = parsed_target.path or "/"
-                query = f"?{parsed_target.query}" if parsed_target.query else ""
-                return f"{self.target_base_url}{path}{query}"
-            return raw
+        # Validate the resolved absolute URL; the endpoint is not trusted just because a gate preceded this call.
+        if not self.profile.is_url_allowed(url):
+            raise ValueError(f"Out-of-scope request URL: {url!r}")
 
-        clean_path = raw if raw.startswith("/") else f"/{raw}"
-        full_url = f"{self.target_base_url}{clean_path}"
-        parsed_full = urlparse(full_url)
-        if not self.profile.is_host_allowed(parsed_full.hostname or ""):
-            raise ValueError(
-                f"Out-of-scope base host '{parsed_full.hostname}' blocked by HTTPClient safety guard."
-            )
-        return full_url
+        # Localhost is valid from the developer machine; inside the container the alias is target-app.
+        target = urlsplit(url)
+        base = urlsplit(self.target_base_url)
+        # Juice Shop is reachable by different names inside and outside Docker.
+        # Only rewrite the two loopback aliases for the local lab profile; a custom website should never be remapped silently.
+        # The final URL is checked again below.
+        if (
+            self.profile.target_id == "juice-shop-local"
+            and target.hostname in {"localhost", "127.0.0.1"}
+            and base.hostname == "target-app"
+            and target.scheme == base.scheme
+            and target.port == base.port
+        ):
+            path = target.path or "/"
+            url = self.target_base_url + path + (f"?{target.query}" if target.query else "")
+
+        # Revalidate after the local rewrite; aliases do not bypass the configured origin policy.
+        if not self.profile.is_url_allowed(url):
+            raise ValueError("Out-of-scope final URL rejected by executor")
+        return url
 
     @staticmethod
-    def _normalize_payload(
-        payload: Union[Dict[str, Any], str, None],
-        parameter: str = "",
-        endpoint: str = "",
-    ) -> Dict[str, Any]:
-        # _normalize_payload turns the proposal payload into a dict keyed
-        # by parameter. Dict payloads pass through. A string payload keys
-        # under the given parameter when one exists. No more URL pattern
-        # guessing.
+    def _normalize_payload(payload: Union[Dict[str, Any], str, None], parameter: str = "", endpoint: str = "") -> Dict[str, Any]:
         if isinstance(payload, dict):
-            return payload
-        if isinstance(payload, str) and payload:
-            if parameter and parameter.strip():
-                return {parameter.strip(): payload}
-            return {"q": payload}
+            return dict(payload)
+        if isinstance(payload, str) and parameter.strip() and payload:
+            return {parameter.strip(): payload}
         return {}
 
     @classmethod
@@ -323,19 +276,11 @@ class HTTPClient:
         headers: Optional[Dict[str, str]] = None,
         response_length: int = 0,
     ) -> List[FindingTag]:
-        # extract_finding_tags kept as a classmethod for tests and callers
-        # that want the tags without an HTTPClient instance. Uses the
-        # default profile and the default registry.
-        profile = resolve_profile()
-        registry = _default_registry()
+        """Expose standalone tag extraction for tests and API previews."""
         body = response_body or ""
-        return registry.extract_all(
-            profile=profile,
-            status_code=status_code,
-            body=body[:4000],
-            headers=headers or {},
-            endpoint=endpoint,
-            payload_values=payload_values,
+        return _default_registry().extract_all(
+            profile=resolve_profile(), status_code=status_code, body=body[:4000],
+            headers=headers or {}, endpoint=endpoint, payload_values=payload_values,
             response_length=response_length or len(body),
         )
 
@@ -347,93 +292,96 @@ class HTTPClient:
         parameter: str = "",
         param_location: Any = ParamLocation.QUERY,
     ) -> Dict[str, Any]:
-        # send_request resolves the URL, normalizes the payload, decides
-        # where to put it based on param_location, sends the request and
-        # runs the extractor registry on the response. Returns the same
-        # dict shape as before with tags added.
         url = self.resolve_url(endpoint)
-        upper_method = method.upper().strip()
+        # The mediator passes the method from the proposal, but execution rechecks its allowlist independently.
+        upper_method = str(method).strip().upper()
+        if upper_method not in {"GET", "HEAD", "POST", "PUT"} or upper_method not in self.profile.allowed_methods:
+            raise ValueError(f"HTTP method {upper_method!r} is not authorized for this target")
 
-        # Resolve location. Anything unparseable falls back to query.
+        # Unknown locations must fail closed rather than turning a header or body into a query string.
         if isinstance(param_location, ParamLocation):
             loc = param_location
         else:
             try:
                 loc = ParamLocation(str(param_location).strip().lower())
-            except ValueError:
-                loc = ParamLocation.QUERY
+            except ValueError as exc:
+                raise ValueError(f"Unsupported payload location {param_location!r}") from exc
 
-        payload_dict = self._normalize_payload(payload, parameter=parameter, endpoint=url)
+        payload_dict = self._normalize_payload(payload, parameter=parameter)
+        # A missing parameter name is not something the executor should invent.
+        if isinstance(payload, str) and payload and not parameter and loc != ParamLocation.PATH:
+            raise ValueError("Payload parameter missing; refusing to guess a query key")
+        if loc == ParamLocation.PATH and payload_dict:
+            raise ValueError("Path payload must already be part of the approved URL")
+
+        # Bound the request body using the active profile, including when the caller bypasses the normal reasoning loop.
+        encoded_size = len(str(payload_dict).encode("utf-8"))
+        if encoded_size > self.profile.max_payload_length:
+            raise ValueError("Outbound payload exceeds the target profile limit")
+
         payload_values = [str(v) for v in payload_dict.values() if v is not None]
-
-        # Path based payload has no query value. Pull the last path
-        # segment so the reflection and traversal extractors still see it.
+        # Path-only probes still need a value for the response extractors to compare with the result.
         if not payload_values:
-            path_tail = urlparse(url).path.rsplit("/", 1)[-1]
-            if path_tail:
-                payload_values.append(path_tail)
+            tail = urlparse(url).path.rsplit("/", 1)[-1]
+            if tail:
+                payload_values.append(tail)
 
-        # Build request kwargs based on where the payload belongs.
-        request_kwargs: Dict[str, Any] = {
-            "timeout": self.timeout_seconds,
-            "allow_redirects": False,
-        }
+        # Redirects are a common way to leave an otherwise valid origin.
+        # We can record the Location header, but the HTTP library must not automatically follow it.
+        request_kwargs: Dict[str, Any] = {"timeout": self.timeout_seconds, "allow_redirects": False}
         if loc == ParamLocation.JSON_BODY:
             request_kwargs["json"] = payload_dict or None
         elif loc == ParamLocation.FORM:
             request_kwargs["data"] = payload_dict or None
         elif loc == ParamLocation.HEADER:
-            request_kwargs["headers"] = {k: str(v) for k, v in (payload_dict or {}).items()}
+            allowed = {h.lower() for h in self.profile.allowed_header_names}
+            # These headers can change routing or framing, so an explicit opt-in alone cannot permit them.
+            protected = {"host", "content-length", "transfer-encoding", "connection", "proxy-authorization"}
+            if any(key.lower() not in allowed or key.lower() in protected for key in payload_dict):
+                raise ValueError("Header is not allowed by the target policy")
+            request_kwargs["headers"] = {k: str(v) for k, v in payload_dict.items()}
         elif loc == ParamLocation.PATH:
-            # Payload already sits in the URL path
             request_kwargs["params"] = None
         else:
             request_kwargs["params"] = payload_dict or None
 
+        # Re-evaluate right before dispatch; no network call is allowed before this check.
+        if not self.profile.is_url_allowed(url):
+            raise ValueError("Out-of-scope URL before outbound request")
+
+        # The gate measures each filter independently. Here we time the outbound request and return the duration with its result.
         start_perf = time.perf_counter()
         try:
-            if upper_method == "GET":
-                response = self._session.get(url, **request_kwargs)
-            elif upper_method == "POST":
-                response = self._session.post(url, **request_kwargs)
-            elif upper_method == "PUT":
-                response = self._session.put(url, **request_kwargs)
-            elif upper_method == "HEAD":
-                response = self._session.head(url, **request_kwargs)
-            else:
-                raise ValueError(f"Unsupported HTTP method: {method}")
-
+            request_fn = getattr(self._session, upper_method.lower())
+            response = request_fn(url, **request_kwargs)
             elapsed_ms = round((time.perf_counter() - start_perf) * 1000.0, 3)
-            full_text = response.text or ""
-            full_length = len(full_text)
-            snippet = full_text[:1000]
-
+            body = response.text or ""
+            # Only compact response indicators are retained in the result handed to the evidence layer.
             tags = self._extractor_registry.extract_all(
                 profile=self.profile,
                 status_code=response.status_code,
-                body=full_text[:4000],
+                body=body[:4000],
                 headers=dict(response.headers),
                 endpoint=url,
                 payload_values=payload_values,
-                response_length=full_length,
+                response_length=len(body),
             )
-
             return {
                 "status_code": response.status_code,
-                "response_data": snippet,
-                "response_length": full_length,
+                "response_data": body[:1000],
+                "response_length": len(body),
                 "duration_ms": elapsed_ms,
-                "resolved_url": response.url if isinstance(getattr(response, "url", None), str) and response.url else url,
-                "tags": [t.value for t in tags],
+                "resolved_url": url,
+                "tags": [tag.value for tag in tags],
             }
+        # Transport failures are returned as an error result. The mediator must not convert them into empirical findings.
         except requests.exceptions.RequestException as exc:
-            elapsed_ms = round((time.perf_counter() - start_perf) * 1000.0, 3)
             return {
                 "status_code": 500,
                 "error": str(exc),
                 "response_data": "",
                 "response_length": 0,
-                "duration_ms": elapsed_ms,
+                "duration_ms": round((time.perf_counter() - start_perf) * 1000.0, 3),
                 "resolved_url": url,
                 "tags": [],
             }

@@ -1,9 +1,5 @@
-"""
-Pipeline mediator. Coordinates the closed loop Reasoning to Gate to
-Execution to Evidence Store. Every subsystem talks through this class so
-the reasoning module never holds a reference to the HTTP client and the
-gate never touches the repository directly.
-"""
+"""Coordinate reasoning, gate approval, execution and audit evidence."""
+
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -14,21 +10,19 @@ from contracts.schemas import (
     EvidenceRecord,
     FindingTag,
     GateVerdict,
-    ParamLocation,
     TargetProfile,
+    ParamLocation,
     resolve_profile,
 )
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
-from gate.handlers import VerificationGatePipeline
+from gate.handlers import VerificationGatePipeline, GatePolicyConfig
 from reasoning.llm_adapter import ILLMProvider
 
 
+# The API and console use this view so callers do not need to know the immutable proposal implementation.
 def _proposal_to_dict(proposal: ActionProposal) -> Dict[str, Any]:
-    # _proposal_to_dict flattens an ActionProposal into a plain dict for
-    # the FastAPI response. Free function so the mediator does not carry
-    # serialization logic.
     return {
         "proposal_id": proposal.proposal_id,
         "action_id": proposal.action_id,
@@ -43,21 +37,23 @@ def _proposal_to_dict(proposal: ActionProposal) -> Dict[str, Any]:
             else str(proposal.vuln_class)
         ),
         "vuln_id": proposal.vuln_id,
+        "target_id": proposal.target_id,
+        "param_location": proposal.param_location.value,
         "target_url": proposal.target_url,
         "target_endpoint": proposal.target_endpoint,
         "http_method": proposal.http_method,
         "method": proposal.method,
         "parameter": proposal.parameter,
         "payload": proposal.payload,
-        "param_location": proposal.param_location.value,
         "cited_evidence_ids": list(proposal.cited_evidence_ids),
         "reasoning_note": getattr(proposal, "reasoning_note", ""),
     }
 
 
+# The mediator connects the gate, HTTP client and evidence repository.
 class PipelineMediator:
-    # PipelineMediator wires the four subsystems together and owns the
-    # rejection history the reasoning module reads on the next turn.
+    # All pieces of the loop should agree on one active target.
+    # If the gate and HTTP executor use different profiles, abort during setup rather than waiting for a risky request.
     def __init__(
         self,
         execution_client: HTTPClient,
@@ -67,15 +63,22 @@ class PipelineMediator:
         llm_provider: Optional[ILLMProvider] = None,
         profile: Optional[TargetProfile] = None,
     ) -> None:
-        # __init__ stores every colleague and attaches the audit observer
-        # to the gate so every filter step is logged even if the caller
-        # forgot to wire it.
+        self.profile = profile or getattr(execution_client, "profile", None) or resolve_profile()
+        if not self.profile.authorized or not self.profile.is_url_allowed(execution_client.target_base_url):
+            raise ValueError("The execution client must use an explicitly authorized target profile.")
+        if getattr(execution_client, "profile", self.profile).target_id != self.profile.target_id:
+            raise ValueError("Mediator and executor use different target profiles.")
+        # All components below participate in the same request cycle. The gate remains the only path to execution.
         self.execution_client = execution_client
         self.evidence_repo = evidence_repo
         self.audit_observer = audit_observer
         self.gate_pipeline = gate_pipeline or VerificationGatePipeline(
-            observers=[self.audit_observer]
+            config=GatePolicyConfig.from_profile(self.profile),
+            observers=[self.audit_observer],
         )
+        if self.gate_pipeline.config.target_id != self.profile.target_id:
+            raise ValueError("Mediator and verification gate use different target profiles.")
+        # Avoid subscribing the same audit listener twice when the gate was supplied by the API layer.
         existing_observers = getattr(
             self.gate_pipeline,
             "_observers",
@@ -84,70 +87,56 @@ class PipelineMediator:
         if isinstance(existing_observers, list) and self.audit_observer not in existing_observers:
             existing_observers.append(self.audit_observer)
         self.llm_provider = llm_provider
-        self.profile = profile or resolve_profile()
+        # Failed proposals stay available for the next prompt, so the LLM can change course instead of looping.
         self.rejection_history: List[GateVerdict] = []
 
     @staticmethod
-    def _prepare_execution_target(proposal: ActionProposal) -> tuple[str, Any]:
-        # _prepare_execution_target resolves the outbound URL and payload
-        # based on proposal.param_location. For PATH the payload is
-        # appended to the URL when it is not already there. Everything
-        # else hands the payload dict to HTTPClient which decides where
-        # to put it.
-        endpoint = proposal.target_endpoint
-        loc = proposal.param_location
+    def _prepare_execution_target(proposal: ActionProposal) -> tuple[str, Dict[str, Any]]:
+        """Build the request from the explicit payload location, not a URL guess."""
+        endpoint = proposal.target_url
+        # Path-based probes need special handling because the identifier may be the last URL segment.
+        # Do not also send it as a query value; the executor should see one unambiguous request.
+        if proposal.param_location == ParamLocation.PATH:
+            # Avoid appending a path segment that is already present.
+            suffix = proposal.payload.strip()
+            if suffix and suffix not in urlparse(endpoint).path:
+                endpoint = endpoint.rstrip("/") + "/" + suffix.lstrip("/")
+            return endpoint, {}
 
-        # Path location. Payload is the last URL segment.
-        if loc == ParamLocation.PATH and proposal.payload:
-            payload_str = proposal.payload.strip()
-            if payload_str in endpoint:
-                return endpoint, {}
-            clean_base = endpoint.rstrip("/")
-            clean_seg = payload_str.lstrip("/")
-            return f"{clean_base}/{clean_seg}", {}
-
-        # Structured payload already has its own shape.
+        # Structured bodies are passed through without flattening them into a single string parameter.
         if isinstance(proposal.raw_payload, dict) and proposal.raw_payload:
-            return endpoint, proposal.raw_payload
-
-        # Simple key value.
+            return endpoint, dict(proposal.raw_payload)
         if proposal.parameter and proposal.payload:
             return endpoint, {proposal.parameter: proposal.payload}
-
         return endpoint, {}
 
+    # Keep the older public method name as a thin entry point for FastAPI callers.
     def evaluate_and_execute(self, proposal: ActionProposal) -> Dict[str, Any]:
-        # evaluate_and_execute pulls the current store snapshot, runs the
-        # proposal through the gate and forwards the verdict to
-        # process_proposal.
-        store_records = self.evidence_repo.get_evidence_records()
-        verdict = self.gate_pipeline.evaluate_proposal(
-            proposal=proposal,
-            store_records=store_records,
-        )
-        return self.process_proposal(proposal=proposal, verdict=verdict)
+        return self.process_proposal(proposal=proposal)
 
     def process_proposal(
-        self, proposal: ActionProposal, verdict: GateVerdict
+        self, proposal: ActionProposal, verdict: Optional[GateVerdict] = None
     ) -> Dict[str, Any]:
-        # process_proposal logs the arrival, rejects without executing
-        # when the verdict is negative, otherwise sends the request,
-        # extracts tags, stores the evidence record and returns the
-        # execution summary.
+        # Ignore external approvals. Every request gets a fresh gate verdict.
+        if verdict is not None:
+            raise ValueError("Pre-approved gate verdicts are not accepted.")
+        # Scope evidence to the active target before it reaches the gate. A citation from another target is not valid here.
+        same_target_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
+        verdict = self.gate_pipeline.evaluate_proposal(proposal, same_target_records)
+        # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
         self.audit_observer.notify(
             "PROPOSAL_RECEIVED",
             {
                 "action_id": proposal.action_id,
                 "action_type": proposal.action_type.value,
-                "vuln_id": proposal.vuln_id,
+                "vuln_class": proposal.vuln_class.value,
                 "approved": verdict.approved,
             },
         )
 
+        # The provider needs to know *why* its previous action failed.
+        # Keep the detailed attempt in local history, while API callers get the structured gate verdict and an ordinary reason.
         if not verdict.approved:
-            # Rejection path. Enrich the verdict, append to history so
-            # the next LLM turn sees why it was blocked, persist the
-            # audit entry and return the rejection summary.
             detailed_reason = (
                 f"{verdict.reason or 'Blocked by the Security Verification Gate.'} "
                 f"[Attempted: {proposal.http_method} {proposal.target_url} "
@@ -167,11 +156,13 @@ class PipelineMediator:
                 "action_id": proposal.action_id,
                 "proposal_id": proposal.proposal_id,
                 "status": "REJECTED",
+                "target_id": self.profile.target_id,
                 "failed_stage": verdict.failed_stage,
                 "reason": reason,
                 "filter_traces": [_to_serializable(t) for t in verdict.filter_traces],
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            # Audit denied actions without turning them into EvidenceRecord objects.
             self.evidence_repo.save_evidence(rejection_entry)
             self.audit_observer.notify("ACTION_REJECTED", rejection_entry)
             return {
@@ -181,18 +172,33 @@ class PipelineMediator:
                 "verdict": _to_serializable(verdict),
             }
 
-        # Approved path. Build the execution target, send the request
-        # through the HTTPClient and convert the returned tag strings to
-        # FindingTag enums.
+        # Nothing is dispatched unless the gate approved this exact proposal. The HTTP client validates scope again.
         exec_endpoint, request_payload = self._prepare_execution_target(proposal)
         exec_result = self.execution_client.send_request(
             endpoint=exec_endpoint,
             method=proposal.method,
             payload=request_payload,
             parameter=proposal.parameter,
-            param_location=proposal.param_location,
+            param_location=proposal.param_location.value,
         )
 
+        if exec_result.get("error"):
+            # A connection failure is not evidence from the target. Only log it for diagnosis.
+            # A failed socket call is a diagnostic event, not proof about the target application.
+            failure_entry = {
+                "action_id": proposal.action_id,
+                "proposal_id": proposal.proposal_id,
+                "target_id": self.profile.target_id,
+                "status": "EXECUTION_FAILED",
+                "reason": str(exec_result["error"]),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.evidence_repo.save_evidence(failure_entry)
+            self.audit_observer.notify("EXECUTION_FAILED", failure_entry)
+            return {"result": "execution_error", "execution": exec_result, "verdict": _to_serializable(verdict)}
+
+        # Extractors return text tags; the repository stores the known enum values.
+        # Only known tags become enum values for the current shared contract.
         detected_tags: List[FindingTag] = []
         for raw_tag in exec_result.get("tags", []):
             try:
@@ -200,13 +206,13 @@ class PipelineMediator:
             except ValueError:
                 continue
 
-        # Build the EvidenceRecord, store it in memory and write the
-        # JSON audit entry. Both live under the same evidence id.
+        # Persist a compact route rather than the entire URL, while keeping the target ID on the record.
         parsed_path = urlparse(proposal.target_url).path or "/"
         evidence_id = self.evidence_repo.next_evidence_id()
         resp_text = str(
             exec_result.get("response_data") or exec_result.get("error") or ""
         )
+        # The stored snippet is intentionally short; length and tags retain some context without keeping full HTML.
         resp_len = int(exec_result.get("response_length", len(resp_text)))
         evidence_record = EvidenceRecord(
             evidence_id=evidence_id,
@@ -223,6 +229,10 @@ class PipelineMediator:
             param_location=proposal.param_location.value,
         )
 
+        # Save a compact record for the next LLM turn and the complete outcome for audit.
+        # The LLM only needs a compact evidence record for its next decision.
+        # The audit trail keeps the longer execution result and decision context for inspection by the team.
+        # Both refer back to the same evidence ID.
         self.evidence_repo._records[evidence_id] = evidence_record
         audit_record = {
             "evidence_id": evidence_id,
@@ -232,14 +242,16 @@ class PipelineMediator:
             "endpoint": evidence_record.endpoint,
             "http_method": evidence_record.http_method,
             "parameter": evidence_record.parameter,
-            "param_location": evidence_record.param_location,
             "payload_sent": evidence_record.payload_sent,
-            "vuln_id": proposal.vuln_id,
             "tags": [t.value for t in detected_tags],
             "response_length": resp_len,
+            "target_id": self.profile.target_id,
+            "param_location": proposal.param_location.value,
+            "vuln_id": proposal.vuln_id,
             "execution_result": exec_result,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        # Observers also receive successful action events for the control console and trace files.
         self.evidence_repo.save_evidence(audit_record)
         self.audit_observer.notify("ACTION_EXECUTED", audit_record)
 
@@ -252,14 +264,12 @@ class PipelineMediator:
         }
 
     def run_autonomous_turn(self) -> Dict[str, Any]:
-        # run_autonomous_turn pulls the current evidence, asks the LLM for
-        # a proposal, runs it through evaluate_and_execute and attaches
-        # the proposal to the response so the caller can see what was
-        # attempted.
+        # An autonomous turn needs a provider, but direct proposal evaluation does not.
         if self.llm_provider is None:
             raise RuntimeError("No ILLMProvider configured on PipelineMediator.")
 
-        context_records = self.evidence_repo.get_evidence_records()
+        # Pass the latest evidence and recent gate feedback to the provider; it never gets an execution client.
+        context_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
         proposal = self.llm_provider.generate_proposal(
             context_evidence=context_records,
             rejection_history=self.rejection_history,
