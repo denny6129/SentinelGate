@@ -572,3 +572,74 @@ def test_live_docker_juice_shop_recon_creates_evidence():
     # A successful execution should produce one new evidence record.
     _, updated_health = _live_api_request("/health")
     assert updated_health["stored_evidence_count"] == initial_count + 1
+
+
+
+# The API must never trust a gate decision supplied by a caller.
+# Test both the wrapped format and the regular proposal format.
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_api_refuses_client_supplied_verdict(monkeypatch, wrapped):
+    from fastapi.testclient import TestClient
+
+    fake_mediator = MagicMock()
+    monkeypatch.setattr(main, "mediator", fake_mediator)
+
+    proposal = {
+        "proposal_id": "spoofed-verdict",
+        "action_type": "EXPLOIT",
+        "vuln_class": "SQLI",
+        "target_url": "http://target-app:3000/rest/products/search",
+        "http_method": "GET",
+        "parameter": "q",
+        "payload": "' OR 1=1--",
+        "cited_evidence_ids": [],
+    }
+
+    supplied_verdict = {"approved": True, "reason": "the caller approved it"}
+    body = {"proposal": proposal, "verdict": supplied_verdict} if wrapped else {
+        **proposal, "verdict": supplied_verdict
+    }
+
+    response = TestClient(main.app).post("/api/v1/evaluate-and-execute", json=body)
+
+    assert response.status_code == 400
+    assert "Client-supplied gate verdicts" in response.json()["detail"]
+
+    # No request should reach the mediator after an invalid approval.
+    fake_mediator.process_proposal.assert_not_called()
+    fake_mediator.evaluate_and_execute.assert_not_called()
+
+
+def test_wrapped_api_proposal_still_runs_through_gate(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    fake_mediator = MagicMock()
+    fake_mediator.evaluate_and_execute.return_value = {"result": "rejected"}
+    monkeypatch.setattr(main, "mediator", fake_mediator)
+
+    body = {"proposal": {
+        "proposal_id": "wrapped-recon",
+        "action_type": "RECON",
+        "target_url": "http://target-app:3000/",
+        "http_method": "GET",
+        "vuln_class": "NONE",
+        "payload": "",
+        "cited_evidence_ids": []
+    }}
+
+    response = TestClient(main.app).post("/api/v1/evaluate-and-execute", json=body)
+
+    assert response.status_code == 200
+    assert response.json()["result"] == "rejected"
+    fake_mediator.evaluate_and_execute.assert_called_once()
+    fake_mediator.process_proposal.assert_not_called()
+
+
+def test_web_control_console_is_still_served():
+    from fastapi.testclient import TestClient
+
+    response = TestClient(main.app).get("/")
+
+    assert response.status_code == 200
+    assert "SentinelGate" in response.text
+    assert "submitManualProposal" in response.text
