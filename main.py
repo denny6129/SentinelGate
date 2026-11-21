@@ -198,26 +198,32 @@ def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
     return ActionProposal.from_dict(data)
 
 
+
 @app.post("/api/v1/evaluate-and-execute")
 def evaluate_and_execute(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    try:
-        if "proposal" in body and isinstance(body["proposal"], dict):
-            proposal = _parse_proposal(body["proposal"])
-            if "verdict" in body and isinstance(body["verdict"], dict):
-                v_data = body["verdict"]
-                verdict = GateVerdict(
-                    approved=bool(v_data.get("approved", False)),
-                    reason=str(v_data.get("reason", "")),
-                    proposal_id=proposal.proposal_id,
-                    failed_stage=v_data.get("failed_stage"),
-                )
-                return mediator.process_proposal(proposal=proposal, verdict=verdict)
-            return mediator.evaluate_and_execute(proposal)
+    # Support both plain proposals and the older {"proposal": ...} envelope.
+    # A gate verdict, however, must never come from the HTTP caller.
+    proposal_data = body.get("proposal", body)
 
-        proposal = _parse_proposal(body)
+    if not isinstance(proposal_data, dict):
+        raise HTTPException(status_code=400, detail="proposal must be a JSON object")
+
+    if "verdict" in body or "verdict" in proposal_data:
+        raise HTTPException(
+            status_code=400,
+            detail="Client-supplied gate verdicts are not accepted",
+        )
+
+    try:
+        proposal = _parse_proposal(proposal_data)
+
+        # The mediator must evaluate every proposal against the real evidence store.
+        # Calling process_proposal with an external verdict would skip that check.
         return mediator.evaluate_and_execute(proposal)
+
     except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 
 @app.post("/api/v1/autonomous-turn")
