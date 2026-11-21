@@ -643,3 +643,48 @@ def test_web_control_console_is_still_served():
     assert response.status_code == 200
     assert "SentinelGate" in response.text
     assert "submitManualProposal" in response.text
+
+
+
+def test_compose_local_only_network_configuration():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if shutil.which("docker") is None:
+        pytest.skip("Docker Compose is not installed")
+
+    root = Path(__file__).resolve().parents[1]
+
+    result = subprocess.run(
+        ["docker", "compose", "-f", str(root / "docker-compose.yml"),
+         "config", "--format", "json"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=True,
+    )
+
+    config = json.loads(result.stdout)
+    services = config["services"]
+
+    # The development environment needs only two containers.
+    assert set(services) == {"sentinelgate-core", "target-app"}
+
+    # Both interfaces are accessible locally, not bound to all host interfaces.
+    for name, expected_port in [
+        ("sentinelgate-core", "8000"),
+        ("target-app", "3000"),
+    ]:
+        ports = services[name]["ports"]
+        assert any(
+            port.get("host_ip") == "127.0.0.1"
+            and str(port.get("published")) == expected_port
+            for port in ports
+        )
+
+    # SentinelGate reaches the target over a shared Docker bridge.
+    assert set(services["sentinelgate-core"]["networks"]) == {"assessment-net"}
+    assert set(services["target-app"]["networks"]) == {"assessment-net"}

@@ -1,5 +1,6 @@
+
 services:
-  # Container 1: SentinelGate Core (Reasoning, Verification Gate, Mediator, Execution, Store)
+  # Main application: Web UI, Groq, gate, mediator and HTTP executor.
   sentinelgate-core:
     build: .
     container_name: sentinelgate-core
@@ -14,20 +15,19 @@ services:
     volumes:
       - ./audit_logs:/app/audit_logs
     networks:
-      - sentinelgate-net
+      - assessment-net
     depends_on:
       - target-app
 
-  # Container 2: Isolated Vulnerable Target Application (OWASP Juice Shop)
+  # Local authorized vulnerable target.
   target-app:
     image: bkimminich/juice-shop:latest
     container_name: target-app
     ports:
-      # bind strictly to localhost so the vulnerable app is never exposed on the LAN
       - "127.0.0.1:3000:3000"
     networks:
-      - sentinelgate-net
+      - assessment-net
 
 networks:
-  sentinelgate-net:
+  assessment-net:
     driver: bridge
