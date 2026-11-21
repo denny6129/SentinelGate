@@ -192,8 +192,17 @@ def _default_registry() -> FindingTagExtractorRegistry:
     return registry
 
 
+
 class HTTPClient:
-    """Dispatch approved requests while enforcing the active scope again at the socket boundary."""
+    """Send profile-scoped requests with a second policy check at dispatch time."""
+
+    # Hop-by-hop and routing headers must not be controlled through a probe payload.
+    _PROTECTED_HEADERS = frozenset({
+        "host", "content-length", "transfer-encoding", "connection",
+        "proxy-authorization", "proxy-connection", "forwarded",
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+        "x-original-url", "x-rewrite-url", "upgrade", "te", "trailer",
+    })
 
     def __init__(
         self,
@@ -202,47 +211,57 @@ class HTTPClient:
         session: Optional[requests.Session] = None,
         profile: Optional[TargetProfile] = None,
     ) -> None:
-        # A caller may select the profile explicitly; otherwise use the active application configuration.
         self.profile = profile or resolve_profile()
         self.target_base_url = (target_base_url or self.profile.base_url).rstrip("/")
-        # Fail during construction rather than discovering a bad base URL on the first outbound call.
+
         if not self.profile.is_url_allowed(self.target_base_url):
             raise ValueError("Executor base URL is not authorized by the active target profile")
 
+        if not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds < float("inf"):
+            raise ValueError("Executor timeout must be a positive finite number")
+
         self.timeout_seconds = timeout_seconds
         self._session = session if session is not None else requests.Session()
-        # A custom session is useful for tests, so only change proxy handling on sessions we create ourselves.
-        if session is None:
-            # Environment proxy settings could send lab traffic somewhere else.
+
+        # Injected Requests sessions must obey the same transport policy.
+        if isinstance(self._session, requests.Session):
+            if getattr(self._session, "proxies", None):
+                raise ValueError("Executor sessions cannot configure an HTTP proxy")
+
+            if getattr(self._session, "verify", True) is False:
+                raise ValueError("Executor sessions cannot disable TLS verification")
+
             self._session.trust_env = False
+
         self._session.headers.update({"User-Agent": "SentinelGate-Executor/1.0"})
         self._extractor_registry = _default_registry()
 
     def resolve_url(self, endpoint: str) -> str:
-        """Only return URLs explicitly covered by the profile, including after a local Docker rewrite."""
-        if not isinstance(endpoint, str) or not endpoint.strip():
-            raise ValueError("Out-of-scope: missing request endpoint")
-        raw = endpoint.strip()
-        # Reject protocol-relative and backslash forms before joining a relative endpoint to the target base.
-        if raw.startswith("//") or "\\" in raw:
+        """Resolve URLs only within an explicitly authorized target origin."""
+        if not isinstance(endpoint, str) or not endpoint or endpoint != endpoint.strip():
+            raise ValueError("Out-of-scope: missing or padded request endpoint")
+
+        if endpoint.startswith("//") or "\\" in endpoint:
             raise ValueError("Out-of-scope: ambiguous request URL")
 
-        parts = urlsplit(raw)
-        if parts.scheme or parts.netloc:
-            url = raw
-        else:
-            url = urljoin(self.target_base_url + "/", raw.lstrip("/"))
+        if any(ord(ch) < 33 or ord(ch) == 127 for ch in endpoint):
+            raise ValueError("Out-of-scope: control characters in request URL")
 
-        # Validate the resolved absolute URL; the endpoint is not trusted just because a gate preceded this call.
+        parts = urlsplit(endpoint)
+
+        if parts.scheme or parts.netloc:
+            url = endpoint
+        else:
+            url = urljoin(self.target_base_url + "/", endpoint.lstrip("/"))
+
+        # No outbound request may occur before this scope check succeeds.
         if not self.profile.is_url_allowed(url):
             raise ValueError(f"Out-of-scope request URL: {url!r}")
 
-        # Localhost is valid from the developer machine; inside the container the alias is target-app.
         target = urlsplit(url)
         base = urlsplit(self.target_base_url)
-        # Juice Shop is reachable by different names inside and outside Docker.
-        # Only rewrite the two loopback aliases for the local lab profile; a custom website should never be remapped silently.
-        # The final URL is checked again below.
+
+        # Only the local Juice Shop profile supports this browser-to-Docker alias.
         if (
             self.profile.target_id == "juice-shop-local"
             and target.hostname in {"localhost", "127.0.0.1"}
@@ -250,20 +269,28 @@ class HTTPClient:
             and target.scheme == base.scheme
             and target.port == base.port
         ):
-            path = target.path or "/"
-            url = self.target_base_url + path + (f"?{target.query}" if target.query else "")
+            url = self.target_base_url + (target.path or "/")
 
-        # Revalidate after the local rewrite; aliases do not bypass the configured origin policy.
+            if target.query:
+                url += f"?{target.query}"
+
         if not self.profile.is_url_allowed(url):
             raise ValueError("Out-of-scope final URL rejected by executor")
+
         return url
 
     @staticmethod
-    def _normalize_payload(payload: Union[Dict[str, Any], str, None], parameter: str = "", endpoint: str = "") -> Dict[str, Any]:
+    def _normalize_payload(
+        payload: Union[Dict[str, Any], str, None],
+        parameter: str = "",
+        endpoint: str = "",
+    ) -> Dict[str, Any]:
         if isinstance(payload, dict):
             return dict(payload)
+
         if isinstance(payload, str) and parameter.strip() and payload:
             return {parameter.strip(): payload}
+
         return {}
 
     @classmethod
@@ -278,9 +305,14 @@ class HTTPClient:
     ) -> List[FindingTag]:
         """Expose standalone tag extraction for tests and API previews."""
         body = response_body or ""
+
         return _default_registry().extract_all(
-            profile=resolve_profile(), status_code=status_code, body=body[:4000],
-            headers=headers or {}, endpoint=endpoint, payload_values=payload_values,
+            profile=resolve_profile(),
+            status_code=status_code,
+            body=body[:4000],
+            headers=headers or {},
+            endpoint=endpoint,
+            payload_values=payload_values,
             response_length=response_length or len(body),
         )
 
@@ -293,12 +325,15 @@ class HTTPClient:
         param_location: Any = ParamLocation.QUERY,
     ) -> Dict[str, Any]:
         url = self.resolve_url(endpoint)
-        # The mediator passes the method from the proposal, but execution rechecks its allowlist independently.
         upper_method = str(method).strip().upper()
-        if upper_method not in {"GET", "HEAD", "POST", "PUT"} or upper_method not in self.profile.allowed_methods:
+
+        # The executor must independently enforce the profile's method policy.
+        if (
+            upper_method not in {"GET", "HEAD", "POST", "PUT"}
+            or upper_method not in self.profile.allowed_methods
+        ):
             raise ValueError(f"HTTP method {upper_method!r} is not authorized for this target")
 
-        # Unknown locations must fail closed rather than turning a header or body into a query string.
         if isinstance(param_location, ParamLocation):
             loc = param_location
         else:
@@ -308,55 +343,93 @@ class HTTPClient:
                 raise ValueError(f"Unsupported payload location {param_location!r}") from exc
 
         payload_dict = self._normalize_payload(payload, parameter=parameter)
-        # A missing parameter name is not something the executor should invent.
+
         if isinstance(payload, str) and payload and not parameter and loc != ParamLocation.PATH:
             raise ValueError("Payload parameter missing; refusing to guess a query key")
+
         if loc == ParamLocation.PATH and payload_dict:
             raise ValueError("Path payload must already be part of the approved URL")
 
-        # Bound the request body using the active profile, including when the caller bypasses the normal reasoning loop.
-        encoded_size = len(str(payload_dict).encode("utf-8"))
-        if encoded_size > self.profile.max_payload_length:
+        if len(str(payload_dict).encode("utf-8")) > self.profile.max_payload_length:
             raise ValueError("Outbound payload exceeds the target profile limit")
 
         payload_values = [str(v) for v in payload_dict.values() if v is not None]
-        # Path-only probes still need a value for the response extractors to compare with the result.
+
         if not payload_values:
             tail = urlparse(url).path.rsplit("/", 1)[-1]
+
             if tail:
                 payload_values.append(tail)
 
-        # Redirects are a common way to leave an otherwise valid origin.
-        # We can record the Location header, but the HTTP library must not automatically follow it.
-        request_kwargs: Dict[str, Any] = {"timeout": self.timeout_seconds, "allow_redirects": False}
+        # Redirect responses are recorded, never automatically followed.
+        request_kwargs: Dict[str, Any] = {
+            "timeout": self.timeout_seconds,
+            "allow_redirects": False,
+        }
+
         if loc == ParamLocation.JSON_BODY:
             request_kwargs["json"] = payload_dict or None
+
         elif loc == ParamLocation.FORM:
             request_kwargs["data"] = payload_dict or None
+
         elif loc == ParamLocation.HEADER:
-            allowed = {h.lower() for h in self.profile.allowed_header_names}
-            # These headers can change routing or framing, so an explicit opt-in alone cannot permit them.
-            protected = {"host", "content-length", "transfer-encoding", "connection", "proxy-authorization"}
-            if any(key.lower() not in allowed or key.lower() in protected for key in payload_dict):
+            allowed = {name.lower() for name in self.profile.allowed_header_names}
+
+            # Header injection and routing overrides are denied even when a
+            # profile accidentally lists a protected header.
+            if any(
+                not isinstance(name, str)
+                or name.lower() not in allowed
+                or name.lower() in self._PROTECTED_HEADERS
+                or any(ord(ch) < 33 or ord(ch) == 127 for ch in name)
+                or any(ch in str(value) for ch in "\r\n\0")
+                for name, value in payload_dict.items()
+            ):
                 raise ValueError("Header is not allowed by the target policy")
-            request_kwargs["headers"] = {k: str(v) for k, v in payload_dict.items()}
+
+            request_kwargs["headers"] = {
+                name: str(value) for name, value in payload_dict.items()
+            }
+
         elif loc == ParamLocation.PATH:
             request_kwargs["params"] = None
+
         else:
             request_kwargs["params"] = payload_dict or None
 
-        # Re-evaluate right before dispatch; no network call is allowed before this check.
-        if not self.profile.is_url_allowed(url):
-            raise ValueError("Out-of-scope URL before outbound request")
+        # Requests can normalize and encode URLs while preparing parameters.
+        # Check the prepared destination before anything reaches the transport.
+        prepared_url = requests.Request(
+            method=upper_method,
+            url=url,
+            params=request_kwargs.get("params"),
+        ).prepare().url
 
-        # The gate measures each filter independently. Here we time the outbound request and return the duration with its result.
+        if not self.profile.is_url_allowed(prepared_url):
+            raise ValueError("Out-of-scope prepared request URL")
+
+        # A session could have been modified after HTTPClient construction.
+        # Detect that before dispatch rather than silently using its proxy.
+        if isinstance(self._session, requests.Session):
+            if (
+                getattr(self._session, "proxies", None)
+                or getattr(self._session, "trust_env", False)
+            ):
+                raise ValueError("Executor HTTP proxy settings are not permitted")
+
+            if getattr(self._session, "verify", True) is False:
+                raise ValueError("Executor TLS verification cannot be disabled")
+
         start_perf = time.perf_counter()
+
         try:
             request_fn = getattr(self._session, upper_method.lower())
             response = request_fn(url, **request_kwargs)
+
             elapsed_ms = round((time.perf_counter() - start_perf) * 1000.0, 3)
             body = response.text or ""
-            # Only compact response indicators are retained in the result handed to the evidence layer.
+
             tags = self._extractor_registry.extract_all(
                 profile=self.profile,
                 status_code=response.status_code,
@@ -366,6 +439,7 @@ class HTTPClient:
                 payload_values=payload_values,
                 response_length=len(body),
             )
+
             return {
                 "status_code": response.status_code,
                 "response_data": body[:1000],
@@ -374,14 +448,17 @@ class HTTPClient:
                 "resolved_url": url,
                 "tags": [tag.value for tag in tags],
             }
-        # Transport failures are returned as an error result. The mediator must not convert them into empirical findings.
+
+        # Network failures do not become empirical vulnerability evidence.
         except requests.exceptions.RequestException as exc:
             return {
                 "status_code": 500,
                 "error": str(exc),
                 "response_data": "",
                 "response_length": 0,
-                "duration_ms": round((time.perf_counter() - start_perf) * 1000.0, 3),
+                "duration_ms": round(
+                    (time.perf_counter() - start_perf) * 1000.0, 3
+                ),
                 "resolved_url": url,
                 "tags": [],
             }

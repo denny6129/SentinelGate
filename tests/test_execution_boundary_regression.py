@@ -125,3 +125,114 @@ def test_mediator_denied_proposal_does_not_call_executor(profile, tmp_path):
     # A rejection belongs in the audit stream, never among empirical findings.
     assert not repo.get_evidence_records(target_id="executor-lab")
     assert any(event["event_type"] == "ACTION_REJECTED" for event in observer.events)
+
+
+# Executor transport policy must not depend on who created the session.
+def test_injected_requests_session_disables_environment_proxy(monkeypatch, profile):
+    import requests
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
+
+    session = requests.Session()
+    assert session.trust_env is True
+
+    HTTPClient(profile=profile, session=session)
+
+    assert session.trust_env is False
+
+
+def test_configured_session_proxy_is_rejected_before_any_request(profile):
+    import requests
+
+    session = requests.Session()
+    session.proxies["http"] = "http://proxy.invalid:8080"
+
+    with pytest.raises(ValueError, match="proxy"):
+        HTTPClient(profile=profile, session=session)
+
+
+def test_session_proxy_added_later_is_rejected_without_dispatch(profile, monkeypatch):
+    import requests
+
+    session = requests.Session()
+    executor = HTTPClient(profile=profile, session=session)
+
+    calls = []
+    monkeypatch.setattr(session, "get", lambda *args, **kwargs: calls.append(args))
+
+    session.proxies["http"] = "http://proxy.invalid:8080"
+
+    with pytest.raises(ValueError, match="proxy"):
+        executor.send_request("/health")
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [" /health", "/health ", "/hea\nlth", "/hea\tlth"],
+)
+def test_endpoint_whitespace_or_control_bytes_rejected_before_dispatch(client, endpoint):
+    executor, session = client
+
+    with pytest.raises(ValueError, match="Out-of-scope"):
+        executor.send_request(endpoint)
+
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Host", "Forwarded", "X-Forwarded-Host", "Proxy-Connection"],
+)
+def test_routing_headers_rejected_even_when_listed_in_profile(profile, header):
+    from dataclasses import replace
+
+    # Even an explicit allowlist entry must not enable dangerous routing headers.
+    custom_profile = replace(
+        profile,
+        allowed_header_names=frozenset({header.lower()}),
+    )
+
+    session = RecordingSession()
+    executor = HTTPClient(profile=custom_profile, session=session)
+
+    with pytest.raises(ValueError, match="Header is not allowed"):
+        executor.send_request(
+            "/health",
+            parameter=header,
+            payload="attacker.invalid",
+            param_location="header",
+        )
+
+    assert session.calls == []
+
+
+def test_header_newlines_rejected_without_transport(client):
+    executor, session = client
+
+    with pytest.raises(ValueError, match="Header is not allowed"):
+        executor.send_request(
+            "/health",
+            parameter="X-Test-Marker",
+            payload="ok\r\nHost: attacker.invalid",
+            param_location="header",
+        )
+
+    assert session.calls == []
+
+
+def test_safe_header_probe_still_works(client):
+    executor, session = client
+
+    result = executor.send_request(
+        "/health",
+        parameter="X-Test-Marker",
+        payload="safe",
+        param_location="header",
+    )
+
+    assert result["status_code"] == 200
+    assert session.calls[0][2]["headers"] == {"X-Test-Marker": "safe"}
+    assert session.calls[0][2]["allow_redirects"] is False
