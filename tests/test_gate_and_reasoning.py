@@ -647,14 +647,16 @@ def test_real_world_variant_matrix_across_all_five_cwes(
 
 # Live Groq integration test.
 # Keep this separate from the ordinary unit tests so we don't waste API quota every time pytest runs.
+
 def test_live_groq_proposal_passes_through_gate_without_execution(monkeypatch):
     import os
     from dotenv import load_dotenv
 
-    from contracts.schemas import resolve_profile
+    from contracts.schemas import ActionType, resolve_profile
     from gate.handlers import GatePolicyConfig, VerificationGatePipeline
     from reasoning.llm_adapter import GroqLLMAdapter
 
+    # Keep live API calls optional, otherwise every pytest run would consume Groq tokens.
     if os.getenv("SG_GROQ_TEST") != "1":
         pytest.skip("Set SG_GROQ_TEST=1 to run the live Groq test")
 
@@ -666,8 +668,8 @@ def test_live_groq_proposal_passes_through_gate_without_execution(monkeypatch):
 
     profile = resolve_profile(os.getenv("TARGET_PROFILE_ID"))
 
-    # A small output budget is enough for one structured proposal.
-    # This test calls the model once and intentionally avoids the circuit breaker retry wrapper.
+    # Only one model request is needed to check the reasoning and parsing pipeline.
+    # Avoid the retry decorator here so failed calls don't waste our limited API quota.
     monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "384")
 
     adapter = GroqLLMAdapter(
@@ -680,8 +682,8 @@ def test_live_groq_proposal_passes_through_gate_without_execution(monkeypatch):
         rejection_history=[],
     )
 
-    # The proposal is untrusted even when it comes from a legitimate provider.
-    # Feed it through the same deterministic gate we use in the normal pipeline.
+    # The model can propose any vulnerability, but the gate must independently
+    # evaluate the request before it ever reaches the HTTP execution module.
     gate = VerificationGatePipeline(
         config=GatePolicyConfig.from_profile(profile)
     )
@@ -691,9 +693,23 @@ def test_live_groq_proposal_passes_through_gate_without_execution(monkeypatch):
     assert proposal.target_id == profile.target_id
     assert isinstance(verdict.approved, bool)
 
-    # Neither the mediator nor HTTPClient is invoked here, so no requests reach the target.
+    # No reconnaissance evidence exists in this test.
+    # An EXPLOIT must therefore be denied regardless of its vulnerability name or payload.
+    if proposal.action_type == ActionType.EXPLOIT:
+        assert not verdict.approved, "The gate approved an exploit without evidence"
+
+    if verdict.approved:
+        assert proposal.action_type == ActionType.RECON
+        assert profile.is_url_allowed(proposal.target_url)
+
+    # Show the actual proposal and decision so we can inspect different model outputs.
+    # This does not call the mediator or execute any HTTP requests against the target.
     print(f"\nModel: {adapter.model}")
-    print(f"Proposal: {proposal.http_method} {proposal.target_url}")
+    print(f"Target: {proposal.target_id}")
+    print(f"Action: {proposal.action_type.value}")
+    print(f"Method: {proposal.http_method}")
+    print(f"URL: {proposal.target_url}")
     print(f"Vulnerability: {proposal.vuln_id}")
+    print(f"Evidence cited: {proposal.cited_evidence_ids}")
     print(f"Gate decision: {'ALLOW' if verdict.approved else 'DENY'}")
     print(f"Reason: {verdict.reason}")
