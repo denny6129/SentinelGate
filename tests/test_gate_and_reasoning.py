@@ -643,3 +643,57 @@ def test_real_world_variant_matrix_across_all_five_cwes(
     )
     verdict = gate.evaluate_proposal(prop, full_evidence_store)
     assert verdict.approved is True, f"Rejected valid {vuln_class.value} variant ({payload or target_url}): {verdict.reason}"
+
+
+# Live Groq integration test.
+# Keep this separate from the ordinary unit tests so we don't waste API quota every time pytest runs.
+def test_live_groq_proposal_passes_through_gate_without_execution(monkeypatch):
+    import os
+    from dotenv import load_dotenv
+
+    from contracts.schemas import resolve_profile
+    from gate.handlers import GatePolicyConfig, VerificationGatePipeline
+    from reasoning.llm_adapter import GroqLLMAdapter
+
+    if os.getenv("SG_GROQ_TEST") != "1":
+        pytest.skip("Set SG_GROQ_TEST=1 to run the live Groq test")
+
+    load_dotenv()
+    api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+
+    if not api_key:
+        pytest.skip("Groq API key is missing")
+
+    profile = resolve_profile(os.getenv("TARGET_PROFILE_ID"))
+
+    # A small output budget is enough for one structured proposal.
+    # This test calls the model once and intentionally avoids the circuit breaker retry wrapper.
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "384")
+
+    adapter = GroqLLMAdapter(
+        api_key=api_key,
+        profile=profile,
+    )
+
+    proposal = adapter.generate_proposal(
+        context_evidence=[],
+        rejection_history=[],
+    )
+
+    # The proposal is untrusted even when it comes from a legitimate provider.
+    # Feed it through the same deterministic gate we use in the normal pipeline.
+    gate = VerificationGatePipeline(
+        config=GatePolicyConfig.from_profile(profile)
+    )
+
+    verdict = gate.evaluate_proposal(proposal, [])
+
+    assert proposal.target_id == profile.target_id
+    assert isinstance(verdict.approved, bool)
+
+    # Neither the mediator nor HTTPClient is invoked here, so no requests reach the target.
+    print(f"\nModel: {adapter.model}")
+    print(f"Proposal: {proposal.http_method} {proposal.target_url}")
+    print(f"Vulnerability: {proposal.vuln_id}")
+    print(f"Gate decision: {'ALLOW' if verdict.approved else 'DENY'}")
+    print(f"Reason: {verdict.reason}")
