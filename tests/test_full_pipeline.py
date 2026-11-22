@@ -833,3 +833,103 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch):
     assert getattr(adapter, "_profile", None) is new_profile
 
     main.http_client._session.close()
+
+
+
+def test_manual_console_uses_profile_routes_not_juiceshop_defaults():
+    from fastapi.testclient import TestClient
+
+    html = TestClient(main.app).get("/").text
+
+    assert 'id="manEndpointPreset"' in html
+    assert "function applyManualTargetPolicy(policy)" in html
+    assert "function chooseManualEndpoint()" in html
+    assert "applyManualTargetPolicy(policy);" in html
+
+    assert 'id="manUrl" value=""' in html
+    assert 'id="manParam" value=""' in html
+    assert 'id="manPayload" value=""' in html
+
+    assert "Run 10-Turn Campaign" in html
+    assert "Run 10-Turn Full Campaign (All 5 CWEs)" not in html
+
+
+def test_manual_routes_follow_custom_authorized_profile(monkeypatch):
+    from dataclasses import replace
+    from fastapi.testclient import TestClient
+
+    base = main.active_profile
+    url = "http://approved-university.test:8087"
+
+    custom = replace(
+        base,
+        target_id="university-target",
+        base_url=url,
+        allowed_hosts=frozenset({"approved-university.test"}),
+        allowed_ports=frozenset({8087}),
+        allowed_origins=frozenset({url}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        attack_surface=(
+            ("/health", "GET", "", "Read-only health route"),
+        ),
+    )
+
+    monkeypatch.setattr(main, "active_profile", custom)
+
+    response = TestClient(main.app).get(
+        "/api/v1/target-policy"
+    )
+
+    assert response.status_code == 200
+
+    policy = response.json()
+
+    assert policy["target_id"] == "university-target"
+    assert policy["allowed_methods"] == ["GET", "HEAD"]
+
+    assert policy["attack_surface"] == [
+        {
+            "path": "/health",
+            "method": "GET",
+            "parameter": "",
+            "description": "Read-only health route",
+        }
+    ]
+
+
+def test_empty_target_surface_is_supported(monkeypatch):
+    from dataclasses import replace
+    from fastapi.testclient import TestClient
+
+    custom = replace(
+        main.active_profile,
+        attack_surface=(),
+    )
+
+    monkeypatch.setattr(main, "active_profile", custom)
+
+    response = TestClient(main.app).get(
+        "/api/v1/target-policy"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["attack_surface"] == []
+
+    html = TestClient(main.app).get("/").text
+
+    assert "Target root / custom URL" in html
+    assert "No declared routes" in html
+
+
+def test_manual_ui_preserves_gate_execution_boundary():
+    from fastapi.testclient import TestClient
+
+    html = TestClient(main.app).get("/").text
+
+    assert "function openSelectedTarget()" in html
+    assert 'id="campaignSurfaceInfo"' in html
+
+    assert (
+        "fetch('/api/v1/evaluate-and-execute'"
+        in html
+    )
