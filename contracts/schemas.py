@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 from abc import ABC, abstractmethod
@@ -139,6 +140,10 @@ class TargetProfile:
     # Header payloads need their own opt-in list; they should never inherit permission just because GET is allowed.
     allowed_header_names: FrozenSet[str] = frozenset()
 
+    # Destination networks belong to the target, not its application name.
+    # Empty ranges permit globally routable IPs only at the transport layer.
+    allowed_ip_cidrs: FrozenSet[str] = frozenset()
+
     def is_host_allowed(self, host: str) -> bool:
         # DNS hostnames are case-insensitive. Ignore a trailing dot too, then compare with the configured names.
         allowed = {h.lower().rstrip(".") for h in self.allowed_hosts}
@@ -237,6 +242,14 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
             "http://localhost:3000",
             "http://127.0.0.1:3000",
         }),
+        allowed_ip_cidrs=frozenset({
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "::1/128",
+            "fc00::/7",
+        }),
         scope_description="Local OWASP Juice Shop lab only.",
     ),
     "dvwa-local": TargetProfile(
@@ -259,6 +272,14 @@ TARGET_PROFILES: Dict[str, TargetProfile] = {
             "http://dvwa:80",
             "http://localhost:8080",
             "http://127.0.0.1:8080",
+        }),
+        allowed_ip_cidrs=frozenset({
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "::1/128",
+            "fc00::/7",
         }),
         scope_description="Local DVWA lab only.",
     ),
@@ -329,6 +350,27 @@ def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
     if not methods or max_payload_length <= 0:
         raise ValueError("Custom target profile needs at least one method and a positive payload limit.")
 
+    raw_cidrs = os.getenv("TARGET_ALLOWED_IP_CIDRS", "").strip()
+    ip_ranges = frozenset()
+
+    if raw_cidrs:
+        entries = [item.strip() for item in raw_cidrs.split(",")]
+
+        if not all(entries):
+            raise ValueError(
+                "TARGET_ALLOWED_IP_CIDRS contains an empty range."
+            )
+
+        try:
+            ip_ranges = frozenset(
+                str(ipaddress.ip_network(item, strict=False))
+                for item in entries
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "TARGET_ALLOWED_IP_CIDRS contains an invalid range."
+            ) from exc
+
     profile = TargetProfile(
         target_id=selected_id,
         base_url=base_url.rstrip("/"),
@@ -339,6 +381,7 @@ def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
         max_payload_length=max_payload_length,
         authorized=True,
         allowed_origins=origins,
+        allowed_ip_cidrs=ip_ranges,
         scope_description="Explicitly acknowledged custom target scope.",
         allowed_header_names=frozenset(
             h.strip().lower() for h in os.getenv("TARGET_ALLOWED_HEADERS", "").split(",")

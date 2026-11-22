@@ -854,3 +854,45 @@ def test_recon_cannot_hide_an_obvious_active_payload(profile):
     verdict = evaluate(profile, proposal)
     assert not verdict.approved
     assert verdict.failed_stage == "VulnerabilityStrategyFilter"
+
+
+
+def test_custom_profile_explicit_ip_ranges(monkeypatch):
+    from contracts.schemas import resolve_profile
+
+    monkeypatch.setenv(
+        "TARGET_BASE_URL", "http://university-lab.test:8087"
+    )
+    monkeypatch.setenv("TARGET_SCOPE_ACKNOWLEDGED", "true")
+    monkeypatch.setenv(
+        "TARGET_ALLOWED_IP_CIDRS",
+        "10.77.0.0/16,fd42:1234::/32",
+    )
+
+    profile = resolve_profile("authorized-university-lab")
+
+    assert profile.authorized
+    assert profile.target_id == "authorized-university-lab"
+    assert profile.allowed_ip_cidrs == frozenset({
+        "10.77.0.0/16",
+        "fd42:1234::/32",
+    })
+    assert profile.is_url_allowed(
+        "http://university-lab.test:8087/"
+    )
+
+
+def test_custom_profile_bad_cidr_rejected(monkeypatch):
+    from contracts.schemas import resolve_profile
+
+    monkeypatch.setenv(
+        "TARGET_BASE_URL", "http://university-lab.test:8087"
+    )
+    monkeypatch.setenv("TARGET_SCOPE_ACKNOWLEDGED", "true")
+    monkeypatch.setenv(
+        "TARGET_ALLOWED_IP_CIDRS",
+        "10.77.0.0/16,not-a-network",
+    )
+
+    with pytest.raises(ValueError, match="TARGET_ALLOWED_IP_CIDRS"):
+        resolve_profile("authorized-university-lab")
