@@ -1749,3 +1749,238 @@ def test_sg_atomic_audit_repeated_events_never_replace_history(
 
     assert len(repo.get_all_evidences()) == 15
     assert not list(tmp_path.glob("*.tmp"))
+
+
+
+# Second-target portability: no DNS or external HTTP calls.
+
+def _sg_portable_profile():
+    from contracts.schemas import TargetProfile
+
+    return TargetProfile(
+        target_id="secondary-demo-lab",
+        base_url="http://second-lab.test:8087",
+        allowed_hosts=frozenset({
+            "second-lab.test",
+            "another-lab.test",
+        }),
+        allowed_schemes=frozenset({"http", "https"}),
+        allowed_ports=frozenset({8087, 9090}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        allowed_origins=frozenset({
+            "http://second-lab.test:8087",
+        }),
+        authorized=True,
+        attack_surface=(
+            ("/health", "GET", "", "Read-only health check"),
+        ),
+        scope_description="Authorized synthetic second test target",
+    )
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://second-lab.test:9090/health",
+    "http://another-lab.test:8087/health",
+    "https://second-lab.test:8087/health",
+    "http://second-lab.test:8087@evil.test/health",
+    "http://second-lab.test:8087/health#fragment",
+    "//evil.test/health",
+    " http://second-lab.test:8087/health ",
+])
+def test_sg_portable_profile_blocks_unapproved_url(bad_url):
+    from unittest.mock import MagicMock
+    from execution.http_client import HTTPClient
+
+    profile = _sg_portable_profile()
+    session = MagicMock()
+    session.headers = {}
+
+    client = HTTPClient(
+        profile=profile,
+        target_base_url=profile.base_url,
+        session=session,
+    )
+
+    with pytest.raises(ValueError):
+        client.resolve_url(bad_url)
+
+    session.get.assert_not_called()
+    session.post.assert_not_called()
+
+
+def test_sg_portable_profile_accepts_authorized_relative_url():
+    from unittest.mock import MagicMock
+    from execution.http_client import HTTPClient
+
+    profile = _sg_portable_profile()
+    session = MagicMock()
+    session.headers = {}
+
+    client = HTTPClient(
+        profile=profile,
+        target_base_url=profile.base_url,
+        session=session,
+    )
+
+    assert (
+        client.resolve_url("/health?check=1")
+        == profile.base_url + "/health?check=1"
+    )
+
+    session.get.assert_not_called()
+
+
+def test_sg_portable_profile_blocks_disallowed_http_method():
+    from unittest.mock import MagicMock
+    from execution.http_client import HTTPClient
+
+    profile = _sg_portable_profile()
+    session = MagicMock()
+    session.headers = {}
+
+    client = HTTPClient(
+        profile=profile,
+        target_base_url=profile.base_url,
+        session=session,
+    )
+
+    with pytest.raises(ValueError):
+        client.send_request("/health", method="POST")
+
+    session.post.assert_not_called()
+
+
+def test_sg_portable_profile_requires_authorization_at_construction():
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+    from execution.http_client import HTTPClient
+
+    profile = replace(
+        _sg_portable_profile(),
+        authorized=False,
+    )
+
+    session = MagicMock()
+    session.headers = {}
+
+    with pytest.raises(ValueError):
+        HTTPClient(
+            profile=profile,
+            target_base_url=profile.base_url,
+            session=session,
+        )
+
+    session.get.assert_not_called()
+
+
+def _sg_portable_mock_session(profile):
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    session.headers = {}
+
+    reply = MagicMock()
+    reply.status_code = 200
+    reply.text = "second app healthy"
+    reply.headers = {}
+    reply.url = profile.base_url + "/health"
+
+    session.get.return_value = reply
+    return session
+
+
+def test_sg_portable_profile_mocked_http_observation():
+    from execution.http_client import HTTPClient
+
+    profile = _sg_portable_profile()
+    session = _sg_portable_mock_session(profile)
+
+    client = HTTPClient(
+        profile=profile,
+        target_base_url=profile.base_url,
+        session=session,
+    )
+
+    result = client.send_request("/health", method="GET")
+
+    assert result["status_code"] == 200
+    assert result["response_data"] == "second app healthy"
+
+    session.get.assert_called_once()
+    assert (
+        session.get.call_args.args[0]
+        == profile.base_url + "/health"
+    )
+    assert (
+        session.get.call_args.kwargs["allow_redirects"]
+        is False
+    )
+
+
+def test_sg_portable_profile_full_pipeline(tmp_path):
+    from contracts.schemas import (
+        ActionProposal,
+        ActionType,
+        VulnClass,
+    )
+    from evidence_store.repository import EvidenceRepository
+    from evidence_store.audit_observer import AuditObserver
+    from execution.http_client import HTTPClient
+    from gate.handlers import (
+        GatePolicyConfig,
+        VerificationGatePipeline,
+    )
+    from mediator.pipeline_mediator import PipelineMediator
+
+    profile = _sg_portable_profile()
+    session = _sg_portable_mock_session(profile)
+
+    client = HTTPClient(
+        profile=profile,
+        target_base_url=profile.base_url,
+        session=session,
+    )
+
+    observer = AuditObserver()
+    repository = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    mediator = PipelineMediator(
+        execution_client=client,
+        evidence_repo=repository,
+        audit_observer=observer,
+        gate_pipeline=VerificationGatePipeline(
+            config=GatePolicyConfig.from_profile(profile),
+            observers=[observer],
+        ),
+        profile=profile,
+    )
+
+    proposal = ActionProposal(
+        proposal_id="second-lab-health-1",
+        target_id=profile.target_id,
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url=profile.base_url + "/health",
+        http_method="GET",
+    )
+
+    outcome = mediator.evaluate_and_execute(proposal)
+
+    assert outcome["result"] == "success", outcome
+    assert outcome["observed_http_response"] is True
+    assert outcome["evidence_id"] == "ev-001"
+
+    records = repository.get_evidence_records()
+
+    assert len(records) == 1
+    assert records[0].target_id == profile.target_id
+
+    audit = repository.get_all_evidences()
+
+    assert len(audit) == 1
+    assert audit[0]["status"] == "EXECUTED"
+    assert audit[0]["evidence_provenance"] == "HTTP_RESPONSE"
+
+    session.get.assert_called_once()
