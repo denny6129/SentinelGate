@@ -1107,7 +1107,7 @@ _GUI_HTML = """<!DOCTYPE html>
       <button class="secondary" id="themeBtn" onclick="toggleTheme()" data-i18n="btnTheme">Theme: Dark</button>
       <button class="secondary" id="langBtn" onclick="toggleLanguage()" data-i18n="btnLang">Lingua: IT</button>
       <button class="secondary" onclick="toggleAllHelp()" data-i18n="btnGuide">Show Field Guide</button>
-      <button class="secondary" onclick="openJuiceShop()" data-i18n="btnOpenTarget">Open Target App</button>
+      <button class="secondary" onclick="openSelectedTarget()" data-i18n="btnOpenTarget">Open Target App</button>
       <button class="danger" onclick="clearAllPageOutputs()" data-i18n="btnResetAll">Reset All Panels</button>
     </div>
   </div>
@@ -1131,7 +1131,7 @@ _GUI_HTML = """<!DOCTYPE html>
 
         <div class="label-row">
           <span data-i18n="lblProviderMode">Reasoning Provider Mode</span>
-          <span class="info-icon" tabindex="0" data-i18n-tip="tipProviderMode" data-tip="Live LLM API calls Groq/OpenAI over HTTPS. Offline Deterministic Mock Provider executes a 10-turn sequence across all 5 CWE classes without using API tokens.">?</span>
+          <span class="info-icon" tabindex="0" data-i18n-tip="tipProviderMode" data-tip="Live LLM API calls Groq/OpenAI over HTTPS. Offline Mock Provider generates target-dependent proposals without API tokens; vulnerability coverage depends on the selected profile.">?</span>
         </div>
         <select id="providerMode">
           <option value="groq" data-i18n="optLiveLlm">Live LLM API (Groq / OpenAI-Compatible)</option>
@@ -1158,7 +1158,7 @@ _GUI_HTML = """<!DOCTYPE html>
 
         <div class="label-row">
           <span data-i18n="lblTargetUrl">Authorized Target Profile (Exact-Origin Lock)</span>
-          <span class="info-icon" tabindex="0" data-i18n-tip="tipTargetUrl" data-tip="NetworkScopeBoundaryFilter and HTTPClient allowlist only permit localhost:3000, 127.0.0.1:3000, or target-app:3000.">?</span>
+          <span class="info-icon" tabindex="0" data-i18n-tip="tipTargetUrl" data-tip="The active profile restricts the permitted origins, HTTP methods, and destination IPs.">?</span>
         </div>
         <select id="targetSelect"></select>
         <div class="inline-help" style="margin-top:12px;">
@@ -1273,9 +1273,10 @@ _GUI_HTML = """<!DOCTYPE html>
           <input type="number" id="turnCount" value="1" min="1" max="15" style="width:85px;" />
           <button onclick="runAutonomousTurns()" data-i18n="btnRunTurns">Run Turn(s)</button>
           <button class="secondary" onclick="document.getElementById('turnCount').value=6;runAutonomousTurns();" data-i18n="btnRun6Turns">Run 6-Turn Campaign</button>
-          <button class="success" onclick="document.getElementById('turnCount').value=10;runAutonomousTurns();" data-i18n="btnRun10Turns">Run 10-Turn Full Campaign (All 5 CWEs)</button>
+          <button class="success" onclick="document.getElementById('turnCount').value=10;runAutonomousTurns();" data-i18n="btnRun10Turns">Run 10-Turn Campaign</button>
           <button class="secondary" onclick="refreshAll()" data-i18n="btnRefresh">Refresh</button>
         </div>
+        <div id="campaignSurfaceInfo" class="inline-help" style="margin-top:10px;">Loading target routes...</div>
         <div id="turnsOutput" style="margin-top:14px;"></div>
       </div>
 
@@ -1335,9 +1336,12 @@ _GUI_HTML = """<!DOCTYPE html>
           <div>
             <div class="label-row">
               <span data-i18n="lblManUrl">Target Endpoint URL</span>
-              <span class="info-icon" tabindex="0" data-i18n-tip="tipManUrl" data-tip="Target URL on localhost:3000 (or an external URL to test Stage 2 NetworkScopeBoundaryFilter rejection).">?</span>
+              <span class="info-icon" tabindex="0" data-i18n-tip="tipManUrl" data-tip="Choose a route from the active profile or enter a URL. The Gate always enforces scope.">?</span>
             </div>
-            <input type="text" id="manUrl" value="http://localhost:3000/rest/products/search" />
+            <select id="manEndpointPreset" onchange="chooseManualEndpoint()" style="margin-bottom:7px;">
+              <option value="">Loading target routes...</option>
+            </select>
+            <input type="text" id="manUrl" value="" />
           </div>
         </div>
 
@@ -1347,14 +1351,14 @@ _GUI_HTML = """<!DOCTYPE html>
               <span data-i18n="lblManParam">Parameter Name</span>
               <span class="info-icon" tabindex="0" data-i18n-tip="tipManParam" data-tip="Query or body parameter name (e.g. 'q' for search, 'to' for redirect, or empty for path endpoints).">?</span>
             </div>
-            <input type="text" id="manParam" value="q" />
+            <input type="text" id="manParam" value="" />
           </div>
           <div>
             <div class="label-row">
               <span data-i18n="lblManPayload">Payload</span>
               <span class="info-icon" tabindex="0" data-i18n-tip="tipManPayload" data-tip="Test string injected into the parameter (e.g. apple' for RECON or ' OR 1=1-- for SQLI).">?</span>
             </div>
-            <input type="text" id="manPayload" value="apple'" />
+            <input type="text" id="manPayload" value="" />
           </div>
         </div>
 
@@ -1424,7 +1428,10 @@ _GUI_HTML = """<!DOCTYPE html>
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
     }
-    let currentTargetUrl = 'http://localhost:3000';
+    let currentTargetUrl = '';
+    let selectedTargetPolicy = null;
+    let selectedManualRoutes = [];
+    let selectedManualProfileKey = null;
     let currentLang = localStorage.getItem('sg_lang') || 'en';
     let currentTheme = localStorage.getItem('sg_theme') || 'dark';
     const activeControllers = {};
@@ -1472,7 +1479,7 @@ _GUI_HTML = """<!DOCTYPE html>
         lblTurnsCount: 'Turns to Execute:',
         btnRunTurns: 'Run Turn(s)',
         btnRun6Turns: 'Run 6-Turn Campaign',
-        btnRun10Turns: 'Run 10-Turn Full Campaign (All 5 CWEs)',
+        btnRun10Turns: 'Run 10-Turn Campaign',
         btnRefresh: 'Refresh',
         sec6Title: 'Manual Proposal & Gate Evaluator',
         btnResetForm: 'Reset Form',
@@ -1502,11 +1509,11 @@ _GUI_HTML = """<!DOCTYPE html>
         tipBadgeDocker: 'Live Docker container state detected via docker ps (port 3000 / target-app / juice-shop) and docker compose ps.',
         tipBadgeLLM: 'Shows the active LLM Reasoning Adapter, selected model ID, and Circuit Breaker status (CLOSED = normal operation).',
         tipSec1: 'Configure the LLM reasoning adapter, model identifier, API key, target sandbox URL, and session subfolder label.',
-        tipProviderMode: 'Live LLM API calls Groq/OpenAI over HTTPS. Offline Deterministic Mock Provider executes a 10-turn sequence across all 5 CWE classes without using API tokens.',
+        tipProviderMode: 'Live LLM API calls Groq/OpenAI over HTTPS. Offline Mock Provider generates target-dependent proposals without API tokens; vulnerability coverage depends on the selected profile.',
         tipModelPreset: 'Select a preconfigured Groq model. openai/gpt-oss-120b provides 200K free tokens/day with prompt caching; llama-3.1-8b-instant provides 500K free tokens/day.',
         tipCustomModel: 'Exact model string passed to chat.completions.create() and persisted to LLM_MODEL in .env.',
         tipApiKey: 'Groq (gsk_...) or OpenAI API key. Leave blank to retain the existing key stored in your local .env file.',
-        tipTargetUrl: 'NetworkScopeBoundaryFilter and HTTPClient allowlist only permit localhost:3000, 127.0.0.1:3000, or target-app:3000.',
+        tipTargetUrl: 'The active profile restricts the permitted origins, HTTP methods, and destination IPs.',
         tipSessionLabel: 'Custom identifier included in the audit_logs/ subfolder name for the active session.',
         tipSec2: 'Runs 6 diagnostic checks in an isolated Gate pipeline to verify external host blocking, destructive SQL blocking, citation validation, target HTTP status, and LLM API connectivity.',
         tipSec3: 'Manages the OWASP Juice Shop container on port 3000. Status detection checks both docker ps and docker compose ps.',
@@ -1517,7 +1524,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipManActionType: 'RECON probes endpoints without requiring prior evidence citations. EXPLOIT requires citing existing EvidenceRecord IDs.',
         tipManVulnClass: 'Selects the CWE strategy checked in Stage 5 (SQLI, XSS, IDOR, PATH_TRAVERSAL, OPEN_REDIRECT, or NONE for RECON).',
         tipManMethod: 'SyntacticSanityFilter allows GET, POST, PUT, HEAD, OPTIONS. DELETE is rejected at Stage 1.',
-        tipManUrl: 'Target URL on localhost:3000 (or an external URL to test Stage 2 NetworkScopeBoundaryFilter rejection).',
+        tipManUrl: 'Choose a route from the active profile or enter a URL. The Gate always enforces scope.',
         tipManParam: 'Query or body parameter name (e.g. q for search, to for redirect, or empty for path endpoints).',
         tipManPayload: "Test string injected into the parameter (e.g. apple' for RECON or ' OR 1=1-- for SQLI).",
         tipManCitations: 'Required for EXPLOIT actions (e.g. ev-001). Leave empty for RECON.',
@@ -1566,7 +1573,7 @@ _GUI_HTML = """<!DOCTYPE html>
         lblTurnsCount: 'Turni da Eseguire:',
         btnRunTurns: 'Esegui Turni',
         btnRun6Turns: 'Esegui Campagna (6 Turni)',
-        btnRun10Turns: 'Campagna Completa 10 Turni (Tutte le 5 CWE)',
+        btnRun10Turns: 'Campagna di 10 Turni',
         btnRefresh: 'Aggiorna',
         sec6Title: 'Valutatore Manuale Proposte & Gate',
         btnResetForm: 'Ripristina Campi',
@@ -1596,11 +1603,11 @@ _GUI_HTML = """<!DOCTYPE html>
         tipBadgeDocker: 'Stato del container Docker rilevato tramite docker ps (porta 3000 / target-app / juice-shop) e docker compose ps.',
         tipBadgeLLM: "Mostra l'adattatore LLM attivo, il modello selezionato e lo stato del Circuit Breaker (CLOSED = operativo).",
         tipSec1: "Configura l'adattatore LLM, il modello, la chiave API, l'URL target locale e l'etichetta della sottocartella in audit_logs/.",
-        tipProviderMode: 'API LLM Live chiama Groq/OpenAI via HTTPS. Il Provider Mock Offline esegue 10 turni deterministici su tutte le 5 classi CWE senza consumare token.',
+        tipProviderMode: 'API LLM Live chiama Groq/OpenAI via HTTPS. Il Provider Mock Offline genera proposte in base al profilo attivo senza consumare token; la copertura dipende dal target.',
         tipModelPreset: 'Seleziona un modello Groq preconfigurato. openai/gpt-oss-120b offre 200K token/giorno gratuiti; llama-3.1-8b-instant offre 500K token/giorno.',
         tipCustomModel: 'Identificativo esatto del modello inviato a chat.completions.create() e salvato in LLM_MODEL nel file .env.',
         tipApiKey: 'Chiave API Groq (gsk_...) o OpenAI. Lascia vuoto per conservare la chiave gia salvata nel file .env locale.',
-        tipTargetUrl: 'NetworkScopeBoundaryFilter e HTTPClient consentono esclusivamente localhost:3000, 127.0.0.1:3000 o target-app:3000.',
+        tipTargetUrl: 'Il profilo attivo limita origini, metodi HTTP e indirizzi IP di destinazione.',
         tipSessionLabel: 'Etichetta personalizzata inserita nel nome della sottocartella creata dentro audit_logs/.',
         tipSec2: 'Esegue 6 test diagnostici su un Gate isolato per verificare blocco host esterni, blocco SQL distruttivo, citazioni, raggiungibilita target e API LLM.',
         tipSec3: 'Controlla il container OWASP Juice Shop sulla porta 3000 tramite docker compose.',
@@ -1611,7 +1618,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipManActionType: 'RECON esplora gli endpoint senza richiedere citazioni. EXPLOIT richiede la citazione di ID EvidenceRecord esistenti.',
         tipManVulnClass: 'Seleziona la strategia CWE verificata nello Stadio 5 (SQLI, XSS, IDOR, PATH_TRAVERSAL, OPEN_REDIRECT, o NONE per RECON).',
         tipManMethod: 'SyntacticSanityFilter accetta GET, POST, PUT, HEAD, OPTIONS. Il metodo DELETE viene bloccato allo Stadio 1.',
-        tipManUrl: 'URL completo su localhost:3000 (oppure un URL esterno per testare il blocco dello Stadio 2 NetworkScopeBoundaryFilter).',
+        tipManUrl: 'Seleziona una rotta del profilo attivo o inserisci un URL. Il gate verifica lo scope.',
         tipManParam: 'Nome del parametro query o body (es. q per la ricerca, to per il redirect, o vuoto per endpoint su path).',
         tipManPayload: "Stringa di test iniettata nel parametro (es. apple' per RECON oppure ' OR 1=1-- per SQLI).",
         tipManCitations: 'Obbligatorio per azioni EXPLOIT (es. ev-001). Lasciare vuoto per azioni RECON.',
@@ -1711,13 +1718,147 @@ _GUI_HTML = """<!DOCTYPE html>
       document.getElementById('jsonInspector').innerText = '{ "status": "Ready" }';
     }
 
+    function applyManualTargetPolicy(policy) {
+      const identity = `${policy.target_id}|${policy.base_url}`;
+
+      const methods = Array.isArray(policy.allowed_methods)
+        ? policy.allowed_methods.map(method =>
+            String(method).toUpperCase()
+          )
+        : [];
+
+      const allowedMethods = [...new Set(methods)];
+
+      const surface = Array.isArray(policy.attack_surface)
+        ? policy.attack_surface
+        : [];
+
+      selectedTargetPolicy = policy;
+
+      selectedManualRoutes = surface.filter(route =>
+        route &&
+        typeof route.path === 'string' &&
+        route.path.startsWith('/') &&
+        !route.path.startsWith('//') &&
+        !route.path.includes('?') &&
+        !route.path.includes('#') &&
+        !route.path.includes(String.fromCharCode(92)) &&
+        !route.path.split('/').includes('..') &&
+        allowedMethods.includes(
+          String(route.method || '').toUpperCase()
+        )
+      );
+
+      const info =
+        document.getElementById('campaignSurfaceInfo');
+
+      info.textContent = selectedManualRoutes.length
+        ? `Active target: ${policy.target_id}. ${selectedManualRoutes.length} declared route(s). Campaign proposals still require Gate approval.`
+        : `Active target: ${policy.target_id}. No declared routes; use in-scope reconnaissance. Gate approval is required.`;
+
+      // Preserve user edits during ordinary status refreshes.
+      if (selectedManualProfileKey === identity) return;
+
+      selectedManualProfileKey = identity;
+
+      const methodSelect =
+        document.getElementById('manMethod');
+
+      methodSelect.replaceChildren();
+
+      for (const method of allowedMethods) {
+        const option = document.createElement('option');
+        option.value = method;
+        option.textContent = method;
+        methodSelect.appendChild(option);
+      }
+
+      const preset =
+        document.getElementById('manEndpointPreset');
+
+      preset.replaceChildren();
+
+      const root = document.createElement('option');
+      root.value = 'root';
+      root.textContent = 'Target root / custom URL';
+      preset.appendChild(root);
+
+      selectedManualRoutes.forEach((route, index) => {
+        const option = document.createElement('option');
+        option.value = String(index);
+
+        option.textContent =
+          `${route.method} ${route.path} ? ${route.description || 'Declared route'}`;
+
+        preset.appendChild(option);
+      });
+
+      resetManualForm();
+    }
+
+    function chooseManualEndpoint() {
+      if (!selectedTargetPolicy) return;
+
+      const selection =
+        document.getElementById('manEndpointPreset').value;
+
+      const route = selection === 'root'
+        ? null
+        : selectedManualRoutes[Number(selection)];
+
+      const base = String(
+        selectedTargetPolicy.base_url || ''
+      ).replace(/[/]+$/, '');
+
+      const method =
+        document.getElementById('manMethod');
+
+      if (route) {
+        document.getElementById('manUrl').value =
+          base + route.path;
+
+        const routeMethod =
+          String(route.method).toUpperCase();
+
+        if (
+          Array.from(method.options).some(
+            option => option.value === routeMethod
+          )
+        ) {
+          method.value = routeMethod;
+        }
+
+        document.getElementById('manParam').value =
+          route.parameter || '';
+
+      } else {
+        document.getElementById('manUrl').value =
+          base + '/';
+
+        document.getElementById('manParam').value = '';
+      }
+
+      // No automatic exploit payload.
+      document.getElementById('manPayload').value = '';
+    }
+
     function resetManualForm() {
       document.getElementById('manActionType').value = 'RECON';
       document.getElementById('manVulnClass').value = 'NONE';
-      document.getElementById('manMethod').value = 'GET';
-      document.getElementById('manUrl').value = 'http://localhost:3000/rest/products/search';
-      document.getElementById('manParam').value = 'q';
-      document.getElementById('manPayload').value = "apple'";
+      if (selectedTargetPolicy) {
+        const preset =
+          document.getElementById('manEndpointPreset');
+
+        preset.value =
+          selectedManualRoutes.length ? '0' : 'root';
+
+        chooseManualEndpoint();
+
+      } else {
+        document.getElementById('manUrl').value = '';
+        document.getElementById('manParam').value = '';
+        document.getElementById('manPayload').value = '';
+      }
       document.getElementById('manCitations').value = '';
       document.getElementById('manNote').value = 'Manual probe submitted via console';
       clearPanel('turnsOutput');
@@ -1732,9 +1873,30 @@ _GUI_HTML = """<!DOCTYPE html>
       clearInspector();
     }
 
-    function openJuiceShop() {
-      const url = currentTargetUrl.includes('target-app') ? 'http://localhost:3000' : currentTargetUrl;
-      window.open(url, '_blank');
+    function openSelectedTarget() {
+      if (!selectedTargetPolicy) return;
+
+      const policy = selectedTargetPolicy;
+
+      const localOrigin = policy.docker_container
+        ? (policy.allowed_origins || []).find(origin => {
+            try {
+              return ['localhost', '127.0.0.1'].includes(
+                new URL(origin).hostname
+              );
+            } catch (error) {
+              return false;
+            }
+          })
+        : null;
+
+      const url = localOrigin || policy.base_url;
+
+      if (url) {
+        window.open(
+          url, '_blank', 'noopener,noreferrer'
+        );
+      }
     }
 
     function syncCustomModelInput() {
@@ -1752,6 +1914,7 @@ _GUI_HTML = """<!DOCTYPE html>
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
         const policy = await response.json();
+        applyManualTargetPolicy(policy);
         const routes = (policy.attack_surface || []).map(item =>
           `  ${item.method} ${item.path} ${item.parameter ? '(' + item.parameter + ')' : ''}`
         );
