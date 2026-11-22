@@ -1156,3 +1156,229 @@ def test_sg_http_api_invalid_proposal_wrapper_returns_400(
     assert response.status_code == 400
     assert executor.calls == []
     assert repo.get_all_evidences() == []
+
+
+
+# Persisted HTTP evidence must be validated before Gate citation.
+
+def test_sg_reload_requires_explicit_http_provenance(tmp_path):
+    import json
+    from evidence_store.repository import EvidenceRepository
+
+    (tmp_path / "legacy.json").write_text(json.dumps({
+        "status": "EXECUTED",
+        "evidence_id": "ev-001",
+        "endpoint": "/rest/products/search",
+        "http_method": "GET",
+        "status_code": 200,
+        "tags": ["SQL_ERROR_DETECTED"],
+    }), encoding="utf-8")
+
+    (tmp_path / "legacy_nested.json").write_text(json.dumps({
+        "status": "EXECUTED",
+        "evidence_id": "ev-002",
+        "action_id": "a2",
+        "proposal_id": "p2",
+        "target_id": "juice-shop-local",
+        "endpoint": "/rest/products/search",
+        "http_method": "GET",
+        "execution_result": {},
+        "tags": ["SQL_ERROR_DETECTED"],
+    }), encoding="utf-8")
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert repo.get_evidence_records() == []
+
+    # Historical audit JSON remains available for inspection.
+    assert len(repo.get_all_evidences()) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"observed_http_response": False},
+    {"evidence_provenance": "NONE"},
+    {"execution_result": {"status_code": True}},
+    {"execution_result": {"status_code": 0}},
+    {"execution_result": {"status_code": 600}},
+    {"execution_result": {"status_code": "200"}},
+    {
+        "execution_result": {
+            "status_code": 500,
+            "error": "DNS blocked",
+        }
+    },
+    {"status_code": 404},
+    {"target_id": ""},
+])
+def test_sg_reload_excludes_invalid_or_contradictory_http_events(
+    tmp_path, change
+):
+    import json
+    from evidence_store.repository import EvidenceRepository
+
+    record = {
+        "status": "EXECUTED",
+        "evidence_id": "ev-001",
+        "action_id": "a1",
+        "proposal_id": "p1",
+        "target_id": "juice-shop-local",
+        "endpoint": "/rest/products/search",
+        "http_method": "GET",
+        "observed_http_response": True,
+        "evidence_provenance": "HTTP_RESPONSE",
+        "execution_result": {
+            "status_code": 200,
+        },
+        "tags": ["SQL_ERROR_DETECTED"],
+        "response_length": 20,
+    }
+
+    record.update(change)
+
+    (tmp_path / "event.json").write_text(
+        json.dumps(record),
+        encoding="utf-8",
+    )
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert repo.get_evidence_records() == []
+
+
+@pytest.mark.parametrize("code", [200, 500])
+def test_sg_reload_preserves_valid_http_observation_after_restart(
+    tmp_path, code
+):
+    from contracts.schemas import FindingTag
+    from evidence_store.repository import EvidenceRepository
+
+    reply = {
+        "status_code": code,
+        "response_data": "SQLITE_ERROR: test",
+        "response_length": 18,
+        "tags": ["SQL_ERROR_DETECTED"],
+    }
+
+    mediator, executor, repo, proposal = (
+        _sg_observation_harness(
+            tmp_path,
+            reply,
+        )
+    )
+
+    outcome = mediator.evaluate_and_execute(proposal)
+
+    assert outcome["result"] == "success"
+
+    # Simulate an application restart.
+    restored = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    records = restored.get_evidence_records()
+
+    assert len(records) == 1
+    assert records[0].evidence_id == outcome["evidence_id"]
+    assert records[0].status_code == code
+    assert FindingTag.SQL_ERROR_DETECTED in records[0].tags
+
+    # ID numbering must continue, not reuse ev-001.
+    assert restored.next_evidence_id() == "ev-002"
+
+
+def test_sg_reload_rejects_duplicate_evidence_ids(tmp_path):
+    import json
+    from evidence_store.repository import EvidenceRepository
+
+    event = {
+        "status": "EXECUTED",
+        "evidence_id": "ev-001",
+        "action_id": "a1",
+        "proposal_id": "p1",
+        "target_id": "juice-shop-local",
+        "endpoint": "/x",
+        "http_method": "GET",
+        "observed_http_response": True,
+        "evidence_provenance": "HTTP_RESPONSE",
+        "execution_result": {
+            "status_code": 200,
+        },
+    }
+
+    for filename in ("first.json", "second.json"):
+        (tmp_path / filename).write_text(
+            json.dumps(event),
+            encoding="utf-8",
+        )
+
+    restored = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert restored.get_evidence_records() == []
+    assert restored.next_evidence_id() == "ev-002"
+
+
+def test_sg_reload_ignores_bad_json_and_non_object_rows(
+    tmp_path
+):
+    from evidence_store.repository import EvidenceRepository
+
+    (tmp_path / "broken.json").write_text(
+        "{bad",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "list.json").write_text(
+        "[]",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "null.json").write_text(
+        "null",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "text.json").write_text(
+        '"hello"',
+        encoding="utf-8",
+    )
+
+    restored = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert restored.get_evidence_records() == []
+
+
+def test_sg_legacy_audit_is_never_added_as_citable_on_write(
+    tmp_path
+):
+    from evidence_store.repository import EvidenceRepository
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    repo.save_evidence({
+        "status": "EXECUTED",
+        "evidence_id": "ev-011",
+        "endpoint": "/rest/products/search",
+        "http_method": "GET",
+        "execution_result": {
+            "status_code": 200,
+        },
+        "tags": ["SQL_ERROR_DETECTED"],
+    })
+
+    assert repo.get_evidence_records() == []
+
+    restarted = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert restarted.get_evidence_records() == []
