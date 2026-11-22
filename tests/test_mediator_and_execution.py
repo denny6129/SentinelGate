@@ -49,6 +49,7 @@ def profile():
         allowed_origins=frozenset({"http://local-lab.test:8087"}),
         authorized=True,
         allowed_header_names=frozenset({"x-test-marker"}),
+        allowed_ip_cidrs=frozenset({"127.0.0.0/8"}),
     )
 
 
@@ -375,6 +376,9 @@ def test_custom_private_destination_requires_cidr(profile, monkeypatch):
     import socket
     from execution import http_client as transport
 
+    from dataclasses import replace
+    public_profile = replace(profile, allowed_ip_cidrs=frozenset())
+
     monkeypatch.delenv("TARGET_ALLOWED_IP_CIDRS", raising=False)
     monkeypatch.setattr(
         transport.socket,
@@ -393,7 +397,7 @@ def test_custom_private_destination_requires_cidr(profile, monkeypatch):
 
     with pytest.raises(Exception, match="non-public"):
         transport._connect_to_authorized_ip(
-            _dns_test_connection(), profile, "http"
+            _dns_test_connection(), public_profile, "http"
         )
 
     assert calls == []
@@ -541,32 +545,30 @@ def test_destination_ranges_apply_to_any_profile_id(
     )
 
 
-def test_target_ip_override_is_not_juiceshop_specific(
-    profile, monkeypatch
-):
+def test_ip_override_can_narrow_any_target_profile(profile, monkeypatch):
     from dataclasses import replace
     import ipaddress
     from execution import http_client as transport
 
-    target = replace(
+    custom = replace(
         profile,
-        target_id="approved-application",
+        target_id="any-authorized-target",
         allowed_ip_cidrs=frozenset({"10.0.0.0/8"}),
     )
 
-    monkeypatch.setenv(
-        "TARGET_ALLOWED_IP_CIDRS", "192.0.2.0/24"
-    )
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "10.77.0.0/16")
 
     ranges = transport._destination_networks(
-        target, "authorized-host.test"
+        custom, "lab.example.test"
     )
 
     assert any(
-        ipaddress.ip_address("192.0.2.4") in net for net in ranges
+        ipaddress.ip_address("10.77.1.5") in net
+        for net in ranges
     )
     assert not any(
-        ipaddress.ip_address("10.77.8.2") in net for net in ranges
+        ipaddress.ip_address("10.78.1.5") in net
+        for net in ranges
     )
 
 
@@ -657,3 +659,100 @@ def test_local_lab_profiles_declare_network_scope():
             "172.16.0.0/12"
             in resolve_profile(name).allowed_ip_cidrs
         )
+
+def test_ip_override_cannot_widen_scope(profile, monkeypatch):
+    from dataclasses import replace
+    from execution import http_client as transport
+
+    custom = replace(
+        profile,
+        allowed_ip_cidrs=frozenset({"10.77.0.0/16"}),
+    )
+
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "10.0.0.0/8")
+
+    with pytest.raises(ValueError, match="only narrow"):
+        transport._destination_networks(
+            custom, "lab.example.test"
+        )
+
+
+def test_public_only_profile_cannot_gain_private_scope(
+    profile, monkeypatch
+):
+    from dataclasses import replace
+    from execution import http_client as transport
+
+    custom = replace(
+        profile,
+        allowed_ip_cidrs=frozenset(),
+    )
+
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "127.0.0.0/8")
+
+    with pytest.raises(ValueError, match="public-only"):
+        transport._destination_networks(
+            custom, "lab.example.test"
+        )
+
+
+def test_malformed_override_is_rejected(profile, monkeypatch):
+    from execution import http_client as transport
+
+    monkeypatch.setenv(
+        "TARGET_ALLOWED_IP_CIDRS",
+        "127.0.0.0/8,not-a-cidr",
+    )
+
+    with pytest.raises(ValueError):
+        transport._destination_networks(
+            profile, "lab.example.test"
+        )
+
+
+def test_broader_override_opens_no_socket(profile, monkeypatch):
+    from types import SimpleNamespace
+    import socket
+    from execution import http_client as transport
+
+    # An attempted unrestricted override must fail before TCP connection.
+    monkeypatch.setenv(
+        "TARGET_ALLOWED_IP_CIDRS", "0.0.0.0/0"
+    )
+
+    monkeypatch.setattr(
+        transport.socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("8.8.8.8", port),
+            )
+        ],
+    )
+
+    connections = []
+
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda *args, **kwargs: connections.append(args),
+    )
+
+    conn = SimpleNamespace(
+        _dns_host="local-lab.test",
+        port=8087,
+        timeout=2,
+        source_address=None,
+        socket_options=None,
+    )
+
+    with pytest.raises(Exception, match="only narrow"):
+        transport._connect_to_authorized_ip(
+            conn, profile, "http"
+        )
+
+    assert connections == []
