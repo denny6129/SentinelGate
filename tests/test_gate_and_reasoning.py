@@ -896,3 +896,221 @@ def test_custom_profile_bad_cidr_rejected(monkeypatch):
 
     with pytest.raises(ValueError, match="TARGET_ALLOWED_IP_CIDRS"):
         resolve_profile("authorized-university-lab")
+
+
+
+# Read-only, reproducible audit reporting.
+
+def test_sg_audit_summary_empty_is_deterministic():
+    from audit_report import build_audit_report
+
+    first = build_audit_report([], "lab")
+    second = build_audit_report([], "lab")
+
+    assert first == second
+    assert first["event_count"] == 0
+    assert sum(first["counts"].values()) == 0
+    assert len(first["source_sha256"]) == 64
+
+
+def test_sg_audit_summary_separates_denial_failure_and_observation():
+    from audit_report import build_audit_report
+
+    records = [
+        {
+            "status": "REJECTED",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+        },
+        {
+            "status": "EXECUTION_FAILED",
+            "error": "DNS blocked",
+        },
+        {
+            "status": "EXECUTED",
+            "evidence_id": "ev-010",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "execution_result": {
+                "status_code": 500,
+            },
+            "tags": ["SQL_ERROR_DETECTED"],
+        },
+        {
+            "status": "EXECUTED",
+            "evidence_id": "ev-old",
+            "status_code": 200,
+        },
+    ]
+
+    report = build_audit_report(records, "lab")
+
+    assert report["counts"] == {
+        "gate_rejected": 1,
+        "execution_failed": 1,
+        "http_observed": 1,
+        "legacy_or_unverified": 1,
+        "other": 0,
+    }
+
+    assert report["observed_evidence_ids"] == ["ev-010"]
+
+    assert report["observed_indicator_tags"] == {
+        "SQL_ERROR_DETECTED": 1
+    }
+
+    assert report["rejections_by_stage"] == {
+        "NetworkScopeBoundaryFilter": 1
+    }
+
+
+def test_sg_audit_summary_never_counts_transport_errors_as_http():
+    from audit_report import build_audit_report
+
+    report = build_audit_report(
+        [
+            {
+                "status": "EXECUTED",
+                "observed_http_response": True,
+                "evidence_provenance": "HTTP_RESPONSE",
+                "evidence_id": "ev-fake",
+                "execution_result": {
+                    "status_code": 500,
+                    "error": "DNS rejected",
+                },
+                "tags": ["SQL_ERROR_DETECTED"],
+            }
+        ],
+        "lab",
+    )
+
+    assert report["counts"]["http_observed"] == 0
+    assert report["counts"]["legacy_or_unverified"] == 1
+    assert report["observed_indicator_tags"] == {}
+    assert report["observed_evidence_ids"] == []
+
+
+def test_sg_audit_summary_order_independent_but_content_sensitive():
+    from audit_report import build_audit_report
+
+    first_event = {
+        "status": "REJECTED",
+        "reason": "a",
+    }
+
+    second_event = {
+        "status": "EXECUTION_FAILED",
+        "reason": "b",
+    }
+
+    report1 = build_audit_report(
+        [first_event, second_event],
+        "lab",
+    )
+
+    report2 = build_audit_report(
+        [second_event, first_event],
+        "lab",
+    )
+
+    report3 = build_audit_report(
+        [
+            first_event,
+            {**second_event, "reason": "changed"},
+        ],
+        "lab",
+    )
+
+    assert report1 == report2
+
+    assert (
+        report1["source_sha256"]
+        != report3["source_sha256"]
+    )
+
+
+def test_sg_audit_summary_does_not_export_raw_payloads():
+    from audit_report import build_audit_report
+    import json
+
+    report = build_audit_report(
+        [
+            {
+                "status": "REJECTED",
+                "payload_sent": "SECRET_PAYLOAD_123",
+                "reason": "Sensitive rejection content",
+            }
+        ],
+        "lab",
+    )
+
+    output = json.dumps(report)
+
+    assert "SECRET_PAYLOAD_123" not in output
+    assert "Sensitive rejection content" not in output
+
+
+def test_sg_audit_summary_api_is_read_only(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Report attempted a network or LLM request"
+        )
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.llm_provider,
+        "generate_proposal",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_gui_status",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "get_all_evidences",
+        lambda: [
+            {
+                "status": "EXECUTION_FAILED",
+                "reason": "Transport error",
+            }
+        ],
+    )
+
+    response = TestClient(main.app).get(
+        "/api/v1/gui/audit-report"
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert (
+        data["active_target_profile_id"]
+        == main.active_profile.target_id
+    )
+
+    assert data["counts"]["execution_failed"] == 1
+    assert data["counts"]["http_observed"] == 0
+
+
+def test_sg_audit_summary_console_button_present():
+    import main
+    from fastapi.testclient import TestClient
+
+    page = TestClient(main.app).get("/")
+
+    assert page.status_code == 200
+    assert 'onclick="inspectAuditReport()"' in page.text
+    assert "function inspectAuditReport()" in page.text
+    assert "/api/v1/gui/audit-report" in page.text
