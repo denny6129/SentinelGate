@@ -285,7 +285,6 @@ class PipelineMediator:
         # The LLM only needs a compact evidence record for its next decision.
         # The audit trail keeps the longer execution result and decision context for inspection by the team.
         # Both refer back to the same evidence ID.
-        self.evidence_repo._records[evidence_id] = evidence_record
         audit_record = {
             "evidence_id": evidence_id,
             "action_id": proposal.action_id,
@@ -308,6 +307,8 @@ class PipelineMediator:
         }
         # Observers also receive successful action events for the control console and trace files.
         self.evidence_repo.save_evidence(audit_record)
+        # Never cite an HTTP response that failed audit persistence.
+        self.evidence_repo._records[evidence_id] = evidence_record
         self.audit_observer.notify("ACTION_EXECUTED", audit_record)
 
         return {
