@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
+from uuid import uuid4
 from typing import Any, Dict, List
 from urllib.request import Request, urlopen
 
@@ -24,7 +26,7 @@ from contracts.schemas import (
     VulnClass,
     resolve_profile,
 )
-from audit_report import build_audit_report
+from reporting.audit_report import build_audit_report, build_campaign_metrics, build_campaign_run_reports
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
@@ -919,14 +921,129 @@ def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 @app.post("/api/v1/gui/run-turns")
 def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """Track one batch independently of the Mediator contract."""
+
     count = max(1, min(int(payload.get("turns", 1)), 15))
+
+    # Never accept campaign identity from the client.
+    campaign_id = "cmp-" + uuid4().hex[:16]
+    target_id = active_profile.target_id
+
+    def save_marker(status: str, **extra: Any) -> None:
+        evidence_repo.save_evidence({
+            "status": status,
+            "campaign_id": campaign_id,
+            "target_id": target_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            **extra,
+        })
+
+    save_marker(
+        "CAMPAIGN_STARTED",
+        requested_turns=count,
+    )
+
+    results: List[Dict[str, Any]] = []
+
     try:
-        results = [mediator.run_autonomous_turn() for _ in range(count)]
-    except CircuitBreakerOpenError as exc:
-        raise HTTPException(status_code=503, detail=f"LLM Circuit Breaker OPEN: {exc}") from exc
-    except (RuntimeError, ValueError, ConnectionError) as exc:
-        raise HTTPException(status_code=502, detail=f"Autonomous campaign failed: {exc}") from exc
-    return {"turns_executed": len(results), "results": results, "status": get_gui_status()}
+        for index in range(1, count + 1):
+            outcome = mediator.run_autonomous_turn()
+            results.append(outcome)
+
+            proposal = outcome.get("proposal") or {}
+            execution = outcome.get("execution") or {}
+
+            is_observed = (
+                outcome.get("result") == "success"
+                and outcome.get("observed_http_response") is True
+                and outcome.get("evidence_provenance")
+                    == "HTTP_RESPONSE"
+            )
+
+            code = (
+                execution.get("status_code")
+                if is_observed
+                else None
+            )
+
+            valid_http = (
+                isinstance(code, int)
+                and not isinstance(code, bool)
+                and 100 <= code <= 599
+                and not execution.get("error")
+            )
+
+            raw_tags = outcome.get("tags") or []
+
+            safe_tags = (
+                sorted({
+                    str(tag)
+                    for tag in raw_tags
+                    if isinstance(tag, str)
+                })
+                if isinstance(raw_tags, list) and valid_http
+                else []
+            )
+
+            # Store only identifiers, outcomes, and indicators.
+            # Do not duplicate exploit payloads in run markers.
+            save_marker(
+                "CAMPAIGN_TURN",
+                turn_index=index,
+                action_id=proposal.get("action_id"),
+                proposal_id=proposal.get("proposal_id"),
+                outcome=str(
+                    outcome.get("result") or "unknown"
+                ),
+                failed_stage=outcome.get("failed_stage"),
+                observed_http_response=bool(valid_http),
+                http_status_code=(
+                    code if valid_http else None
+                ),
+                evidence_id=(
+                    outcome.get("evidence_id")
+                    if valid_http else None
+                ),
+                indicator_tags=safe_tags,
+            )
+
+    except Exception as exc:
+        save_marker(
+            "CAMPAIGN_ABORTED",
+            turns_completed=len(results),
+            error_type=type(exc).__name__,
+        )
+
+        if isinstance(exc, CircuitBreakerOpenError):
+            raise HTTPException(
+                status_code=503,
+                detail=f"LLM Circuit Breaker OPEN: {exc}",
+            ) from exc
+
+        if isinstance(
+            exc, (RuntimeError, ValueError, ConnectionError)
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Autonomous campaign failed: {exc}",
+            ) from exc
+
+        raise
+
+    save_marker(
+        "CAMPAIGN_FINISHED",
+        turns_completed=len(results),
+    )
+
+    return {
+        "campaign_id": campaign_id,
+        "target_id": target_id,
+        "turns_executed": len(results),
+        "results": results,
+        "status": get_gui_status(),
+    }
+
+
 
 
 @app.post("/api/v1/gui/pytest")
@@ -954,6 +1071,24 @@ def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     if not str(target).startswith(str(base)) or not target.exists():
         raise HTTPException(status_code=404, detail="Not found")
     return json.loads(target.read_text(encoding="utf-8"))
+
+
+@app.get("/api/v1/gui/campaign-runs")
+def get_campaign_runs() -> Dict[str, Any]:
+    """Read-only per-campaign reports; no outbound calls."""
+    return build_campaign_run_reports(
+        evidence_repo.get_all_evidences(),
+        target_profile_id=active_profile.target_id,
+    )
+
+
+@app.get("/api/v1/gui/campaign-metrics")
+def get_campaign_metrics() -> Dict[str, Any]:
+    """Read-only session metrics; no target or LLM request."""
+    return build_campaign_metrics(
+        evidence_repo.get_all_evidences(),
+        target_profile_id=active_profile.target_id,
+    )
 
 
 @app.get("/api/v1/gui/audit-report")
@@ -1735,6 +1870,8 @@ _GUI_HTML = """<!DOCTYPE html>
         <div class="tabs">
           <button class="secondary" onclick="loadAuditFolders()" data-i18n="btnTabFolders">Refresh Folders</button>
           <button class="secondary" onclick="inspectAuditReport()">Audit Summary</button>
+          <button class="secondary" onclick="inspectCampaignMetrics()">Campaign Metrics</button>
+          <button class="secondary" onclick="inspectCampaignRuns()">Campaign Runs</button>
           <button class="secondary" onclick="inspectMemoryEvidences()" data-i18n="btnTabEvidences">Active Session Evidences</button>
           <button class="secondary" onclick="inspectObserverEvents()" data-i18n="btnTabObserver">Observer Telemetry</button>
           <button class="secondary" onclick="inspectHealthJson()" data-i18n="btnTabHealth">Health Status JSON</button>
@@ -2502,6 +2639,18 @@ _GUI_HTML = """<!DOCTYPE html>
           throw new Error(data.detail || JSON.stringify(data));
         }
         renderTurnCards(data.results || []);
+
+        if (data.campaign_id) {
+          const info = document.createElement('div');
+
+          info.style.cssText =
+            'color:var(--muted);font-size:12px;margin:8px 0;';
+
+          info.textContent =
+            `Campaign ID: ${data.campaign_id} ? inspect ?Campaign Runs? for its metrics.`;
+
+          out.prepend(info);
+        }
         if (data.results && data.results.length) {
           document.getElementById('viewerTitle').innerText = 'Latest Turn Full JSON Response:';
           document.getElementById('jsonInspector').innerText = JSON.stringify(data.results[data.results.length - 1], null, 2);
@@ -2570,6 +2719,58 @@ _GUI_HTML = """<!DOCTYPE html>
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = `audit_logs/${folder}/${filename}`;
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
+    }
+
+    async function inspectCampaignRuns() {
+      const viewer = document.getElementById('jsonInspector');
+      const heading = document.getElementById('viewerTitle');
+
+      heading.innerText =
+        'Individual Campaign Runs ? read-only';
+
+      try {
+        const response = await fetch(
+          '/api/v1/gui/campaign-runs'
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        viewer.innerText = JSON.stringify(
+          await response.json(), null, 2
+        );
+
+      } catch (error) {
+        viewer.innerText =
+          `Campaign runs unavailable: ${String(error.message || error)}`;
+      }
+    }
+
+    async function inspectCampaignMetrics() {
+      const viewer = document.getElementById('jsonInspector');
+      const heading = document.getElementById('viewerTitle');
+
+      heading.innerText =
+        'Campaign Metrics ? session aggregate (read-only)';
+
+      try {
+        const response = await fetch(
+          '/api/v1/gui/campaign-metrics'
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        viewer.innerText = JSON.stringify(
+          await response.json(), null, 2
+        );
+
+      } catch (error) {
+        viewer.innerText =
+          `Campaign metrics unavailable: ${String(error.message || error)}`;
+      }
     }
 
     async function inspectAuditReport() {
