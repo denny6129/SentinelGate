@@ -1,4 +1,4 @@
-﻿"""Persist compact evidence records and audit events for each test session."""
+"""Persist compact evidence records and audit events for each test session."""
 
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
@@ -122,88 +122,219 @@ class EvidenceRepository:
 
     # Only executed responses become evidence records; other audit events stay on disk.
     def _load_existing_records(self) -> None:
-        if not os.path.exists(self.storage_dir):
+        """Reload only structurally validated HTTP evidence.
+
+        Missing, malformed and duplicate audit entries stay on disk
+        for inspection, but they are not Gate-citable records.
+        """
+        if not os.path.isdir(self.storage_dir):
             return
-        # Old sessions may include rejected proposals and partial files. Only valid executed records enter the evidence map.
+
+        candidates = {}
+        duplicate_ids = set()
+
         for filename in sorted(os.listdir(self.storage_dir)):
-            if filename.endswith(".json"):
-                filepath = os.path.join(self.storage_dir, filename)
-                try:
-                    with open(filepath, "r", encoding="utf-8") as f:
-                        item = json.load(f)
-                except (OSError, json.JSONDecodeError):
-                    continue
-                # Skip unusable JSON, including rejection events and incomplete response logs.
-                record = self._dict_to_evidence_record(item)
-                if record is not None:
-                    self._records[record.evidence_id] = record
-                    self._counter = max(self._counter, len(self._records))
+            if not filename.endswith(".json"):
+                continue
+
+            filepath = os.path.join(
+                self.storage_dir, filename
+            )
+
+            if (
+                os.path.islink(filepath)
+                or not os.path.isfile(filepath)
+            ):
+                continue
+
+            try:
+                with open(
+                    filepath,
+                    "r",
+                    encoding="utf-8",
+                ) as handle:
+                    data = json.load(handle)
+
+            except (
+                OSError,
+                UnicodeError,
+                json.JSONDecodeError,
+            ):
+                continue
+
+            record = self._dict_to_evidence_record(data)
+
+            if record is None:
+                continue
+
+            evidence_id = record.evidence_id
+
+            if evidence_id in candidates:
+                duplicate_ids.add(evidence_id)
+            else:
+                candidates[evidence_id] = record
+
+            number = re.fullmatch(
+                r"ev-(\d+)", evidence_id
+            )
+
+            if number:
+                self._counter = max(
+                    self._counter,
+                    int(number.group(1)),
+                )
+
+        for evidence_id in duplicate_ids:
+            candidates.pop(evidence_id, None)
+
+        self._records.update(candidates)
+
+        self._counter = max(
+            self._counter,
+            len(self._records),
+        )
+
 
     @staticmethod
-    def _dict_to_evidence_record(data: Dict[str, Any]) -> Optional[EvidenceRecord]:
-        # Handle a direct EvidenceRecord export first; this format is also convenient for fixtures.
-        if "evidence_id" in data and "endpoint" in data and "status_code" in data:
-            try:
-                # Ignore tag names that this version of the shared schema does not recognize.
-                raw_tags = data.get("tags", [])
-                tags = [
-                    t if isinstance(t, FindingTag) else FindingTag(t)
-                    for t in raw_tags
-                    if t in [e.value for e in FindingTag] or isinstance(t, FindingTag)
-                ]
-                return EvidenceRecord(
-                    evidence_id=str(data["evidence_id"]),
-                    endpoint=str(data["endpoint"]),
-                    http_method=str(data.get("http_method", "GET")),
-                    parameter=str(data.get("parameter", "")),
-                    payload_sent=str(data.get("payload_sent", "")),
-                    status_code=int(data["status_code"]),
-                    response_snippet=str(data.get("response_snippet", "")),
-                    tags=tags,
-                    custom_tags=tuple(str(tag) for tag in data.get("custom_tags", [])),
-                    response_length=int(data.get("response_length", 0)),
-                    target_id=str(data.get("target_id") or DEFAULT_TARGET_ID),
-                    route_template=str(data.get("route_template", "")),
-                    param_location=str(data.get("param_location", "")),
-                    timestamp=str(data.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+    def _dict_to_evidence_record(
+        data: Dict[str, Any]
+    ) -> Optional[EvidenceRecord]:
+        """Only explicitly HTTP-observed execution events can be rehydrated.
+
+        EXECUTED alone never proves that an HTTP response existed.
+        Synthetic preset records can still be used in memory,
+        but unverified legacy JSON is not restored as HTTP evidence.
+        """
+        if (
+            not isinstance(data, dict)
+            or data.get("status") != "EXECUTED"
+        ):
+            return None
+
+        if (
+            data.get("observed_http_response") is not True
+            or data.get("evidence_provenance")
+                != "HTTP_RESPONSE"
+        ):
+            return None
+
+        execution = data.get("execution_result")
+
+        if not isinstance(execution, dict):
+            return None
+
+        code = execution.get("status_code")
+
+        if (
+            type(code) is not int
+            or not 100 <= code <= 599
+        ):
+            return None
+
+        if (
+            execution.get("error")
+            or data.get("error")
+        ):
+            return None
+
+        if (
+            "status_code" in data
+            and data["status_code"] != code
+        ):
+            return None
+
+        evidence_id = data.get("evidence_id")
+        action_id = data.get("action_id")
+        proposal_id = data.get("proposal_id")
+        target_id = data.get("target_id")
+        endpoint = data.get("endpoint")
+        method = data.get("http_method")
+
+        if (
+            not isinstance(evidence_id, str)
+            or re.fullmatch(
+                r"ev-[0-9]{3,9}", evidence_id
+            ) is None
+            or not all(
+                isinstance(item, str)
+                and bool(item.strip())
+                for item in (
+                    action_id,
+                    proposal_id,
+                    target_id,
                 )
-            # A damaged record is not usable proof. Leave it on disk for inspection, but do not feed it to the gate.
-            except Exception:
+            )
+            or not isinstance(endpoint, str)
+            or not endpoint.startswith("/")
+            or endpoint.startswith("//")
+            or not isinstance(method, str)
+            or method not in {
+                "GET",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE",
+                "HEAD",
+                "OPTIONS",
+            }
+        ):
+            return None
+
+        raw_tags = data.get(
+            "tags",
+            execution.get("tags", []),
+        )
+
+        if not isinstance(raw_tags, list):
+            return None
+
+        tags = []
+
+        for value in raw_tags:
+            if not isinstance(value, str):
                 return None
 
-        # Older audit entries stored the HTTP result inside an EXECUTED event.
-        # Supporting that layout lets us inspect sessions created before the current typed record format.
-        if data.get("status") == "EXECUTED" and isinstance(data.get("execution_result"), dict):
-            exec_res = data["execution_result"]
-            raw_tags = data.get("tags") or exec_res.get("tags") or []
-            valid_tags: List[FindingTag] = []
-            # Unrecognized or newly added tags should not prevent loading the rest of the response.
-            for t in raw_tags:
-                try:
-                    valid_tags.append(FindingTag(t))
-                except ValueError:
-                    continue
+            try:
+                tags.append(FindingTag(value))
+            except ValueError:
+                # An unknown indicator cannot authorize a
+                # strategy in the current Gate.
+                continue
 
-            ev_id = str(data.get("evidence_id") or data.get("action_id") or "ev-unknown")
-            return EvidenceRecord(
-                evidence_id=ev_id,
-                endpoint=str(data.get("endpoint", "/")),
-                http_method=str(data.get("http_method", "GET")),
-                parameter=str(data.get("parameter", "")),
-                payload_sent=str(data.get("payload_sent", "")),
-                status_code=int(exec_res.get("status_code", 200)),
-                response_snippet=str(
-                    exec_res.get("response_data", exec_res.get("error", ""))
-                )[:500],
-                tags=valid_tags,
-                custom_tags=tuple(str(tag) for tag in data.get("custom_tags", [])),
-                response_length=int(data.get("response_length", exec_res.get("response_length", 0))),
-                target_id=str(data.get("target_id") or DEFAULT_TARGET_ID),
-                route_template=str(data.get("route_template", "")),
-                param_location=str(data.get("param_location", "")),
-                timestamp=str(data.get("timestamp") or datetime.now(timezone.utc).isoformat()),
-            )
-        return None
+        response_length = data.get(
+            "response_length",
+            execution.get("response_length", 0),
+        )
+
+        if (
+            type(response_length) is not int
+            or response_length < 0
+        ):
+            return None
+
+        body = execution.get("response_data") or ""
+
+        return EvidenceRecord(
+            evidence_id=evidence_id,
+            endpoint=endpoint,
+            http_method=method,
+            parameter=str(
+                data.get("parameter") or ""
+            ),
+            payload_sent=str(
+                data.get("payload_sent") or ""
+            ),
+            status_code=code,
+            response_snippet=str(body)[:500],
+            tags=tags,
+            response_length=response_length,
+            target_id=target_id,
+            route_template=endpoint,
+            param_location=str(
+                data.get("param_location") or ""
+            ),
+        )
+
 
     def next_evidence_id(self) -> str:
         self._ensure_session_dir()
