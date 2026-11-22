@@ -756,3 +756,224 @@ def test_broader_override_opens_no_socket(profile, monkeypatch):
         )
 
     assert connections == []
+
+
+
+# Transport failures are audit events, not HTTP evidence.
+
+def _sg_observation_harness(tmp_path, reply):
+    from dataclasses import replace
+
+    from contracts.schemas import (
+        ActionProposal,
+        ActionType,
+        VulnClass,
+        resolve_profile,
+    )
+    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import EvidenceRepository
+    from gate.handlers import (
+        GatePolicyConfig,
+        VerificationGatePipeline,
+    )
+    from mediator.pipeline_mediator import PipelineMediator
+
+    origin = "http://university-lab.test:8087"
+
+    profile = replace(
+        resolve_profile("juice-shop-local"),
+        target_id="university-lab",
+        base_url=origin,
+        allowed_hosts=frozenset({"university-lab.test"}),
+        allowed_ports=frozenset({8087}),
+        allowed_schemes=frozenset({"http"}),
+        allowed_origins=frozenset({origin}),
+        attack_surface=(),
+        docker_container=None,
+    )
+
+    class RecordingExecutor:
+        def __init__(self):
+            self.calls = []
+            self.target_base_url = origin
+            self.profile = profile
+
+        def send_request(self, **kwargs):
+            self.calls.append(kwargs)
+
+            if isinstance(reply, Exception):
+                raise reply
+
+            return reply
+
+    executor = RecordingExecutor()
+
+    repository = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    observer = AuditObserver()
+
+    mediator = PipelineMediator(
+        execution_client=executor,
+        evidence_repo=repository,
+        audit_observer=observer,
+        gate_pipeline=VerificationGatePipeline(
+            config=GatePolicyConfig.from_profile(profile),
+            observers=[observer],
+        ),
+        profile=profile,
+    )
+
+    proposal = ActionProposal(
+        proposal_id="p-observation-test",
+        target_id=profile.target_id,
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url=origin + "/health",
+        http_method="GET",
+    )
+
+    return mediator, executor, repository, proposal
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {
+            "status_code": 500,
+            "error": "DNS destination denied",
+            "tags": [],
+        },
+        {
+            "status_code": None,
+            "response_data": "",
+            "tags": [],
+        },
+    ],
+)
+def test_sg_failed_transport_does_not_create_citable_evidence(
+    tmp_path, reply
+):
+    mediator, executor, repo, proposal = (
+        _sg_observation_harness(tmp_path, reply)
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert len(executor.calls) == 1
+    assert result["result"] == "execution_failed", result
+    assert result["evidence_id"] is None
+    assert result["observed_http_response"] is False
+
+    assert repo.get_evidence_records() == []
+
+    audit = repo.get_all_evidences()
+
+    assert len(audit) == 1
+    assert audit[0]["status"] == "EXECUTION_FAILED"
+    assert audit[0]["evidence_provenance"] == "NONE"
+
+
+def test_sg_executor_policy_exception_has_no_http_evidence(tmp_path):
+    mediator, executor, repo, proposal = (
+        _sg_observation_harness(
+            tmp_path,
+            ValueError("Destination policy blocked the request"),
+        )
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "execution_failed"
+    assert len(executor.calls) == 1
+    assert len(repo.get_evidence_records()) == 0
+
+    assert (
+        repo.get_all_evidences()[0]["status"]
+        == "EXECUTION_FAILED"
+    )
+
+
+def test_sg_real_http_500_is_still_observed_evidence(tmp_path):
+    reply = {
+        "status_code": 500,
+        "response_data": "Real server returned HTTP 500",
+        "response_length": 29,
+        "duration_ms": 1.1,
+        "tags": [],
+    }
+
+    mediator, executor, repo, proposal = (
+        _sg_observation_harness(tmp_path, reply)
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "success", result
+    assert result["evidence_id"] == "ev-001"
+    assert result["observed_http_response"] is True
+    assert result["evidence_provenance"] == "HTTP_RESPONSE"
+
+    records = repo.get_evidence_records()
+
+    assert len(records) == 1
+    assert records[0].status_code == 500
+
+    audit = repo.get_all_evidences()
+
+    assert audit[0]["status"] == "EXECUTED"
+    assert audit[0]["observed_http_response"] is True
+
+
+def test_sg_gate_denial_still_makes_zero_http_calls(tmp_path):
+    from contracts.schemas import (
+        ActionProposal,
+        ActionType,
+        VulnClass,
+    )
+
+    mediator, executor, repo, _ = _sg_observation_harness(
+        tmp_path,
+        {
+            "status_code": 200,
+            "response_data": "OK",
+            "tags": [],
+        },
+    )
+
+    denied = ActionProposal(
+        proposal_id="p-outside-denied",
+        target_id=mediator.profile.target_id,
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url="http://outside.invalid/",
+        http_method="GET",
+    )
+
+    result = mediator.evaluate_and_execute(denied)
+
+    assert result["result"] == "rejected"
+    assert executor.calls == []
+    assert repo.get_evidence_records() == []
+
+    assert (
+        repo.get_all_evidences()[0]["status"]
+        == "REJECTED"
+    )
+
+
+def test_sg_console_distinguishes_transport_failure_from_http_observation():
+    import main
+    from fastapi.testclient import TestClient
+
+    response = TestClient(main.app).get("/")
+
+    assert response.status_code == 200
+
+    assert (
+        "EXECUTION FAILED | No HTTP response observed"
+        in response.text
+    )
+    assert "HTTP OBSERVED | HTTP" in response.text
+    assert "TRANSPORT FAILED" in response.text
