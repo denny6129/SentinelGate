@@ -376,64 +376,147 @@ class EvidenceRepository:
         self._counter += 1
         return f"ev-{self._counter:03d}"
 
-    def save_record(self, record: EvidenceRecord) -> EvidenceRecord:
-        self._ensure_session_dir(create=True)
-        self._records[record.evidence_id] = record
-        # Persist the typed record and also mark it as executed so later reloads can find it.
+    def save_record(
+        self,
+        record: EvidenceRecord,
+    ) -> EvidenceRecord:
+        """Persist a record before registering it in memory."""
+
         payload = _to_serializable(record)
         payload["status"] = "EXECUTED"
+
         self.save_evidence(payload)
+
+        # The audit write has succeeded.
+        self._records[record.evidence_id] = record
+
         return record
+
 
 
     # Keep this alias for the existing control console.
     def save_evidence_record(self, record: EvidenceRecord) -> EvidenceRecord:
         return self.save_record(record)
 
-    def save_evidence(self, evidence: Union[EvidenceRecord, Dict[str, Any]]) -> str:
-        target_dir = self._ensure_session_dir(create=True)
+    def save_evidence(
+        self,
+        evidence: Union[EvidenceRecord, Dict[str, Any]],
+    ) -> str:
+        """Write a complete audit event before registering evidence.
 
-        # This method accepts both proper evidence and general audit events.
-        # The distinction matters: a rejected proposal is useful history, but it must never become proof for a later exploit.
+        Audit JSON is committed before it becomes Gate-citable evidence.
+        Temporary files do not have the .json extension.
+        """
+        import tempfile
+        from uuid import uuid4
+
         if isinstance(evidence, EvidenceRecord):
-            self._records[evidence.evidence_id] = evidence
             serialized = _to_serializable(evidence)
+            candidate = evidence
         else:
             serialized = _to_serializable(dict(evidence))
-            if "timestamp" not in serialized:
-                serialized["timestamp"] = datetime.now(timezone.utc).isoformat()
-            # Do not add non-execution events to the in-memory evidence collection.
-            parsed_record = self._dict_to_evidence_record(serialized)
-            if parsed_record is not None:
-                self._records[parsed_record.evidence_id] = parsed_record
 
-        # Microseconds reduce collisions when several filter events are written almost together.
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            if "timestamp" not in serialized:
+                serialized["timestamp"] = (
+                    datetime.now(timezone.utc).isoformat()
+                )
+
+            candidate = self._dict_to_evidence_record(
+                serialized
+            )
+
+        # Validate JSON before creating or writing any file.
+        content = json.dumps(
+            serialized,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+        target_dir = self._ensure_session_dir(
+            create=True
+        )
+
+        timestamp = datetime.now(
+            timezone.utc
+        ).strftime("%Y%m%d_%H%M%S_%f")
+
         action_key = str(
             serialized.get("evidence_id")
             or serialized.get("action_id")
             or serialized.get("proposal_id")
             or "trace"
         )
-        status_label = _slugify(str(serialized.get("status", "RECORD")), 12)
-        # Short context in the filename is helpful while inspecting an audit directory by hand.
+
+        status_label = _slugify(
+            str(serialized.get("status", "RECORD")),
+            12,
+        )
+
         detail_raw = (
             serialized.get("failed_stage")
             or serialized.get("endpoint")
             or (serialized.get("tags") or [""])[0]
             or "step"
         )
-        detail_slug = _slugify(str(detail_raw), 24)
-        safe_key = _slugify(action_key, 20)
 
-        filename = f"evidence_{timestamp}_{safe_key}_{status_label}_{detail_slug}.json"
-        filepath = os.path.join(target_dir, filename)
+        detail_slug = _slugify(
+            str(detail_raw),
+            24,
+        )
 
-        # Keep one JSON object per file rather than a single growing log that is harder to inspect after a crash.
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(serialized, f, indent=2)
+        safe_key = _slugify(
+            action_key,
+            20,
+        )
+
+        # Random suffix prevents filename reuse even when
+        # two audit events share the same timestamp.
+        filename = (
+            f"evidence_{timestamp}_{safe_key}_"
+            f"{status_label}_{detail_slug}_"
+            f"{uuid4().hex}.json"
+        )
+
+        filepath = os.path.join(
+            target_dir,
+            filename,
+        )
+
+        descriptor, staged_path = tempfile.mkstemp(
+            prefix=".sentinelgate-audit-",
+            suffix=".tmp",
+            dir=target_dir,
+        )
+
+        try:
+            with os.fdopen(
+                descriptor,
+                "w",
+                encoding="utf-8",
+            ) as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            # Same-directory replacement publishes a
+            # complete file rather than a partial JSON record.
+            os.replace(staged_path, filepath)
+
+        finally:
+            # On a failed write, remove the temporary file.
+            try:
+                os.unlink(staged_path)
+            except FileNotFoundError:
+                pass
+
+        # Only persisted evidence can enter the Gate store.
+        if candidate is not None:
+            self._records[
+                candidate.evidence_id
+            ] = candidate
 
         return filepath
+
 
 
     def get_evidence_records(self, target_id: Optional[str] = None) -> List[EvidenceRecord]:

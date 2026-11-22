@@ -1545,3 +1545,207 @@ def test_sg_lazy_audit_session_reporting_endpoints_are_readonly(
     assert not Path(
         repo._ensure_session_dir()
     ).exists()
+
+
+
+# Audit evidence cannot become Gate-citable before persistence.
+
+def test_sg_atomic_audit_writes_one_complete_json_without_temp(
+    tmp_path
+):
+    import json
+    from pathlib import Path
+    from evidence_store.repository import EvidenceRepository
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    path = Path(repo.save_evidence({
+        "status": "REJECTED",
+        "action_id": "test1",
+        "reason": "Policy denied",
+    }))
+
+    assert path.is_file()
+
+    data = json.loads(
+        path.read_text(encoding="utf-8")
+    )
+
+    assert data["status"] == "REJECTED"
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    assert not list(tmp_path.glob("*.tmp"))
+    assert repo.get_evidence_records() == []
+
+
+def test_sg_atomic_audit_replace_failure_leaves_no_record(
+    tmp_path, monkeypatch
+):
+    import pytest
+    from evidence_store import repository as module
+    from evidence_store.repository import EvidenceRepository
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    def fail_publication(*args):
+        raise OSError(
+            "Simulated disk publication error"
+        )
+
+    monkeypatch.setattr(
+        module.os,
+        "replace",
+        fail_publication,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="publication error",
+    ):
+        repo.save_evidence({
+            "status": "REJECTED",
+            "action_id": "a1",
+        })
+
+    assert repo.get_evidence_records() == []
+    assert repo.get_all_evidences() == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_sg_atomic_audit_serialization_failure_has_no_artifacts(
+    tmp_path
+):
+    import pytest
+    from evidence_store.repository import EvidenceRepository
+
+    root = tmp_path / "audit_logs"
+    repo = EvidenceRepository(
+        storage_dir=str(root)
+    )
+
+    with pytest.raises(TypeError):
+        repo.save_evidence({
+            "status": "EXECUTED",
+            "invalid": object(),
+        })
+
+    assert not list(root.rglob("*.json"))
+    assert not list(root.rglob("*.tmp"))
+    assert repo.get_evidence_records() == []
+
+
+def test_sg_atomic_audit_typed_preset_is_not_registered_if_write_fails(
+    tmp_path, monkeypatch
+):
+    import pytest
+    from contracts.schemas import EvidenceRecord
+    from evidence_store import repository as module
+    from evidence_store.repository import EvidenceRepository
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    record = EvidenceRecord(
+        evidence_id="ev-001",
+        endpoint="/health",
+        http_method="GET",
+        parameter="",
+        payload_sent="",
+        status_code=200,
+        response_snippet="OK",
+        tags=[],
+    )
+
+    def fail_publication(*args):
+        raise OSError("Disk full")
+
+    monkeypatch.setattr(
+        module.os,
+        "replace",
+        fail_publication,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Disk full",
+    ):
+        repo.save_record(record)
+
+    assert repo.get_evidence_records() == []
+    assert repo.get_all_evidences() == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_sg_atomic_audit_mediator_never_cites_unpersisted_http(
+    tmp_path, monkeypatch
+):
+    import pytest
+    from evidence_store import repository as module
+
+    mediator, executor, repo, proposal = (
+        _sg_observation_harness(
+            tmp_path,
+            {
+                "status_code": 200,
+                "response_data": "OK",
+                "tags": [],
+            },
+        )
+    )
+
+    def fail_publication(*args):
+        raise OSError(
+            "Audit storage unavailable"
+        )
+
+    monkeypatch.setattr(
+        module.os,
+        "replace",
+        fail_publication,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Audit storage unavailable",
+    ):
+        mediator.evaluate_and_execute(proposal)
+
+    assert len(executor.calls) == 1
+    assert repo.get_evidence_records() == []
+    assert repo.get_all_evidences() == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_sg_atomic_audit_repeated_events_never_replace_history(
+    tmp_path
+):
+    from pathlib import Path
+    from evidence_store.repository import EvidenceRepository
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    paths = [
+        Path(repo.save_evidence({
+            "status": "REJECTED",
+            "action_id": "same",
+        }))
+        for _ in range(15)
+    ]
+
+    assert len({
+        path.name for path in paths
+    }) == 15
+
+    assert all(
+        path.is_file()
+        for path in paths
+    )
+
+    assert len(repo.get_all_evidences()) == 15
+    assert not list(tmp_path.glob("*.tmp"))
