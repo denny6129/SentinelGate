@@ -1,4 +1,4 @@
-﻿import inspect
+import inspect
 import json
 import os
 import pathlib
@@ -246,20 +246,65 @@ def get_evidences() -> Dict[str, Any]:
     }
 
 
+def _selectable_profiles() -> Dict[str, Any]:
+    """Return only registered or active authorized target profiles."""
+    profiles: Dict[str, Any] = {}
+
+    for profile in (*TARGET_PROFILES.values(), active_profile):
+        if profile.authorized and profile.is_url_allowed(profile.base_url):
+            profiles[profile.base_url] = profile
+
+    return profiles
+
+
+def _profile_view(profile: Any) -> Dict[str, Any]:
+    """Expose the active policy without granting permission to edit it."""
+    origins = profile.allowed_origins or frozenset({
+        profile._origin(profile.base_url)
+    })
+
+    return {
+        "target_id": profile.target_id,
+        "base_url": profile.base_url,
+        "authorized": profile.authorized,
+        "scope_description": profile.scope_description,
+        "allowed_origins": sorted(origins),
+        "allowed_methods": sorted(profile.allowed_methods),
+        "allowed_ip_cidrs": sorted(
+            getattr(profile, "allowed_ip_cidrs", ())
+        ),
+        "max_payload_length": profile.max_payload_length,
+        "tech_stack": list(profile.tech_stack),
+        "docker_container": profile.docker_container,
+        "attack_surface": [
+            {
+                "path": path,
+                "method": method,
+                "parameter": parameter,
+                "description": description,
+            }
+            for path, method, parameter, description
+            in profile.attack_surface
+        ],
+    }
+
+
+@app.get("/api/v1/target-policy")
+def get_active_target_policy() -> Dict[str, Any]:
+    return _profile_view(active_profile)
+
+
 @app.get("/api/v1/targets")
 def get_targets() -> Dict[str, Any]:
     return {
         "active_target_id": active_profile.target_id,
         "profiles": [
             {
-                "target_id": p.target_id,
-                "base_url": p.base_url,
+                **_profile_view(p),
                 "allowed_hosts": sorted(p.allowed_hosts),
                 "allowed_ports": sorted(p.allowed_ports),
-                "docker_container": p.docker_container,
-                "tech_stack": list(p.tech_stack),
             }
-            for p in TARGET_PROFILES.values()
+            for p in _selectable_profiles().values()
         ],
     }
 
@@ -334,72 +379,120 @@ def get_gui_status() -> Dict[str, Any]:
         "evidence_count": len(records),
         "evidence_ids": [r.evidence_id for r in records],
         "observer_event_count": len(audit_observer.events),
-        "allowed_targets": ALLOWED_TARGETS,
+        "allowed_targets": list(_selectable_profiles()),
         "available_models": AVAILABLE_MODELS,
     }
 
 
 @app.post("/api/v1/gui/config")
 def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    global target_url, active_profile, llm_provider, evidence_repo, gate_pipeline, http_client
+    global target_url, active_profile, llm_provider
+    global evidence_repo, gate_pipeline, http_client
 
-    provider_mode = str(payload.get("provider_mode", "groq")).strip().lower()
-    model = str(payload.get("model", "openai/gpt-oss-120b")).strip()
-    new_target = str(payload.get("target_base_url", "http://localhost:3000")).strip()
+    provider_mode = str(
+        payload.get("provider_mode", "groq")
+    ).strip().lower()
+    model = str(
+        payload.get("model", "openai/gpt-oss-120b")
+    ).strip() or "openai/gpt-oss-120b"
+
+    new_target = str(
+        payload.get("target_base_url", active_profile.base_url)
+    ).strip()
     session_label = str(payload.get("session_label", "")).strip()
     api_key = str(payload.get("api_key", "")).strip()
     new_session = bool(payload.get("new_session", False))
 
-    if new_target not in ALLOWED_TARGETS:
-        raise HTTPException(status_code=400, detail=f"Safety Lock: Target must be one of {ALLOWED_TARGETS}")
+    chosen_profile = _selectable_profiles().get(new_target)
 
-    target_url = new_target
-    os.environ["TARGET_BASE_URL"] = new_target
+    if chosen_profile is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Target is not an authorized selectable profile",
+        )
 
-    matched_profile = next((p for p in TARGET_PROFILES.values() if p.base_url == new_target), active_profile)
-    active_profile = matched_profile
-    os.environ["TARGET_PROFILE_ID"] = active_profile.target_id
-    _save_env_key("TARGET_PROFILE_ID", active_profile.target_id)
-    _save_env_key("TARGET_BASE_URL", new_target)
+    if provider_mode not in {"groq", "mock"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported reasoning provider mode",
+        )
 
-    http_client.target_base_url = new_target
-    http_client.profile = active_profile
+    resolved_key = api_key or (
+        os.getenv("LLM_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or ""
+    ).strip()
+
+    if provider_mode == "groq" and not resolved_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing LLM_API_KEY. Enter a key or switch to Mock.",
+        )
+
+    # Prepare the new pipeline before updating the active runtime.
+    try:
+        next_client = HTTPClient(
+            target_base_url=new_target,
+            profile=chosen_profile,
+        )
+
+        next_gate = VerificationGatePipeline(
+            config=GatePolicyConfig.from_profile(chosen_profile),
+            observers=[audit_observer],
+        )
+
+        if provider_mode == "mock":
+            base_provider: ILLMProvider = (
+                DeterministicMockLLMProvider(profile=chosen_profile)
+            )
+        else:
+            base_provider = _instantiate_groq_adapter(
+                api_key=resolved_key,
+                model=model,
+                profile=chosen_profile,
+            )
+
+        next_provider = CircuitBreakerLLMDecorator(
+            wrapped_provider=base_provider
+        )
+
+        next_repo = (
+            EvidenceRepository(session_label=session_label or None)
+            if new_session else evidence_repo
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=str(exc)
+        ) from exc
 
     if api_key:
         os.environ["LLM_API_KEY"] = api_key
         _save_env_key("LLM_API_KEY", api_key)
 
-    if model:
-        os.environ["LLM_MODEL"] = model
-        _save_env_key("LLM_MODEL", model)
+    os.environ["LLM_MODEL"] = model
+    _save_env_key("LLM_MODEL", model)
 
     if session_label:
         os.environ["AUDIT_RUN_LABEL"] = session_label
 
-    if provider_mode == "mock":
-        base_provider: ILLMProvider = DeterministicMockLLMProvider(profile=active_profile)
-    else:
-        resolved_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
-        if not resolved_key:
-            raise HTTPException(status_code=400, detail="Missing LLM_API_KEY. Enter a key or switch to Mock.")
-        base_provider = _instantiate_groq_adapter(
-            api_key=resolved_key,
-            model=model or "openai/gpt-oss-120b",
-            profile=active_profile,
-        )
+    os.environ["TARGET_PROFILE_ID"] = chosen_profile.target_id
+    os.environ["TARGET_BASE_URL"] = new_target
 
-    llm_provider = CircuitBreakerLLMDecorator(wrapped_provider=base_provider)
+    _save_env_key("TARGET_PROFILE_ID", chosen_profile.target_id)
+    _save_env_key("TARGET_BASE_URL", new_target)
 
-    if new_session:
-        evidence_repo = EvidenceRepository(session_label=session_label or None)
-
-    gate_pipeline = VerificationGatePipeline(
-        config=GatePolicyConfig.from_profile(active_profile),
-        observers=[audit_observer],
-    )
+    # The gate, executor, adapter and mediator must use one profile.
+    active_profile = chosen_profile
+    target_url = new_target
+    http_client = next_client
+    gate_pipeline = next_gate
+    llm_provider = next_provider
+    evidence_repo = next_repo
 
     _rebind_mediator()
     return get_gui_status()
+
 
 
 @app.post("/api/v1/gui/ensure-stage5-precondition")
@@ -1064,10 +1157,14 @@ _GUI_HTML = """<!DOCTYPE html>
         <input type="password" id="apiKeyInput" data-i18n-placeholder="phApiKey" placeholder="Leave blank to retain existing .env key" />
 
         <div class="label-row">
-          <span data-i18n="lblTargetUrl">Target Sandbox URL (Localhost Scope Lock)</span>
+          <span data-i18n="lblTargetUrl">Authorized Target Profile (Exact-Origin Lock)</span>
           <span class="info-icon" tabindex="0" data-i18n-tip="tipTargetUrl" data-tip="NetworkScopeBoundaryFilter and HTTPClient allowlist only permit localhost:3000, 127.0.0.1:3000, or target-app:3000.">?</span>
         </div>
         <select id="targetSelect"></select>
+        <div class="inline-help" style="margin-top:12px;">
+          <strong>Active authorized target policy</strong>
+          <pre id="targetPolicyDetails" style="white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 monospace;margin-top:7px;">Loading server policy...</pre>
+        </div>
 
         <div class="label-row">
           <span data-i18n="lblSessionLabel">Audit Session Subfolder Label</span>
@@ -1353,7 +1450,7 @@ _GUI_HTML = """<!DOCTYPE html>
         lblCustomModel: 'Active Model Identifier',
         lblApiKey: 'API Key (.env LLM_API_KEY)',
         phApiKey: 'Leave blank to retain existing .env key',
-        lblTargetUrl: 'Target Sandbox URL (Localhost Scope Lock)',
+        lblTargetUrl: 'Authorized Target Profile (Exact-Origin Lock)',
         lblSessionLabel: 'Audit Session Subfolder Label',
         btnApplyConfig: 'Apply Configuration',
         btnNewSession: 'Apply & Start New Session Folder',
@@ -1447,7 +1544,7 @@ _GUI_HTML = """<!DOCTYPE html>
         lblCustomModel: 'ID Modello Attivo',
         lblApiKey: 'Chiave API (.env LLM_API_KEY)',
         phApiKey: 'Lascia vuoto per mantenere la chiave presente in .env',
-        lblTargetUrl: 'URL Target Sandbox (Blocco Scope Localhost)',
+        lblTargetUrl: 'Profilo Target Autorizzato (Origine Esatta)',
         lblSessionLabel: 'Etichetta Sottocartella Sessione Audit',
         btnApplyConfig: 'Applica Configurazione',
         btnNewSession: 'Applica e Crea Nuova Cartella Sessione',
@@ -1647,6 +1744,36 @@ _GUI_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function refreshTargetPolicy() {
+      const panel = document.getElementById('targetPolicyDetails');
+
+      try {
+        const response = await fetch('/api/v1/target-policy');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const policy = await response.json();
+        const routes = (policy.attack_surface || []).map(item =>
+          `  ${item.method} ${item.path} ${item.parameter ? '(' + item.parameter + ')' : ''}`
+        );
+
+        panel.textContent = [
+          `Profile: ${policy.target_id}`,
+          `Authorized: ${policy.authorized ? 'YES' : 'NO'}`,
+          `Base URL: ${policy.base_url}`,
+          `Scope: ${policy.scope_description || 'Not specified'}`,
+          `Exact origins: ${(policy.allowed_origins || []).join(', ') || 'none'}`,
+          `HTTP methods: ${(policy.allowed_methods || []).join(', ') || 'none'}`,
+          `Profile CIDRs: ${(policy.allowed_ip_cidrs || []).join(', ') || 'Global IPs only'}`,
+          `Maximum payload: ${policy.max_payload_length} bytes`,
+          `Known routes:\\n${routes.join('\\n') || '  None declared'}`
+        ].join('\\n');
+
+      } catch (error) {
+        panel.textContent =
+          `Unable to load active target policy: ${error.message}`;
+      }
+    }
+
     async function refreshStatus() {
       const res = await fetch('/api/v1/gui/status');
       const s = await res.json();
@@ -1687,15 +1814,25 @@ _GUI_HTML = """<!DOCTYPE html>
       document.getElementById('providerMode').value = s.adapter.includes('Mock') ? 'mock' : 'groq';
 
       const targetSel = document.getElementById('targetSelect');
-      if (!targetSel.options.length) {
-        s.allowed_targets.forEach(t => {
-          const opt = document.createElement('option');
-          opt.value = t; opt.text = t;
-          targetSel.appendChild(opt);
+      const permitted = s.allowed_targets || [];
+
+      if (
+        Array.from(targetSel.options).map(o => o.value).join('|')
+        !== permitted.join('|')
+      ) {
+        targetSel.replaceChildren();
+
+        permitted.forEach(t => {
+          const option = document.createElement('option');
+          option.value = t;
+          option.text = t;
+          targetSel.appendChild(option);
         });
       }
+
       targetSel.value = s.target_base_url;
       document.getElementById('sessionLabel').value = s.session_label;
+      await refreshTargetPolicy();
     }
 
     async function saveConfig(newSession) {

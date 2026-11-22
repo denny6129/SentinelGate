@@ -688,3 +688,148 @@ def test_compose_local_only_network_configuration():
     # SentinelGate reaches the target over a shared Docker bridge.
     assert set(services["sentinelgate-core"]["networks"]) == {"assessment-net"}
     assert set(services["target-app"]["networks"]) == {"assessment-net"}
+
+
+
+def test_console_policy_is_read_only():
+    from fastapi.testclient import TestClient
+
+    response = TestClient(main.app).get("/api/v1/target-policy")
+
+    assert response.status_code == 200
+    policy = response.json()
+
+    assert policy["target_id"] == main.active_profile.target_id
+    assert policy["base_url"] == main.active_profile.base_url
+    assert policy["allowed_origins"] == sorted(
+        main.active_profile.allowed_origins
+    )
+    assert policy["allowed_methods"] == sorted(
+        main.active_profile.allowed_methods
+    )
+    assert policy["allowed_ip_cidrs"] == sorted(
+        main.active_profile.allowed_ip_cidrs
+    )
+    assert isinstance(policy["attack_surface"], list)
+
+
+def test_console_displays_custom_authorized_profile(monkeypatch):
+    from dataclasses import replace
+    from fastapi.testclient import TestClient
+
+    base = main.active_profile
+    origin = "http://campus-lab.test:8087"
+
+    custom = replace(
+        base,
+        target_id="campus-lab",
+        base_url=origin,
+        allowed_hosts=frozenset({"campus-lab.test"}),
+        allowed_ports=frozenset({8087}),
+        allowed_origins=frozenset({origin}),
+        allowed_ip_cidrs=frozenset({"10.77.0.0/16"}),
+        attack_surface=(
+            ("/health", "GET", "", "Authorized probe"),
+        ),
+    )
+
+    monkeypatch.setattr(main, "active_profile", custom)
+    api = TestClient(main.app)
+
+    policy = api.get("/api/v1/target-policy").json()
+
+    assert policy["target_id"] == "campus-lab"
+    assert policy["allowed_ip_cidrs"] == ["10.77.0.0/16"]
+    assert policy["attack_surface"][0]["path"] == "/health"
+
+    targets = api.get("/api/v1/targets").json()
+
+    assert any(
+        p["target_id"] == "campus-lab"
+        for p in targets["profiles"]
+    )
+    assert origin in main._selectable_profiles()
+
+
+def test_console_rejects_unregistered_target_without_changes():
+    from fastapi.testclient import TestClient
+
+    original = main.active_profile
+
+    response = TestClient(main.app).post(
+        "/api/v1/gui/config",
+        json={
+            "target_base_url": "https://unregistered.example.test",
+            "provider_mode": "mock",
+        },
+    )
+
+    assert response.status_code == 400
+    assert main.active_profile is original
+
+
+def test_console_html_exposes_target_policy():
+    from fastapi.testclient import TestClient
+
+    response = TestClient(main.app).get("/")
+
+    assert response.status_code == 200
+    assert 'id="targetPolicyDetails"' in response.text
+    assert "refreshTargetPolicy" in response.text
+    assert "/api/v1/target-policy" in response.text
+
+
+def test_console_rebinds_http_transport_on_profile_change(monkeypatch):
+    import os
+    from fastapi.testclient import TestClient
+
+    old_client = main.http_client
+
+    new_profile = next(
+        profile
+        for profile in main.TARGET_PROFILES.values()
+        if profile.base_url != main.active_profile.base_url
+    )
+
+    # Restore module state after the test, including its environment.
+    for name in (
+        "active_profile", "target_url", "http_client",
+        "gate_pipeline", "llm_provider", "mediator",
+        "evidence_repo",
+    ):
+        monkeypatch.setattr(main, name, getattr(main, name))
+
+    monkeypatch.setattr(
+        main, "_save_env_key", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        main, "get_gui_status", lambda: {"result": "ok"}
+    )
+
+    for key in (
+        "TARGET_PROFILE_ID", "TARGET_BASE_URL",
+        "LLM_MODEL", "AUDIT_RUN_LABEL",
+    ):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "")
+
+    response = TestClient(main.app).post(
+        "/api/v1/gui/config",
+        json={
+            "target_base_url": new_profile.base_url,
+            "provider_mode": "mock",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert main.active_profile is new_profile
+    assert main.http_client is not old_client
+    assert main.http_client.profile is new_profile
+
+    adapter = main.http_client._session.get_adapter(
+        new_profile.base_url
+    )
+    assert getattr(adapter, "_profile", None) is new_profile
+
+    main.http_client._session.close()
