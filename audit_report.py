@@ -364,3 +364,235 @@ def build_campaign_metrics(
                 "Deterministic fingerprint of source events, not a signature.",
         },
     }
+
+
+def build_campaign_run_reports(
+    events: Iterable[Dict[str, Any]],
+    target_profile_id: str,
+) -> Dict[str, Any]:
+    """Read-only, isolated metrics for each autonomous batch.
+
+    Campaign markers summarize mediator outcomes. They do not
+    replace the original Gate or HTTP evidence records.
+    """
+    from re import fullmatch
+
+    by_campaign = {}
+
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+
+        campaign_id = event.get("campaign_id")
+        status = event.get("status")
+
+        if (
+            not isinstance(campaign_id, str)
+            or not fullmatch(
+                r"cmp-[0-9a-f]{16}", campaign_id
+            )
+            or status not in {
+                "CAMPAIGN_STARTED",
+                "CAMPAIGN_TURN",
+                "CAMPAIGN_FINISHED",
+                "CAMPAIGN_ABORTED",
+            }
+        ):
+            continue
+
+        by_campaign.setdefault(
+            campaign_id, []
+        ).append(event)
+
+    reports = []
+
+    for campaign_id in sorted(by_campaign):
+        records = by_campaign[campaign_id]
+
+        starts = [
+            event for event in records
+            if event["status"] == "CAMPAIGN_STARTED"
+        ]
+
+        finishes = [
+            event for event in records
+            if event["status"] == "CAMPAIGN_FINISHED"
+        ]
+
+        aborts = [
+            event for event in records
+            if event["status"] == "CAMPAIGN_ABORTED"
+        ]
+
+        turns = [
+            event for event in records
+            if event["status"] == "CAMPAIGN_TURN"
+        ]
+
+        start = starts[0] if starts else {}
+        requested = start.get("requested_turns")
+
+        if not (
+            type(requested) is int
+            and 1 <= requested <= 15
+        ):
+            requested = None
+
+        target_id = start.get("target_id")
+
+        targets = sorted({
+            event["target_id"]
+            for event in records
+            if isinstance(
+                event.get("target_id"), str
+            )
+        })
+
+        indices = [
+            event.get("turn_index")
+            for event in turns
+        ]
+
+        indices_valid = (
+            all(
+                type(index) is int and index > 0
+                for index in indices
+            )
+            and len(indices) == len(set(indices))
+        )
+
+        outcomes = Counter(
+            str(
+                event.get("outcome") or "unknown"
+            )
+            for event in turns
+        )
+
+        observed = [
+            event for event in turns
+            if (
+                event.get("outcome") == "success"
+                and event.get(
+                    "observed_http_response"
+                ) is True
+                and type(
+                    event.get("http_status_code")
+                ) is int
+                and 100 <= event[
+                    "http_status_code"
+                ] <= 599
+                and isinstance(
+                    event.get("evidence_id"), str
+                )
+                and bool(
+                    event["evidence_id"].strip()
+                )
+            )
+        ]
+
+        indicators = Counter()
+
+        for event in observed:
+            raw_tags = (
+                event.get("indicator_tags") or []
+            )
+
+            if isinstance(raw_tags, list):
+                for tag in set(
+                    value for value in raw_tags
+                    if (
+                        isinstance(value, str)
+                        and value.strip()
+                    )
+                ):
+                    indicators[tag] += 1
+
+        completed = bool(finishes) and not aborts
+
+        consistent = (
+            len(starts) == 1
+            and len(finishes) <= 1
+            and len(aborts) <= 1
+            and not (finishes and aborts)
+            and indices_valid
+            and len(targets) <= 1
+            and (
+                not target_id
+                or targets == [target_id]
+            )
+            and (
+                requested is None
+                or len(turns) <= requested
+            )
+        )
+
+        if completed:
+            consistent = consistent and (
+                requested is not None
+                and len(turns) == requested
+                and sorted(indices)
+                    == list(range(1, requested + 1))
+                and finishes[0].get(
+                    "turns_completed"
+                ) == len(turns)
+            )
+
+        elif aborts:
+            consistent = consistent and (
+                aborts[0].get(
+                    "turns_completed"
+                ) == len(turns)
+            )
+
+        if not consistent:
+            state = "INCONSISTENT"
+        elif completed:
+            state = "COMPLETED"
+        elif aborts:
+            state = "ABORTED"
+        else:
+            state = "IN_PROGRESS_OR_INTERRUPTED"
+
+        reports.append({
+            "campaign_id": campaign_id,
+            "target_id": target_id,
+            "state": state,
+            "requested_turns": requested,
+            "recorded_turns": len(turns),
+            "gate_rejected": outcomes["rejected"],
+            "execution_failed": outcomes[
+                "execution_failed"
+            ],
+            "http_observed_with_evidence_id":
+                len(observed),
+            "other_or_unverified_turns": (
+                len(turns)
+                - outcomes["rejected"]
+                - outcomes["execution_failed"]
+                - len(observed)
+            ),
+            "indicator_tags": dict(
+                sorted(indicators.items())
+            ),
+            "source_sha256": build_audit_report(
+                records, target_profile_id
+            )["source_sha256"],
+        })
+
+    return {
+        "schema_version": "1.0",
+        "scope": "current_repository_session_campaigns",
+        "active_target_profile_id":
+            str(target_profile_id),
+        "campaign_count": len(reports),
+        "runs": sorted(
+            reports,
+            key=lambda item: item["campaign_id"],
+            reverse=True,
+        ),
+        "interpretation": (
+            "Per-run markers summarize Mediator outcomes. "
+            "HTTP observations are not confirmed vulnerabilities. "
+            "Only runs in the active repository session appear."
+        ),
+    }

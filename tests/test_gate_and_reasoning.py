@@ -1392,3 +1392,369 @@ def test_sg_campaign_metrics_ui_present():
     assert 'onclick="inspectCampaignMetrics()"' in page.text
     assert "function inspectCampaignMetrics()" in page.text
     assert "/api/v1/gui/campaign-metrics" in page.text
+
+
+
+# Per-campaign metrics; no new pytest files.
+
+def test_sg_campaign_run_reports_empty():
+    from audit_report import build_campaign_run_reports
+
+    result = build_campaign_run_reports([], "lab")
+
+    assert result["campaign_count"] == 0
+    assert result["runs"] == []
+
+
+def test_sg_campaign_run_reports_isolates_multiple_batches():
+    from audit_report import build_campaign_run_reports
+
+    first = "cmp-aaaaaaaaaaaaaaaa"
+    second = "cmp-bbbbbbbbbbbbbbbb"
+
+    events = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": first,
+            "target_id": "lab",
+            "requested_turns": 2,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": first,
+            "target_id": "lab",
+            "turn_index": 1,
+            "outcome": "rejected",
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": first,
+            "target_id": "lab",
+            "turn_index": 2,
+            "outcome": "success",
+            "observed_http_response": True,
+            "http_status_code": 500,
+            "evidence_id": "ev-abc",
+            "indicator_tags": [
+                "SQL_ERROR_DETECTED",
+                "SQL_ERROR_DETECTED",
+            ],
+        },
+        {
+            "status": "CAMPAIGN_FINISHED",
+            "campaign_id": first,
+            "target_id": "lab",
+            "turns_completed": 2,
+        },
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": second,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": second,
+            "target_id": "lab",
+            "turn_index": 1,
+            "outcome": "execution_failed",
+            "observed_http_response": False,
+        },
+        {
+            "status": "CAMPAIGN_ABORTED",
+            "campaign_id": second,
+            "target_id": "lab",
+            "turns_completed": 1,
+        },
+        {
+            "status": "EXECUTED",
+            "campaign_id": first,
+            "status_code": 200,
+        },
+    ]
+
+    result = build_campaign_run_reports(events, "lab")
+
+    assert result["campaign_count"] == 2
+
+    runs = {
+        run["campaign_id"]: run
+        for run in result["runs"]
+    }
+
+    assert runs[first]["state"] == "COMPLETED"
+    assert runs[first]["recorded_turns"] == 2
+    assert runs[first]["gate_rejected"] == 1
+    assert (
+        runs[first]["http_observed_with_evidence_id"]
+        == 1
+    )
+    assert runs[first]["indicator_tags"] == {
+        "SQL_ERROR_DETECTED": 1
+    }
+
+    assert runs[second]["state"] == "ABORTED"
+    assert runs[second]["execution_failed"] == 1
+
+
+def test_sg_campaign_run_reports_unverified_and_corrupted():
+    from audit_report import build_campaign_run_reports
+
+    campaign_id = "cmp-cccccccccccccccc"
+
+    events = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "requested_turns": 2,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turn_index": 1,
+            "outcome": "success",
+            "observed_http_response": True,
+            "http_status_code": 500,
+            "indicator_tags": ["FAKE"],
+            "evidence_id": None,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turn_index": 1,
+            "outcome": "success",
+            "observed_http_response": False,
+        },
+        {
+            "status": "CAMPAIGN_FINISHED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turns_completed": 2,
+        },
+    ]
+
+    report = build_campaign_run_reports(
+        events, "lab"
+    )["runs"][0]
+
+    assert report["state"] == "INCONSISTENT"
+    assert (
+        report["http_observed_with_evidence_id"]
+        == 0
+    )
+    assert report["other_or_unverified_turns"] == 2
+    assert report["indicator_tags"] == {}
+
+
+def test_sg_campaign_run_reports_fingerprint_order_independent():
+    from audit_report import build_campaign_run_reports
+
+    campaign_id = "cmp-dddddddddddddddd"
+
+    events = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "requested_turns": 0,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": campaign_id,
+            "turn_index": 1,
+            "outcome": "rejected",
+        },
+    ]
+
+    first = build_campaign_run_reports(events, "lab")
+
+    second = build_campaign_run_reports(
+        list(reversed(events)), "lab"
+    )
+
+    changed = build_campaign_run_reports(
+        events + [{
+            "status": "CAMPAIGN_ABORTED",
+            "campaign_id": campaign_id,
+            "turns_completed": 1,
+        }],
+        "lab",
+    )
+
+    assert first == second
+
+    assert (
+        first["runs"][0]["source_sha256"]
+        != changed["runs"][0]["source_sha256"]
+    )
+
+
+def test_sg_campaign_run_endpoint_is_offline(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Unexpected outbound call"
+        )
+
+    monkeypatch.setattr(
+        main.http_client, "send_request", forbidden
+    )
+
+    monkeypatch.setattr(
+        main.llm_provider, "generate_proposal", forbidden
+    )
+
+    monkeypatch.setattr(
+        main, "get_gui_status", forbidden
+    )
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "get_all_evidences",
+        lambda: [],
+    )
+
+    response = TestClient(main.app).get(
+        "/api/v1/gui/campaign-runs"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["runs"] == []
+
+
+def test_sg_run_turns_persists_campaign_markers(monkeypatch):
+    import main
+
+    events = []
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "save_evidence",
+        lambda data: events.append(data),
+    )
+
+    monkeypatch.setattr(
+        main, "get_gui_status", lambda: {}
+    )
+
+    outcomes = iter([
+        {
+            "result": "rejected",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+            "proposal": {
+                "action_id": "a1",
+                "proposal_id": "p1",
+            },
+        },
+        {
+            "result": "success",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "evidence_id": "ev-1",
+            "execution": {"status_code": 200},
+            "tags": ["SQL_ERROR_DETECTED"],
+            "proposal": {
+                "action_id": "a2",
+                "proposal_id": "p2",
+            },
+        },
+    ])
+
+    monkeypatch.setattr(
+        main.mediator,
+        "run_autonomous_turn",
+        lambda: next(outcomes),
+    )
+
+    result = main.run_multiple_turns({
+        "turns": 2,
+        "campaign_id": "client-forged",
+    })
+
+    campaign_id = result["campaign_id"]
+
+    assert campaign_id.startswith("cmp-")
+    assert campaign_id != "client-forged"
+
+    assert [
+        event["status"] for event in events
+    ] == [
+        "CAMPAIGN_STARTED",
+        "CAMPAIGN_TURN",
+        "CAMPAIGN_TURN",
+        "CAMPAIGN_FINISHED",
+    ]
+
+    assert all(
+        event["campaign_id"] == campaign_id
+        for event in events
+    )
+
+    assert (
+        events[2]["observed_http_response"]
+        is True
+    )
+
+    assert events[2]["evidence_id"] == "ev-1"
+    assert "payload_sent" not in str(events)
+
+
+def test_sg_run_turns_persists_abort_without_claiming_completion(
+    monkeypatch,
+):
+    import main
+    from fastapi import HTTPException
+
+    events = []
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "save_evidence",
+        lambda data: events.append(data),
+    )
+
+    monkeypatch.setattr(
+        main, "get_gui_status", lambda: {}
+    )
+
+    def failure():
+        raise RuntimeError("test failure")
+
+    monkeypatch.setattr(
+        main.mediator, "run_autonomous_turn", failure
+    )
+
+    try:
+        main.run_multiple_turns({"turns": 2})
+        assert False, "Expected failed campaign"
+
+    except HTTPException as exc:
+        assert exc.status_code == 502
+
+    assert [
+        event["status"] for event in events
+    ] == [
+        "CAMPAIGN_STARTED",
+        "CAMPAIGN_ABORTED",
+    ]
+
+    assert events[-1]["turns_completed"] == 0
+
+
+def test_sg_campaign_run_console_preserved():
+    import main
+    from fastapi.testclient import TestClient
+
+    html = TestClient(main.app).get("/").text
+
+    assert (
+        'onclick="inspectCampaignRuns()"'
+        in html
+    )
+
+    assert "function inspectCampaignRuns()" in html
+    assert "Campaign ID:" in html
