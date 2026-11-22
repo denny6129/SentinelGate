@@ -95,30 +95,64 @@ class EvidenceRepository:
         return f"{self._session_timestamp}_{llm_mode}_{label_slug}_{host_slug}"
 
     # Separate test sessions so one run cannot reuse another run’s findings.
-    def _ensure_session_dir(self) -> str:
+    def _ensure_session_dir(
+        self, *, create: bool = False
+    ) -> str:
+        """Resolve the current session path without creating artifacts.
+
+        Read-only session resolution must not create audit folders.
+        Only actual writes request create=True.
+        """
         if self._explicit_custom_dir:
-            os.makedirs(self.storage_dir, exist_ok=True)
+            if create:
+                os.makedirs(
+                    self.storage_dir,
+                    exist_ok=True,
+                )
             return self.storage_dir
 
         pytest_current = os.getenv("PYTEST_CURRENT_TEST")
-        # During pytest the environment identifies the active test; ordinary runs share one runtime context.
-        context_key = f"pytest:{pytest_current}" if pytest_current else "runtime:default"
+        context_key = (
+            f"pytest:{pytest_current}"
+            if pytest_current
+            else "runtime:default"
+        )
 
-        # The active pytest case can change while this repository object is still alive.
-        # Reset the counter and records whenever that happens, then read only the new context.
-        # Otherwise one test could unknowingly cite findings from another.
         if context_key != self._active_context_key:
             self._active_context_key = context_key
+
             if context_key not in self._context_dirs:
-                subfolder = self._build_subfolder_name(context_key)
-                self._context_dirs[context_key] = os.path.join(self._base_dir, subfolder)
-            self.storage_dir = self._context_dirs[context_key]
-            os.makedirs(self.storage_dir, exist_ok=True)
+                subfolder = self._build_subfolder_name(
+                    context_key
+                )
+                self._context_dirs[context_key] = os.path.join(
+                    self._base_dir,
+                    subfolder,
+                )
+
+            self.storage_dir = self._context_dirs[
+                context_key
+            ]
+
             self._records = {}
             self._counter = 0
+
+            if create:
+                os.makedirs(
+                    self.storage_dir,
+                    exist_ok=True,
+                )
+
             self._load_existing_records()
 
+        elif create:
+            os.makedirs(
+                self.storage_dir,
+                exist_ok=True,
+            )
+
         return self.storage_dir
+
 
     # Only executed responses become evidence records; other audit events stay on disk.
     def _load_existing_records(self) -> None:
@@ -343,7 +377,7 @@ class EvidenceRepository:
         return f"ev-{self._counter:03d}"
 
     def save_record(self, record: EvidenceRecord) -> EvidenceRecord:
-        self._ensure_session_dir()
+        self._ensure_session_dir(create=True)
         self._records[record.evidence_id] = record
         # Persist the typed record and also mark it as executed so later reloads can find it.
         payload = _to_serializable(record)
@@ -351,12 +385,13 @@ class EvidenceRepository:
         self.save_evidence(payload)
         return record
 
+
     # Keep this alias for the existing control console.
     def save_evidence_record(self, record: EvidenceRecord) -> EvidenceRecord:
         return self.save_record(record)
 
     def save_evidence(self, evidence: Union[EvidenceRecord, Dict[str, Any]]) -> str:
-        target_dir = self._ensure_session_dir()
+        target_dir = self._ensure_session_dir(create=True)
 
         # This method accepts both proper evidence and general audit events.
         # The distinction matters: a rejected proposal is useful history, but it must never become proof for a later exploit.
@@ -399,6 +434,7 @@ class EvidenceRepository:
             json.dump(serialized, f, indent=2)
 
         return filepath
+
 
     def get_evidence_records(self, target_id: Optional[str] = None) -> List[EvidenceRecord]:
         self._ensure_session_dir()
