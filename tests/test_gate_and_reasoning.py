@@ -2608,3 +2608,222 @@ def test_sg_session_catalog_api_is_offline_and_console_present(
         )
         == '{}'
     )
+
+
+
+# Explicit and safe audit-session operator commands.
+
+def test_sg_session_cli_rejects_invalid_names_and_symlinks(
+    tmp_path
+):
+    import pytest
+    from reporting.session_cli import session_path
+
+    for value in (
+        "../other",
+        "..",
+        "",
+        "C:\\foo",
+        "a/b",
+    ):
+        with pytest.raises(ValueError):
+            session_path(tmp_path, value)
+
+    with pytest.raises(FileNotFoundError):
+        session_path(tmp_path, "nonexistent")
+
+
+def test_sg_session_cli_seal_requires_stale_nonempty_records(
+    tmp_path, monkeypatch
+):
+    import os
+    import time
+    import pytest
+
+    from reporting.session_cli import seal_saved_session
+    from reporting.integrity_manifest import MANIFEST_NAME
+
+    monkeypatch.setenv(
+        "SG_AUDIT_INTEGRITY_KEY",
+        "k" * 40,
+    )
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    with pytest.raises(ValueError, match="empty"):
+        seal_saved_session(
+            tmp_path,
+            "empty",
+            now=time.time(),
+        )
+
+    folder = tmp_path / "recorded"
+    folder.mkdir()
+
+    record = folder / "event.json"
+    record.write_text(
+        '{"status":"REJECTED"}',
+        encoding="utf-8",
+    )
+
+    now = time.time()
+
+    with pytest.raises(ValueError, match="active"):
+        seal_saved_session(
+            tmp_path,
+            "recorded",
+            now=now,
+        )
+
+    os.utime(record, (now - 1800, now - 1800))
+    os.utime(folder, (now - 1800, now - 1800))
+
+    result = seal_saved_session(
+        tmp_path,
+        "recorded",
+        now=now,
+    )
+
+    assert result["state"] == "SEALED"
+    assert (folder / MANIFEST_NAME).is_file()
+
+    with pytest.raises(FileExistsError):
+        seal_saved_session(
+            tmp_path,
+            "recorded",
+            now=now + 720,
+        )
+
+
+def test_sg_session_cli_verify_read_only_and_detects_tampering(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import time
+    from reporting.session_cli import main
+
+    monkeypatch.setenv(
+        "SG_AUDIT_INTEGRITY_KEY",
+        "m" * 40,
+    )
+
+    folder = tmp_path / "complete"
+    folder.mkdir()
+
+    record = folder / "audit.json"
+    record.write_text("before", encoding="utf-8")
+
+    timestamp = time.time() - 1800
+
+    os.utime(
+        record,
+        (timestamp, timestamp),
+    )
+
+    os.utime(
+        folder,
+        (timestamp, timestamp),
+    )
+
+    assert main(
+        ["seal", "complete", "--confirm-seal"],
+        audit_root=tmp_path,
+    ) == 0
+
+    assert main(
+        ["verify", "complete"],
+        audit_root=tmp_path,
+    ) == 0
+
+    before = sorted(
+        (p.name, p.read_bytes())
+        for p in folder.iterdir()
+    )
+
+    assert main(
+        ["verify", "complete"],
+        audit_root=tmp_path,
+    ) == 0
+
+    assert sorted(
+        (p.name, p.read_bytes())
+        for p in folder.iterdir()
+    ) == before
+
+    assert '"state": "VERIFIED"' in (
+        capsys.readouterr().out
+    )
+
+    record.write_text(
+        "after",
+        encoding="utf-8",
+    )
+
+    assert main(
+        ["verify", "complete"],
+        audit_root=tmp_path,
+    ) == 1
+
+    assert '"state": "MISMATCH"' in (
+        capsys.readouterr().out
+    )
+
+
+def test_sg_session_cli_list_and_unsealed_read_only(
+    tmp_path, capsys
+):
+    from reporting.session_cli import main
+
+    (tmp_path / "existing").mkdir()
+
+    assert main(
+        ["list"],
+        audit_root=tmp_path,
+    ) == 0
+
+    output = capsys.readouterr().out
+
+    assert '"total_sessions": 1' in output
+    assert '"state": "UNSEALED"' in output
+
+    assert main(
+        ["verify", "existing"],
+        audit_root=tmp_path,
+    ) == 1
+
+    assert not list(
+        (tmp_path / "existing").iterdir()
+    )
+
+
+def test_sg_session_cli_rejects_symlinked_session(
+    tmp_path
+):
+    import pytest
+    from reporting.session_cli import session_path
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+
+    shortcut = audit_root / "shortcut"
+
+    try:
+        shortcut.symlink_to(
+            elsewhere,
+            target_is_directory=True,
+        )
+
+    except (OSError, NotImplementedError):
+        pytest.skip(
+            "Windows symlink privileges unavailable"
+        )
+
+    with pytest.raises(ValueError, match="Symlinked"):
+        session_path(
+            audit_root,
+            "shortcut",
+        )
