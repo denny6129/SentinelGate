@@ -236,3 +236,268 @@ def test_safe_header_probe_still_works(client):
     assert result["status_code"] == 200
     assert session.calls[0][2]["headers"] == {"X-Test-Marker": "safe"}
     assert session.calls[0][2]["allow_redirects"] is False
+
+
+
+# DNS destination regression tests remain in the execution suite.
+# All destination checks below are deterministic or use a local socket.
+
+def _dns_test_connection():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        _dns_host="local-lab.test",
+        port=8087,
+        timeout=2,
+        source_address=None,
+        socket_options=None,
+    )
+
+
+def test_dns_pinned_connection_uses_numeric_ip(profile, monkeypatch):
+    import socket
+    from execution import http_client as transport
+
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "127.0.0.0/8")
+
+    queried = []
+    connected = []
+    marker = object()
+
+    def fake_lookup(host, port, **kwargs):
+        queried.append((host, port))
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+        ]
+
+    monkeypatch.setattr(transport.socket, "getaddrinfo", fake_lookup)
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda address, *args, **kwargs: connected.append(address) or marker,
+    )
+
+    conn = _dns_test_connection()
+    result = transport._connect_to_authorized_ip(conn, profile, "http")
+
+    assert result is marker
+    assert queried == [("local-lab.test", 8087)]
+    assert connected == [("127.0.0.1", 8087)]
+    assert conn._dns_host == "local-lab.test"
+
+
+@pytest.mark.parametrize(
+    "ip",
+    ["8.8.8.8", "169.254.169.254", "0.0.0.0", "224.0.0.1"],
+)
+def test_dns_forbidden_answers_never_connect(profile, monkeypatch, ip):
+    import socket
+    from execution import http_client as transport
+
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "127.0.0.0/8")
+    monkeypatch.setattr(
+        transport.socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+        ],
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda *args, **kwargs: calls.append(args),
+    )
+
+    with pytest.raises(Exception, match="forbidden|outside"):
+        transport._connect_to_authorized_ip(
+            _dns_test_connection(), profile, "http"
+        )
+
+    assert calls == []
+
+
+def test_dns_mixed_answers_fail_closed(profile, monkeypatch):
+    import socket
+    from execution import http_client as transport
+
+    monkeypatch.setenv("TARGET_ALLOWED_IP_CIDRS", "127.0.0.0/8")
+    monkeypatch.setattr(
+        transport.socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+            for ip in ("127.0.0.1", "8.8.8.8")
+        ],
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda *args, **kwargs: calls.append(args),
+    )
+
+    with pytest.raises(Exception, match="outside"):
+        transport._connect_to_authorized_ip(
+            _dns_test_connection(), profile, "http"
+        )
+
+    assert calls == []
+
+
+def test_dns_empty_answer_never_connects(profile, monkeypatch):
+    from execution import http_client as transport
+
+    monkeypatch.setattr(
+        transport.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [],
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda *args, **kwargs: calls.append(args),
+    )
+
+    with pytest.raises(Exception, match="no IP addresses"):
+        transport._connect_to_authorized_ip(
+            _dns_test_connection(), profile, "http"
+        )
+
+    assert calls == []
+
+
+def test_custom_private_destination_requires_cidr(profile, monkeypatch):
+    import socket
+    from execution import http_client as transport
+
+    monkeypatch.delenv("TARGET_ALLOWED_IP_CIDRS", raising=False)
+    monkeypatch.setattr(
+        transport.socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))
+        ],
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda *args, **kwargs: calls.append(args),
+    )
+
+    with pytest.raises(Exception, match="non-public"):
+        transport._connect_to_authorized_ip(
+            _dns_test_connection(), profile, "http"
+        )
+
+    assert calls == []
+
+
+def test_requests_session_installs_scoped_adapter(profile):
+    from execution.http_client import _ScopedHTTPAdapter
+
+    executor = HTTPClient(profile=profile)
+
+    assert isinstance(
+        executor._session.get_adapter(profile.base_url),
+        _ScopedHTTPAdapter,
+    )
+    assert executor._session.trust_env is False
+
+    executor._session.close()
+
+
+def test_scoped_adapter_rejects_out_of_scope_url(profile):
+    import requests
+    from execution.http_client import _ScopedHTTPAdapter
+
+    adapter = _ScopedHTTPAdapter(profile)
+    request = requests.Request(
+        "GET", "http://outside.invalid/"
+    ).prepare()
+
+    with pytest.raises(requests.exceptions.InvalidURL):
+        adapter.send(request)
+
+    adapter.close()
+
+
+def test_dns_local_socket_keeps_original_host_header(profile, monkeypatch):
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    import socket
+    from execution import http_client as transport
+
+    # The target is a temporary localhost HTTP server, never an external host.
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(
+                self.headers.get("Host", "").encode("ascii")
+            )
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        port = server.server_port
+        origin = f"http://local-lab.test:{port}"
+
+        local_profile = replace(
+            profile,
+            base_url=origin,
+            allowed_ports=frozenset({port}),
+            allowed_origins=frozenset({origin}),
+        )
+
+        original_lookup = socket.getaddrinfo
+
+        def resolve_only_lab(host, resolved_port, *args, **kwargs):
+            if host == "local-lab.test":
+                return [
+                    (
+                        socket.AF_INET,
+                        socket.SOCK_STREAM,
+                        6,
+                        "",
+                        ("127.0.0.1", resolved_port),
+                    )
+                ]
+
+            return original_lookup(
+                host, resolved_port, *args, **kwargs
+            )
+
+        monkeypatch.setenv(
+            "TARGET_ALLOWED_IP_CIDRS", "127.0.0.0/8"
+        )
+        monkeypatch.setattr(
+            transport.socket, "getaddrinfo", resolve_only_lab
+        )
+
+        executor = HTTPClient(profile=local_profile)
+
+        try:
+            result = executor.send_request("/", method="GET")
+        finally:
+            executor._session.close()
+
+        assert result["status_code"] == 200, result
+        assert result["response_data"] == f"local-lab.test:{port}"
+
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

@@ -6,6 +6,16 @@ from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse, urlsplit, urljoin
 
 import requests
+import ipaddress
+import os
+import socket
+
+from urllib3.connection import HTTPConnection as _U3HTTPConnection
+from urllib3.connection import HTTPSConnection as _U3HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool as _U3HTTPPool
+from urllib3.connectionpool import HTTPSConnectionPool as _U3HTTPSPool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util.connection import create_connection as _u3_create_connection
 
 from contracts.schemas import FindingTag, ParamLocation, TargetProfile, resolve_profile
 
@@ -193,6 +203,193 @@ def _default_registry() -> FindingTagExtractorRegistry:
 
 
 
+
+# DNS destinations are checked before opening the TCP connection.
+# The selected numeric IP is used for the socket while HTTP and TLS retain
+# the original hostname.
+_LOCAL_PRIVATE_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+)
+
+_LOOPBACK_CIDRS = (
+    "127.0.0.0/8",
+    "::1/128",
+)
+
+
+def _destination_networks(profile: TargetProfile, host: str):
+    raw = os.getenv("TARGET_ALLOWED_IP_CIDRS", "").strip()
+
+    if raw:
+        entries = [part.strip() for part in raw.split(",")]
+        if not all(entries):
+            raise ValueError("TARGET_ALLOWED_IP_CIDRS contains an empty range")
+
+        return tuple(
+            ipaddress.ip_network(part, strict=False)
+            for part in entries
+        )
+
+    if profile.target_id in {"juice-shop-local", "dvwa-local"}:
+        local_aliases = {"localhost", "127.0.0.1", "::1"}
+
+        choices = (
+            _LOOPBACK_CIDRS
+            if host in local_aliases
+            else _LOCAL_PRIVATE_CIDRS
+        )
+
+        return tuple(ipaddress.ip_network(item) for item in choices)
+
+    # Custom internal targets must explicitly configure authorized CIDRs.
+    # Public targets may use only globally routable destination addresses.
+    return None
+
+
+def _connect_to_authorized_ip(conn, profile: TargetProfile, scheme: str):
+    host = conn._dns_host
+    port = conn.port
+    origin_host = f"[{host}]" if ":" in host else host
+
+    if not profile.is_url_allowed(f"{scheme}://{origin_host}:{port}/"):
+        raise NewConnectionError(
+            conn, "Destination origin is not authorized"
+        )
+
+    try:
+        answers = socket.getaddrinfo(
+            host,
+            port,
+            type=socket.SOCK_STREAM,
+        )
+
+        addresses = list(dict.fromkeys(
+            ipaddress.ip_address(answer[4][0])
+            for answer in answers
+        ))
+
+    except (OSError, ValueError) as exc:
+        raise NameResolutionError(host, conn, exc) from exc
+
+    if not addresses:
+        raise NewConnectionError(
+            conn, "Destination DNS returned no IP addresses"
+        )
+
+    try:
+        allowed_ranges = _destination_networks(profile, host)
+    except ValueError as exc:
+        raise NewConnectionError(
+            conn, f"Invalid destination CIDR policy: {exc}"
+        ) from exc
+
+    # Reject the entire DNS result when even one address is unauthorized.
+    for ip in addresses:
+        if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+            raise NewConnectionError(
+                conn, "DNS returned a forbidden destination IP"
+            )
+
+        if allowed_ranges is None:
+            if not ip.is_global:
+                raise NewConnectionError(
+                    conn, "Public target resolved to a non-public IP"
+                )
+
+        elif not any(ip in network for network in allowed_ranges):
+            raise NewConnectionError(
+                conn, "DNS returned an IP outside authorized ranges"
+            )
+
+    last_error = None
+
+    for ip in addresses:
+        try:
+            # Numeric addresses avoid resolving the original hostname again.
+            return _u3_create_connection(
+                (str(ip), port),
+                conn.timeout,
+                source_address=conn.source_address,
+                socket_options=conn.socket_options,
+            )
+
+        except socket.timeout as exc:
+            last_error = ConnectTimeoutError(
+                conn, f"Destination connection timed out: {exc}"
+            )
+
+        except OSError as exc:
+            last_error = NewConnectionError(
+                conn, f"Destination connection failed: {exc}"
+            )
+
+    raise last_error
+
+
+class _ScopedHTTPAdapter(requests.adapters.HTTPAdapter):
+    """Requests adapter enforcing exact origin and destination-IP policy."""
+
+    def __init__(self, profile: TargetProfile):
+        self._profile = profile
+        super().__init__(max_retries=0)
+
+    def init_poolmanager(
+        self,
+        connections,
+        maxsize,
+        block=False,
+        **kwargs,
+    ):
+        super().init_poolmanager(
+            connections,
+            maxsize,
+            block=block,
+            **kwargs,
+        )
+
+        profile = self._profile
+
+        class ScopedHTTPConnection(_U3HTTPConnection):
+            def _new_conn(self):
+                return _connect_to_authorized_ip(self, profile, "http")
+
+        class ScopedHTTPSConnection(_U3HTTPSConnection):
+            def _new_conn(self):
+                return _connect_to_authorized_ip(self, profile, "https")
+
+        class ScopedHTTPPool(_U3HTTPPool):
+            ConnectionCls = ScopedHTTPConnection
+
+        class ScopedHTTPSPool(_U3HTTPSPool):
+            ConnectionCls = ScopedHTTPSConnection
+
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": ScopedHTTPPool,
+            "https": ScopedHTTPSPool,
+        }
+
+    def send(self, request, **kwargs):
+        # Revalidate the prepared URL at the transport boundary.
+        if not self._profile.is_url_allowed(request.url):
+            raise requests.exceptions.InvalidURL(
+                "Transport rejected unauthorized origin"
+            )
+
+        if kwargs.get("proxies"):
+            raise requests.exceptions.ProxyError(
+                "Executor transport prohibits proxies"
+            )
+
+        if kwargs.get("verify") is False:
+            raise requests.exceptions.SSLError(
+                "Executor transport requires TLS verification"
+            )
+
+        return super().send(request, **kwargs)
+
 class HTTPClient:
     """Send profile-scoped requests with a second policy check at dispatch time."""
 
@@ -232,6 +429,11 @@ class HTTPClient:
                 raise ValueError("Executor sessions cannot disable TLS verification")
 
             self._session.trust_env = False
+            # Real Requests sessions use the scoped socket adapter.
+            # Lightweight recording sessions in unit tests are unchanged.
+            scoped_adapter = _ScopedHTTPAdapter(self.profile)
+            self._session.mount("http://", scoped_adapter)
+            self._session.mount("https://", scoped_adapter)
 
         self._session.headers.update({"User-Agent": "SentinelGate-Executor/1.0"})
         self._extractor_registry = _default_registry()
