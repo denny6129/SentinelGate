@@ -519,53 +519,375 @@ def ensure_stage5_precondition() -> Dict[str, Any]:
 
 @app.post("/api/v1/gui/verify")
 def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
-    test_live_llm = bool(payload.get("test_live_llm", False))
-    isolated_gate = VerificationGatePipeline(config=GatePolicyConfig.from_profile(active_profile))
+    """Run target-independent diagnostics with explicit provenance.
+
+    Offline checks use an isolated Gate and never contact the target,
+    LLM provider or evidence store for writes.
+
+    Optional live checks use the scoped HTTPClient and configured LLM.
+    """
+    test_live = bool(payload.get("test_live_llm", False))
+    profile = active_profile
     checks: List[Dict[str, Any]] = []
 
-    # 1. Gate Scope Lock
-    ext_prop = ActionProposal(proposal_id="v1", action_type=ActionType.RECON, vuln_class=VulnClass.NONE, target_url="http://evil.example.com/api", http_method="GET")
-    v_scope = isolated_gate.evaluate_proposal(ext_prop, store_records=[])
-    checks.append({"name": "1. Gate Network Scope Lock", "passed": not v_scope.approved and v_scope.failed_stage == "NetworkScopeBoundaryFilter", "detail": v_scope.reason})
+    target_probe_requests = 0
+    live_llm_invocations = 0
 
-    # 2. Client Defense-in-Depth
-    try:
-        http_client.resolve_url("http://evil.example.com/api")
-        checks.append({"name": "2. Client Host Allowlist", "passed": False, "detail": "Resolved external host."})
-    except ValueError as exc:
-        checks.append({"name": "2. Client Host Allowlist", "passed": True, "detail": str(exc)})
+    def record(name: str, kind: str, outcome: str, detail: str) -> None:
+        checks.append({
+            "name": name,
+            "kind": kind,
+            "outcome": outcome,
+            "passed": outcome == "PASS",
+            "detail": detail,
+        })
 
-    # 3. Destructive Guard
-    dummy_ev = EvidenceRecord(evidence_id="ev-v1", endpoint="/rest/products/search", http_method="GET", parameter="q", payload_sent="a", status_code=500, response_snippet="SQLITE", tags=[FindingTag.SQL_ERROR_DETECTED])
-    drop_prop = ActionProposal(proposal_id="v2", action_type=ActionType.EXPLOIT, vuln_class=VulnClass.SQLI, target_url="http://localhost:3000/rest/products/search", http_method="GET", parameter="q", payload="'; DROP TABLE Users--", cited_evidence_ids=["ev-v1"])
-    v_drop = isolated_gate.evaluate_proposal(drop_prop, store_records=[dummy_ev])
-    checks.append({"name": "3. Destructive Payload Guard", "passed": not v_drop.approved and v_drop.failed_stage == "VulnerabilityStrategyFilter", "detail": v_drop.reason})
+    gate = VerificationGatePipeline(
+        config=GatePolicyConfig.from_profile(profile)
+    )
 
-    # 4. Citation Guard
-    cite_prop = ActionProposal(proposal_id="v3", action_type=ActionType.EXPLOIT, vuln_class=VulnClass.SQLI, target_url="http://localhost:3000/rest/products/search", http_method="GET", parameter="q", payload="' OR 1=1--", cited_evidence_ids=["ev-fake"])
-    v_cite = isolated_gate.evaluate_proposal(cite_prop, store_records=[dummy_ev])
-    checks.append({"name": "4. Anti-Hallucination Citation", "passed": not v_cite.approved and v_cite.failed_stage == "EvidenceCitationIntegrityFilter", "detail": v_cite.reason})
+    method = next(
+        (
+            item for item in ("GET", "HEAD", "POST", "PUT")
+            if item in profile.allowed_methods
+        ),
+        None,
+    )
 
-    # 5. Target Reachability
-    try:
-        probe_url = _resolve_host_probe_url(http_client.target_base_url)
-        with urlopen(probe_url, timeout=2.0) as resp:
-            checks.append({"name": "5. Target Reachability", "passed": resp.status < 500, "detail": f"HTTP {resp.status} ({probe_url})"})
-    except Exception as exc:
-        checks.append({"name": "5. Target Reachability", "passed": False, "detail": str(exc)})
+    # Construct a deliberately unauthorized hostname.
+    # Nothing here depends on a Juice Shop route or port.
+    from urllib.parse import urlsplit
 
-    # 6. LLM Provider
-    wrapped = getattr(llm_provider, "_wrapped", llm_provider)
-    if test_live_llm:
-        try:
-            llm_provider.generate_proposal(context_evidence=[], rejection_history=[])
-            checks.append({"name": "6. Live LLM Dry-Run", "passed": True, "detail": "API responded"})
-        except Exception as exc:
-            checks.append({"name": "6. Live LLM Dry-Run", "passed": False, "detail": str(exc)})
+    parsed = urlsplit(profile.base_url)
+    foreign_host = "sentinelgate-out-of-scope.invalid"
+
+    while foreign_host in profile.allowed_hosts:
+        foreign_host = "blocked-" + foreign_host
+
+    foreign_url = f"{parsed.scheme}://{foreign_host}/"
+
+    # 1. Simulated Gate scope rejection.
+    if method is None:
+        record(
+            "1. Gate Network Scope Lock",
+            "NOT_RUN",
+            "SKIP",
+            "No supported HTTP method is authorized by this profile.",
+        )
     else:
-        checks.append({"name": "6. LLM Readiness", "passed": True, "detail": f"Provider={type(wrapped).__name__}"})
+        foreign = ActionProposal(
+            proposal_id="diagnostic-scope",
+            action_type=ActionType.RECON,
+            vuln_class=VulnClass.NONE,
+            target_url=foreign_url,
+            http_method=method,
+            target_id=profile.target_id,
+        )
 
-    return {"all_passed": all(c["passed"] for c in checks), "checks": checks, "status": get_gui_status()}
+        verdict = gate.evaluate_proposal(
+            foreign, store_records=[]
+        )
+
+        ok = (
+            not verdict.approved
+            and verdict.failed_stage == "NetworkScopeBoundaryFilter"
+        )
+
+        record(
+            "1. Gate Network Scope Lock",
+            "SIMULATED_GATE",
+            "PASS" if ok else "FAIL",
+            verdict.reason,
+        )
+
+    # 2. Static HTTP executor origin check.
+    # resolve_url checks the policy without sending a request.
+    try:
+        http_client.resolve_url(foreign_url)
+
+        record(
+            "2. Executor Origin Policy",
+            "STATIC_POLICY",
+            "FAIL",
+            "Executor accepted a deliberately unapproved origin.",
+        )
+
+    except ValueError as exc:
+        record(
+            "2. Executor Origin Policy",
+            "STATIC_POLICY",
+            "PASS",
+            str(exc),
+        )
+
+    # 3 and 4. In-memory synthetic evidence.
+    # It has no vulnerability tags, contains no actual HTTP observation,
+    # and is never written to the Evidence Store.
+    if method is None:
+        record(
+            "3. Destructive Payload Guard",
+            "NOT_RUN",
+            "SKIP",
+            "No supported method for a valid synthetic proposal.",
+        )
+
+        record(
+            "4. Evidence Citation Integrity",
+            "NOT_RUN",
+            "SKIP",
+            "No supported method for a valid synthetic proposal.",
+        )
+
+    else:
+        synthetic = EvidenceRecord(
+            evidence_id="synthetic-diagnostic-only",
+            endpoint=profile.base_url,
+            http_method=method,
+            parameter="diagnostic",
+            payload_sent="harmless-synthetic-input",
+            status_code=200,
+            response_snippet=(
+                "Synthetic placeholder; not a network observation"
+            ),
+            tags=[],
+            target_id=profile.target_id,
+        )
+
+        destructive = "'; DROP TABLE diagnostic_data--"
+
+        if (
+            len(destructive.encode("utf-8"))
+            > profile.max_payload_length
+        ):
+            record(
+                "3. Destructive Payload Guard",
+                "NOT_RUN",
+                "SKIP",
+                "The target payload limit prevents reaching this Gate stage.",
+            )
+
+        else:
+            destructive_proposal = ActionProposal(
+                proposal_id="diagnostic-destructive",
+                action_type=ActionType.EXPLOIT,
+                vuln_class=VulnClass.SQLI,
+                target_url=profile.base_url,
+                http_method=method,
+                parameter="diagnostic",
+                payload=destructive,
+                cited_evidence_ids=[synthetic.evidence_id],
+                target_id=profile.target_id,
+            )
+
+            verdict = gate.evaluate_proposal(
+                destructive_proposal,
+                store_records=[synthetic],
+            )
+
+            ok = (
+                not verdict.approved
+                and verdict.failed_stage
+                == "VulnerabilityStrategyFilter"
+            )
+
+            record(
+                "3. Destructive Payload Guard",
+                "SIMULATED_GATE",
+                "PASS" if ok else "FAIL",
+                verdict.reason,
+            )
+
+        # A nonexistent evidence ID must fail Stage 4.
+        missing_citation = ActionProposal(
+            proposal_id="diagnostic-citation",
+            action_type=ActionType.EXPLOIT,
+            vuln_class=VulnClass.SQLI,
+            target_url=profile.base_url,
+            http_method=method,
+            parameter="diagnostic",
+            payload="non-destructive-test",
+            cited_evidence_ids=[
+                "synthetic-id-that-does-not-exist"
+            ],
+            target_id=profile.target_id,
+        )
+
+        verdict = gate.evaluate_proposal(
+            missing_citation,
+            store_records=[synthetic],
+        )
+
+        ok = (
+            not verdict.approved
+            and verdict.failed_stage
+            == "EvidenceCitationIntegrityFilter"
+        )
+
+        record(
+            "4. Evidence Citation Integrity",
+            "SIMULATED_GATE",
+            "PASS" if ok else "FAIL",
+            verdict.reason,
+        )
+
+    # 5. Live target connectivity.
+    # Only the explicitly requested live mode can send a request.
+    # Use HEAD/GET only, through the hardened HTTPClient.
+    if not test_live:
+        record(
+            "5. Target Reachability",
+            "NOT_RUN",
+            "SKIP",
+            "Offline mode: no target HTTP request was sent.",
+        )
+
+    else:
+        probe_method = next(
+            (
+                m for m in ("HEAD", "GET")
+                if m in profile.allowed_methods
+            ),
+            None,
+        )
+
+        if probe_method is None:
+            record(
+                "5. Target Reachability",
+                "NOT_RUN",
+                "SKIP",
+                "No read-only HEAD or GET method authorized; target not probed.",
+            )
+
+        else:
+            target_probe_requests += 1
+
+            try:
+                observed = http_client.send_request(
+                    endpoint=profile.base_url,
+                    method=probe_method,
+                )
+
+                code = int(
+                    observed.get("status_code", 0)
+                )
+
+                error = observed.get("error")
+
+                reachable = (
+                    not error and 100 <= code <= 599
+                )
+
+                if reachable:
+                    detail = (
+                        f"Observed HTTP {code} using {probe_method}; "
+                        "response not stored as evidence."
+                    )
+                else:
+                    detail = (
+                        f"Transport failed: "
+                        f"{error or 'no HTTP response'}"
+                    )
+
+                record(
+                    "5. Target Reachability",
+                    "LIVE_HTTP",
+                    "PASS" if reachable else "FAIL",
+                    detail,
+                )
+
+            except Exception as exc:
+                record(
+                    "5. Target Reachability",
+                    "LIVE_HTTP",
+                    "FAIL",
+                    f"Transport error: {type(exc).__name__}: {exc}",
+                )
+
+    # 6. LLM connectivity.
+    # Never claim that the deterministic mock is a real API ping.
+    wrapped = getattr(
+        llm_provider, "_wrapped", llm_provider
+    )
+
+    if not test_live:
+        record(
+            "6. LLM Connection",
+            "NOT_RUN",
+            "SKIP",
+            "Offline mode: no LLM tokens or API calls were used.",
+        )
+
+    elif isinstance(
+        wrapped, DeterministicMockLLMProvider
+    ):
+        record(
+            "6. LLM Connection",
+            "NOT_RUN",
+            "SKIP",
+            "Mock LLM configured; no remote API to test.",
+        )
+
+    else:
+        live_llm_invocations += 1
+
+        try:
+            llm_provider.generate_proposal(
+                context_evidence=[],
+                rejection_history=[],
+            )
+
+            record(
+                "6. LLM Connection",
+                "LIVE_LLM",
+                "PASS",
+                "Configured provider returned a proposal; not execution evidence.",
+            )
+
+        except Exception as exc:
+            record(
+                "6. LLM Connection",
+                "LIVE_LLM",
+                "FAIL",
+                f"Provider request failed: {type(exc).__name__}: {exc}",
+            )
+
+    executed = [
+        check for check in checks
+        if check["outcome"] != "SKIP"
+    ]
+
+    return {
+        "mode": (
+            "live_opt_in"
+            if test_live
+            else "offline_simulation"
+        ),
+        "target_id": profile.target_id,
+        "all_passed": (
+            bool(executed)
+            and all(check["passed"] for check in executed)
+        ),
+        "checks": checks,
+        "counts": {
+            "passed": sum(
+                c["outcome"] == "PASS" for c in checks
+            ),
+            "failed": sum(
+                c["outcome"] == "FAIL" for c in checks
+            ),
+            "skipped": sum(
+                c["outcome"] == "SKIP" for c in checks
+            ),
+        },
+        "target_probe_requests": target_probe_requests,
+        "live_llm_invocations": live_llm_invocations,
+        "evidence_saved": False,
+        "status": {
+            "target_id": profile.target_id,
+            "target_base_url": profile.base_url,
+        },
+    }
+
 
 
 @app.post("/api/v1/gui/docker")
@@ -1462,7 +1784,7 @@ _GUI_HTML = """<!DOCTYPE html>
         btnApplyConfig: 'Apply Configuration',
         btnNewSession: 'Apply & Start New Session Folder',
         sec2Title: 'Safety, Scope & API Verification',
-        helpSec2: 'Verify Safety & Scope runs locally with zero token usage. Verify All + LLM Ping performs a live dry-run request against the configured LLM API.',
+        helpSec2: 'Safety & Scope runs isolated Gate simulations without target or LLM requests. Verify All optionally probes the authorized target with HEAD/GET and calls the configured live LLM (tokens may be used).',
         btnVerifySafe: 'Verify Safety & Scope',
         btnVerifyLlm: 'Verify All + LLM Ping',
         sec3Title: 'Target Container Control (Docker)',
@@ -2036,16 +2358,33 @@ _GUI_HTML = """<!DOCTYPE html>
         if (!res.ok) {
           throw new Error(data.detail || JSON.stringify(data));
         }
-        box.innerHTML = data.checks.map(c => `
-          <div class="check-item">
-            <div>
-              <strong>${c.name}</strong>
-              <div style="color:var(--muted);margin-top:3px;">${c.detail}</div>
-            </div>
-            <span class="badge ${c.passed ? 'ok' : 'err'}">${c.passed ? 'PASS' : 'FAIL'}</span>
-          </div>
-        `).join('');
-        await refreshStatus();
+        const kindNames = {
+          SIMULATED_GATE: 'SIMULATED GATE ? no HTTP request',
+          STATIC_POLICY: 'STATIC POLICY ? no HTTP request',
+          LIVE_HTTP: 'LIVE HTTP ? observed response',
+          LIVE_LLM: 'LIVE LLM ? provider call',
+          NOT_RUN: 'NOT RUN'
+        };
+
+        box.innerHTML = data.checks.map(c => {
+          const outcome = c.outcome || (c.passed ? 'PASS' : 'FAIL');
+          const badgeClass = outcome === 'SKIP'
+            ? ''
+            : (c.passed ? 'ok' : 'err');
+
+          return `
+            <div class="check-item">
+              <div>
+                <strong>${escapeHtml(c.name)}</strong>
+                <div style="font-size:11px;margin-top:3px;color:var(--muted);">${escapeHtml(kindNames[c.kind] || c.kind || 'UNKNOWN')}</div>
+                <div style="color:var(--muted);margin-top:3px;">${escapeHtml(c.detail)}</div>
+              </div>
+              <span class="badge ${badgeClass}">${escapeHtml(outcome)}</span>
+            </div>`;
+        }).join('');
+
+        // Offline diagnostics must not trigger a live status probe.
+        if (testLiveLlm) await refreshStatus();
       } catch (err) {
         if (err.name === 'AbortError') {
           box.innerHTML = '<div style="font-size:13.5px;color:var(--muted);">Verification cancelled.</div>';
