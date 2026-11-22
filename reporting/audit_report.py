@@ -4,6 +4,7 @@ HTTP observations are not automatically confirmed vulnerabilities.
 Legacy records without explicit provenance remain unverified.
 """
 from reporting.campaign_integrity import corroborate_campaign_turns
+from reporting.campaign_outcomes import classify_campaign_outcome
 
 
 from collections import Counter
@@ -591,7 +592,7 @@ def build_campaign_run_reports(
             "for terminal audit event matches"
         )
 
-    return {
+    _sg_campaign_report = {
         "schema_version": "1.0",
         "scope": "current_repository_session_campaigns",
         "active_target_profile_id":
@@ -608,3 +609,13 @@ def build_campaign_run_reports(
             "Only runs in the active repository session appear."
         ),
     }
+    for _sg_row in _sg_campaign_report["runs"]:
+        _sg_row["outcome_summary"] = classify_campaign_outcome(_sg_row)
+    _sg_campaign_report.setdefault(
+        "campaign_count", len(_sg_campaign_report["runs"])
+    )
+    _sg_campaign_report["outcome_counts"] = dict(sorted(Counter(
+        row["outcome_summary"]["category"]
+        for row in _sg_campaign_report["runs"]
+    ).items()))
+    return _sg_campaign_report

@@ -2827,3 +2827,335 @@ def test_sg_session_cli_rejects_symlinked_session(
             audit_root,
             "shortcut",
         )
+
+
+
+# Campaign outcomes require corroborated audit evidence.
+
+@pytest.mark.parametrize(
+    "state,turns,audit,expected,basis",
+    [
+        (
+            "INCONSISTENT", 1, {},
+            "INCONSISTENT", "UNVERIFIED",
+        ),
+        (
+            "ABORTED", 0, {},
+            "ABORTED_NO_TURNS", "LIFECYCLE_MARKERS_ONLY",
+        ),
+        (
+            "ABORTED", 2, {},
+            "ABORTED", "LIFECYCLE_MARKERS_ONLY",
+        ),
+        (
+            "IN_PROGRESS_OR_INTERRUPTED", 0, {},
+            "STARTED_NO_TURNS", "LIFECYCLE_MARKERS_ONLY",
+        ),
+        (
+            "IN_PROGRESS_OR_INTERRUPTED", 1, {},
+            "IN_PROGRESS_OR_INTERRUPTED", "LIFECYCLE_MARKERS_ONLY",
+        ),
+        (
+            "COMPLETED", 1, {},
+            "UNCORROBORATED", "UNVERIFIED",
+        ),
+        (
+            "COMPLETED", 1, {
+                "state": "CORROBORATED",
+                "turns_checked": 1,
+                "uncorroborated_turns": 0,
+                "matched_rejections": 1,
+                "matched_execution_failures": 0,
+                "matched_http_observations": 0,
+            },
+            "GATE_REJECTED", "AUDIT_CORROBORATED",
+        ),
+        (
+            "COMPLETED", 1, {
+                "state": "CORROBORATED",
+                "turns_checked": 1,
+                "uncorroborated_turns": 0,
+                "matched_rejections": 0,
+                "matched_execution_failures": 1,
+                "matched_http_observations": 0,
+            },
+            "EXECUTION_FAILED", "AUDIT_CORROBORATED",
+        ),
+        (
+            "COMPLETED", 2, {
+                "state": "CORROBORATED",
+                "turns_checked": 2,
+                "uncorroborated_turns": 0,
+                "matched_rejections": 1,
+                "matched_execution_failures": 1,
+                "matched_http_observations": 0,
+            },
+            "MIXED_REJECTION_AND_EXECUTION_FAILURE",
+            "AUDIT_CORROBORATED",
+        ),
+        (
+            "COMPLETED", 1, {
+                "state": "CORROBORATED",
+                "turns_checked": 1,
+                "uncorroborated_turns": 0,
+                "matched_rejections": 0,
+                "matched_execution_failures": 0,
+                "matched_http_observations": 1,
+            },
+            "HTTP_OBSERVED", "AUDIT_CORROBORATED",
+        ),
+        (
+            "COMPLETED", 1, {
+                "state": "CORROBORATED",
+                "turns_checked": 1,
+                "uncorroborated_turns": 0,
+                "matched_rejections": 0,
+                "matched_execution_failures": 0,
+                "matched_http_observations": True,
+            },
+            "UNCORROBORATED", "UNVERIFIED",
+        ),
+    ],
+)
+def test_sg_outcome_classifier_is_conservative(
+    state, turns, audit, expected, basis
+):
+    from reporting.campaign_outcomes import classify_campaign_outcome
+
+    result = classify_campaign_outcome({
+        "state": state,
+        "recorded_turns": turns,
+        "audit_corroboration": audit,
+    })
+
+    assert result["category"] == expected
+    assert result["basis"] == basis
+
+
+def test_sg_outcome_rejects_marker_only_http_claim():
+    from reporting.audit_report import build_campaign_run_reports
+
+    campaign_id = "cmp-" + "1" * 16
+
+    events = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turn_index": 1,
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "outcome": "success",
+            "observed_http_response": True,
+            "http_status_code": 200,
+            "evidence_id": "ev-001",
+        },
+        {
+            "status": "CAMPAIGN_FINISHED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turns_completed": 1,
+        },
+    ]
+
+    report = build_campaign_run_reports(events, "lab")
+    run = report["runs"][0]
+
+    assert run["state"] == "COMPLETED"
+    assert run["http_observed_with_evidence_id"] == 1
+    assert run["outcome_summary"]["category"] == "UNCORROBORATED"
+    assert run["audit_corroboration"]["state"] == "UNVERIFIED"
+    assert report["outcome_counts"] == {"UNCORROBORATED": 1}
+
+
+@pytest.mark.parametrize("code", [200, 500])
+def test_sg_outcome_http_needs_matching_terminal_audit(code):
+    from reporting.audit_report import build_campaign_run_reports
+
+    campaign_id = "cmp-" + "2" * 16
+
+    events = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turn_index": 1,
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "outcome": "success",
+            "observed_http_response": True,
+            "http_status_code": code,
+            "evidence_id": "ev-001",
+        },
+        {
+            "status": "EXECUTED",
+            "target_id": "lab",
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "evidence_id": "ev-001",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "execution_result": {"status_code": code},
+        },
+        {
+            "status": "CAMPAIGN_FINISHED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turns_completed": 1,
+        },
+    ]
+
+    report = build_campaign_run_reports(events, "lab")
+    run = report["runs"][0]
+
+    assert run["audit_corroboration"]["state"] == "CORROBORATED"
+    assert run["outcome_summary"]["category"] == "HTTP_OBSERVED"
+    assert run["outcome_summary"]["basis"] == "AUDIT_CORROBORATED"
+    assert report["outcome_counts"] == {"HTTP_OBSERVED": 1}
+
+    assert (
+        "does not confirm"
+        in run["outcome_summary"]["description"]
+    )
+
+
+def test_sg_outcome_aborted_without_turns():
+    from reporting.audit_report import build_campaign_run_reports
+
+    campaign_id = "cmp-" + "3" * 16
+
+    records = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "requested_turns": 2,
+        },
+        {
+            "status": "CAMPAIGN_ABORTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turns_completed": 0,
+        },
+    ]
+
+    report = build_campaign_run_reports(records, "lab")
+
+    assert report["runs"][0]["state"] == "ABORTED"
+
+    assert (
+        report["runs"][0]["outcome_summary"]["category"]
+        == "ABORTED_NO_TURNS"
+    )
+
+
+def test_sg_outcome_gate_rejection_correlated():
+    from reporting.audit_report import build_campaign_run_reports
+
+    campaign_id = "cmp-" + "4" * 16
+
+    events = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turn_index": 1,
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "outcome": "rejected",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+        },
+        {
+            "status": "REJECTED",
+            "target_id": "lab",
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+        },
+        {
+            "status": "CAMPAIGN_FINISHED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turns_completed": 1,
+        },
+    ]
+
+    report = build_campaign_run_reports(events, "lab")
+
+    assert (
+        report["runs"][0]["outcome_summary"]["category"]
+        == "GATE_REJECTED"
+    )
+
+    assert (
+        report["runs"][0]["outcome_summary"]["basis"]
+        == "AUDIT_CORROBORATED"
+    )
+
+
+def test_sg_outcome_deterministic_counts_and_no_mutation():
+    import json
+    from reporting.audit_report import build_campaign_run_reports
+
+    first_id = "cmp-" + "a" * 16
+    second_id = "cmp-" + "b" * 16
+
+    records = [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": first_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": second_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_ABORTED",
+            "campaign_id": second_id,
+            "target_id": "lab",
+            "turns_completed": 0,
+        },
+    ]
+
+    before = json.dumps(records, sort_keys=True)
+
+    first = build_campaign_run_reports(records, "lab")
+    second = build_campaign_run_reports(
+        list(reversed(records)), "lab"
+    )
+
+    assert first == second
+
+    assert first["outcome_counts"] == {
+        "ABORTED_NO_TURNS": 1,
+        "STARTED_NO_TURNS": 1,
+    }
+
+    assert (
+        sum(first["outcome_counts"].values())
+        == first["campaign_count"]
+    )
+
+    assert json.dumps(records, sort_keys=True) == before
