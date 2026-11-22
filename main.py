@@ -27,6 +27,8 @@ from contracts.schemas import (
     resolve_profile,
 )
 from reporting.audit_report import build_audit_report, build_campaign_metrics, build_campaign_run_reports
+from reporting.integrity_manifest import verify_audit_directory
+from reporting.session_catalog import list_session_integrity
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
@@ -1091,6 +1093,39 @@ def get_campaign_metrics() -> Dict[str, Any]:
     )
 
 
+@app.get("/api/v1/gui/audit-session-integrity")
+def get_saved_audit_session_integrity(
+    session: str = None,
+) -> Dict[str, Any]:
+    """Verify saved audit folders without creating or changing files."""
+
+    try:
+        return list_session_integrity(
+            ROOT_DIR / "audit_logs",
+            session=session,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session selection",
+        ) from exc
+
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Audit session not found",
+        ) from exc
+
+
+@app.get("/api/v1/gui/audit-integrity")
+def get_audit_integrity() -> Dict[str, Any]:
+    """Read-only verification of the active session's signed snapshot."""
+    return verify_audit_directory(
+        evidence_repo._ensure_session_dir()
+    )
+
+
 @app.get("/api/v1/gui/audit-report")
 def get_active_audit_report() -> Dict[str, Any]:
     """Read-only summary of the current audit repository session."""
@@ -1870,6 +1905,8 @@ _GUI_HTML = """<!DOCTYPE html>
         <div class="tabs">
           <button class="secondary" onclick="loadAuditFolders()" data-i18n="btnTabFolders">Refresh Folders</button>
           <button class="secondary" onclick="inspectAuditReport()">Audit Summary</button>
+          <button class="secondary" onclick="inspectAuditIntegrity()">Audit Integrity</button>
+          <button class="secondary" onclick="inspectSavedSessions()">Session Integrity</button>
           <button class="secondary" onclick="inspectCampaignMetrics()">Campaign Metrics</button>
           <button class="secondary" onclick="inspectCampaignRuns()">Campaign Runs</button>
           <button class="secondary" onclick="inspectMemoryEvidences()" data-i18n="btnTabEvidences">Active Session Evidences</button>
@@ -2770,6 +2807,58 @@ _GUI_HTML = """<!DOCTYPE html>
       } catch (error) {
         viewer.innerText =
           `Campaign metrics unavailable: ${String(error.message || error)}`;
+      }
+    }
+
+    async function inspectSavedSessions() {
+      const viewer = document.getElementById('jsonInspector');
+      const heading = document.getElementById('viewerTitle');
+
+      heading.innerText =
+        'Saved Audit Sessions ? signature verification';
+
+      try {
+        const response = await fetch(
+          '/api/v1/gui/audit-session-integrity'
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        viewer.innerText = JSON.stringify(
+          await response.json(), null, 2
+        );
+
+      } catch (error) {
+        viewer.innerText =
+          `Saved session verification unavailable: ${String(error.message || error)}`;
+      }
+    }
+
+    async function inspectAuditIntegrity() {
+      const viewer = document.getElementById('jsonInspector');
+      const heading = document.getElementById('viewerTitle');
+
+      heading.innerText =
+        'Audit Integrity ? signed snapshot verification';
+
+      try {
+        const response = await fetch(
+          '/api/v1/gui/audit-integrity'
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        viewer.innerText = JSON.stringify(
+          await response.json(), null, 2
+        );
+
+      } catch (error) {
+        viewer.innerText =
+          `Integrity check unavailable: ${String(error.message || error)}`;
       }
     }
 

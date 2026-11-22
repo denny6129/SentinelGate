@@ -2047,3 +2047,564 @@ def test_sg_repository_root_contains_only_main_python_script():
 
     assert (root / "reporting" / "audit_report.py").is_file()
     assert (root / "reporting" / "campaign_integrity.py").is_file()
+
+
+# Signed per-session audit manifest (no target HTTP or LLM calls).
+
+def test_sg_integrity_manifest_signed_snapshot(tmp_path):
+    from reporting.integrity_manifest import (
+        seal_audit_directory,
+        verify_audit_directory,
+    )
+
+    (tmp_path / "first.json").write_text(
+        '{"status":"REJECTED"}', encoding="utf-8"
+    )
+
+    (tmp_path / "second.json").write_text(
+        '{"status":"EXECUTED"}', encoding="utf-8"
+    )
+
+    key = "test-signing-key-0123456789-abcdefghijklmnopqrstuvwxyz"
+
+    sealed = seal_audit_directory(tmp_path, key=key)
+    result = verify_audit_directory(tmp_path, key=key)
+
+    assert sealed["state"] == "SEALED"
+    assert sealed["files_sealed"] == 2
+    assert result["state"] == "VERIFIED"
+    assert result["signature_valid"] is True
+    assert result["files_checked"] == 2
+    assert not result["missing_files"]
+    assert not result["modified_files"]
+
+
+def test_sg_integrity_manifest_detects_modification(tmp_path):
+    from reporting.integrity_manifest import (
+        seal_audit_directory,
+        verify_audit_directory,
+    )
+
+    path = tmp_path / "record.json"
+    path.write_text("original", encoding="utf-8")
+
+    key = b"a" * 32
+    seal_audit_directory(tmp_path, key)
+
+    path.write_text("forged", encoding="utf-8")
+
+    result = verify_audit_directory(tmp_path, key)
+
+    assert result["state"] == "MISMATCH"
+    assert result["signature_valid"] is True
+    assert result["modified_files"] == ["record.json"]
+
+
+def test_sg_integrity_manifest_detects_deletions_and_insertions(tmp_path):
+    from reporting.integrity_manifest import (
+        seal_audit_directory,
+        verify_audit_directory,
+    )
+
+    original = tmp_path / "record.json"
+    original.write_text("data", encoding="utf-8")
+
+    key = b"b" * 32
+    seal_audit_directory(tmp_path, key)
+
+    original.unlink()
+
+    (tmp_path / "fake.json").write_text(
+        "data", encoding="utf-8"
+    )
+
+    report = verify_audit_directory(tmp_path, key)
+
+    assert report["state"] == "MISMATCH"
+    assert report["missing_files"] == ["record.json"]
+    assert report["unexpected_files"] == ["fake.json"]
+
+
+def test_sg_integrity_manifest_tampering_invalidates_signature(tmp_path):
+    import json
+    from reporting.integrity_manifest import (
+        MANIFEST_NAME,
+        seal_audit_directory,
+        verify_audit_directory,
+    )
+
+    key = b"c" * 32
+
+    (tmp_path / "record.json").write_text(
+        "data", encoding="utf-8"
+    )
+
+    seal_audit_directory(tmp_path, key)
+
+    manifest = tmp_path / MANIFEST_NAME
+    parsed = json.loads(
+        manifest.read_text(encoding="utf-8")
+    )
+
+    parsed["files"][0]["size_bytes"] = 999
+
+    parsed["files_sha256"] = __import__("hashlib").sha256(
+        json.dumps(
+            parsed["files"],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+
+    manifest.write_text(
+        json.dumps(parsed),
+        encoding="utf-8",
+    )
+
+    assert (
+        verify_audit_directory(tmp_path, key)["state"]
+        == "SIGNATURE_INVALID"
+    )
+
+    assert (
+        verify_audit_directory(
+            tmp_path, b"d" * 32
+        )["state"]
+        == "SIGNATURE_INVALID"
+    )
+
+
+def test_sg_integrity_manifest_requires_key_and_refuses_reseal(tmp_path):
+    import pytest
+    from reporting.integrity_manifest import (
+        seal_audit_directory,
+        verify_audit_directory,
+    )
+
+    key = b"e" * 32
+
+    assert (
+        verify_audit_directory(tmp_path, key)["state"]
+        == "UNSEALED"
+    )
+
+    with pytest.raises(ValueError):
+        seal_audit_directory(tmp_path, b"short")
+
+    seal_audit_directory(tmp_path, key)
+
+    with pytest.raises(FileExistsError):
+        seal_audit_directory(tmp_path, key)
+
+    assert (
+        verify_audit_directory(
+            tmp_path, b"short"
+        )["state"]
+        == "KEY_UNAVAILABLE"
+    )
+
+
+def test_sg_integrity_manifest_rejects_invalid_format(tmp_path):
+    from reporting.integrity_manifest import (
+        MANIFEST_NAME,
+        verify_audit_directory,
+    )
+
+    (tmp_path / MANIFEST_NAME).write_text(
+        "{broken", encoding="utf-8"
+    )
+
+    assert (
+        verify_audit_directory(
+            tmp_path, b"f" * 32
+        )["state"]
+        == "INVALID_MANIFEST"
+    )
+
+
+def test_sg_integrity_manifest_not_mistaken_for_audit_event(tmp_path):
+    from evidence_store.repository import EvidenceRepository
+    from reporting.integrity_manifest import (
+        MANIFEST_NAME,
+        seal_audit_directory,
+    )
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    repo.save_evidence({
+        "status": "REJECTED",
+        "reason": "test",
+    })
+
+    key = b"g" * 32
+    seal_audit_directory(tmp_path, key)
+
+    assert (tmp_path / MANIFEST_NAME).exists()
+    assert len(repo.get_all_evidences()) == 1
+
+
+def test_sg_integrity_api_and_console_are_read_only(
+    tmp_path, monkeypatch
+):
+    import main
+    from fastapi.testclient import TestClient
+    from reporting.integrity_manifest import (
+        seal_audit_directory,
+    )
+
+    key = "h" * 40
+
+    monkeypatch.setenv(
+        "SG_AUDIT_INTEGRITY_KEY", key
+    )
+
+    (tmp_path / "record.json").write_text(
+        "audit event", encoding="utf-8"
+    )
+
+    seal_audit_directory(tmp_path, key)
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "_ensure_session_dir",
+        lambda: str(tmp_path),
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Unexpected network or LLM request"
+        )
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.llm_provider,
+        "generate_proposal",
+        forbidden,
+    )
+
+    client = TestClient(main.app)
+
+    before = sorted(
+        (p.name, p.read_bytes())
+        for p in tmp_path.iterdir()
+    )
+
+    api = client.get(
+        "/api/v1/gui/audit-integrity"
+    )
+
+    assert api.status_code == 200
+    assert api.json()["state"] == "VERIFIED"
+
+    html = client.get("/").text
+
+    assert (
+        'onclick="inspectAuditIntegrity()"'
+        in html
+    )
+
+    assert (
+        "function inspectAuditIntegrity()"
+        in html
+    )
+
+    assert (
+        "/api/v1/gui/audit-integrity"
+        in html
+    )
+
+    assert sorted(
+        (p.name, p.read_bytes())
+        for p in tmp_path.iterdir()
+    ) == before
+
+
+
+# Read-only saved-session integrity browser.
+
+def test_sg_session_catalog_empty(tmp_path):
+    from reporting.session_catalog import list_session_integrity
+
+    result = list_session_integrity(
+        tmp_path / "absent"
+    )
+
+    assert result["total_sessions"] == 0
+    assert result["sessions"] == []
+
+
+def test_sg_session_catalog_sealed_and_unsealed(
+    tmp_path, monkeypatch
+):
+    from reporting.session_catalog import list_session_integrity
+    from reporting.integrity_manifest import seal_audit_directory
+
+    monkeypatch.setenv(
+        "SG_AUDIT_INTEGRITY_KEY",
+        "x" * 40,
+    )
+
+    sealed = tmp_path / "20261122_live"
+    unsealed = tmp_path / "20261121_live"
+
+    sealed.mkdir()
+    unsealed.mkdir()
+
+    (sealed / "event.json").write_text(
+        '{"status":"REJECTED"}',
+        encoding="utf-8",
+    )
+
+    (unsealed / "event.json").write_text(
+        '{}',
+        encoding="utf-8",
+    )
+
+    seal_audit_directory(sealed)
+
+    before = sorted(
+        (p.name, p.read_bytes())
+        for p in sealed.iterdir()
+    )
+
+    result = list_session_integrity(tmp_path)
+
+    assert result["total_sessions"] == 2
+
+    assert [
+        s["session"]
+        for s in result["sessions"]
+    ] == [
+        "20261122_live",
+        "20261121_live",
+    ]
+
+    assert [
+        s["state"]
+        for s in result["sessions"]
+    ] == [
+        "VERIFIED",
+        "UNSEALED",
+    ]
+
+    assert sorted(
+        (p.name, p.read_bytes())
+        for p in sealed.iterdir()
+    ) == before
+
+
+def test_sg_session_catalog_detects_changed_records(
+    tmp_path, monkeypatch
+):
+    from reporting.session_catalog import list_session_integrity
+    from reporting.integrity_manifest import seal_audit_directory
+
+    monkeypatch.setenv(
+        "SG_AUDIT_INTEGRITY_KEY",
+        "y" * 40,
+    )
+
+    folder = tmp_path / "20261122_change"
+    folder.mkdir()
+
+    file = folder / "event.json"
+
+    file.write_text(
+        "original",
+        encoding="utf-8",
+    )
+
+    seal_audit_directory(folder)
+
+    file.write_text(
+        "changed",
+        encoding="utf-8",
+    )
+
+    row = list_session_integrity(
+        tmp_path,
+        session=folder.name,
+    )["sessions"][0]
+
+    assert row["state"] == "MISMATCH"
+    assert row["modified_files"] == ["event.json"]
+
+
+def test_sg_session_catalog_rejects_paths_and_missing(
+    tmp_path,
+):
+    import pytest
+    from reporting.session_catalog import list_session_integrity
+
+    for invalid in (
+        "../outside",
+        "..",
+        "bad\\\\name",
+        "/tmp",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            list_session_integrity(
+                tmp_path,
+                session=invalid,
+            )
+
+    with pytest.raises(FileNotFoundError):
+        list_session_integrity(
+            tmp_path,
+            session="valid_but_missing",
+        )
+
+
+def test_sg_session_catalog_does_not_follow_directory_symlinks(
+    tmp_path,
+):
+    import pytest
+    from reporting.session_catalog import list_session_integrity
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    root = tmp_path / "audit_logs"
+    root.mkdir()
+
+    shortcut = root / "shortcut"
+
+    try:
+        shortcut.symlink_to(
+            outside,
+            target_is_directory=True,
+        )
+
+    except (OSError, NotImplementedError):
+        pytest.skip(
+            "Symlink privileges unavailable"
+        )
+
+    assert (
+        list_session_integrity(root)["total_sessions"]
+        == 0
+    )
+
+    with pytest.raises(FileNotFoundError):
+        list_session_integrity(
+            root,
+            session="shortcut",
+        )
+
+
+def test_sg_session_catalog_limits_large_directories(
+    tmp_path,
+):
+    from reporting.session_catalog import list_session_integrity
+
+    for i in range(43):
+        (tmp_path / f"session_{i:03d}").mkdir()
+
+    result = list_session_integrity(tmp_path)
+
+    assert result["total_sessions"] == 43
+    assert result["inspected_sessions"] == 40
+    assert result["truncated"] is True
+
+    assert (
+        result["sessions"][0]["session"]
+        == "session_042"
+    )
+
+
+def test_sg_session_catalog_api_is_offline_and_console_present(
+    monkeypatch, tmp_path
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "No network or LLM allowed"
+        )
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.llm_provider,
+        "generate_proposal",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_gui_status",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "ROOT_DIR",
+        tmp_path,
+    )
+
+    folder = (
+        tmp_path
+        / "audit_logs"
+        / "session_1"
+    )
+
+    folder.mkdir(parents=True)
+
+    (folder / "record.json").write_text(
+        '{}',
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+
+    response = client.get(
+        "/api/v1/gui/audit-session-integrity"
+    )
+
+    assert response.status_code == 200
+
+    assert (
+        response.json()["sessions"][0]["state"]
+        == "UNSEALED"
+    )
+
+    assert client.get(
+        "/api/v1/gui/audit-session-integrity?session=..%2Fetc"
+    ).status_code == 400
+
+    assert client.get(
+        "/api/v1/gui/audit-session-integrity?session=no_such_session"
+    ).status_code == 404
+
+    page = client.get("/")
+
+    assert (
+        'onclick="inspectSavedSessions()"'
+        in page.text
+    )
+
+    assert (
+        "function inspectSavedSessions()"
+        in page.text
+    )
+
+    assert (
+        (folder / "record.json").read_text(
+            encoding="utf-8"
+        )
+        == '{}'
+    )
