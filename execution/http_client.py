@@ -207,46 +207,33 @@ def _default_registry() -> FindingTagExtractorRegistry:
 # DNS destinations are checked before opening the TCP connection.
 # The selected numeric IP is used for the socket while HTTP and TLS retain
 # the original hostname.
-_LOCAL_PRIVATE_CIDRS = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "fc00::/7",
-)
-
-_LOOPBACK_CIDRS = (
-    "127.0.0.0/8",
-    "::1/128",
-)
-
-
 def _destination_networks(profile: TargetProfile, host: str):
-    raw = os.getenv("TARGET_ALLOWED_IP_CIDRS", "").strip()
+    """Resolve destination ranges from the active target policy.
 
-    if raw:
-        entries = [part.strip() for part in raw.split(",")]
-        if not all(entries):
-            raise ValueError("TARGET_ALLOWED_IP_CIDRS contains an empty range")
+    The environment can override the active process's CIDR policy.
+    Otherwise, the executor uses the ranges on TargetProfile.
+    No target application names are hard-coded here.
+    """
+    override = os.getenv("TARGET_ALLOWED_IP_CIDRS", "").strip()
 
-        return tuple(
-            ipaddress.ip_network(part, strict=False)
-            for part in entries
-        )
+    values = (
+        [part.strip() for part in override.split(",")]
+        if override
+        else list(profile.allowed_ip_cidrs)
+    )
 
-    if profile.target_id in {"juice-shop-local", "dvwa-local"}:
-        local_aliases = {"localhost", "127.0.0.1", "::1"}
+    # With no configured CIDRs, the existing socket policy allows only
+    # globally routable addresses, after exact-origin authorization.
+    if not values:
+        return None
 
-        choices = (
-            _LOOPBACK_CIDRS
-            if host in local_aliases
-            else _LOCAL_PRIVATE_CIDRS
-        )
+    if not all(values):
+        raise ValueError("Empty destination CIDR is not permitted")
 
-        return tuple(ipaddress.ip_network(item) for item in choices)
-
-    # Custom internal targets must explicitly configure authorized CIDRs.
-    # Public targets may use only globally routable destination addresses.
-    return None
+    return tuple(
+        ipaddress.ip_network(item, strict=False)
+        for item in values
+    )
 
 
 def _connect_to_authorized_ip(conn, profile: TargetProfile, scheme: str):

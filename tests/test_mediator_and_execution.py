@@ -501,3 +501,159 @@ def test_dns_local_socket_keeps_original_host_header(profile, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+
+@pytest.mark.parametrize(
+    "target_name",
+    ["approved-app", "regional-lab", "custom-internal-target"],
+)
+def test_destination_ranges_apply_to_any_profile_id(
+    profile, monkeypatch, target_name
+):
+    from dataclasses import replace
+    import ipaddress
+    from execution import http_client as transport
+
+    monkeypatch.delenv("TARGET_ALLOWED_IP_CIDRS", raising=False)
+
+    target = replace(
+        profile,
+        target_id=target_name,
+        allowed_ip_cidrs=frozenset({
+            "10.77.0.0/16",
+            "fd42:1234::/32",
+        }),
+    )
+
+    ranges = transport._destination_networks(
+        target, "authorized-host.test"
+    )
+
+    assert any(
+        ipaddress.ip_address("10.77.8.2") in net for net in ranges
+    )
+    assert any(
+        ipaddress.ip_address("fd42:1234::2") in net for net in ranges
+    )
+    assert not any(
+        ipaddress.ip_address("8.8.8.8") in net for net in ranges
+    )
+
+
+def test_target_ip_override_is_not_juiceshop_specific(
+    profile, monkeypatch
+):
+    from dataclasses import replace
+    import ipaddress
+    from execution import http_client as transport
+
+    target = replace(
+        profile,
+        target_id="approved-application",
+        allowed_ip_cidrs=frozenset({"10.0.0.0/8"}),
+    )
+
+    monkeypatch.setenv(
+        "TARGET_ALLOWED_IP_CIDRS", "192.0.2.0/24"
+    )
+
+    ranges = transport._destination_networks(
+        target, "authorized-host.test"
+    )
+
+    assert any(
+        ipaddress.ip_address("192.0.2.4") in net for net in ranges
+    )
+    assert not any(
+        ipaddress.ip_address("10.77.8.2") in net for net in ranges
+    )
+
+
+def test_public_only_default_is_independent_of_target_name(
+    profile, monkeypatch
+):
+    from dataclasses import replace
+    from execution import http_client as transport
+
+    monkeypatch.delenv("TARGET_ALLOWED_IP_CIDRS", raising=False)
+
+    target = replace(
+        profile,
+        target_id="another-approved-website",
+        allowed_ip_cidrs=frozenset(),
+    )
+
+    assert transport._destination_networks(
+        target, "approved.example.test"
+    ) is None
+
+
+def test_arbitrary_profile_rejects_outside_ip_without_socket(
+    profile, monkeypatch
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+    import socket
+    from execution import http_client as transport
+
+    monkeypatch.delenv("TARGET_ALLOWED_IP_CIDRS", raising=False)
+
+    target = replace(
+        profile,
+        target_id="another-authorized-lab",
+        allowed_ip_cidrs=frozenset({"10.77.0.0/16"}),
+    )
+
+    base = urlsplit(target.base_url)
+    port = base.port or (
+        443 if base.scheme == "https" else 80
+    )
+
+    connection = SimpleNamespace(
+        _dns_host=base.hostname,
+        port=port,
+        timeout=2,
+        source_address=None,
+        socket_options=None,
+    )
+
+    # Simulate DNS pointing outside this target's explicit IP scope.
+    monkeypatch.setattr(
+        transport.socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("8.8.8.8", port),
+            )
+        ],
+    )
+
+    opened = []
+    monkeypatch.setattr(
+        transport,
+        "_u3_create_connection",
+        lambda *args, **kwargs: opened.append(args),
+    )
+
+    with pytest.raises(Exception, match="outside"):
+        transport._connect_to_authorized_ip(
+            connection, target, base.scheme
+        )
+
+    assert opened == []
+
+
+def test_local_lab_profiles_declare_network_scope():
+    from contracts.schemas import resolve_profile
+
+    for name in ("juice-shop-local", "dvwa-local"):
+        assert (
+            "172.16.0.0/12"
+            in resolve_profile(name).allowed_ip_cidrs
+        )
