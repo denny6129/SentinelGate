@@ -208,32 +208,45 @@ def _default_registry() -> FindingTagExtractorRegistry:
 # The selected numeric IP is used for the socket while HTTP and TLS retain
 # the original hostname.
 def _destination_networks(profile: TargetProfile, host: str):
-    """Resolve destination ranges from the active target policy.
+    """Use authorized CIDRs from the target profile, with narrowing only.
 
-    The environment can override the active process's CIDR policy.
-    Otherwise, the executor uses the ranges on TargetProfile.
-    No target application names are hard-coded here.
+    Without CIDRs, the executor permits globally routable IPs only.
+    Environment changes cannot grant a public-only profile private access.
     """
-    override = os.getenv("TARGET_ALLOWED_IP_CIDRS", "").strip()
-
-    values = (
-        [part.strip() for part in override.split(",")]
-        if override
-        else list(profile.allowed_ip_cidrs)
+    approved = tuple(
+        ipaddress.ip_network(cidr, strict=False)
+        for cidr in profile.allowed_ip_cidrs
     )
 
-    # With no configured CIDRs, the existing socket policy allows only
-    # globally routable addresses, after exact-origin authorization.
-    if not values:
-        return None
+    raw = os.getenv("TARGET_ALLOWED_IP_CIDRS", "").strip()
 
-    if not all(values):
+    if not raw:
+        return approved or None
+
+    entries = [part.strip() for part in raw.split(",")]
+
+    if not all(entries):
         raise ValueError("Empty destination CIDR is not permitted")
 
-    return tuple(
+    narrowed = tuple(
         ipaddress.ip_network(item, strict=False)
-        for item in values
+        for item in entries
     )
+
+    # A CIDR override may only narrow, never expand, the profile's scope.
+    if not approved:
+        raise ValueError(
+            "A public-only target profile cannot gain private IP ranges "
+            "through an environment override"
+        )
+
+    for candidate in narrowed:
+        if not any(candidate.subnet_of(parent) for parent in approved):
+            raise ValueError(
+                "TARGET_ALLOWED_IP_CIDRS may only narrow the target profile IP scope"
+            )
+
+    return narrowed
 
 
 def _connect_to_authorized_ip(conn, profile: TargetProfile, scheme: str):
