@@ -2447,14 +2447,18 @@ _GUI_HTML = """<!DOCTYPE html>
           const tip = FILTER_DESCRIPTIONS[t.filter_name] || t.detail || '';
           return `<span class="filter-pill ${t.passed ? 'pass' : 'fail'}" title="${tip} -- ${t.detail}">${t.filter_name}: ${t.passed ? 'PASS' : 'FAIL'} (${t.duration_ms}ms)</span>`;
         }).join('');
-        const execLine = r.execution
-          ? `EXECUTED | HTTP ${r.execution.status_code} (${r.execution.response_length}B, ${r.execution.duration_ms}ms) | Evidence: ${r.evidence_id} | Tags: ${(r.tags || []).join(', ') || 'none'}`
-          : `REJECTED | Failed Stage: ${r.failed_stage} -- ${r.reason}`;
+        const failedTransport = r.result === 'execution_failed';
+
+        const execLine = failedTransport
+          ? `EXECUTION FAILED | No HTTP response observed | No citable evidence | ${escapeHtml(r.reason || '')}`
+          : r.result === 'success'
+            ? `HTTP OBSERVED | HTTP ${r.execution.status_code} (${r.execution.response_length}B, ${r.execution.duration_ms}ms) | Evidence: ${escapeHtml(r.evidence_id || '')} | Tags: ${(r.tags || []).join(', ') || 'none'}`
+            : `GATE REJECTED | Failed Stage: ${escapeHtml(r.failed_stage || '')} -- ${escapeHtml(r.reason || '')}`;
         return `
           <div class="turn-card">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <strong style="font-size:14.5px;">Turn ${idx + 1}: ${p.proposal_id || 'proposal'} [${p.action_type || ''} / ${p.vuln_class || ''}]</strong>
-              <span class="badge ${v.approved ? 'ok' : 'err'}">${v.approved ? 'APPROVED' : 'REJECTED'}</span>
+              <span class="badge ${failedTransport ? 'err' : (v.approved ? 'ok' : 'err')}">${failedTransport ? 'TRANSPORT FAILED' : (v.approved ? 'GATE APPROVED' : 'GATE REJECTED')}</span>
             </div>
             <div style="font-size:13.5px;margin-top:8px;">
               <code>${p.http_method || 'GET'} ${p.target_url || ''}</code> |
@@ -2464,7 +2468,7 @@ _GUI_HTML = """<!DOCTYPE html>
             </div>
             <div style="font-size:13px;color:var(--muted);margin-top:6px;">${escapeHtml(p.reasoning_note || '')}</div>
             <div style="margin-top:8px;">${traces}</div>
-            <div style="font-size:13px;margin-top:10px;font-family:var(--mono);font-weight:600;color:${r.execution ? 'var(--ok-text)' : 'var(--err-text)'};">${execLine}</div>
+            <div style="font-size:13px;margin-top:10px;font-family:var(--mono);font-weight:600;color:${r.result === 'success' ? 'var(--ok-text)' : 'var(--err-text)'};">${execLine}</div>
           </div>
         `;
       }).join('');

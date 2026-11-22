@@ -5,6 +5,8 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+import requests
+
 from contracts.schemas import (
     ActionProposal,
     EvidenceRecord,
@@ -173,32 +175,82 @@ class PipelineMediator:
             }
 
         # Nothing is dispatched unless the gate approved this exact proposal. The HTTP client validates scope again.
-        exec_endpoint, request_payload = self._prepare_execution_target(proposal)
-        exec_result = self.execution_client.send_request(
-            endpoint=exec_endpoint,
-            method=proposal.method,
-            payload=request_payload,
-            parameter=proposal.parameter,
-            param_location=proposal.param_location.value,
+        try:
+            exec_endpoint, request_payload = self._prepare_execution_target(proposal)
+
+            exec_result = self.execution_client.send_request(
+                endpoint=exec_endpoint,
+                method=proposal.method,
+                payload=request_payload,
+                parameter=proposal.parameter,
+                param_location=proposal.param_location,
+            )
+
+        except (
+            ValueError,
+            OSError,
+            requests.exceptions.RequestException,
+        ) as exc:
+            # An exception is not an HTTP observation.
+            exec_result = {
+                "error": f"{type(exc).__name__}: {exc}"
+            }
+
+        status = (
+            exec_result.get("status_code")
+            if isinstance(exec_result, dict)
+            else None
         )
 
-        if exec_result.get("error"):
-            # A connection failure is not evidence from the target. Only log it for diagnosis.
-            # A failed socket call is a diagnostic event, not proof about the target application.
+        observed_http = (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and 100 <= status <= 599
+            and not exec_result.get("error")
+        )
+
+        if not observed_http:
+            reason = (
+                str(
+                    exec_result.get("error")
+                    or "No valid HTTP response received"
+                )
+                if isinstance(exec_result, dict)
+                else "Executor returned no valid HTTP result"
+            )[:600]
+
             failure_entry = {
                 "action_id": proposal.action_id,
                 "proposal_id": proposal.proposal_id,
                 "target_id": self.profile.target_id,
+                "target_url": proposal.target_url,
                 "status": "EXECUTION_FAILED",
-                "reason": str(exec_result["error"]),
+                "failed_stage": "HTTPExecution",
+                "reason": reason,
+                "observed_http_response": False,
+                "evidence_provenance": "NONE",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
-            self.evidence_repo.save_evidence(failure_entry)
-            self.audit_observer.notify("EXECUTION_FAILED", failure_entry)
-            return {"result": "execution_error", "execution": exec_result, "verdict": _to_serializable(verdict)}
 
-        # Extractors return text tags; the repository stores the known enum values.
-        # Only known tags become enum values for the current shared contract.
+            # Save an audit event, not a citable EvidenceRecord.
+            # A failed connection must not consume an evidence ID.
+            self.evidence_repo.save_evidence(failure_entry)
+
+            self.audit_observer.notify(
+                "ACTION_EXECUTION_FAILED",
+                failure_entry,
+            )
+
+            return {
+                "result": "execution_failed",
+                "failed_stage": "HTTPExecution",
+                "reason": reason,
+                "evidence_id": None,
+                "observed_http_response": False,
+                "evidence_provenance": "NONE",
+                "verdict": _to_serializable(verdict),
+            }
+
         detected_tags: List[FindingTag] = []
         for raw_tag in exec_result.get("tags", []):
             try:
@@ -239,6 +291,9 @@ class PipelineMediator:
             "action_id": proposal.action_id,
             "proposal_id": proposal.proposal_id,
             "status": "EXECUTED",
+            "target_id": self.profile.target_id,
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
             "endpoint": evidence_record.endpoint,
             "http_method": evidence_record.http_method,
             "parameter": evidence_record.parameter,
@@ -257,6 +312,8 @@ class PipelineMediator:
 
         return {
             "result": "success",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
             "evidence_id": evidence_id,
             "tags": [t.value for t in detected_tags],
             "execution": exec_result,
