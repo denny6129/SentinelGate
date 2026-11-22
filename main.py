@@ -24,6 +24,7 @@ from contracts.schemas import (
     VulnClass,
     resolve_profile,
 )
+from audit_report import build_audit_report
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
@@ -955,6 +956,16 @@ def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     return json.loads(target.read_text(encoding="utf-8"))
 
 
+@app.get("/api/v1/gui/audit-report")
+def get_active_audit_report() -> Dict[str, Any]:
+    """Read-only summary of the current audit repository session."""
+
+    return build_audit_report(
+        evidence_repo.get_all_evidences(),
+        target_profile_id=active_profile.target_id,
+    )
+
+
 @app.get("/api/v1/gui/observer-events")
 def get_observer_events() -> Dict[str, Any]:
     return {"events": _to_serializable(audit_observer.events), "verdicts": _to_serializable(audit_observer.verdicts)}
@@ -1723,6 +1734,7 @@ _GUI_HTML = """<!DOCTYPE html>
 
         <div class="tabs">
           <button class="secondary" onclick="loadAuditFolders()" data-i18n="btnTabFolders">Refresh Folders</button>
+          <button class="secondary" onclick="inspectAuditReport()">Audit Summary</button>
           <button class="secondary" onclick="inspectMemoryEvidences()" data-i18n="btnTabEvidences">Active Session Evidences</button>
           <button class="secondary" onclick="inspectObserverEvents()" data-i18n="btnTabObserver">Observer Telemetry</button>
           <button class="secondary" onclick="inspectHealthJson()" data-i18n="btnTabHealth">Health Status JSON</button>
@@ -2558,6 +2570,28 @@ _GUI_HTML = """<!DOCTYPE html>
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = `audit_logs/${folder}/${filename}`;
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
+    }
+
+    async function inspectAuditReport() {
+      const res = await fetch('/api/v1/gui/audit-report');
+
+      if (!res.ok) {
+        document.getElementById('viewerTitle').innerText =
+          'Audit Summary ? error';
+
+        document.getElementById('jsonInspector').innerText =
+          `Could not load audit summary (HTTP ${res.status})`;
+
+        return;
+      }
+
+      const report = await res.json();
+
+      document.getElementById('viewerTitle').innerText =
+        'Audit Summary ? active session (read-only)';
+
+      document.getElementById('jsonInspector').innerText =
+        JSON.stringify(report, null, 2);
     }
 
     async function inspectMemoryEvidences() {
