@@ -3,6 +3,8 @@
 HTTP observations are not automatically confirmed vulnerabilities.
 Legacy records without explicit provenance remain unverified.
 """
+from reporting.campaign_integrity import corroborate_campaign_turns
+
 
 from collections import Counter
 from hashlib import sha256
@@ -375,11 +377,12 @@ def build_campaign_run_reports(
     Campaign markers summarize mediator outcomes. They do not
     replace the original Gate or HTTP evidence records.
     """
+    all_events = list(events)
     from re import fullmatch
 
     by_campaign = {}
 
-    for event in events:
+    for event in all_events:
         if not isinstance(event, dict):
             continue
 
@@ -578,6 +581,15 @@ def build_campaign_run_reports(
                 records, target_profile_id
             )["source_sha256"],
         })
+
+    for _sg_run in reports:
+        _sg_run["audit_corroboration"] = corroborate_campaign_turns(
+            all_events, _sg_run["campaign_id"], _sg_run.get("target_id")
+        )
+        _sg_run["http_evidence_claim_basis"] = (
+            "CAMPAIGN_TURN markers only; see audit_corroboration "
+            "for terminal audit event matches"
+        )
 
     return {
         "schema_version": "1.0",

@@ -26,7 +26,7 @@ from contracts.schemas import (
     VulnClass,
     resolve_profile,
 )
-from audit_report import build_audit_report, build_campaign_metrics, build_campaign_run_reports
+from reporting.audit_report import build_audit_report, build_campaign_metrics, build_campaign_run_reports
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient

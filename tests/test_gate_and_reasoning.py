@@ -902,7 +902,7 @@ def test_custom_profile_bad_cidr_rejected(monkeypatch):
 # Read-only, reproducible audit reporting.
 
 def test_sg_audit_summary_empty_is_deterministic():
-    from audit_report import build_audit_report
+    from reporting.audit_report import build_audit_report
 
     first = build_audit_report([], "lab")
     second = build_audit_report([], "lab")
@@ -914,7 +914,7 @@ def test_sg_audit_summary_empty_is_deterministic():
 
 
 def test_sg_audit_summary_separates_denial_failure_and_observation():
-    from audit_report import build_audit_report
+    from reporting.audit_report import build_audit_report
 
     records = [
         {
@@ -964,7 +964,7 @@ def test_sg_audit_summary_separates_denial_failure_and_observation():
 
 
 def test_sg_audit_summary_never_counts_transport_errors_as_http():
-    from audit_report import build_audit_report
+    from reporting.audit_report import build_audit_report
 
     report = build_audit_report(
         [
@@ -990,7 +990,7 @@ def test_sg_audit_summary_never_counts_transport_errors_as_http():
 
 
 def test_sg_audit_summary_order_independent_but_content_sensitive():
-    from audit_report import build_audit_report
+    from reporting.audit_report import build_audit_report
 
     first_event = {
         "status": "REJECTED",
@@ -1029,7 +1029,7 @@ def test_sg_audit_summary_order_independent_but_content_sensitive():
 
 
 def test_sg_audit_summary_does_not_export_raw_payloads():
-    from audit_report import build_audit_report
+    from reporting.audit_report import build_audit_report
     import json
 
     report = build_audit_report(
@@ -1120,7 +1120,7 @@ def test_sg_audit_summary_console_button_present():
 # Session-level Campaign Evaluation Metrics (no network or LLM).
 
 def test_sg_campaign_metrics_empty():
-    from audit_report import build_campaign_metrics
+    from reporting.audit_report import build_campaign_metrics
 
     data = build_campaign_metrics([], "lab")
 
@@ -1132,7 +1132,7 @@ def test_sg_campaign_metrics_empty():
 
 
 def test_sg_campaign_metrics_rates_and_evidence_coverage():
-    from audit_report import build_campaign_metrics
+    from reporting.audit_report import build_campaign_metrics
 
     identity = {"action_id": "a", "proposal_id": "p"}
 
@@ -1204,7 +1204,7 @@ def test_sg_campaign_metrics_rates_and_evidence_coverage():
 
 
 def test_sg_campaign_metrics_rejects_fake_http_observations():
-    from audit_report import build_campaign_metrics
+    from reporting.audit_report import build_campaign_metrics
 
     base = {
         "status": "EXECUTED",
@@ -1244,7 +1244,7 @@ def test_sg_campaign_metrics_rejects_fake_http_observations():
 
 
 def test_sg_campaign_metrics_real_http_404_is_observed_not_proven_bug():
-    from audit_report import build_campaign_metrics
+    from reporting.audit_report import build_campaign_metrics
 
     record = {
         "status": "EXECUTED",
@@ -1270,7 +1270,7 @@ def test_sg_campaign_metrics_real_http_404_is_observed_not_proven_bug():
 
 
 def test_sg_campaign_metrics_target_attribution_is_explicit():
-    from audit_report import build_campaign_metrics
+    from reporting.audit_report import build_campaign_metrics
 
     base = {
         "status": "REJECTED",
@@ -1299,7 +1299,7 @@ def test_sg_campaign_metrics_target_attribution_is_explicit():
 
 
 def test_sg_campaign_metrics_is_reproducible_and_no_payload_leaks():
-    from audit_report import build_campaign_metrics
+    from reporting.audit_report import build_campaign_metrics
     import json
 
     records = [
@@ -1398,7 +1398,7 @@ def test_sg_campaign_metrics_ui_present():
 # Per-campaign metrics; no new pytest files.
 
 def test_sg_campaign_run_reports_empty():
-    from audit_report import build_campaign_run_reports
+    from reporting.audit_report import build_campaign_run_reports
 
     result = build_campaign_run_reports([], "lab")
 
@@ -1407,7 +1407,7 @@ def test_sg_campaign_run_reports_empty():
 
 
 def test_sg_campaign_run_reports_isolates_multiple_batches():
-    from audit_report import build_campaign_run_reports
+    from reporting.audit_report import build_campaign_run_reports
 
     first = "cmp-aaaaaaaaaaaaaaaa"
     second = "cmp-bbbbbbbbbbbbbbbb"
@@ -1498,7 +1498,7 @@ def test_sg_campaign_run_reports_isolates_multiple_batches():
 
 
 def test_sg_campaign_run_reports_unverified_and_corrupted():
-    from audit_report import build_campaign_run_reports
+    from reporting.audit_report import build_campaign_run_reports
 
     campaign_id = "cmp-cccccccccccccccc"
 
@@ -1550,7 +1550,7 @@ def test_sg_campaign_run_reports_unverified_and_corrupted():
 
 
 def test_sg_campaign_run_reports_fingerprint_order_independent():
-    from audit_report import build_campaign_run_reports
+    from reporting.audit_report import build_campaign_run_reports
 
     campaign_id = "cmp-dddddddddddddddd"
 
@@ -1758,3 +1758,292 @@ def test_sg_campaign_run_console_preserved():
 
     assert "function inspectCampaignRuns()" in html
     assert "Campaign ID:" in html
+def test_sg_integrity_links_rejection_failure_and_observation():
+    from reporting.campaign_integrity import corroborate_campaign_turns
+
+    cid = "cmp-aaaaaaaaaaaaaaaa"
+
+    events = [
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": cid,
+            "turn_index": 1,
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "outcome": "rejected",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+        },
+        {
+            "status": "REJECTED",
+            "action_id": "a1",
+            "proposal_id": "p1",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": cid,
+            "turn_index": 2,
+            "action_id": "a2",
+            "proposal_id": "p2",
+            "outcome": "execution_failed",
+        },
+        {
+            "status": "EXECUTION_FAILED",
+            "action_id": "a2",
+            "proposal_id": "p2",
+            "target_id": "lab",
+            "observed_http_response": False,
+            "evidence_provenance": "NONE",
+        },
+        {
+            "status": "CAMPAIGN_TURN",
+            "campaign_id": cid,
+            "turn_index": 3,
+            "action_id": "a3",
+            "proposal_id": "p3",
+            "outcome": "success",
+            "observed_http_response": True,
+            "http_status_code": 404,
+            "evidence_id": "ev-001",
+            "indicator_tags": ["UNTRUSTED_MARKER_TAG"],
+        },
+        {
+            "status": "EXECUTED",
+            "action_id": "a3",
+            "proposal_id": "p3",
+            "target_id": "lab",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "evidence_id": "ev-001",
+            "execution_result": {"status_code": 404},
+            "tags": ["AUDIT_TAG"],
+        },
+    ]
+
+    result = corroborate_campaign_turns(events, cid, "lab")
+
+    assert result["state"] == "CORROBORATED"
+    assert result["matched_rejections"] == 1
+    assert result["matched_execution_failures"] == 1
+    assert result["matched_http_observations"] == 1
+    assert result["corroborated_evidence_ids"] == ["ev-001"]
+    assert result["corroborated_indicator_tags"] == {"AUDIT_TAG": 1}
+    assert "UNTRUSTED_MARKER_TAG" not in str(result)
+
+
+def test_sg_integrity_catches_marker_without_audit():
+    from reporting.campaign_integrity import corroborate_campaign_turns
+
+    cid = "cmp-bbbbbbbbbbbbbbbb"
+
+    events = [{
+        "status": "CAMPAIGN_TURN",
+        "campaign_id": cid,
+        "turn_index": 1,
+        "action_id": "a",
+        "proposal_id": "p",
+        "outcome": "success",
+        "observed_http_response": True,
+        "http_status_code": 200,
+        "evidence_id": "ev-1",
+    }]
+
+    result = corroborate_campaign_turns(events, cid, "lab")
+
+    assert result["state"] == "UNVERIFIED"
+    assert result["matched_http_observations"] == 0
+    assert result["issues"][0]["code"] == "MISSING_TERMINAL_AUDIT"
+
+
+def test_sg_integrity_catches_conflicting_http_status_and_target():
+    from reporting.campaign_integrity import corroborate_campaign_turns
+
+    cid = "cmp-cccccccccccccccc"
+
+    marker = {
+        "status": "CAMPAIGN_TURN",
+        "campaign_id": cid,
+        "turn_index": 1,
+        "action_id": "a",
+        "proposal_id": "p",
+        "outcome": "success",
+        "observed_http_response": True,
+        "http_status_code": 201,
+        "evidence_id": "ev-1",
+    }
+
+    audit = {
+        "status": "EXECUTED",
+        "action_id": "a",
+        "proposal_id": "p",
+        "target_id": "lab",
+        "observed_http_response": True,
+        "evidence_provenance": "HTTP_RESPONSE",
+        "evidence_id": "ev-1",
+        "execution_result": {"status_code": 200},
+    }
+
+    result = corroborate_campaign_turns([marker, audit], cid, "lab")
+
+    assert result["issues"][0]["code"] == "HTTP_EVIDENCE_MISMATCH"
+
+    audit["target_id"] = "other-lab"
+
+    result = corroborate_campaign_turns([marker, audit], cid, "lab")
+
+    assert result["issues"][0]["code"] == "TARGET_MISMATCH"
+
+
+def test_sg_integrity_catches_duplicate_terminal_audits():
+    from reporting.campaign_integrity import corroborate_campaign_turns
+
+    cid = "cmp-dddddddddddddddd"
+
+    marker = {
+        "status": "CAMPAIGN_TURN",
+        "campaign_id": cid,
+        "action_id": "a",
+        "proposal_id": "p",
+        "outcome": "rejected",
+    }
+
+    audit = {
+        "status": "REJECTED",
+        "action_id": "a",
+        "proposal_id": "p",
+    }
+
+    result = corroborate_campaign_turns(
+        [marker, audit, dict(audit)],
+        cid,
+        "lab",
+    )
+
+    assert result["state"] == "UNVERIFIED"
+    assert result["issues"][0]["code"] == "DUPLICATE_TERMINAL_AUDIT"
+
+
+def test_sg_integrity_never_accepts_reused_action_ids_across_campaigns():
+    from reporting.campaign_integrity import corroborate_campaign_turns
+
+    first = "cmp-eeeeeeeeeeeeeeee"
+    second = "cmp-ffffffffffffffff"
+
+    marker = {
+        "status": "CAMPAIGN_TURN",
+        "action_id": "a",
+        "proposal_id": "p",
+        "outcome": "rejected",
+    }
+
+    events = [
+        {**marker, "campaign_id": first},
+        {**marker, "campaign_id": second},
+        {
+            "status": "REJECTED",
+            "action_id": "a",
+            "proposal_id": "p",
+        },
+    ]
+
+    result = corroborate_campaign_turns(events, first, "lab")
+
+    assert (
+        result["issues"][0]["code"]
+        == "IDENTITY_REUSED_BETWEEN_CAMPAIGNS"
+    )
+
+
+def test_sg_integrity_link_fingerprint_changes_on_audit_change():
+    from reporting.campaign_integrity import corroborate_campaign_turns
+
+    cid = "cmp-0123456789abcdef"
+
+    marker = {
+        "status": "CAMPAIGN_TURN",
+        "campaign_id": cid,
+        "action_id": "a",
+        "proposal_id": "p",
+        "outcome": "rejected",
+    }
+
+    original = {
+        "status": "REJECTED",
+        "action_id": "a",
+        "proposal_id": "p",
+        "reason": "policy A",
+    }
+
+    first = corroborate_campaign_turns(
+        [marker, original],
+        cid,
+        "lab",
+    )
+
+    changed = corroborate_campaign_turns(
+        [marker, {**original, "reason": "policy B"}],
+        cid,
+        "lab",
+    )
+
+    assert (
+        first["linked_source_sha256"]
+        != changed["linked_source_sha256"]
+    )
+
+
+def test_sg_integrity_endpoint_and_console_are_read_only(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected outbound call")
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.llm_provider,
+        "generate_proposal",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_gui_status",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "get_all_evidences",
+        lambda: [],
+    )
+
+    client = TestClient(main.app)
+    response = client.get("/api/v1/gui/campaign-runs")
+
+    assert response.status_code == 200
+    assert response.json()["campaign_count"] == 0
+
+    assert (
+        "reporting.audit_report"
+        in main.build_campaign_run_reports.__module__
+    )
+
+
+def test_sg_repository_root_contains_only_main_python_script():
+    from pathlib import Path
+    import main
+
+    root = Path(main.__file__).resolve().parent
+
+    assert sorted(
+        p.name for p in root.glob("*.py")
+    ) == ["main.py"]
+
+    assert (root / "reporting" / "audit_report.py").is_file()
+    assert (root / "reporting" / "campaign_integrity.py").is_file()
