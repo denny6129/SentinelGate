@@ -1114,3 +1114,281 @@ def test_sg_audit_summary_console_button_present():
     assert 'onclick="inspectAuditReport()"' in page.text
     assert "function inspectAuditReport()" in page.text
     assert "/api/v1/gui/audit-report" in page.text
+
+
+
+# Session-level Campaign Evaluation Metrics (no network or LLM).
+
+def test_sg_campaign_metrics_empty():
+    from audit_report import build_campaign_metrics
+
+    data = build_campaign_metrics([], "lab")
+
+    assert data["decision_events"] == 0
+    assert data["gate"]["approved"] == 0
+    assert data["gate"]["approval_rate_pct"] is None
+    assert data["execution"]["http_observation_rate_pct"] is None
+    assert data["evidence"]["coverage_of_approved_pct"] is None
+
+
+def test_sg_campaign_metrics_rates_and_evidence_coverage():
+    from audit_report import build_campaign_metrics
+
+    identity = {"action_id": "a", "proposal_id": "p"}
+
+    records = [
+        {
+            **identity,
+            "status": "REJECTED",
+            "failed_stage": "NetworkScopeBoundaryFilter",
+        },
+        {
+            **identity,
+            "status": "EXECUTION_FAILED",
+            "error": "DNS failed",
+        },
+        {
+            **identity,
+            "status": "EXECUTED",
+            "evidence_id": "ev-1",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "execution_result": {"status_code": 500},
+            "tags": [
+                "SQL_ERROR_DETECTED",
+                "SQL_ERROR_DETECTED",
+            ],
+        },
+        {
+            **identity,
+            "status": "EXECUTED",
+            "status_code": 200,
+        },
+        {
+            "status": "EXECUTED",
+            "status_code": 200,
+            "evidence_id": "standalone",
+        },
+    ]
+
+    data = build_campaign_metrics(records, "lab")
+
+    assert data["decision_events"] == 4
+
+    assert (
+        data["excluded_terminal_events_without_action_identity"]
+        == 1
+    )
+
+    assert data["gate"]["approved"] == 3
+    assert data["gate"]["rejected"] == 1
+    assert data["gate"]["approval_rate_pct"] == 75.0
+    assert data["gate"]["rejection_rate_pct"] == 25.0
+
+    assert data["execution"]["http_observed"] == 1
+    assert data["execution"]["execution_failed"] == 1
+    assert data["execution"]["unverified_executed"] == 1
+    assert data["execution"]["http_observation_rate_pct"] == 33.33
+
+    assert data["evidence"]["coverage_of_approved_pct"] == 33.33
+
+    assert data["evidence"]["response_status_classes"] == {
+        "5xx": 1
+    }
+
+    assert data["evidence"]["indicator_tags"] == {
+        "SQL_ERROR_DETECTED": 1
+    }
+
+    assert data["evidence"]["confirmed_vulnerabilities"] is None
+
+
+def test_sg_campaign_metrics_rejects_fake_http_observations():
+    from audit_report import build_campaign_metrics
+
+    base = {
+        "status": "EXECUTED",
+        "action_id": "a",
+        "proposal_id": "p",
+        "observed_http_response": True,
+        "evidence_provenance": "HTTP_RESPONSE",
+    }
+
+    records = [
+        {
+            **base,
+            "execution_result": {
+                "status_code": 500,
+                "error": "DNS refused",
+            },
+        },
+        {
+            **base,
+            "execution_result": {
+                "status_code": True,
+            },
+        },
+        {
+            **base,
+            "execution_result": {
+                "status_code": 0,
+            },
+        },
+    ]
+
+    data = build_campaign_metrics(records, "lab")
+
+    assert data["execution"]["http_observed"] == 0
+    assert data["execution"]["unverified_executed"] == 3
+    assert data["evidence"]["indicator_tags"] == {}
+
+
+def test_sg_campaign_metrics_real_http_404_is_observed_not_proven_bug():
+    from audit_report import build_campaign_metrics
+
+    record = {
+        "status": "EXECUTED",
+        "action_id": "a",
+        "proposal_id": "p",
+        "observed_http_response": True,
+        "evidence_provenance": "HTTP_RESPONSE",
+        "execution_result": {
+            "status_code": 404,
+        },
+        "evidence_id": "ev-001",
+    }
+
+    data = build_campaign_metrics([record], "lab")
+
+    assert data["execution"]["http_observed"] == 1
+
+    assert data["evidence"]["response_status_classes"] == {
+        "4xx": 1
+    }
+
+    assert data["evidence"]["confirmed_vulnerabilities"] is None
+
+
+def test_sg_campaign_metrics_target_attribution_is_explicit():
+    from audit_report import build_campaign_metrics
+
+    base = {
+        "status": "REJECTED",
+        "action_id": "a",
+        "proposal_id": "p",
+    }
+
+    records = [
+        base,
+        {**base, "target_id": "other-lab"},
+        {**base, "target_id": "lab"},
+    ]
+
+    data = build_campaign_metrics(records, "lab")
+
+    assert data["scope"] == "active_repository_session"
+
+    attribution = data["target_attribution"]
+
+    assert attribution["unattributed_decision_events"] == 1
+    assert attribution["other_target_decision_events"] == 1
+    assert attribution["known_target_ids"] == [
+        "lab",
+        "other-lab",
+    ]
+
+
+def test_sg_campaign_metrics_is_reproducible_and_no_payload_leaks():
+    from audit_report import build_campaign_metrics
+    import json
+
+    records = [
+        {
+            "status": "REJECTED",
+            "action_id": "1",
+            "proposal_id": "1",
+            "payload_sent": "TOP_SECRET_STRING",
+        },
+        {
+            "status": "EXECUTION_FAILED",
+            "action_id": "2",
+            "proposal_id": "2",
+        },
+    ]
+
+    a = build_campaign_metrics(records, "lab")
+
+    b = build_campaign_metrics(
+        list(reversed(records)), "lab"
+    )
+
+    c = build_campaign_metrics(
+        records + [{"status": "UNRELATED"}], "lab"
+    )
+
+    assert a == b
+    assert a["source_sha256"] != c["source_sha256"]
+    assert "TOP_SECRET_STRING" not in json.dumps(a)
+
+
+def test_sg_campaign_metrics_api_offline(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Campaign metrics called network, LLM or status"
+        )
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.llm_provider,
+        "generate_proposal",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_gui_status",
+        forbidden,
+    )
+
+    monkeypatch.setattr(
+        main.evidence_repo,
+        "get_all_evidences",
+        lambda: [
+            {
+                "status": "EXECUTION_FAILED",
+                "action_id": "a",
+                "proposal_id": "p",
+            },
+        ],
+    )
+
+    response = TestClient(main.app).get(
+        "/api/v1/gui/campaign-metrics"
+    )
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    assert result["gate"]["approved"] == 1
+    assert result["execution"]["execution_failed"] == 1
+
+
+def test_sg_campaign_metrics_ui_present():
+    import main
+    from fastapi.testclient import TestClient
+
+    page = TestClient(main.app).get("/")
+
+    assert page.status_code == 200
+    assert 'onclick="inspectCampaignMetrics()"' in page.text
+    assert "function inspectCampaignMetrics()" in page.text
+    assert "/api/v1/gui/campaign-metrics" in page.text

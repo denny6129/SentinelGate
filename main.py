@@ -24,7 +24,7 @@ from contracts.schemas import (
     VulnClass,
     resolve_profile,
 )
-from audit_report import build_audit_report
+from audit_report import build_audit_report, build_campaign_metrics
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
@@ -956,6 +956,15 @@ def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     return json.loads(target.read_text(encoding="utf-8"))
 
 
+@app.get("/api/v1/gui/campaign-metrics")
+def get_campaign_metrics() -> Dict[str, Any]:
+    """Read-only session metrics; no target or LLM request."""
+    return build_campaign_metrics(
+        evidence_repo.get_all_evidences(),
+        target_profile_id=active_profile.target_id,
+    )
+
+
 @app.get("/api/v1/gui/audit-report")
 def get_active_audit_report() -> Dict[str, Any]:
     """Read-only summary of the current audit repository session."""
@@ -1735,6 +1744,7 @@ _GUI_HTML = """<!DOCTYPE html>
         <div class="tabs">
           <button class="secondary" onclick="loadAuditFolders()" data-i18n="btnTabFolders">Refresh Folders</button>
           <button class="secondary" onclick="inspectAuditReport()">Audit Summary</button>
+          <button class="secondary" onclick="inspectCampaignMetrics()">Campaign Metrics</button>
           <button class="secondary" onclick="inspectMemoryEvidences()" data-i18n="btnTabEvidences">Active Session Evidences</button>
           <button class="secondary" onclick="inspectObserverEvents()" data-i18n="btnTabObserver">Observer Telemetry</button>
           <button class="secondary" onclick="inspectHealthJson()" data-i18n="btnTabHealth">Health Status JSON</button>
@@ -2570,6 +2580,32 @@ _GUI_HTML = """<!DOCTYPE html>
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = `audit_logs/${folder}/${filename}`;
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
+    }
+
+    async function inspectCampaignMetrics() {
+      const viewer = document.getElementById('jsonInspector');
+      const heading = document.getElementById('viewerTitle');
+
+      heading.innerText =
+        'Campaign Metrics ? session aggregate (read-only)';
+
+      try {
+        const response = await fetch(
+          '/api/v1/gui/campaign-metrics'
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        viewer.innerText = JSON.stringify(
+          await response.json(), null, 2
+        );
+
+      } catch (error) {
+        viewer.innerText =
+          `Campaign metrics unavailable: ${String(error.message || error)}`;
+      }
     }
 
     async function inspectAuditReport() {
