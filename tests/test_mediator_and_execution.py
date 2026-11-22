@@ -1382,3 +1382,166 @@ def test_sg_legacy_audit_is_never_added_as_citable_on_write(
     )
 
     assert restarted.get_evidence_records() == []
+
+
+
+# Read-only inspection must never create empty audit folders.
+
+def test_sg_lazy_audit_session_read_methods_have_no_write_side_effects(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from evidence_store.repository import EvidenceRepository
+
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "tests/test_mediator_and_execution.py::read_only (call)",
+    )
+
+    audit_root = tmp_path / "audit_logs"
+    repo = EvidenceRepository(
+        storage_dir=str(audit_root)
+    )
+
+    assert audit_root.is_dir()
+    assert repo.get_evidence_records() == []
+    assert repo.get_all_evidences() == []
+    assert not Path(
+        repo._ensure_session_dir()
+    ).exists()
+    assert list(audit_root.iterdir()) == []
+
+
+def test_sg_lazy_audit_session_first_audit_write_creates_folder(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from evidence_store.repository import EvidenceRepository
+
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "tests/test_mediator_and_execution.py::first_write (call)",
+    )
+
+    audit_root = tmp_path / "audit_logs"
+    repo = EvidenceRepository(
+        storage_dir=str(audit_root)
+    )
+
+    before = Path(repo._ensure_session_dir())
+    assert not before.exists()
+
+    filename = Path(repo.save_evidence({
+        "status": "REJECTED",
+        "reason": "Gate denied an out-of-scope proposal",
+    }))
+
+    assert filename.is_file()
+    assert filename.parent == before
+    assert len(repo.get_all_evidences()) == 1
+    assert repo.get_evidence_records() == []
+
+
+def test_sg_lazy_audit_session_id_allocation_has_no_disk_effect(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from evidence_store.repository import EvidenceRepository
+
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "tests/test_mediator_and_execution.py::id_only (call)",
+    )
+
+    audit_root = tmp_path / "audit_logs"
+    repo = EvidenceRepository(
+        storage_dir=str(audit_root)
+    )
+
+    assert repo.next_evidence_id() == "ev-001"
+    assert not Path(
+        repo._ensure_session_dir()
+    ).exists()
+    assert list(audit_root.iterdir()) == []
+
+
+def test_sg_lazy_audit_session_context_change_without_events_is_readonly(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from evidence_store.repository import EvidenceRepository
+
+    audit_root = tmp_path / "audit_logs"
+
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "tests/test_mediator_and_execution.py::context_a (call)",
+    )
+
+    repo = EvidenceRepository(
+        storage_dir=str(audit_root)
+    )
+    first = Path(repo._ensure_session_dir())
+
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "tests/test_mediator_and_execution.py::context_b (call)",
+    )
+
+    assert repo.get_all_evidences() == []
+    second = Path(repo._ensure_session_dir())
+
+    assert first != second
+    assert not first.exists()
+    assert not second.exists()
+    assert list(audit_root.iterdir()) == []
+
+    filename = Path(repo.save_evidence({
+        "status": "CAMPAIGN_STARTED",
+    }))
+
+    assert filename.parent == second
+    assert not first.exists()
+
+
+def test_sg_lazy_audit_session_reporting_endpoints_are_readonly(
+    tmp_path, monkeypatch
+):
+    import main
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from evidence_store.repository import EvidenceRepository
+
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "tests/test_mediator_and_execution.py::api_read (call)",
+    )
+
+    audit_root = tmp_path / "audit_logs"
+    repo = EvidenceRepository(
+        storage_dir=str(audit_root)
+    )
+
+    monkeypatch.setattr(
+        main,
+        "evidence_repo",
+        repo,
+    )
+
+    client = TestClient(main.app)
+
+    assert client.get(
+        "/api/v1/gui/audit-report"
+    ).status_code == 200
+
+    integrity = client.get(
+        "/api/v1/gui/audit-integrity"
+    )
+
+    assert integrity.status_code == 200
+    assert integrity.json()["state"] == "NO_SESSION"
+
+    assert list(audit_root.iterdir()) == []
+    assert not Path(
+        repo._ensure_session_dir()
+    ).exists()
