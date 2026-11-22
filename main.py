@@ -21,7 +21,6 @@ from contracts.schemas import (
     ActionType,
     EvidenceRecord,
     FindingTag,
-    GateVerdict,
     TARGET_PROFILES,
     VulnClass,
     resolve_profile,
@@ -205,29 +204,47 @@ def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
 
 
 @app.post("/api/v1/evaluate-and-execute")
-def evaluate_and_execute(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    # Support both plain proposals and the older {"proposal": ...} envelope.
-    # A gate verdict, however, must never come from the HTTP caller.
+def evaluate_and_execute(
+    body: Dict[str, Any] = Body(...)
+) -> Dict[str, Any]:
+    """Use only the server-side Verification Gate.
+
+    Flat and wrapped proposals are supported, but a client
+    may never supply its own Gate authorization.
+    """
+
     proposal_data = body.get("proposal", body)
 
-    if not isinstance(proposal_data, dict):
-        raise HTTPException(status_code=400, detail="proposal must be a JSON object")
-
-    if "verdict" in body or "verdict" in proposal_data:
+    if "verdict" in body or (
+        isinstance(proposal_data, dict)
+        and "verdict" in proposal_data
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Client-supplied gate verdicts are not accepted",
+            detail=(
+                "Client-supplied gate verdicts are forbidden; "
+                "the server evaluates every proposal."
+            ),
+        )
+
+    if not isinstance(proposal_data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Proposal must be a JSON object",
         )
 
     try:
         proposal = _parse_proposal(proposal_data)
 
-        # The mediator must evaluate every proposal against the real evidence store.
-        # Calling process_proposal with an external verdict would skip that check.
+        # Recompute approval from server-side Gate policy.
         return mediator.evaluate_and_execute(proposal)
 
-    except (ValueError, KeyError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
 
 
 

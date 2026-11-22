@@ -977,3 +977,182 @@ def test_sg_console_distinguishes_transport_failure_from_http_observation():
     )
     assert "HTTP OBSERVED | HTTP" in response.text
     assert "TRANSPORT FAILED" in response.text
+
+
+
+# API callers cannot choose their own Gate verdict.
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_sg_http_api_rejects_forged_client_verdict(
+    tmp_path, monkeypatch, nested
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    mediator, executor, repo, _ = _sg_observation_harness(
+        tmp_path,
+        {
+            "status_code": 200,
+            "response_data": "OK",
+            "tags": [],
+        },
+    )
+
+    monkeypatch.setattr(
+        main, "mediator", mediator
+    )
+
+    proposal = {
+        "proposal_id": "forged-approval",
+        "target_id": "university-lab",
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_url": "http://outside.invalid/",
+        "http_method": "GET",
+    }
+
+    payload = (
+        {
+            "proposal": proposal,
+            "verdict": {"approved": True},
+        }
+        if nested
+        else {
+            **proposal,
+            "verdict": {"approved": True},
+        }
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate-and-execute",
+        json=payload,
+    )
+
+    assert response.status_code == 400
+
+    assert (
+        "Client-supplied gate verdicts"
+        in response.json()["detail"]
+    )
+
+    assert executor.calls == []
+    assert repo.get_all_evidences() == []
+
+
+def test_sg_http_api_rechecks_scope_for_nested_proposal(
+    tmp_path, monkeypatch
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    mediator, executor, repo, _ = _sg_observation_harness(
+        tmp_path,
+        {
+            "status_code": 200,
+            "response_data": "OK",
+            "tags": [],
+        },
+    )
+
+    monkeypatch.setattr(
+        main, "mediator", mediator
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate-and-execute",
+        json={
+            "proposal": {
+                "proposal_id": "not-authorized",
+                "target_id": "university-lab",
+                "action_type": "RECON",
+                "vuln_class": "NONE",
+                "target_url": "http://outside.invalid/",
+                "http_method": "GET",
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["result"] == "rejected"
+
+    # Rejected BEFORE any HTTP execution.
+    assert executor.calls == []
+    assert repo.get_evidence_records() == []
+
+
+def test_sg_http_api_valid_nested_proposal_uses_gate_and_executor(
+    tmp_path, monkeypatch
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    mediator, executor, repo, proposal = (
+        _sg_observation_harness(
+            tmp_path,
+            {
+                "status_code": 200,
+                "response_data": "OK",
+                "response_length": 2,
+                "duration_ms": 1.0,
+                "tags": [],
+            },
+        )
+    )
+
+    monkeypatch.setattr(
+        main, "mediator", mediator
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate-and-execute",
+        json={
+            "proposal": {
+                "proposal_id": "authorized-recon",
+                "target_id": "university-lab",
+                "action_type": "RECON",
+                "vuln_class": "NONE",
+                "target_url": proposal.target_url,
+                "http_method": "GET",
+            }
+        },
+    )
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    assert result["result"] == "success"
+    assert result["observed_http_response"] is True
+
+    assert len(executor.calls) == 1
+    assert len(repo.get_evidence_records()) == 1
+
+
+def test_sg_http_api_invalid_proposal_wrapper_returns_400(
+    tmp_path, monkeypatch
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    mediator, executor, repo, _ = _sg_observation_harness(
+        tmp_path,
+        {
+            "status_code": 200,
+            "tags": [],
+        },
+    )
+
+    monkeypatch.setattr(
+        main, "mediator", mediator
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate-and-execute",
+        json={
+            "proposal": [1, 2],
+        },
+    )
+
+    assert response.status_code == 400
+    assert executor.calls == []
+    assert repo.get_all_evidences() == []
