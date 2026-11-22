@@ -933,3 +933,271 @@ def test_manual_ui_preserves_gate_execution_boundary():
         "fetch('/api/v1/evaluate-and-execute'"
         in html
     )
+
+
+
+# Universal diagnostics: simulation is not execution evidence.
+
+def test_verify_offline_never_reaches_network(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Offline verification attempted a live call"
+        )
+
+    monkeypatch.setattr(
+        main.http_client, "send_request", forbidden
+    )
+    monkeypatch.setattr(main, "urlopen", forbidden)
+    monkeypatch.setattr(main, "get_gui_status", forbidden)
+    monkeypatch.setattr(
+        main.llm_provider, "generate_proposal", forbidden
+    )
+    monkeypatch.setattr(
+        main.evidence_repo, "save_evidence_record", forbidden
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/gui/verify",
+        json={"test_live_llm": False},
+    )
+
+    assert response.status_code == 200, response.text
+
+    data = response.json()
+
+    assert data["mode"] == "offline_simulation"
+    assert data["target_probe_requests"] == 0
+    assert data["live_llm_invocations"] == 0
+    assert data["evidence_saved"] is False
+    assert data["all_passed"] is True
+
+    assert data["counts"] == {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 2,
+    }
+
+    assert all(
+        check["kind"] != "LIVE_HTTP"
+        for check in data["checks"]
+    )
+
+
+def test_verify_universal_custom_profile_without_routes(
+    monkeypatch,
+):
+    from dataclasses import replace
+    from execution.http_client import HTTPClient
+
+    base = main.active_profile
+    origin = "http://research-lab.test:8087"
+
+    custom = replace(
+        base,
+        target_id="research-lab",
+        base_url=origin,
+        allowed_hosts=frozenset({
+            "research-lab.test"
+        }),
+        allowed_ports=frozenset({8087}),
+        allowed_schemes=frozenset({"http"}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        allowed_origins=frozenset({origin}),
+        attack_surface=(),
+    )
+
+    monkeypatch.setattr(
+        main, "active_profile", custom
+    )
+
+    client = HTTPClient(
+        target_base_url=origin,
+        profile=custom,
+    )
+
+    monkeypatch.setattr(
+        main, "http_client", client
+    )
+
+    try:
+        result = main.verify_safety_and_apis({
+            "test_live_llm": False
+        })
+    finally:
+        client._session.close()
+
+    assert result["target_id"] == "research-lab"
+    assert result["all_passed"] is True
+    assert result["counts"]["failed"] == 0
+
+    assert (
+        result["checks"][2]["kind"]
+        == "SIMULATED_GATE"
+    )
+
+    assert (
+        result["checks"][3]["kind"]
+        == "SIMULATED_GATE"
+    )
+
+    assert (
+        "juice" not in str(result["checks"]).lower()
+    )
+
+    assert (
+        "/rest/products/search"
+        not in str(result["checks"])
+    )
+
+
+def test_verify_offline_uses_no_stored_or_created_evidence():
+    before = len(
+        main.evidence_repo.get_evidence_records()
+    )
+
+    data = main.verify_safety_and_apis({
+        "test_live_llm": False
+    })
+
+    after = len(
+        main.evidence_repo.get_evidence_records()
+    )
+
+    assert before == after
+    assert data["evidence_saved"] is False
+
+    assert all(
+        check["kind"] != "LIVE_HTTP"
+        for check in data["checks"]
+    )
+
+
+def test_verify_live_target_probe_uses_hardened_http_client(
+    monkeypatch,
+):
+    from reasoning.llm_adapter import (
+        DeterministicMockLLMProvider,
+    )
+
+    requests_seen = []
+
+    def observed(*, endpoint, method, **kwargs):
+        requests_seen.append((endpoint, method))
+
+        return {
+            "status_code": 204,
+            "response_data": "",
+            "tags": [],
+        }
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        observed,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "llm_provider",
+        DeterministicMockLLMProvider(
+            profile=main.active_profile
+        ),
+    )
+
+    result = main.verify_safety_and_apis({
+        "test_live_llm": True
+    })
+
+    assert requests_seen == [
+        (main.active_profile.base_url, "HEAD")
+    ]
+
+    assert result["target_probe_requests"] == 1
+    assert result["checks"][4]["kind"] == "LIVE_HTTP"
+    assert result["checks"][4]["outcome"] == "PASS"
+    assert result["checks"][5]["outcome"] == "SKIP"
+    assert result["live_llm_invocations"] == 0
+    assert result["evidence_saved"] is False
+
+
+def test_verify_transport_error_is_not_reported_as_success(
+    monkeypatch,
+):
+    from reasoning.llm_adapter import (
+        DeterministicMockLLMProvider,
+    )
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        lambda **kwargs: {
+            "status_code": 500,
+            "error": "DNS rejected",
+        },
+    )
+
+    monkeypatch.setattr(
+        main,
+        "llm_provider",
+        DeterministicMockLLMProvider(
+            profile=main.active_profile
+        ),
+    )
+
+    result = main.verify_safety_and_apis({
+        "test_live_llm": True
+    })
+
+    assert result["checks"][4]["outcome"] == "FAIL"
+    assert result["all_passed"] is False
+
+
+def test_verify_post_only_target_is_not_probed(monkeypatch):
+    from dataclasses import replace
+    from reasoning.llm_adapter import (
+        DeterministicMockLLMProvider,
+    )
+
+    profile = replace(
+        main.active_profile,
+        allowed_methods=frozenset({"POST"}),
+    )
+
+    monkeypatch.setattr(
+        main, "active_profile", profile
+    )
+
+    monkeypatch.setattr(
+        main,
+        "llm_provider",
+        DeterministicMockLLMProvider(profile=profile),
+    )
+
+    calls = []
+
+    monkeypatch.setattr(
+        main.http_client,
+        "send_request",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    result = main.verify_safety_and_apis({
+        "test_live_llm": True
+    })
+
+    assert result["checks"][4]["outcome"] == "SKIP"
+    assert result["target_probe_requests"] == 0
+    assert calls == []
+
+
+def test_verify_console_labels_simulated_vs_real_evidence():
+    from fastapi.testclient import TestClient
+
+    html = TestClient(main.app).get("/").text
+
+    assert "SIMULATED_GATE" in html
+    assert "LIVE_HTTP" in html
+    assert "NOT RUN" in html
+    assert "escapeHtml(c.detail)" in html
