@@ -310,6 +310,9 @@ class JSONProposalParser:
         if not isinstance(data, dict):
             raise ValueError("LLM output must be a JSON object describing one ActionProposal.")
 
+        from contracts.schemas import normalize_external_proposal
+        normalized_external = normalize_external_proposal(data)
+
         # Unwrap a single nested action without accepting a batch of requests.
         # Keep top-level target and reasoning fields when the inner object omits them.
         if isinstance(data.get("proposal"), dict):
@@ -326,6 +329,8 @@ class JSONProposalParser:
                     data[key] = outer[key]
 
         # No implicit fallback to RECON. A missing operation is a malformed proposal, not permission to run a probe.
+        data = {**data, **normalized_external}
+
         raw_action = (
             data.get("action_type")
             or (data.get("action") if isinstance(data.get("action"), str) else None)
