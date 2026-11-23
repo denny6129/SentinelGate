@@ -118,6 +118,252 @@ def normalize_vuln_class(raw: Any) -> VulnClass:
         return VulnClass.NONE
 
 
+class ProposalInputError(ValueError):
+    """Machine-readable rejection for new, untrusted proposals."""
+
+    def __init__(self, code: str, field: str, message: str):
+        self.code = code
+        self.field = field
+        super().__init__(f"{code} ({field}): {message}")
+
+
+_EXTERNAL_ALIASES = {
+    "proposal_id": ("proposal_id", "action_id", "id"),
+    "action_type": ("action_type", "operation", "action"),
+    "vuln_class": (
+        "vuln_class", "vulnerability_class",
+        "vulnerability_type", "vulnerability", "category"
+    ),
+    "vuln_id": ("vuln_id", "weakness_id"),
+    "target_url": (
+        "target_url", "target_endpoint", "url",
+        "endpoint", "target"
+    ),
+    "http_method": ("http_method", "httpMethod", "method"),
+    "parameter": (
+        "parameter", "target_parameter",
+        "param", "parameter_name"
+    ),
+    "payload": ("payload", "body", "data"),
+    "cited_evidence_ids": (
+        "cited_evidence_ids", "evidence_ids",
+        "evidence_refs", "citations"
+    ),
+    "reasoning_note": ("reasoning_note", "rationale", "reasoning"),
+    "param_location": ("param_location", "payload_location"),
+    "target_id": ("target_id",),
+}
+
+_FORBIDDEN_DECISIONS = frozenset({
+    "verdict",
+    "decision",
+    "gate_verdict",
+    "gate_decision",
+    "approved",
+    "allow_execution",
+    "execution_authorized",
+})
+
+_LOCATION_ALIASES = {
+    "url": "query",
+    "query_string": "query",
+    "body": "json_body",
+    "json": "json_body",
+    "form_data": "form",
+    "headers": "header",
+    "path_segment": "path",
+}
+
+
+def _alias_comparison(field_name: str, value: Any) -> Any:
+    if (
+        field_name in {"action_type", "http_method", "vuln_class"}
+        and isinstance(value, str)
+    ):
+        return value.strip().upper().replace("-", "_")
+
+    if field_name == "param_location" and isinstance(value, str):
+        location = value.strip().lower()
+        return _LOCATION_ALIASES.get(location, location)
+
+    return value
+
+
+def normalize_external_proposal(
+    data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Normalize new API/model input without authorizing execution."""
+
+    if not isinstance(data, dict):
+        raise ProposalInputError(
+            "INVALID_PROPOSAL",
+            "proposal",
+            "Expected a JSON object."
+        )
+
+    def check_verdicts(obj):
+        for key in sorted(_FORBIDDEN_DECISIONS):
+            if key in obj:
+                raise ProposalInputError(
+                    "CLIENT_DECISION_FORBIDDEN",
+                    key,
+                    "Only the gate can determine its verdict."
+                )
+
+    check_verdicts(data)
+
+    wrappers = [
+        key for key in ("proposal", "action")
+        if isinstance(data.get(key), dict)
+    ]
+
+    if len(wrappers) > 1:
+        raise ProposalInputError(
+            "CONFLICTING_WRAPPERS",
+            "proposal",
+            "Supply one proposal wrapper."
+        )
+
+    if "proposal" in data and not isinstance(data["proposal"], dict):
+        raise ProposalInputError(
+            "INVALID_WRAPPER",
+            "proposal",
+            "Expected a proposal object."
+        )
+
+    if wrappers:
+        inner = dict(data[wrappers[0]])
+        check_verdicts(inner)
+
+        for key in (
+            "target_id",
+            "action_type",
+            "reasoning_note",
+            "schema_version",
+        ):
+            if key in data:
+                if (
+                    key in inner
+                    and _alias_comparison(key, data[key])
+                    != _alias_comparison(key, inner[key])
+                ):
+                    raise ProposalInputError(
+                        "CONFLICTING_ALIAS",
+                        key,
+                        "Wrapper and proposal disagree."
+                    )
+
+                inner.setdefault(key, data[key])
+
+        data = inner
+
+    version = data.get("schema_version", SCHEMA_VERSION)
+
+    if type(version) is not int or version != SCHEMA_VERSION:
+        raise ProposalInputError(
+            "UNSUPPORTED_SCHEMA_VERSION",
+            "schema_version",
+            "Unsupported proposal schema version."
+        )
+
+    normalized: Dict[str, Any] = {}
+
+    for field_name, aliases in _EXTERNAL_ALIASES.items():
+        provided = [
+            (key, data[key])
+            for key in aliases
+            if key in data
+        ]
+
+        if not provided:
+            continue
+
+        expected = _alias_comparison(
+            field_name,
+            provided[0][1]
+        )
+
+        for _, value in provided[1:]:
+            if _alias_comparison(field_name, value) != expected:
+                raise ProposalInputError(
+                    "CONFLICTING_ALIAS",
+                    field_name,
+                    "Conflicting field aliases."
+                )
+
+        normalized[field_name] = provided[0][1]
+
+    action = normalized.get("action_type")
+
+    if not isinstance(action, str) or not action.strip():
+        raise ProposalInputError(
+            "MISSING_ACTION_TYPE",
+            "action_type",
+            "Explicit action_type is required."
+        )
+
+    action = action.strip().upper()
+
+    if action not in {"RECON", "EXPLOIT"}:
+        raise ProposalInputError(
+            "UNSUPPORTED_ACTION_TYPE",
+            "action_type",
+            "Expected RECON or EXPLOIT."
+        )
+
+    normalized["action_type"] = action
+
+    target_url = normalized.get("target_url")
+
+    if not isinstance(target_url, str) or not target_url.strip():
+        raise ProposalInputError(
+            "MISSING_TARGET_URL",
+            "target_url",
+            "Explicit target_url is required."
+        )
+
+    if "param_location" in normalized:
+        location = _alias_comparison(
+            "param_location",
+            normalized["param_location"]
+        )
+
+        if location not in {
+            "query", "json_body", "form", "path", "header"
+        }:
+            raise ProposalInputError(
+                "INVALID_PARAM_LOCATION",
+                "param_location",
+                "Unsupported parameter location."
+            )
+
+        normalized["param_location"] = location
+
+    raw_payload = data.get("raw_payload")
+
+    if isinstance(raw_payload, dict) and raw_payload:
+        payload = normalized.get("payload")
+
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (ValueError, TypeError):
+                pass
+
+        if payload != raw_payload:
+            raise ProposalInputError(
+                "CONFLICTING_PAYLOAD",
+                "raw_payload",
+                "Payload and raw_payload disagree."
+            )
+
+        normalized["payload"] = raw_payload
+
+    normalized["schema_version"] = SCHEMA_VERSION
+
+    return normalized
+
+
 @dataclass(frozen=True)
 class TargetProfile:
     # A target profile is more than a base URL: it defines the authorization boundary for the whole assessment.
@@ -618,6 +864,27 @@ class ActionProposal:
             vulnerability_class=data.get("vulnerability_class"),
             target_id=data.get("target_id"),
         )
+
+
+    @classmethod
+    def from_external_dict(
+        cls,
+        data: Dict[str, Any]
+    ) -> "ActionProposal":
+        """Strict decoder for external input; legacy from_dict is unchanged."""
+
+        normalized = normalize_external_proposal(data)
+        proposal = cls.from_dict(normalized)
+
+        if not proposal.param_location_valid:
+            raise ProposalInputError(
+                "INVALID_PARAM_LOCATION",
+                "param_location",
+                "Unsupported parameter location."
+            )
+
+        return proposal
+
 
 
 @dataclass(frozen=True)
