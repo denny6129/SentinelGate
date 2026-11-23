@@ -603,7 +603,8 @@ def test_api_refuses_client_supplied_verdict(monkeypatch, wrapped):
     response = TestClient(main.app).post("/api/v1/evaluate-and-execute", json=body)
 
     assert response.status_code == 400
-    assert "Client-supplied gate verdicts" in response.json()["detail"]
+    assert response.json()["detail"]["code"] == "CLIENT_DECISION_FORBIDDEN"
+    assert response.json()["detail"]["field"] == "verdict"
 
     # No request should reach the mediator after an invalid approval.
     fake_mediator.process_proposal.assert_not_called()

@@ -198,8 +198,9 @@ def _detect_docker_status(target_online: bool = False) -> Dict[str, str]:
 
 
 def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
-    # Delegate to the schema parser which handles all aliases and CWE normalization
-    return ActionProposal.from_dict(data)
+    # New external requests must never use the historical permissive reader.
+    return ActionProposal.from_external_dict(data)
+
 
 
 
@@ -207,43 +208,32 @@ def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
 def evaluate_and_execute(
     body: Dict[str, Any] = Body(...)
 ) -> Dict[str, Any]:
-    """Use only the server-side Verification Gate.
-
-    Flat and wrapped proposals are supported, but a client
-    may never supply its own Gate authorization.
-    """
-
-    proposal_data = body.get("proposal", body)
-
-    if "verdict" in body or (
-        isinstance(proposal_data, dict)
-        and "verdict" in proposal_data
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Client-supplied gate verdicts are forbidden; "
-                "the server evaluates every proposal."
-            ),
-        )
-
-    if not isinstance(proposal_data, dict):
-        raise HTTPException(
-            status_code=400,
-            detail="Proposal must be a JSON object",
-        )
+    # Validate the complete envelope before interpreting or executing it.
+    # This also rejects forged gate decisions outside a proposal wrapper.
+    from contracts.schemas import ProposalInputError
 
     try:
-        proposal = _parse_proposal(proposal_data)
+        proposal = _parse_proposal(body)
 
-        # Recompute approval from server-side Gate policy.
+        # Only the mediator may request a fresh gate evaluation.
         return mediator.evaluate_and_execute(proposal)
 
-    except (ValueError, KeyError, TypeError) as exc:
+    except ProposalInputError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": exc.code,
+                "field": exc.field,
+                "message": str(exc),
+            },
+        ) from exc
+
+    except (ValueError, KeyError) as exc:
         raise HTTPException(
             status_code=400,
             detail=str(exc),
         ) from exc
+
 
 
 

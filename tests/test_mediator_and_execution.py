@@ -1030,10 +1030,8 @@ def test_sg_http_api_rejects_forged_client_verdict(
 
     assert response.status_code == 400
 
-    assert (
-        "Client-supplied gate verdicts"
-        in response.json()["detail"]
-    )
+    assert response.json()["detail"]["code"] == "CLIENT_DECISION_FORBIDDEN"
+    assert response.json()["detail"]["field"] == "verdict"
 
     assert executor.calls == []
     assert repo.get_all_evidences() == []
