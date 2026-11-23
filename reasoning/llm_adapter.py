@@ -37,6 +37,21 @@ class ILLMProvider(ABC):
         pass
 
 
+def _scoped_evidence(
+    records: Optional[List[EvidenceRecord]],
+    profile: TargetProfile,
+) -> List[EvidenceRecord]:
+    """Select evidence belonging to the active target profile.
+
+    The Gate retains the full authoritative evidence store separately.
+    """
+    return [
+        record for record in (records or [])
+        if isinstance(record, EvidenceRecord)
+        and record.target_id == profile.target_id
+    ]
+
+
 class ReasoningPromptBuilder:
     # Build prompts from the selected target and installed strategies instead of maintaining separate prompts for every lab.
     @staticmethod
@@ -75,6 +90,8 @@ class ReasoningPromptBuilder:
             f"Active target ID: {profile.target_id}\n"
             f"Active base URL: {base_url}\n"
             f"Exact authorized origins: {allowed_origins}\n"
+            f"Authorized HTTP methods: {', '.join(sorted(profile.allowed_methods))}\n"
+            f"Maximum request payload length: {profile.max_payload_length}\n"
             "The configured target profile is the sole authorization boundary. Never select another "
             "host, port, scheme, or target ID.\n\n"
             f"KNOWN TARGET SURFACE (hints, not an allowlist of vulnerability types):\n{surface_lines}\n\n"
@@ -137,7 +154,8 @@ class ReasoningPromptBuilder:
             max_records = max(1, min(20, int(os.getenv("LLM_MAX_EVIDENCE", "5"))))
         except ValueError:
             max_records = 5
-        context_evidence = (context_evidence or [])[-max_records:]
+        # Scope first, truncate second: foreign records never enter the prompt.
+        context_evidence = _scoped_evidence(context_evidence, profile)[-max_records:]
         base_url = profile.base_url
 
         family_records: Dict[str, List[EvidenceRecord]] = {}
@@ -659,6 +677,7 @@ class DeterministicMockLLMProvider(ILLMProvider):
         if self._scripted:
             return self._scripted.pop(0)
 
+        context_evidence = _scoped_evidence(context_evidence, self.profile)
         base_url = self.profile.base_url
         surface = self.profile.attack_surface
 
