@@ -1667,7 +1667,7 @@ def test_sg_run_turns_persists_campaign_markers(monkeypatch):
     monkeypatch.setattr(
         main.mediator,
         "run_autonomous_turn",
-        lambda: next(outcomes),
+        lambda *, campaign_id: next(outcomes),
     )
 
     result = main.run_multiple_turns({
@@ -1721,7 +1721,7 @@ def test_sg_run_turns_persists_abort_without_claiming_completion(
         main, "get_gui_status", lambda: {}
     )
 
-    def failure():
+    def failure(*, campaign_id):
         raise RuntimeError("test failure")
 
     monkeypatch.setattr(
@@ -3578,3 +3578,200 @@ def test_sg_provider_generated_scope_change_fails_server_gate(
         == "NetworkScopeBoundaryFilter"
     )
     assert len(calls) == 1
+
+
+
+def _sg_campaign_reasoning_test_events(campaign_id):
+    return [
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "REASONING_FAILED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "stage": "LLM_REASONING",
+            "error_type": "ValueError",
+            "observed_http_response": False,
+        },
+        {
+            "status": "CAMPAIGN_ABORTED",
+            "campaign_id": campaign_id,
+            "target_id": "lab",
+            "turns_completed": 0,
+            "error_type": "ValueError",
+        },
+    ]
+
+
+@pytest.mark.parametrize("with_campaign", [False, True])
+def test_sg_campaign_reasoning_audit_optional_identity(
+    tmp_path, with_campaign
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from evidence_store.repository import EvidenceRepository
+    from mediator.pipeline_mediator import PipelineMediator
+
+    cid = "cmp-" + "a" * 16
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+
+    mediator = PipelineMediator.__new__(PipelineMediator)
+    mediator.profile = SimpleNamespace(target_id="lab")
+    mediator.evidence_repo = repo
+    mediator.audit_observer = MagicMock()
+    mediator.llm_provider = MagicMock()
+    mediator.rejection_history = []
+    mediator.gate_pipeline = MagicMock()
+    mediator.execution_client = MagicMock()
+
+    mediator.llm_provider.generate_proposal.side_effect = ValueError(
+        "PRIVATE_MODEL_RESPONSE"
+    )
+
+    with pytest.raises(ValueError):
+        if with_campaign:
+            mediator.run_autonomous_turn(campaign_id=cid)
+        else:
+            mediator.run_autonomous_turn()
+
+    events = repo.get_all_evidences()
+    assert len(events) == 1
+
+    event = events[0]
+    assert event["status"] == "REASONING_FAILED"
+    assert event["error_type"] == "ValueError"
+    assert event["observed_http_response"] is False
+
+    if with_campaign:
+        assert event["campaign_id"] == cid
+    else:
+        assert "campaign_id" not in event
+
+    import json
+    assert "PRIVATE_MODEL_RESPONSE" not in json.dumps(event)
+    assert repo.get_evidence_records() == []
+    mediator.execution_client.send_request.assert_not_called()
+
+
+def test_sg_campaign_reasoning_matched_report():
+    from reporting.audit_report import build_campaign_run_reports
+
+    cid = "cmp-" + "b" * 16
+    events = _sg_campaign_reasoning_test_events(cid)
+
+    report = build_campaign_run_reports(events, "lab")
+    run = report["runs"][0]
+
+    assert run["state"] == "ABORTED"
+    assert run["reasoning_failure"]["state"] == "CORROBORATED"
+    assert run["reasoning_failure"]["error_type"] == "ValueError"
+    assert run["outcome_summary"]["category"] == "REASONING_FAILED"
+    assert run["outcome_summary"]["basis"] == "AUDIT_CORROBORATED"
+    assert report["outcome_counts"] == {"REASONING_FAILED": 1}
+
+
+@pytest.mark.parametrize("alteration", [
+    "missing_campaign",
+    "wrong_campaign",
+    "wrong_target",
+    "wrong_error",
+    "wrong_stage",
+    "claims_http",
+    "duplicate_failure",
+])
+def test_sg_campaign_reasoning_untrusted_attribution_fails(
+    alteration
+):
+    from reporting.audit_report import build_campaign_run_reports
+
+    cid = "cmp-" + "c" * 16
+    events = _sg_campaign_reasoning_test_events(cid)
+    failure = events[1]
+
+    if alteration == "missing_campaign":
+        del failure["campaign_id"]
+    elif alteration == "wrong_campaign":
+        failure["campaign_id"] = "cmp-" + "d" * 16
+    elif alteration == "wrong_target":
+        failure["target_id"] = "another-lab"
+    elif alteration == "wrong_error":
+        failure["error_type"] = "RuntimeError"
+    elif alteration == "wrong_stage":
+        failure["stage"] = "HTTP_EXECUTION"
+    elif alteration == "claims_http":
+        failure["observed_http_response"] = True
+    elif alteration == "duplicate_failure":
+        events.append(dict(failure))
+
+    report = build_campaign_run_reports(events, "lab")
+    run = report["runs"][0]
+
+    assert run["reasoning_failure"]["state"] == "UNVERIFIED"
+    assert run["outcome_summary"]["category"] == "ABORTED_NO_TURNS"
+    assert "REASONING_FAILED" not in report["outcome_counts"]
+
+
+def test_sg_campaign_reasoning_two_runs_isolated():
+    from reporting.audit_report import build_campaign_run_reports
+
+    first_id = "cmp-" + "e" * 16
+    second_id = "cmp-" + "f" * 16
+
+    records = _sg_campaign_reasoning_test_events(first_id)
+
+    records.extend([
+        {
+            "status": "CAMPAIGN_STARTED",
+            "campaign_id": second_id,
+            "target_id": "lab",
+            "requested_turns": 1,
+        },
+        {
+            "status": "CAMPAIGN_ABORTED",
+            "campaign_id": second_id,
+            "target_id": "lab",
+            "turns_completed": 0,
+            "error_type": "ValueError",
+        },
+    ])
+
+    report = build_campaign_run_reports(records, "lab")
+
+    outcomes = {
+        run["campaign_id"]: run["outcome_summary"]["category"]
+        for run in report["runs"]
+    }
+
+    assert outcomes[first_id] == "REASONING_FAILED"
+    assert outcomes[second_id] == "ABORTED_NO_TURNS"
+
+
+def test_sg_campaign_reasoning_invalid_id_is_rejected():
+    from mediator.pipeline_mediator import PipelineMediator
+
+    mediator = PipelineMediator.__new__(PipelineMediator)
+
+    with pytest.raises(ValueError, match="Invalid campaign identifier"):
+        mediator.run_autonomous_turn(campaign_id="client-controlled-id")
+
+
+def test_sg_campaign_reasoning_nonaborted_run_cannot_claim_failure():
+    from reporting.campaign_outcomes import corroborate_reasoning_failure
+
+    cid = "cmp-" + "a" * 16
+    events = _sg_campaign_reasoning_test_events(cid)
+
+    result = corroborate_reasoning_failure(
+        events,
+        {
+            "state": "COMPLETED",
+            "campaign_id": cid,
+            "target_id": "lab",
+        },
+    )
+
+    assert result["state"] == "UNVERIFIED"

@@ -31,6 +31,20 @@ def classify_campaign_outcome(
         )
 
     if lifecycle == "ABORTED":
+        reasoning = run.get("reasoning_failure")
+
+        if (
+            isinstance(reasoning, Mapping)
+            and reasoning.get("state") == "CORROBORATED"
+        ):
+            return result(
+                "REASONING_FAILED",
+                "AUDIT_CORROBORATED",
+                "Campaign aborted after a matching LLM reasoning "
+                "failure audit. Earlier HTTP observations, if any, "
+                "are reported separately.",
+            )
+
         if turns == 0:
             return result(
                 "ABORTED_NO_TURNS",
@@ -134,3 +148,72 @@ def classify_campaign_outcome(
         "UNVERIFIED",
         "No corroborated terminal outcome was found.",
     )
+
+
+def corroborate_reasoning_failure(
+    events,
+    run: Mapping[str, Any],
+) -> Dict[str, str]:
+    """Match exactly one LLM failure to exactly one campaign abort.
+
+    Never infer campaign identity from timestamps or error type alone.
+    """
+    unverified = {"state": "UNVERIFIED"}
+
+    if run.get("state") != "ABORTED":
+        return unverified
+
+    campaign_id = run.get("campaign_id")
+    target_id = run.get("target_id")
+
+    if (
+        not isinstance(campaign_id, str)
+        or not campaign_id
+        or not isinstance(target_id, str)
+        or not target_id
+    ):
+        return unverified
+
+    relevant = [
+        event for event in events
+        if isinstance(event, Mapping)
+        and event.get("campaign_id") == campaign_id
+    ]
+
+    failures = [
+        event for event in relevant
+        if event.get("status") == "REASONING_FAILED"
+    ]
+
+    aborts = [
+        event for event in relevant
+        if event.get("status") == "CAMPAIGN_ABORTED"
+    ]
+
+    # Duplicates and missing terminal events are ambiguous.
+    if len(failures) != 1 or len(aborts) != 1:
+        return unverified
+
+    failure = failures[0]
+    abort = aborts[0]
+    error_type = failure.get("error_type")
+
+    if (
+        failure.get("target_id") != target_id
+        or abort.get("target_id") != target_id
+        or failure.get("stage") != "LLM_REASONING"
+        or failure.get("observed_http_response") is not False
+        or "execution_result" in failure
+        or "evidence_id" in failure
+        or not isinstance(error_type, str)
+        or not error_type
+        or len(error_type) > 128
+        or not error_type.isidentifier()
+        or abort.get("error_type") != error_type
+    ):
+        return unverified
+
+    return {
+        "state": "CORROBORATED",
+        "error_type": error_type,
+    }

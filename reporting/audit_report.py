@@ -4,7 +4,10 @@ HTTP observations are not automatically confirmed vulnerabilities.
 Legacy records without explicit provenance remain unverified.
 """
 from reporting.campaign_integrity import corroborate_campaign_turns
-from reporting.campaign_outcomes import classify_campaign_outcome
+from reporting.campaign_outcomes import (
+    classify_campaign_outcome,
+    corroborate_reasoning_failure,
+)
 
 
 from collections import Counter
@@ -586,6 +589,12 @@ def build_campaign_run_reports(
     for _sg_run in reports:
         _sg_run["audit_corroboration"] = corroborate_campaign_turns(
             all_events, _sg_run["campaign_id"], _sg_run.get("target_id")
+        )
+        _sg_run["reasoning_failure"] = (
+            corroborate_reasoning_failure(
+                all_events,
+                _sg_run,
+            )
         )
         _sg_run["http_evidence_claim_basis"] = (
             "CAMPAIGN_TURN markers only; see audit_corroboration "
