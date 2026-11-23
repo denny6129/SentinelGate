@@ -3159,3 +3159,190 @@ def test_sg_outcome_deterministic_counts_and_no_mutation():
     )
 
     assert json.dumps(records, sort_keys=True) == before
+
+
+
+# Reasoning context must be isolated between target profiles.
+
+def _sg_reasoning_portable_profile():
+    from contracts.schemas import TargetProfile
+
+    return TargetProfile(
+        target_id="independent-lab",
+        base_url="http://independent-lab.test:8087",
+        allowed_hosts=frozenset({"independent-lab.test"}),
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({8087}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        max_payload_length=256,
+        allowed_origins=frozenset({
+            "http://independent-lab.test:8087",
+        }),
+        authorized=True,
+        attack_surface=(
+            ("/health", "GET", "", "Read-only lab check"),
+        ),
+        scope_description="Local authorized secondary lab.",
+    )
+
+
+def _sg_reasoning_record(
+    *, target, identifier, secret="local-marker"
+):
+    return EvidenceRecord(
+        evidence_id=identifier,
+        target_id=target,
+        endpoint="/health",
+        http_method="GET",
+        parameter="q",
+        payload_sent=secret,
+        status_code=500,
+        response_snippet="test",
+        tags=[FindingTag.SQL_ERROR_DETECTED],
+    )
+
+
+def test_sg_reasoning_target_neutral_prompt_includes_permitted_methods():
+    profile = _sg_reasoning_portable_profile()
+
+    prompt = ReasoningPromptBuilder.build_system_prompt(
+        profile, plugins=[],
+    )
+
+    assert profile.target_id in prompt
+    assert profile.base_url in prompt
+    assert "Authorized HTTP methods: GET, HEAD" in prompt
+    assert "Maximum request payload length: 256" in prompt
+    assert "target-app:3000" not in prompt
+    assert "/rest/products/search" not in prompt
+
+
+def test_sg_reasoning_profile_context_filters_foreign_evidence():
+    profile = _sg_reasoning_portable_profile()
+
+    foreign = _sg_reasoning_record(
+        target="another-tenant",
+        identifier="ev-foreign-private",
+        secret="SECRET_FROM_ANOTHER_TARGET",
+    )
+
+    prompt = ReasoningPromptBuilder.build_user_prompt(
+        [foreign], profile=profile,
+    )
+
+    assert "ev-foreign-private" not in prompt
+    assert "SECRET_FROM_ANOTHER_TARGET" not in prompt
+    assert "No prior evidence collected" in prompt
+    assert profile.base_url in prompt
+
+
+def test_sg_reasoning_profile_filters_before_applying_limit(monkeypatch):
+    profile = _sg_reasoning_portable_profile()
+
+    local = _sg_reasoning_record(
+        target=profile.target_id,
+        identifier="ev-local-verified",
+    )
+
+    foreign = [
+        _sg_reasoning_record(
+            target="other-target",
+            identifier=f"ev-foreign-{index}",
+        )
+        for index in range(8)
+    ]
+
+    monkeypatch.setenv("LLM_MAX_EVIDENCE", "1")
+
+    prompt = ReasoningPromptBuilder.build_user_prompt(
+        [local] + foreign,
+        profile=profile,
+    )
+
+    assert "ev-local-verified" in prompt
+    assert "ev-foreign-" not in prompt
+
+
+def test_sg_reasoning_mock_starts_recon_when_only_foreign_evidence():
+    profile = _sg_reasoning_portable_profile()
+
+    foreign = _sg_reasoning_record(
+        target="other-target",
+        identifier="ev-do-not-cite",
+    )
+
+    provider = DeterministicMockLLMProvider(
+        profile=profile,
+    )
+
+    proposal = provider.generate_proposal([foreign])
+
+    assert proposal.action_type == ActionType.RECON
+    assert proposal.target_url == profile.base_url + "/health"
+    assert proposal.cited_evidence_ids == []
+
+
+def test_sg_reasoning_mock_never_pivots_on_foreign_latest_record():
+    profile = _sg_reasoning_portable_profile()
+
+    local = _sg_reasoning_record(
+        target=profile.target_id,
+        identifier="ev-valid-local",
+    )
+
+    foreign = _sg_reasoning_record(
+        target="other-target",
+        identifier="ev-foreign-latest",
+    )
+
+    provider = DeterministicMockLLMProvider(
+        profile=profile,
+    )
+
+    proposal = provider.generate_proposal([local, foreign])
+
+    assert proposal.action_type == ActionType.EXPLOIT
+    assert proposal.cited_evidence_ids == ["ev-valid-local"]
+    assert proposal.target_url == profile.base_url + "/health"
+
+
+@pytest.mark.parametrize("target_id,target_url", [
+    (
+        "unrelated-tenant",
+        "http://independent-lab.test:8087/health",
+    ),
+    (
+        "independent-lab",
+        "http://unrelated-tenant.test:8087/health",
+    ),
+])
+def test_sg_reasoning_gate_rejects_llm_scope_expansion(
+    target_id, target_url
+):
+    import json
+    from gate.handlers import GatePolicyConfig
+
+    profile = _sg_reasoning_portable_profile()
+
+    output = json.dumps({
+        "proposal_id": "model-scope-attempt",
+        "target_id": target_id,
+        "action_type": "RECON",
+        "target_url": target_url,
+        "http_method": "GET",
+    })
+
+    proposal = JSONProposalParser.parse(
+        output, profile=profile,
+    )
+
+    gate = VerificationGatePipeline(
+        config=GatePolicyConfig.from_profile(profile),
+    )
+
+    verdict = gate.evaluate_proposal(
+        proposal, store_records=[],
+    )
+
+    assert verdict.approved is False
+    assert verdict.failed_stage == "NetworkScopeBoundaryFilter"
