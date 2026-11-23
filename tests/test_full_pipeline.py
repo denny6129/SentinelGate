@@ -1201,3 +1201,308 @@ def test_verify_console_labels_simulated_vs_real_evidence():
     assert "LIVE_HTTP" in html
     assert "NOT RUN" in html
     assert "escapeHtml(c.detail)" in html
+
+
+
+@pytest.fixture
+def _sg_second_real_local_http_target(monkeypatch):
+    """Temporary authorized loopback server, never an external host."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from urllib.parse import urlsplit
+    from contracts.schemas import TargetProfile
+
+    class LocalHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            self.server.seen_paths.append(path)
+
+            if path == "/health":
+                payload = b"sentinelgate-secondary-lab-ready"
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type",
+                    "text/plain; charset=utf-8",
+                )
+                self.send_header(
+                    "Content-Length",
+                    str(len(payload)),
+                )
+                self.end_headers()
+                self.wfile.write(payload)
+
+            elif path == "/redirect":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    "http://outside.invalid/never-follow",
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        LocalHandler,
+    )
+    server.seen_paths = []
+
+    worker = Thread(
+        target=server.serve_forever,
+        daemon=True,
+    )
+    worker.start()
+
+    try:
+        origin = f"http://127.0.0.1:{server.server_port}"
+
+        profile = TargetProfile(
+            target_id="secondary-loopback-lab",
+            base_url=origin,
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allowed_schemes=frozenset({"http"}),
+            allowed_ports=frozenset({
+                server.server_port,
+            }),
+            allowed_methods=frozenset({"GET"}),
+            allowed_origins=frozenset({origin}),
+            allowed_ip_cidrs=frozenset({
+                "127.0.0.1/32",
+            }),
+            authorized=True,
+            attack_surface=(
+                (
+                    "/health",
+                    "GET",
+                    "",
+                    "Read-only health check",
+                ),
+            ),
+            scope_description=(
+                "Temporary authorized 127.0.0.1-only "
+                "university test service"
+            ),
+        )
+
+        # This environment setting can narrow, not expand,
+        # the explicitly authorized destination CIDR.
+        monkeypatch.setenv(
+            "TARGET_ALLOWED_IP_CIDRS",
+            "127.0.0.1/32",
+        )
+
+        yield server, profile
+
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+
+def test_sg_second_real_http_pipeline_persists_and_reloads(
+    _sg_second_real_local_http_target,
+    tmp_path,
+):
+    from contracts.schemas import (
+        ActionProposal,
+        ActionType,
+        VulnClass,
+    )
+    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import EvidenceRepository
+    from execution.http_client import HTTPClient
+    from gate.handlers import (
+        GatePolicyConfig,
+        VerificationGatePipeline,
+    )
+    from mediator.pipeline_mediator import PipelineMediator
+
+    server, profile = _sg_second_real_local_http_target
+
+    repository = EvidenceRepository(
+        storage_dir=str(tmp_path),
+    )
+    observer = AuditObserver()
+
+    # Real requests.Session and scoped socket adapter:
+    # no MagicMock and no simulated HTTP response.
+    client = HTTPClient(
+        profile=profile,
+        timeout_seconds=3,
+    )
+
+    mediator = PipelineMediator(
+        execution_client=client,
+        evidence_repo=repository,
+        audit_observer=observer,
+        gate_pipeline=VerificationGatePipeline(
+            config=GatePolicyConfig.from_profile(profile),
+            observers=[observer],
+        ),
+        profile=profile,
+    )
+
+    proposal = ActionProposal(
+        proposal_id="loopback-http-recon-1",
+        target_id=profile.target_id,
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url=profile.base_url + "/health",
+        http_method="GET",
+    )
+
+    try:
+        outcome = mediator.evaluate_and_execute(proposal)
+    finally:
+        client._session.close()
+
+    assert outcome["result"] == "success", outcome
+    assert outcome["observed_http_response"] is True
+    assert outcome["evidence_id"] == "ev-001"
+
+    assert outcome["execution"]["status_code"] == 200
+    assert (
+        outcome["execution"]["response_data"]
+        == "sentinelgate-secondary-lab-ready"
+    )
+
+    # Proves that a real HTTP request reached the local app.
+    assert server.seen_paths == ["/health"]
+
+    # Check the actual persisted audit event.
+    audit = repository.get_all_evidences()
+
+    assert len(audit) == 1
+    assert audit[0]["status"] == "EXECUTED"
+    assert (
+        audit[0]["evidence_provenance"]
+        == "HTTP_RESPONSE"
+    )
+    assert (
+        audit[0]["execution_result"]["status_code"]
+        == 200
+    )
+
+    # Simulate a repository restart, reading from disk.
+    restarted = EvidenceRepository(
+        storage_dir=str(tmp_path),
+    )
+
+    records = restarted.get_evidence_records()
+
+    assert len(records) == 1
+    assert records[0].target_id == profile.target_id
+    assert records[0].status_code == 200
+    assert len(restarted.get_all_evidences()) == 1
+
+
+def test_sg_second_real_http_gate_and_executor_block_unapproved_port(
+    _sg_second_real_local_http_target,
+    tmp_path,
+):
+    from contracts.schemas import (
+        ActionProposal,
+        ActionType,
+        VulnClass,
+    )
+    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import EvidenceRepository
+    from execution.http_client import HTTPClient
+    from gate.handlers import (
+        GatePolicyConfig,
+        VerificationGatePipeline,
+    )
+    from mediator.pipeline_mediator import PipelineMediator
+
+    server, profile = _sg_second_real_local_http_target
+
+    other_port = (
+        server.server_port + 1
+        if server.server_port < 65535
+        else server.server_port - 1
+    )
+
+    forbidden = (
+        f"http://127.0.0.1:{other_port}/health"
+    )
+
+    observer = AuditObserver()
+    client = HTTPClient(
+        profile=profile,
+        timeout_seconds=3,
+    )
+
+    mediator = PipelineMediator(
+        execution_client=client,
+        evidence_repo=EvidenceRepository(
+            storage_dir=str(tmp_path),
+        ),
+        audit_observer=observer,
+        gate_pipeline=VerificationGatePipeline(
+            config=GatePolicyConfig.from_profile(profile),
+            observers=[observer],
+        ),
+        profile=profile,
+    )
+
+    proposal = ActionProposal(
+        proposal_id="loopback-http-out-of-scope",
+        target_id=profile.target_id,
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url=forbidden,
+        http_method="GET",
+    )
+
+    try:
+        result = mediator.evaluate_and_execute(proposal)
+
+        # Gate must block the unapproved port.
+        assert result["result"] == "rejected", result
+
+        # Executor must independently reject it too.
+        with pytest.raises(ValueError):
+            client.send_request(
+                forbidden,
+                method="GET",
+            )
+
+    finally:
+        client._session.close()
+
+    # No request was sent to the authorized local server.
+    assert server.seen_paths == []
+
+
+def test_sg_second_real_http_redirect_is_not_followed(
+    _sg_second_real_local_http_target,
+):
+    from execution.http_client import HTTPClient
+
+    server, profile = _sg_second_real_local_http_target
+
+    client = HTTPClient(
+        profile=profile,
+        timeout_seconds=3,
+    )
+
+    try:
+        response = client.send_request(
+            "/redirect",
+            method="GET",
+        )
+    finally:
+        client._session.close()
+
+    # The 302 itself is observable; its Location must not
+    # cause an outbound connection to another host.
+    assert response["status_code"] == 302, response
+    assert "error" not in response
+    assert server.seen_paths == ["/redirect"]
