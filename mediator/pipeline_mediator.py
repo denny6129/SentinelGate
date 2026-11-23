@@ -321,7 +321,20 @@ class PipelineMediator:
             "verdict": _to_serializable(verdict),
         }
 
-    def run_autonomous_turn(self) -> Dict[str, Any]:
+    def run_autonomous_turn(
+        self, campaign_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        # Only accept IDs in the controller's server-generated format.
+        if campaign_id is not None and not (
+            isinstance(campaign_id, str)
+            and len(campaign_id) == 20
+            and campaign_id.startswith("cmp-")
+            and all(
+                character in "0123456789abcdef"
+                for character in campaign_id[4:]
+            )
+        ):
+            raise ValueError("Invalid campaign identifier.")
         # An autonomous turn needs a provider, but direct proposal evaluation does not.
         if self.llm_provider is None:
             raise RuntimeError("No ILLMProvider configured on PipelineMediator.")
@@ -344,6 +357,8 @@ class PipelineMediator:
                 "observed_http_response": False,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            if campaign_id is not None:
+                failure["campaign_id"] = campaign_id
 
             # Persistence precedes observer publication.
             # If persistence fails, do not claim this was audited.

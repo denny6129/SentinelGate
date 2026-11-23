@@ -966,7 +966,7 @@ def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
     try:
         for index in range(1, count + 1):
-            outcome = mediator.run_autonomous_turn()
+            outcome = mediator.run_autonomous_turn(campaign_id=campaign_id)
             results.append(outcome)
 
             proposal = outcome.get("proposal") or {}
