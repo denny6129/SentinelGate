@@ -1984,3 +1984,175 @@ def test_sg_portable_profile_full_pipeline(tmp_path):
     assert audit[0]["evidence_provenance"] == "HTTP_RESPONSE"
 
     session.get.assert_called_once()
+
+
+
+# Model failures remain separate from Gate decisions and HTTP evidence.
+
+@pytest.mark.parametrize("failure", [
+    ValueError("PRIVATE_MODEL_RESPONSE"),
+    TimeoutError("Provider timed out"),
+    RuntimeError("PRIVATE_API_CREDENTIAL"),
+])
+def test_sg_llm_failure_is_persisted_without_observation(
+    tmp_path, failure
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from evidence_store.repository import EvidenceRepository
+    from evidence_store.audit_observer import AuditObserver
+    from mediator.pipeline_mediator import PipelineMediator
+
+    repository = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    observer = AuditObserver()
+    mediator = PipelineMediator.__new__(PipelineMediator)
+
+    mediator.profile = SimpleNamespace(
+        target_id="isolated-lab"
+    )
+    mediator.evidence_repo = repository
+    mediator.audit_observer = observer
+    mediator.execution_client = MagicMock()
+    mediator.gate_pipeline = MagicMock()
+    mediator.rejection_history = []
+    mediator.llm_provider = MagicMock()
+
+    mediator.llm_provider.generate_proposal.side_effect = failure
+
+    with pytest.raises(type(failure)):
+        mediator.run_autonomous_turn()
+
+    audit = repository.get_all_evidences()
+
+    assert len(audit) == 1
+
+    event = audit[0]
+
+    assert event["status"] == "REASONING_FAILED"
+    assert event["stage"] == "LLM_REASONING"
+    assert event["target_id"] == "isolated-lab"
+    assert event["error_type"] == type(failure).__name__
+    assert event["observed_http_response"] is False
+    assert "execution_result" not in event
+    assert "evidence_id" not in event
+
+    # Sensitive exception text must not enter persisted JSON.
+    import json
+
+    persisted = json.dumps(event)
+
+    assert "PRIVATE_MODEL_RESPONSE" not in persisted
+    assert "PRIVATE_API_CREDENTIAL" not in persisted
+
+    # A failed model call cannot become Gate-citable evidence.
+    assert repository.get_evidence_records() == []
+
+    # Verify the failure survives a repository restart.
+    restarted = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert len(restarted.get_all_evidences()) == 1
+    assert restarted.get_evidence_records() == []
+
+    # Neither Gate nor HTTP executor was invoked.
+    mediator.gate_pipeline.evaluate_proposal.assert_not_called()
+    mediator.execution_client.send_request.assert_not_called()
+
+    assert len(observer.events) == 1
+    assert observer.events[0]["event_type"] == "REASONING_FAILED"
+
+
+def test_sg_llm_failure_audit_storage_error_is_not_reported_as_saved(
+    tmp_path
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from evidence_store.repository import EvidenceRepository
+    from mediator.pipeline_mediator import PipelineMediator
+
+    repository = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    repository.save_evidence = MagicMock(
+        side_effect=OSError("Audit disk unavailable")
+    )
+
+    observer = MagicMock()
+    mediator = PipelineMediator.__new__(PipelineMediator)
+
+    mediator.profile = SimpleNamespace(
+        target_id="isolated-lab"
+    )
+    mediator.evidence_repo = repository
+    mediator.audit_observer = observer
+    mediator.execution_client = MagicMock()
+    mediator.gate_pipeline = MagicMock()
+    mediator.rejection_history = []
+    mediator.llm_provider = MagicMock()
+
+    mediator.llm_provider.generate_proposal.side_effect = ValueError(
+        "Invalid model output"
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Audit disk unavailable",
+    ):
+        mediator.run_autonomous_turn()
+
+    observer.notify.assert_not_called()
+    mediator.execution_client.send_request.assert_not_called()
+    assert repository.get_all_evidences() == []
+    assert repository.get_evidence_records() == []
+
+
+def test_sg_successful_model_proposal_does_not_emit_failure_event():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from contracts.schemas import (
+        ActionProposal,
+        ActionType,
+        VulnClass,
+    )
+    from mediator.pipeline_mediator import PipelineMediator
+
+    mediator = PipelineMediator.__new__(PipelineMediator)
+
+    proposal = ActionProposal(
+        proposal_id="normal-recon",
+        target_id="isolated-lab",
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url="http://127.0.0.1:3000/health",
+        http_method="GET",
+    )
+
+    mediator.profile = SimpleNamespace(
+        target_id="isolated-lab"
+    )
+    mediator.evidence_repo = MagicMock()
+    mediator.evidence_repo.get_evidence_records.return_value = []
+    mediator.audit_observer = MagicMock()
+    mediator.execution_client = MagicMock()
+    mediator.gate_pipeline = MagicMock()
+    mediator.rejection_history = []
+    mediator.llm_provider = MagicMock()
+    mediator.llm_provider.generate_proposal.return_value = proposal
+    mediator.evaluate_and_execute = MagicMock(
+        return_value={"result": "rejected"}
+    )
+
+    result = mediator.run_autonomous_turn()
+
+    assert result["result"] == "rejected"
+    assert result["proposal"]["proposal_id"] == "normal-recon"
+
+    # This turn is handled by the ordinary Gate path.
+    mediator.evaluate_and_execute.assert_called_once_with(proposal)
+    mediator.evidence_repo.save_evidence.assert_not_called()
+    mediator.audit_observer.notify.assert_not_called()

@@ -328,10 +328,31 @@ class PipelineMediator:
 
         # Pass the latest evidence and recent gate feedback to the provider; it never gets an execution client.
         context_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
-        proposal = self.llm_provider.generate_proposal(
-            context_evidence=context_records,
-            rejection_history=self.rejection_history,
-        )
+        try:
+            proposal = self.llm_provider.generate_proposal(
+                context_evidence=context_records,
+                rejection_history=self.rejection_history,
+            )
+        except Exception as exc:
+            # Never persist raw model output, prompts, or credentials.
+            # A reasoning failure is NOT an HTTP observation.
+            failure = {
+                "status": "REASONING_FAILED",
+                "stage": "LLM_REASONING",
+                "target_id": self.profile.target_id,
+                "error_type": type(exc).__name__,
+                "observed_http_response": False,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+
+            # Persistence precedes observer publication.
+            # If persistence fails, do not claim this was audited.
+            self.evidence_repo.save_evidence(failure)
+            self.audit_observer.notify(
+                "REASONING_FAILED",
+                failure,
+            )
+            raise
         outcome = self.evaluate_and_execute(proposal)
         outcome["proposal"] = _proposal_to_dict(proposal)
         return outcome
