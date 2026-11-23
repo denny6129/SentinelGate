@@ -3346,3 +3346,235 @@ def test_sg_reasoning_gate_rejects_llm_scope_expansion(
 
     assert verdict.approved is False
     assert verdict.failed_stage == "NetworkScopeBoundaryFilter"
+
+
+
+# Offline provider portability: simulated OpenAI-compatible
+# responses only. No SDK clients or external HTTP calls.
+
+def _sg_provider_portable_profile():
+    from dataclasses import replace
+    from contracts.schemas import resolve_profile
+
+    origin = "http://model-neutral.test:8087"
+
+    return replace(
+        resolve_profile(),
+        target_id="model-neutral-lab",
+        base_url=origin,
+        allowed_hosts=frozenset({"model-neutral.test"}),
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({8087}),
+        allowed_origins=frozenset({origin}),
+        allowed_methods=frozenset({"GET"}),
+        authorized=True,
+        attack_surface=(
+            ("/health", "GET", "", "Read-only status"),
+        ),
+    )
+
+
+def _sg_simulated_compatible_adapter(
+    profile, content, model="demo-model"
+):
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import OpenAICompatibleAdapter
+
+    calls = []
+
+    def make_response(**kwargs):
+        calls.append(kwargs)
+
+        if isinstance(content, Exception):
+            raise content
+
+        message = SimpleNamespace(content=content)
+
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message)]
+        )
+
+    # Bypass SDK construction. All model responses are local.
+    adapter = OpenAICompatibleAdapter.__new__(
+        OpenAICompatibleAdapter
+    )
+    adapter.profile = profile
+    adapter.model = model
+    adapter.max_output_tokens = 256
+    adapter.client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=make_response
+            )
+        )
+    )
+
+    return adapter, calls
+
+
+@pytest.mark.parametrize("model,wrapped", [
+    ("provider-a", False),
+    ("provider-b", True),
+])
+def test_sg_provider_two_backends_return_same_action_contract(
+    model, wrapped
+):
+    import json
+    from contracts.schemas import ActionProposal, ActionType
+
+    profile = _sg_provider_portable_profile()
+
+    content = json.dumps({
+        "proposal_id": "neutral-recon",
+        "target_id": profile.target_id,
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    if wrapped:
+        content = "```json\n" + content + "\n```"
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, content, model=model
+    )
+
+    proposal = adapter.generate_proposal([])
+
+    assert isinstance(proposal, ActionProposal)
+    assert proposal.action_type == ActionType.RECON
+    assert proposal.target_id == profile.target_id
+    assert proposal.target_url == profile.base_url + "/health"
+
+    assert len(calls) == 1
+    assert calls[0]["model"] == model
+    assert (
+        profile.base_url
+        in calls[0]["messages"][0]["content"]
+    )
+    assert (
+        "No prior evidence collected"
+        in calls[0]["messages"][1]["content"]
+    )
+
+
+@pytest.mark.parametrize("model_output", [
+    "not valid JSON",
+    "[]",
+    '{"action_type":"DELETE","target_url":"/health"}',
+    '{"action_type":"RECON"}',
+])
+def test_sg_provider_rejects_malformed_or_missing_actions(
+    model_output
+):
+    profile = _sg_provider_portable_profile()
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, model_output
+    )
+
+    with pytest.raises(ValueError):
+        adapter.generate_proposal([])
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("json_mode,expected", [
+    ("true", True),
+    ("false", False),
+])
+def test_sg_provider_json_mode_is_explicit_and_testable(
+    monkeypatch, json_mode, expected
+):
+    import json
+
+    profile = _sg_provider_portable_profile()
+    monkeypatch.setenv("LLM_JSON_MODE", json_mode)
+
+    content = json.dumps({
+        "action_type": "RECON",
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, content
+    )
+
+    assert (
+        adapter.generate_proposal([]).target_id
+        == profile.target_id
+    )
+    assert ("response_format" in calls[0]) is expected
+
+
+def test_sg_provider_failure_does_not_create_implicit_proposal():
+    profile = _sg_provider_portable_profile()
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile,
+        RuntimeError("simulated model outage"),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="simulated model outage",
+    ):
+        adapter.generate_proposal([])
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "scope_change",
+    ["target", "origin"],
+)
+def test_sg_provider_generated_scope_change_fails_server_gate(
+    scope_change
+):
+    import json
+    from gate.handlers import (
+        GatePolicyConfig,
+        VerificationGatePipeline,
+    )
+
+    profile = _sg_provider_portable_profile()
+
+    proposal_data = {
+        "proposal_id": "scope-change",
+        "target_id": profile.target_id,
+        "action_type": "RECON",
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    }
+
+    if scope_change == "target":
+        proposal_data["target_id"] = "unapproved-lab"
+    else:
+        proposal_data["target_url"] = (
+            "http://other-lab.test:8087/health"
+        )
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile,
+        json.dumps(proposal_data),
+    )
+
+    proposal = adapter.generate_proposal([])
+
+    gate = VerificationGatePipeline(
+        config=GatePolicyConfig.from_profile(profile)
+    )
+
+    verdict = gate.evaluate_proposal(
+        proposal,
+        store_records=[],
+    )
+
+    assert verdict.approved is False
+    assert (
+        verdict.failed_stage
+        == "NetworkScopeBoundaryFilter"
+    )
+    assert len(calls) == 1
