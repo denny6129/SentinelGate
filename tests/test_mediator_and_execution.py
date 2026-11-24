@@ -3108,3 +3108,63 @@ def test_sg_run_report_rejects_invalid_journal(sg_run_journal):
     file.write_text(json.dumps(event), encoding="utf-8")
 
     assert client.get(path).status_code == 409
+
+
+def test_sg_run_context_validation(sg_run_journal, monkeypatch):
+    import hashlib
+    import json
+    from dataclasses import replace
+    from reporting.integrity_manifest import seal_audit_directory, KEY_ENV
+    from reporting.session_catalog import validate_offline_run_context, read_offline_run_report
+
+    client, profile, root = sg_run_journal
+    response = client.post("/api/v1/runs", json={"context_id": profile.target_id})
+    assert response.status_code == 201
+
+    metadata = response.json()
+    run_id = metadata["run_id"]
+    file = next((root / run_id).glob("*.json"))
+    original = file.read_bytes()
+
+    assert validate_offline_run_context(root, run_id, profile) == metadata
+    assert file.read_bytes() == original
+
+    changed = replace(profile, scope_description="changed scope")
+    with pytest.raises(ValueError, match="differs"):
+        validate_offline_run_context(root, run_id, changed)
+
+    event = json.loads(original)
+    event["context"]["snapshot"]["prior_fingerprints"] = ["unexpected"]
+    file.write_text(json.dumps(event), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        validate_offline_run_context(root, run_id, profile)
+
+    # Recomputing a fingerprint must not authorize different inputs.
+    encoded = json.dumps(event["context"], sort_keys=True, separators=(",", ":"))
+    event["metadata"]["context_digest"] = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    file.write_text(json.dumps(event), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="differs"):
+        validate_offline_run_context(root, run_id, profile)
+
+    event = json.loads(original)
+    del event["context"]
+    file.write_text(json.dumps(event), encoding="utf-8")
+
+    assert read_offline_run_report(root, run_id)["decision_events"] == 0
+    with pytest.raises(ValueError, match="no stored context"):
+        validate_offline_run_context(root, run_id, profile)
+
+    file.write_bytes(original)
+    monkeypatch.setenv(KEY_ENV, "test-key-" * 4)
+    seal_audit_directory(root / run_id)
+
+    with pytest.raises(ValueError, match="report-only"):
+        validate_offline_run_context(root, run_id, profile)
+
+    other = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()["run_id"]
+    assert client.delete("/api/v1/runs/" + other).status_code == 200
+
+    with pytest.raises(ValueError, match="report-only"):
+        validate_offline_run_context(root, other, profile)

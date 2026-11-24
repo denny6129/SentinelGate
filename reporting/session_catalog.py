@@ -111,7 +111,7 @@ def list_session_integrity(
     }
 
 
-def read_offline_run_report(audit_root, run_id):
+def _read_offline_run_journal(audit_root, run_id):
     """Read an existing offline journal; never create or resume a run."""
     import json
     from reporting.integrity_manifest import MANIFEST_NAME
@@ -129,7 +129,7 @@ def read_offline_run_report(audit_root, run_id):
     if folder.resolve(strict=True) != folder:
         raise ValueError("Unsafe run directory")
 
-    metadata = None
+    metadata = context = None
     decisions = []
     closed = 0
     targets = set()
@@ -167,6 +167,10 @@ def read_offline_run_report(audit_root, run_id):
 
         if status == "RUN_CREATED" and metadata is None:
             metadata = event.get("metadata")
+            if "context" in event:
+                context = event["context"]
+                if not isinstance(context, dict):
+                    raise ValueError("Invalid run context")
             if not isinstance(metadata, dict):
                 raise ValueError("Invalid run metadata")
             if metadata.get("target_id") != event.get("target_id"):
@@ -190,6 +194,13 @@ def read_offline_run_report(audit_root, run_id):
             or targets != {metadata["target_id"]}):
         raise ValueError("Invalid run metadata")
 
+    if context is not None:
+        import hashlib
+
+        encoded = json.dumps(context, sort_keys=True, separators=(",", ":"))
+        if hashlib.sha256(encoded.encode("utf-8")).hexdigest() != metadata.get("context_digest"):
+            raise ValueError("Run context fingerprint mismatch")
+
     counts = {"ALLOW": 0, "DENY": 0}
 
     for event in decisions:
@@ -205,7 +216,7 @@ def read_offline_run_report(audit_root, run_id):
 
     integrity = verify_audit_directory(folder)
 
-    return {
+    report = {
         **{key: metadata[key] for key in keys},
         "mode": "offline",
         "closed": bool(closed),
@@ -215,3 +226,29 @@ def read_offline_run_report(audit_root, run_id):
         "integrity_state": integrity["state"],
         "signature_valid": integrity["signature_valid"],
     }
+    return report, metadata, context
+
+
+def read_offline_run_report(audit_root, run_id):
+    return _read_offline_run_journal(audit_root, run_id)[0]
+
+
+def validate_offline_run_context(audit_root, run_id, profile):
+    """Validate an open local run against the current authorized profile."""
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    report, metadata, context = _read_offline_run_journal(audit_root, run_id)
+
+    if report["closed"] or report["integrity_state"] != "UNSEALED":
+        raise ValueError("Closed or sealed runs are report-only")
+    if context is None:
+        raise ValueError("Run has no stored context")
+
+    # Authorization belongs to the operator, not the archived data.
+    candidate = OfflineEvaluationRun(EvaluationSnapshot(profile))
+    expected = {**candidate.describe(), "run_id": run_id}
+
+    if metadata != expected or context != candidate.export_context():
+        raise ValueError("Stored context differs from current authorized context")
+
+    return metadata
