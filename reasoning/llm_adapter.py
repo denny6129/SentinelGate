@@ -333,6 +333,28 @@ def normalize_model_output(text: str, *, format: str = "json") -> List[Dict[str,
     return results
 
 
+def evaluate_model_output(run, text: str, *, format: str = "json") -> Dict[str, Any]:
+    """Evaluate imported records independently, retaining input errors."""
+    from gate.handlers import OfflineEvaluationRun
+
+    if not isinstance(run, OfflineEvaluationRun):
+        raise TypeError("Expected OfflineEvaluationRun")
+
+    counts = dict.fromkeys(("ALLOW", "DENY", "DECODE_ERROR", "VALIDATION_ERROR"), 0)
+    rows = normalize_model_output(text, format=format)
+    for row in rows:
+        proposal = row.pop("proposal")
+        if proposal is None:
+            row["decision_result"] = None
+            counts[row["status"]] += 1
+        else:
+            decision = run.evaluate(proposal)
+            row.update(status="GATE_DECISION", decision_result=decision)
+            counts[decision["decision"]] += 1
+
+    return {"run": run.describe(), "rows": rows, "counts": counts}
+
+
 class JSONProposalParser:
     # Providers disagree about JSON formatting, field names and how to spell weaknesses.
     # Keep those quirks here so the gate only sees normalized proposals.

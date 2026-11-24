@@ -4509,3 +4509,52 @@ def test_sg_import_normalization():
     rows = normalize_model_output((chr(13) + chr(10)).join([record, record]), format="jsonl")
     assert len(rows) == 2
     assert all(row["proposal"].reasoning_note == note for row in rows)
+
+
+def test_sg_import_batch_evaluation(monkeypatch):
+    import json
+    import socket
+    from gate.handlers import OfflineEvaluationRun, EvaluationSnapshot
+    from reasoning.llm_adapter import evaluate_model_output
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline batch attempted a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    snapshot, proposal = _sg_run_inputs()
+    run = OfflineEvaluationRun(snapshot)
+
+    data = {"proposal_id": proposal.proposal_id, "action_type": "RECON",
+            "target_id": proposal.target_id, "target_url": proposal.target_url,
+            "http_method": "GET"}
+    valid = json.dumps(data)
+
+    text = chr(10).join([
+        valid, "", "not json",
+        json.dumps({**data, "decision": "ALLOW"}),
+        json.dumps({**data, "target_url": "https://unrelated.example/health"}),
+        valid,
+    ])
+
+    result = evaluate_model_output(run, text, format="jsonl")
+    assert result["run"] == run.describe()
+    assert result["counts"] == {"ALLOW": 2, "DENY": 1,
+                                "DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
+
+    rows = result["rows"]
+    assert [row["row"] for row in rows] == [1, 3, 4, 5, 6]
+    assert rows[0]["decision_result"] == rows[-1]["decision_result"] == run.evaluate(proposal)
+    assert rows[1]["error"] == "INVALID_JSON"
+    assert rows[2]["error"] == "CLIENT_DECISION_FORBIDDEN"
+    assert rows[1]["decision_result"] is rows[2]["decision_result"] is None
+    assert rows[3]["decision_result"]["decision"] == "DENY"
+
+    assert evaluate_model_output(run, text, format="jsonl") == result
+    json.dumps(result)
+
+    # Each row sees the original history, not the preceding batch row.
+    previous = OfflineEvaluationRun(EvaluationSnapshot(
+        snapshot.profile, prior_fingerprints={proposal.fingerprint()}
+    ))
+    assert evaluate_model_output(previous, valid)["rows"][0]["decision_result"]["rule_code"] == "DUPLICATE_ACTION"
+    assert evaluate_model_output(run, "{}")["counts"]["VALIDATION_ERROR"] == 1
