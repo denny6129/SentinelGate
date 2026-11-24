@@ -602,11 +602,16 @@ class OpenAICompatibleAdapter(ILLMProvider):
         timeout_seconds: float = 15.0,
         profile: Optional[TargetProfile] = None,
         max_output_tokens: Optional[int] = None,
+        *, json_mode: Optional[bool] = None,
     ):
         self.base_url = base_url or os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
         self.api_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "ollama-local-key")
         self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
         self.timeout_seconds = timeout_seconds
+        if json_mode is not None and type(json_mode) is not bool:
+            raise ValueError("json_mode must be a boolean")
+        self.json_mode = (os.getenv("LLM_JSON_MODE", "true").strip().lower()
+                          not in {"0", "false", "no"}) if json_mode is None else json_mode
         self.profile = profile or resolve_profile()
         # Small outputs are enough for a single structured proposal and avoid wasting tokens on long explanations.
         self.max_output_tokens = int(
@@ -654,9 +659,8 @@ class OpenAICompatibleAdapter(ILLMProvider):
             temperature=0.1,
             max_tokens=self.max_output_tokens,
         )
-        # JSON mode works on Groq but is not universal across local servers. Keep the setting optional rather than retrying
-        # a request the server cannot support and burning through the model quota.
-        if os.getenv("LLM_JSON_MODE", "true").strip().lower() not in {"0", "false", "no"}:
+        # Capabilities stay fixed for this provider instance.
+        if self.json_mode:
             request_options["response_format"] = {"type": "json_object"}
         response = self.client.chat.completions.create(**request_options)
         return JSONProposalParser.parse(response.choices[0].message.content or "{}", profile=self.profile)
@@ -670,6 +674,7 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
         model: Optional[str] = None,
         timeout_seconds: float = 12.0,
         profile: Optional[TargetProfile] = None,
+        *, json_mode: Optional[bool] = None,
     ):
         resolved_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not resolved_key:
@@ -681,6 +686,7 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
             model=model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b"),
             timeout_seconds=timeout_seconds,
             profile=profile,
+            json_mode=json_mode,
         )
 
 

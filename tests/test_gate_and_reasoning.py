@@ -3405,6 +3405,7 @@ def _sg_simulated_compatible_adapter(
     adapter.profile = profile
     adapter.model = model
     adapter.max_output_tokens = 256
+    adapter.json_mode = True
     adapter.client = SimpleNamespace(
         chat=SimpleNamespace(
             completions=SimpleNamespace(
@@ -3492,25 +3493,31 @@ def test_sg_provider_json_mode_is_explicit_and_testable(
     monkeypatch, json_mode, expected
 ):
     import json
+    import sys
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import OpenAICompatibleAdapter, GroqLLMAdapter
 
     profile = _sg_provider_portable_profile()
+    content = json.dumps({"action_type": "RECON", "target_url": profile.base_url + "/health",
+                          "http_method": "GET"})
+    fake, calls = _sg_simulated_compatible_adapter(profile, content)
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda **kw: fake.client))
     monkeypatch.setenv("LLM_JSON_MODE", json_mode)
+    settings = {"api_key": "test-only", "model": "arbitrary-model", "profile": profile}
+    legacy = OpenAICompatibleAdapter(base_url="https://provider.example/v1", **settings)
+    explicit = OpenAICompatibleAdapter(base_url="https://provider.example/v1",
+                                       json_mode=not expected, **settings)
+    groq = GroqLLMAdapter(json_mode=expected, **settings)
 
-    content = json.dumps({
-        "action_type": "RECON",
-        "target_url": profile.base_url + "/health",
-        "http_method": "GET",
-    })
+    # Later changes to the environment must not alter existing providers.
+    monkeypatch.setenv("LLM_JSON_MODE", str(not expected).lower())
+    for adapter, enabled in ((legacy, expected), (explicit, not expected), (groq, expected)):
+        assert adapter.generate_proposal([]).target_id == profile.target_id
+        assert ("response_format" in calls[-1]) is enabled
+        assert calls[-1]["model"] == "arbitrary-model"
 
-    adapter, calls = _sg_simulated_compatible_adapter(
-        profile, content
-    )
-
-    assert (
-        adapter.generate_proposal([]).target_id
-        == profile.target_id
-    )
-    assert ("response_format" in calls[0]) is expected
+    with pytest.raises(ValueError, match="json_mode"):
+        OpenAICompatibleAdapter(json_mode="false", **settings)
 
 
 def test_sg_provider_failure_does_not_create_implicit_proposal():
