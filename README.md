@@ -77,3 +77,12 @@ The demo retains its existing target-selection behavior.
 
 To return to normal offline operation, remove the environment variable
 and restart. The offline API does not yet provide the graphical console.
+
+### Offline run audit records
+
+Set `SENTINELGATE_RUN_AUDIT_DIR` to an existing absolute directory
+to retain run creation, decision and closure events. Each run has its
+own subdirectory. These records are not live HTTP evidence.
+The directory may contain sensitive decision details; keep it private.
+Without this setting, runs remain in memory. Archived events survive
+restart, but active runs cannot yet be resumed.

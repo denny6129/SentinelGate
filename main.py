@@ -3237,14 +3237,32 @@ _GUI_HTML = """<!DOCTYPE html>
 
 
 
-def _mount_offline_run_routes(application, *, max_runs=64):
+def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
     """Bounded local registry of decision-only runs."""
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
     from contracts.schemas import ProposalInputError
 
+    if audit_root is not None:
+        audit_root = pathlib.Path(audit_root)
+        if not audit_root.is_absolute() or not audit_root.is_dir():
+            raise ValueError("Run audit root must be an existing absolute directory")
+        audit_root = audit_root.resolve(strict=True)
+
     runs = {}
     lock = threading.RLock()
     root = "/api/v1/runs"
+
+    def persist(journal, run, status, **fields):
+        if journal is None:
+            return
+        try:
+            journal.save_evidence({
+                "status": status, "mode": "offline", "run_id": run.run_id,
+                "target_id": run.describe()["target_id"],
+                "observed_http_response": False, **fields,
+            })
+        except OSError as exc:
+            raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
 
     def field(body, name, kind):
         if not isinstance(body, dict) or set(body) != {name}:
@@ -3256,10 +3274,14 @@ def _mount_offline_run_routes(application, *, max_runs=64):
 
     def lookup(run_id, remove=False):
         with lock:
-            run = runs.pop(run_id, None) if remove else runs.get(run_id)
-        if run is None:
-            raise HTTPException(404, detail={"code": "UNKNOWN_RUN_ID"})
-        return run
+            entry = runs.get(run_id)
+            if entry is None:
+                raise HTTPException(404, detail={"code": "UNKNOWN_RUN_ID"})
+            if remove:
+                run, journal = entry
+                persist(journal, run, "RUN_CLOSED")
+                del runs[run_id]
+            return entry
 
     @application.post(root, status_code=201)
     def create_run(body: Any = Body(...)):
@@ -3272,13 +3294,22 @@ def _mount_offline_run_routes(application, *, max_runs=64):
             if len(runs) >= max_runs:
                 raise HTTPException(409, detail={"code": "RUN_LIMIT_REACHED"})
             run = OfflineEvaluationRun(EvaluationSnapshot(profile))
-            runs[run.run_id] = run
+            journal = None
+            if audit_root is not None:
+                folder = audit_root / run.run_id
+                try:
+                    folder.mkdir(exist_ok=False)
+                    journal = EvidenceRepository(storage_dir=str(folder))
+                except OSError as exc:
+                    raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
+                persist(journal, run, "RUN_CREATED", metadata=run.describe())
+            runs[run.run_id] = (run, journal)
 
         return run.describe()
 
     @application.get(root + "/{run_id}")
     def get_run(run_id: str):
-        return lookup(run_id).describe()
+        return lookup(run_id)[0].describe()
 
     @application.delete(root + "/{run_id}")
     def delete_run(run_id: str):
@@ -3287,23 +3318,27 @@ def _mount_offline_run_routes(application, *, max_runs=64):
 
     @application.post(root + "/{run_id}/evaluate")
     def evaluate_run(run_id: str, body: Any = Body(...)):
-        run = lookup(run_id)
+        with lock:
+            run, journal = lookup(run_id)
+            try:
+                proposal = _parse_proposal(field(body, "proposal", dict))
+            except ProposalInputError as exc:
+                raise HTTPException(400, detail={
+                    "code": exc.code,
+                    "field": exc.field,
+                    "message": str(exc),
+                }) from exc
 
-        try:
-            proposal = _parse_proposal(field(body, "proposal", dict))
-        except ProposalInputError as exc:
-            raise HTTPException(400, detail={
-                "code": exc.code,
-                "field": exc.field,
-                "message": str(exc),
-            }) from exc
+            try:
+                result = run.evaluate(proposal)
+            except RuntimeError as exc:
+                raise HTTPException(
+                    409, detail={"code": "RUN_CONTEXT_CHANGED"}
+                ) from exc
 
-        try:
-            return run.evaluate(proposal)
-        except RuntimeError as exc:
-            raise HTTPException(
-                409, detail={"code": "RUN_CONTEXT_CHANGED"}
-            ) from exc
+            persist(journal, run, "RUN_DECISION", decision_result=result,
+                    proposal_fingerprint=proposal.fingerprint())
+            return result
 
 
 def _offline_health():
@@ -3337,7 +3372,9 @@ if RUNTIME_MODE == "offline":
         evaluate_readonly,
         methods=["POST"],
     )
-    _mount_offline_run_routes(app)
+    _mount_offline_run_routes(
+        app, audit_root=os.getenv("SENTINELGATE_RUN_AUDIT_DIR")
+    )
 
 
 if __name__ == "__main__":

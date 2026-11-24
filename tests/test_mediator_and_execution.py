@@ -2440,6 +2440,7 @@ def test_sg_offline_startup(tmp_path, mode):
 
     env.pop("SENTINELGATE_MODE", None)
     env.pop("SENTINELGATE_PREVIEW_PROFILE_DIR", None)
+    env.pop("SENTINELGATE_RUN_AUDIT_DIR", None)
 
     env["PYTHONPATH"] = str(root)
     env["TARGET_PROFILE_ID"] = "not-a-configured-target"
@@ -2460,6 +2461,9 @@ def test_sg_offline_startup(tmp_path, mode):
         )
 
         env["SENTINELGATE_PREVIEW_PROFILE_DIR"] = str(catalog)
+        run_audit = tmp_path / "run-audit"
+        run_audit.mkdir()
+        env["SENTINELGATE_RUN_AUDIT_DIR"] = str(run_audit)
 
     child = """
 import os
@@ -2472,6 +2476,8 @@ from fastapi.testclient import TestClient
 def forbidden(*args, **kwargs):
     raise AssertionError("Offline startup touched live infrastructure")
 
+
+from evidence_store.repository import EvidenceRepository as real_run_repository
 
 with ExitStack() as stack:
     for name in (
@@ -2578,9 +2584,11 @@ with ExitStack() as stack:
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
-            created = client.post(
-                "/api/v1/runs", json={"context_id": "sg-offline"}
-            )
+            # Startup remains isolated; this run explicitly enables journaling.
+            with patch.object(main, "EvidenceRepository", real_run_repository):
+                created = client.post(
+                    "/api/v1/runs", json={"context_id": "sg-offline"}
+                )
             assert created.status_code == 201, created.text
             path = "/api/v1/runs/" + created.json()["run_id"]
 
@@ -2590,6 +2598,9 @@ with ExitStack() as stack:
             assert result.status_code == 200
             assert result.json()["decision"] == "ALLOW"
             assert client.delete(path).status_code == 200
+            folder = Path(os.environ["SENTINELGATE_RUN_AUDIT_DIR"])
+            folder = folder / created.json()["run_id"]
+            assert len(list(folder.glob("*.json"))) == 3
         else:
             assert client.post(
                 "/api/v1/runs", json={"context_id": "juice-shop-local"}
@@ -2920,3 +2931,86 @@ def test_sg_run_api_capacity(sg_run_api):
     assert client.delete(path).status_code == 200
     assert client.delete(path).status_code == 404
     assert client.post(root, json=request).status_code == 201
+
+
+@pytest.fixture
+def sg_run_journal(monkeypatch, profile, tmp_path):
+    import main
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "_preview_profiles", lambda: {profile.target_id: profile})
+    app = FastAPI()
+    main._mount_offline_run_routes(app, max_runs=2, audit_root=tmp_path)
+    with TestClient(app) as client:
+        yield client, profile, tmp_path
+
+
+def test_sg_run_journal_isolation(sg_run_journal):
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+    assert not list(root.iterdir())
+
+    ids = [client.post(base, json={"context_id": profile.target_id}).json()["run_id"]
+           for _ in range(2)]
+
+    for run_id in ids:
+        folder = root / run_id
+        files = set(folder.iterdir())
+        assert len(files) == 1
+        assert client.get(base + "/" + run_id).status_code == 200
+        assert set(folder.iterdir()) == files
+        assert client.post(base + "/" + run_id + "/evaluate",
+                           json=_sg_api_proposal(profile)).status_code == 200
+
+    assert client.delete(base + "/" + ids[0]).status_code == 200
+
+    for index, run_id in enumerate(ids):
+        reopened = EvidenceRepository(storage_dir=str(root / run_id))
+        events = reopened.get_all_evidences()
+        assert sorted(e["status"] for e in events) == sorted(
+            ["RUN_CREATED", "RUN_DECISION"] + (["RUN_CLOSED"] if index == 0 else [])
+        )
+        assert all(e["run_id"] == run_id and e["observed_http_response"] is False
+                   for e in events)
+        decision = next(e for e in events if e["status"] == "RUN_DECISION")
+        assert decision["decision_result"]["run_id"] == run_id
+        assert decision["decision_result"]["decision"] == "ALLOW"
+        assert reopened.get_evidence_records() == []
+
+
+def test_sg_run_journal_write_failure(sg_run_journal, monkeypatch):
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+    body = {"context_id": profile.target_id}
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated disk failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EvidenceRepository, "save_evidence", fail)
+        assert client.post(base, json=body).status_code == 503
+
+    a = client.post(base, json=body)
+    b = client.post(base, json=body)
+    assert a.status_code == b.status_code == 201
+
+    path = base + "/" + a.json()["run_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(EvidenceRepository, "save_evidence", fail)
+        assert client.post(path + "/evaluate", json=_sg_api_proposal(profile)).status_code == 503
+        assert client.delete(path).status_code == 503
+        assert client.get(path).status_code == 200
+
+    assert client.delete(path).status_code == 200
+
+
+def test_sg_run_journal_requires_absolute_existing_root(tmp_path):
+    import main
+    from fastapi import FastAPI
+
+    for invalid in ("relative", str(tmp_path / "missing")):
+        with pytest.raises(ValueError, match="existing absolute directory"):
+            main._mount_offline_run_routes(FastAPI(), audit_root=invalid)
+
+    assert not list(tmp_path.iterdir())
