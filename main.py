@@ -1,4 +1,3 @@
-import inspect
 import json
 import os
 import pathlib
@@ -41,6 +40,8 @@ from reasoning.llm_adapter import (
     GroqLLMAdapter,
     ILLMProvider,
     JSONProposalParser,
+    build_configured_provider,
+    _load_model_json,
 )
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
@@ -52,6 +53,9 @@ if RUNTIME_MODE not in {"offline", "demo"}:
 
 if RUNTIME_MODE == "demo":
     load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
+
+# Explicit provider settings are pinned at demo startup. Offline mode ignores them.
+_PROVIDER_CONFIG_TEXT = os.getenv("SENTINELGATE_PROVIDER_CONFIG") if RUNTIME_MODE == "demo" else None
 
 # Pull allowed targets directly from the schemas so the gate and GUI match
 ALLOWED_TARGETS: List[str] = [p.base_url for p in TARGET_PROFILES.values()]
@@ -150,21 +154,23 @@ def list_evaluation_contexts():
 
 
 def _instantiate_groq_adapter(api_key: str, model: str, profile: Any) -> ILLMProvider:
-    base_url = (os.getenv("LLM_BASE_URL") or "").strip()
-    kwargs: Dict[str, Any] = {"api_key": api_key, "model": model, "profile": profile}
-    sig = inspect.signature(GroqLLMAdapter.__init__)
-    accepts_base_url = "base_url" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    if base_url and accepts_base_url:
-        kwargs["base_url"] = base_url
-    return GroqLLMAdapter(**kwargs)
+    return GroqLLMAdapter(api_key=api_key, model=model, profile=profile)
 
 
 def _build_llm_provider(profile=None) -> ILLMProvider:
     # Build the LLM provider, passing the active profile so the prompt
     # builder knows the correct target surface.
     p = profile or active_profile
+    if _PROVIDER_CONFIG_TEXT is not None:
+        try:
+            if len(_PROVIDER_CONFIG_TEXT.encode("utf-8")) > 16384:
+                raise ValueError("Configuration too large")
+            config = _load_model_json(_PROVIDER_CONFIG_TEXT)
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid SENTINELGATE_PROVIDER_CONFIG") from None
+        base_adapter = build_configured_provider(config, profile=p)
+        return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+
     api_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
     model = (os.getenv("LLM_MODEL") or "openai/gpt-oss-120b").strip()
 
@@ -556,7 +562,9 @@ def get_gui_status() -> Dict[str, Any]:
         "adapter": adapter_name,
         "model": model_name,
         "breaker_state": breaker_state,
-        "has_api_key": bool((os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()),
+        "has_api_key": (bool(getattr(wrapped, "api_key", None)) if _PROVIDER_CONFIG_TEXT is not None
+                        else bool((os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip())),
+        "provider_config_locked": _PROVIDER_CONFIG_TEXT is not None,
         "target_base_url": current_target,
         "target_id": active_profile.target_id,
         "target_online": target_online,
@@ -577,6 +585,9 @@ def get_gui_status() -> Dict[str, Any]:
 def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     global target_url, active_profile, llm_provider
     global evidence_repo, gate_pipeline, http_client
+
+    if _PROVIDER_CONFIG_TEXT is not None:
+        raise HTTPException(409, detail="Provider configuration is operator-managed")
 
     provider_mode = str(
         payload.get("provider_mode", "groq")

@@ -90,3 +90,31 @@ an open, unsealed run can be restored after restart through
 The stored context must match the currently authorized profile.
 Closed, sealed and older snapshot-free journals remain report-only.
 Use one application process per audit root.
+
+## Explicit provider configuration
+
+Offline mode remains independent of model providers and ignores
+`SENTINELGATE_PROVIDER_CONFIG`.
+
+For the authorized lab demo, an operator can set this environment
+variable to a JSON configuration object before startup.
+
+Example without credentials:
+
+```json
+{"kind": "mock"}
+```
+
+Supported kinds are `mock`, `groq`, and `openai-compatible`.
+The online kinds require `model`, `credential_env`, and a boolean
+`json_mode`. The compatible kind additionally requires `base_url`.
+
+The credential reference names an environment variable, not the
+credential itself. Never place API keys inside the JSON configuration.
+
+Invalid explicit settings stop provider initialization instead of
+silently falling back to a different provider. When explicit settings
+are present, the legacy GUI configuration endpoint is locked.
+Restart the demo to change the operator configuration.
+
+If the variable is absent, the legacy demo configuration is retained.

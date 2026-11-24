@@ -2445,6 +2445,7 @@ def test_sg_offline_startup(tmp_path, mode):
     env["PYTHONPATH"] = str(root)
     env["TARGET_PROFILE_ID"] = "not-a-configured-target"
     env["LLM_API_KEY"] = "unused-test-key"
+    env["SENTINELGATE_PROVIDER_CONFIG"] = "invalid JSON ignored offline"
     env["AUDIT_LOG_DIR"] = str(tmp_path / "audit")
 
     if mode is not None:
@@ -2487,6 +2488,7 @@ with ExitStack() as stack:
         "evidence_store.audit_observer.AuditObserver",
         "mediator.pipeline_mediator.PipelineMediator",
         "reasoning.llm_adapter.GroqLLMAdapter",
+        "reasoning.llm_adapter.build_configured_provider",
         "reasoning.llm_adapter.DeterministicMockLLMProvider",
         "socket.create_connection",
         "urllib.request.urlopen",
@@ -3328,3 +3330,44 @@ def test_sg_run_journal_batch(sg_run_journal, monkeypatch):
         event["batch_result"]["counts"]["ALLOW"] += 1
         file.write_text(json.dumps(event), encoding="utf-8")
         assert restarted.get(path + "/report").status_code == 409
+
+
+def test_sg_provider_config_integration(monkeypatch):
+    import json
+    import main
+    from fastapi import HTTPException
+    from reasoning.llm_adapter import DeterministicMockLLMProvider
+
+    profile = main.active_profile
+    monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Explicit configuration fell back to the legacy provider")
+
+    monkeypatch.setattr(main, "_instantiate_groq_adapter", forbidden)
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", '{"kind":"mock"}')
+    provider = main._build_llm_provider(profile)
+    assert isinstance(provider._wrapped, DeterministicMockLLMProvider)
+    assert provider._wrapped.profile == profile
+
+    with pytest.raises(HTTPException) as error:
+        main.update_gui_config({})
+    assert error.value.status_code == 409
+
+    for raw in ("", "not json", '{"kind":"mock","kind":"mock"}', "[]", " " * 16385):
+        monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", raw)
+        with pytest.raises(ValueError):
+            main._build_llm_provider(profile)
+
+    monkeypatch.delenv("SG_INTEGRATION_TEST_KEY", raising=False)
+    config = {"kind": "openai-compatible", "model": "novel-model",
+              "base_url": "https://provider.example/v1", "json_mode": False,
+              "credential_env": "SG_INTEGRATION_TEST_KEY"}
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", json.dumps(config))
+    with pytest.raises(ValueError, match="Missing provider credential"):
+        main._build_llm_provider(profile)
+
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", None)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert isinstance(main._build_llm_provider(profile)._wrapped, DeterministicMockLLMProvider)
