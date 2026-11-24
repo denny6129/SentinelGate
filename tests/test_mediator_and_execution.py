@@ -2154,3 +2154,92 @@ def test_sg_successful_model_proposal_does_not_emit_failure_event():
     mediator.evaluate_and_execute.assert_called_once_with(proposal)
     mediator.evidence_repo.save_evidence.assert_not_called()
     mediator.audit_observer.notify.assert_not_called()
+
+# PR 2 read-only API regression cases.
+
+def _sg_readonly_body():
+    import main
+
+    profile = main.active_profile
+    return {
+        "context_id": profile.target_id,
+        "proposal": {
+            "proposal_id": "sg-preview-api-001",
+            "action_type": "RECON",
+            "target_id": profile.target_id,
+            "target_url": profile.base_url.rstrip("/") + "/health",
+            "http_method": "GET",
+        },
+    }
+
+
+def test_sg_readonly_http_matches_python_gate(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    from gate.handlers import EvaluationSnapshot, evaluate_preview
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Read-only route attempted execution")
+
+    monkeypatch.setattr(main.mediator, "evaluate_and_execute", forbidden)
+    monkeypatch.setattr(main.http_client, "send_request", forbidden)
+
+    body = _sg_readonly_body()
+
+    expected = evaluate_preview(
+        ActionProposal.from_external_dict(body["proposal"]),
+        EvaluationSnapshot(profile=main.active_profile),
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate", json=body
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+    assert response.json()["decision"] == "ALLOW"
+
+
+def test_sg_readonly_http_unknown_context():
+    from fastapi.testclient import TestClient
+    import main
+
+    body = _sg_readonly_body()
+    body["context_id"] = "unconfigured-target"
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate", json=body
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "UNKNOWN_CONTEXT_ID"
+
+
+def test_sg_readonly_http_refuses_caller_history():
+    from fastapi.testclient import TestClient
+    import main
+
+    body = _sg_readonly_body()
+    body["proposal"]["prior_fingerprints"] = ["pretend"]
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate", json=body
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "CLIENT_CONTEXT_FORBIDDEN"
+
+
+def test_sg_readonly_http_refuses_forged_gate_decision():
+    from fastapi.testclient import TestClient
+    import main
+
+    body = _sg_readonly_body()
+    body["proposal"]["approved"] = True
+
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate", json=body
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "CLIENT_DECISION_FORBIDDEN"

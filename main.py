@@ -204,6 +204,100 @@ def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
 
 
 
+@app.post("/api/v1/evaluate")
+def evaluate_readonly(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """Return a gate decision without executing or writing evidence."""
+    from contracts.schemas import ProposalInputError
+    from gate.handlers import EvaluationSnapshot, evaluate_preview
+
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_ENVELOPE"},
+        )
+
+    unknown = sorted(set(body) - {"context_id", "proposal"})
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "UNSUPPORTED_CONTEXT_FIELD",
+                "field": unknown[0],
+            },
+        )
+
+    context_id = body.get("context_id")
+    if not isinstance(context_id, str) or not context_id.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "MISSING_CONTEXT_ID",
+                "field": "context_id",
+            },
+        )
+
+    # Only server-registered target profiles can be selected.
+    # Versioned custom profiles arrive with PR 3.
+    available = dict(TARGET_PROFILES)
+    available[active_profile.target_id] = active_profile
+    profile = available.get(context_id)
+
+    if profile is None or not profile.authorized:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "UNKNOWN_CONTEXT_ID",
+                "field": "context_id",
+            },
+        )
+
+    payload = body.get("proposal")
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_PROPOSAL",
+                "field": "proposal",
+            },
+        )
+
+    forbidden = sorted(set(payload) & {
+        "context_id",
+        "snapshot",
+        "policy",
+        "history",
+        "prior_fingerprints",
+        "evidence_records",
+    })
+
+    if forbidden:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CLIENT_CONTEXT_FORBIDDEN",
+                "field": forbidden[0],
+            },
+        )
+
+    try:
+        proposal = _parse_proposal(payload)
+    except ProposalInputError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": exc.code,
+                "field": exc.field,
+                "message": str(exc),
+            },
+        ) from exc
+
+    # Immutable, empty server-owned snapshot for this first API release.
+    return evaluate_preview(
+        proposal,
+        EvaluationSnapshot(profile=profile),
+    )
+
+
 @app.post("/api/v1/evaluate-and-execute")
 def evaluate_and_execute(
     body: Dict[str, Any] = Body(...)
