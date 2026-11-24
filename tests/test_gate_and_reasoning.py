@@ -4216,3 +4216,179 @@ def test_sg_report_provenance_ignores_campaign_marker():
 
     assert sum(report["evidence_provenance_counts"].values()) == 0
     assert report["counts"]["http_observed"] == 0
+
+
+# Offline experiment isolation without execution or audit writes.
+def _sg_run_inputs():
+    from contracts.schemas import TargetProfile
+    from gate.handlers import EvaluationSnapshot
+
+    profile = TargetProfile(
+        target_id="run-lab",
+        base_url="https://run.example:443",
+        allowed_hosts=frozenset({"run.example"}),
+        allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({443}),
+        allowed_methods=frozenset({"GET"}),
+        allowed_origins=frozenset({"https://run.example:443"}),
+        authorized=True,
+    )
+
+    proposal = ActionProposal.from_external_dict({
+        "proposal_id": "same-proposal",
+        "action_type": "RECON",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    return EvaluationSnapshot(profile), proposal
+
+
+def _sg_run_record(endpoint="/health", target="run-lab"):
+    from contracts.schemas import EvidenceRecord
+
+    return EvidenceRecord(
+        evidence_id="ev-001",
+        endpoint=endpoint,
+        http_method="GET",
+        parameter="",
+        payload_sent="",
+        status_code=200,
+        response_snippet="offline fixture",
+        target_id=target,
+    )
+
+
+def test_sg_run_history_isolation(monkeypatch):
+    import socket
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Run attempted a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+
+    snapshot, proposal = _sg_run_inputs()
+
+    a = OfflineEvaluationRun(snapshot)
+
+    b = OfflineEvaluationRun(EvaluationSnapshot(
+        snapshot.profile,
+        prior_fingerprints={proposal.fingerprint()},
+    ))
+
+    first = a.evaluate(proposal)
+
+    assert first["decision"] == "ALLOW"
+    assert b.evaluate(proposal)["rule_code"] == "DUPLICATE_ACTION"
+    assert first == a.evaluate(proposal)
+    assert a.run_id != b.run_id
+    assert first["run_id"] == a.run_id
+    assert a.describe()["snapshot_history_count"] == 0
+    assert b.describe()["snapshot_history_count"] == 1
+
+
+def test_sg_run_evidence_isolation():
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    snapshot, proposal = _sg_run_inputs()
+
+    a = OfflineEvaluationRun(EvaluationSnapshot(
+        snapshot.profile, (_sg_run_record(),)
+    ))
+
+    b = OfflineEvaluationRun(EvaluationSnapshot(
+        snapshot.profile, (_sg_run_record("/other"),)
+    ))
+
+    assert a.evaluate(proposal)["rule_code"] == "DUPLICATE_ACTION"
+    assert b.evaluate(proposal)["decision"] == "ALLOW"
+    assert a.evaluate(proposal)["rule_code"] == "DUPLICATE_ACTION"
+
+    assert a.describe()["snapshot_evidence_count"] == 1
+    assert b.describe()["snapshot_evidence_count"] == 1
+
+
+def test_sg_run_copies_operator_inputs():
+    from dataclasses import replace
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    snapshot, proposal = _sg_run_inputs()
+
+    methods = {"GET"}
+
+    profile = replace(
+        snapshot.profile,
+        allowed_methods=methods,
+    )
+
+    run = OfflineEvaluationRun(EvaluationSnapshot(profile))
+
+    expected = run.evaluate(proposal)
+
+    methods.clear()
+
+    metadata = run.describe()
+    metadata["strategy_ids"].clear()
+    metadata["policy_digest"] = "changed"
+
+    assert run.evaluate(proposal) == expected
+
+    assert (
+        run.describe()["policy_digest"]
+        == expected["policy_digest"]
+    )
+
+    assert run.describe()["strategy_ids"]
+
+
+@pytest.mark.parametrize(
+    "case", ["unauthorized", "foreign", "duplicate"]
+)
+def test_sg_run_rejects_invalid_snapshot(case):
+    from dataclasses import replace
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    snapshot, _ = _sg_run_inputs()
+
+    profile = snapshot.profile
+    records = ()
+
+    if case == "unauthorized":
+        profile = replace(profile, authorized=False)
+
+    elif case == "foreign":
+        records = (_sg_run_record(target="elsewhere"),)
+
+    else:
+        records = (
+            _sg_run_record(),
+            _sg_run_record("/other"),
+        )
+
+    with pytest.raises(ValueError):
+        OfflineEvaluationRun(
+            EvaluationSnapshot(profile, records)
+        )
+
+
+def test_sg_run_rejects_registry_change(monkeypatch):
+    from gate.handlers import OfflineEvaluationRun
+    from gate.strategies import StrategyRegistry
+
+    snapshot, proposal = _sg_run_inputs()
+    run = OfflineEvaluationRun(snapshot)
+
+    changed = StrategyRegistry.list_all()
+    changed["different-plugin"] = next(iter(changed.values()))
+
+    monkeypatch.setattr(
+        StrategyRegistry, "_strategies", changed
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Strategy registry changed",
+    ):
+        run.evaluate(proposal)

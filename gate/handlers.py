@@ -559,3 +559,117 @@ def evaluate_preview(proposal: ActionProposal, snapshot: EvaluationSnapshot) -> 
             for step in verdict.filter_traces
         ],
     }
+
+
+class OfflineEvaluationRun:
+    """One process-local, decision-only experiment with pinned inputs."""
+
+    def __init__(self, snapshot: EvaluationSnapshot):
+        from uuid import uuid4
+        from contracts.schemas import SCHEMA_VERSION
+
+        if not isinstance(snapshot, EvaluationSnapshot):
+            raise TypeError("Expected EvaluationSnapshot")
+
+        profile = snapshot.profile
+
+        if (
+            not isinstance(profile, TargetProfile)
+            or profile.authorized is not True
+        ):
+            raise ValueError("Run requires an authorized target profile")
+
+        records = snapshot.evidence_records
+
+        if any(
+            not isinstance(record, EvidenceRecord)
+            for record in records
+        ):
+            raise TypeError("Run requires EvidenceRecord inputs")
+
+        if any(
+            record.target_id != profile.target_id
+            for record in records
+        ):
+            raise ValueError("Foreign evidence in run snapshot")
+
+        ids = [record.evidence_id for record in records]
+
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in ids
+        ):
+            raise ValueError("Invalid evidence ID in run snapshot")
+
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate evidence ID in run snapshot")
+
+        if any(
+            not isinstance(value, str)
+            for value in snapshot.prior_fingerprints
+        ):
+            raise TypeError("Run requires fingerprint strings")
+
+        # These inputs belong to this experiment, not to its caller.
+        self._snapshot = deepcopy(snapshot)
+        self._run_id = uuid4().hex
+        self._schema_version = SCHEMA_VERSION
+        self._strategies = StrategyRegistry.list_all()
+
+        self._policy_digest = _policy_digest(
+            GatePolicyConfig.from_profile(self._snapshot.profile)
+        )
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    def describe(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "target_id": self._snapshot.profile.target_id,
+            "schema_version": self._schema_version,
+            "policy_digest": self._policy_digest,
+            "strategy_ids": sorted(self._strategies),
+            "mode": "offline",
+            "snapshot_evidence_count": len(
+                self._snapshot.evidence_records
+            ),
+            "snapshot_history_count": len(
+                self._snapshot.prior_fingerprints
+            ),
+        }
+
+    def _check_registry(self):
+        current = StrategyRegistry.list_all()
+
+        if current.keys() != self._strategies.keys() or any(
+            current[key] is not value
+            for key, value in self._strategies.items()
+        ):
+            raise RuntimeError(
+                "Strategy registry changed; create a new run"
+            )
+
+    def evaluate(self, proposal: ActionProposal) -> dict:
+        if not isinstance(proposal, ActionProposal):
+            raise TypeError("Expected validated ActionProposal")
+
+        self._check_registry()
+
+        decision = evaluate_preview(
+            deepcopy(proposal),
+            deepcopy(self._snapshot),
+        )
+
+        self._check_registry()
+
+        if decision["policy_digest"] != self._policy_digest:
+            raise RuntimeError("Run policy changed")
+
+        # Preview decisions never consume history or record observations.
+        return {
+            **decision,
+            "run_id": self.run_id,
+            "schema_version": self._schema_version,
+        }
