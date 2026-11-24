@@ -17,8 +17,8 @@ sentinelgate/
 ├── mediator/               # [MEMBER 2] Central pipeline coordinator (Mediator pattern)
 ├── execution/              # [MEMBER 2] Sandboxed HTTP probe, SSRF defense-in-depth, and tag extractor
 ├── evidence_store/         # [MEMBER 2] Shared evidence repository and telemetry observer (Repository + Observer)
-├── tests/                  # Unit and end-to-end closed-loop integration tests (24 tests)
-├── demo_gate_reasoning.py  # Deterministic 6-turn security benchmark script
+├── tests/                  # Unit, regression and end-to-end integration tests
+├── demos/demo_gate_reasoning.py  # Legacy scripted gate demonstration
 ├── Dockerfile              # Container build definition for the SentinelGate service
 ├── docker-compose.yml      # Spins up SentinelGate + OWASP Juice Shop (target-app) on an isolated network
 └── main.py                 # FastAPI entrypoint running the Reason -> Gate -> Execute -> Store loop

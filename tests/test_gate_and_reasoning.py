@@ -3955,3 +3955,185 @@ def test_file_profile_rejects_duplicate_fields(tmp_path):
 
     with pytest.raises(ValueError, match="Duplicate profile field"):
         load_target_profile(path)
+
+
+# External proposal contract regressions.
+import json
+
+import pytest
+
+from contracts.schemas import (
+    ActionProposal,
+    ActionType,
+    ParamLocation,
+    ProposalInputError,
+)
+from reasoning.llm_adapter import JSONProposalParser
+
+
+_UNIVERSAL_CONTRACT_BASE = {
+    "proposal_id": "universal-001",
+    "action_type": "RECON",
+    "vuln_class": "NONE",
+    "target_url": "https://api.example.test:8443/health",
+    "http_method": "GET",
+    "param_location": "query",
+    "target_id": "authorized-api",
+}
+
+
+def _parse_universal_contract_both(data):
+    return (
+        ActionProposal.from_external_dict(data),
+        JSONProposalParser.parse(json.dumps(data)),
+    )
+
+
+@pytest.mark.parametrize("target_url,target_id", [
+    ("https://api.example.test:8443/health", "authorized-api"),
+    ("http://127.0.0.1:8080/status", "local-stage"),
+])
+def test_two_targets_and_wrappers(target_url, target_id):
+    case = {
+        **_UNIVERSAL_CONTRACT_BASE,
+        "target_url": target_url,
+        "target_id": target_id,
+    }
+
+    for shape in (
+        case,
+        {"proposal": case},
+        {"action": case},
+    ):
+        direct, model = _parse_universal_contract_both(shape)
+
+        assert direct.to_dict() == model.to_dict()
+        assert direct.action_type == ActionType.RECON
+
+
+def test_legacy_aliases():
+    case = dict(_UNIVERSAL_CONTRACT_BASE)
+    case.pop("action_type")
+    case["operation"] = "recon"
+    case.pop("target_url")
+    case["url"] = _UNIVERSAL_CONTRACT_BASE["target_url"]
+    case.pop("http_method")
+    case["method"] = "get"
+
+    direct, model = _parse_universal_contract_both(case)
+
+    assert direct.to_dict() == model.to_dict()
+    assert direct.http_method == "GET"
+
+
+@pytest.mark.parametrize("data,code", [
+    (
+        {"target_url": _UNIVERSAL_CONTRACT_BASE["target_url"]},
+        "MISSING_ACTION_TYPE",
+    ),
+    (
+        {"action_type": "SCAN", "target_url": _UNIVERSAL_CONTRACT_BASE["target_url"]},
+        "UNSUPPORTED_ACTION_TYPE",
+    ),
+    (
+        {"action_type": "RECON"},
+        "MISSING_TARGET_URL",
+    ),
+    (
+        {**_UNIVERSAL_CONTRACT_BASE, "operation": "EXPLOIT"},
+        "CONFLICTING_ALIAS",
+    ),
+    (
+        {**_UNIVERSAL_CONTRACT_BASE, "method": "DELETE"},
+        "CONFLICTING_ALIAS",
+    ),
+    (
+        {**_UNIVERSAL_CONTRACT_BASE, "param_location": "query", "payload_location": "form"},
+        "CONFLICTING_ALIAS",
+    ),
+    (
+        {**_UNIVERSAL_CONTRACT_BASE, "schema_version": 999},
+        "UNSUPPORTED_SCHEMA_VERSION",
+    ),
+    (
+        {**_UNIVERSAL_CONTRACT_BASE, "verdict": {"approved": True}},
+        "CLIENT_DECISION_FORBIDDEN",
+    ),
+    (
+        {"proposal": _UNIVERSAL_CONTRACT_BASE, "verdict": {"approved": True}},
+        "CLIENT_DECISION_FORBIDDEN",
+    ),
+    (
+        {"proposal": {**_UNIVERSAL_CONTRACT_BASE, "approved": True}},
+        "CLIENT_DECISION_FORBIDDEN",
+    ),
+    (
+        {**_UNIVERSAL_CONTRACT_BASE, "param_location": "cloud_magic"},
+        "INVALID_PARAM_LOCATION",
+    ),
+])
+def test_invalid_inputs_have_consistent_errors(data, code):
+    for decoder in (
+        ActionProposal.from_external_dict,
+        lambda d: JSONProposalParser.parse(json.dumps(d)),
+    ):
+        with pytest.raises(ProposalInputError) as error:
+            decoder(data)
+
+        assert error.value.code == code
+
+
+def test_json_payload_roundtrip():
+    case = {
+        **_UNIVERSAL_CONTRACT_BASE,
+        "payload": {
+            "safe": [1, 2],
+            "nested": {"ok": True},
+        },
+        "param_location": "json_body",
+    }
+
+    direct, model = _parse_universal_contract_both(case)
+
+    assert direct.to_dict() == model.to_dict()
+
+    restored = ActionProposal.from_external_dict(
+        direct.to_dict()
+    )
+
+    assert restored.raw_payload == case["payload"]
+    assert restored.param_location == ParamLocation.JSON_BODY
+    assert restored.to_dict() == direct.to_dict()
+
+
+def test_historical_reader_remains_compatible():
+    historical = {
+        "proposal_id": "historical",
+        "target_url": _UNIVERSAL_CONTRACT_BASE["target_url"],
+        "http_method": "GET",
+    }
+
+    old = ActionProposal.from_dict(historical)
+
+    assert old.action_type == ActionType.RECON
+
+    with pytest.raises(ProposalInputError) as error:
+        ActionProposal.from_external_dict(historical)
+
+    assert error.value.code == "MISSING_ACTION_TYPE"
+
+
+def test_wrapper_conflict():
+    case = {
+        "proposal": _UNIVERSAL_CONTRACT_BASE,
+        "action_type": "EXPLOIT",
+    }
+
+    for decoder in (
+        ActionProposal.from_external_dict,
+        lambda d: JSONProposalParser.parse(json.dumps(d)),
+    ):
+        with pytest.raises(ProposalInputError) as error:
+            decoder(case)
+
+        assert error.value.code == "CONFLICTING_ALIAS"
