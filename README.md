@@ -84,5 +84,9 @@ Set `SENTINELGATE_RUN_AUDIT_DIR` to an existing absolute directory
 to retain run creation, decision and closure events. Each run has its
 own subdirectory. These records are not live HTTP evidence.
 The directory may contain sensitive decision details; keep it private.
-Without this setting, runs remain in memory. Archived events survive
-restart, but active runs cannot yet be resumed.
+Without this setting, runs remain in memory. With journaling enabled,
+an open, unsealed run can be restored after restart through
+`POST /api/v1/runs/{run_id}/restore`, with `{"context_id": "..."}`.
+The stored context must match the currently authorized profile.
+Closed, sealed and older snapshot-free journals remain report-only.
+Use one application process per audit root.

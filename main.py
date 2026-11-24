@@ -3283,16 +3283,23 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                 del runs[run_id]
             return entry
 
-    @application.post(root, status_code=201)
-    def create_run(body: Any = Body(...)):
+    def selected_profile(body):
         context_id = field(body, "context_id", str)
         profile = _preview_profiles().get(context_id)
         if profile is None or profile.authorized is not True:
             raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
 
+        return profile
+
+    def check_capacity():
+        if len(runs) >= max_runs:
+            raise HTTPException(409, detail={"code": "RUN_LIMIT_REACHED"})
+
+    @application.post(root, status_code=201)
+    def create_run(body: Any = Body(...)):
+        profile = selected_profile(body)
         with lock:
-            if len(runs) >= max_runs:
-                raise HTTPException(409, detail={"code": "RUN_LIMIT_REACHED"})
+            check_capacity()
             run = OfflineEvaluationRun(EvaluationSnapshot(profile))
             journal = None
             if audit_root is not None:
@@ -3306,6 +3313,32 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                         context=run.export_context())
             runs[run.run_id] = (run, journal)
 
+        return run.describe()
+
+    @application.post(root + "/{run_id}/restore")
+    def restore_run(run_id: str, body: Any = Body(...)):
+        from reporting.session_catalog import restore_offline_run
+
+        if audit_root is None:
+            raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"})
+
+        profile = selected_profile(body)
+        with lock:
+            if run_id in runs:
+                raise HTTPException(409, detail={"code": "RUN_ALREADY_ACTIVE"})
+            check_capacity()
+
+            try:
+                run = restore_offline_run(audit_root, run_id, profile)
+                journal = EvidenceRepository(storage_dir=str(audit_root / run_id))
+                if journal.get_evidence_records():
+                    raise ValueError("Unexpected citable evidence")
+            except FileNotFoundError as exc:
+                raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"}) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+
+            runs[run_id] = (run, journal)
         return run.describe()
 
     @application.get(root + "/{run_id}/report")

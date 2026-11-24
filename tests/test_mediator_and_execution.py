@@ -2582,6 +2582,7 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}",
             "/api/v1/runs/{run_id}/evaluate",
             "/api/v1/runs/{run_id}/report",
+            "/api/v1/runs/{run_id}/restore",
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -3168,3 +3169,52 @@ def test_sg_run_context_validation(sg_run_journal, monkeypatch):
 
     with pytest.raises(ValueError, match="report-only"):
         validate_offline_run_context(root, other, profile)
+
+
+def test_sg_run_restore(sg_run_journal):
+    import main
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+    request = {"context_id": profile.target_id}
+
+    metadata = client.post(base, json=request).json()
+    path = base + "/" + metadata["run_id"]
+    body = _sg_api_proposal(profile)
+
+    first = client.post(path + "/evaluate", json=body).json()
+    assert first["decision"] == "ALLOW"
+    assert client.post(path + "/restore", json=request).status_code == 409
+
+    other = client.post(base, json=request).json()["run_id"]
+    closed = base + "/" + other
+    assert client.delete(closed).status_code == 200
+
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*.json")}
+
+    app = FastAPI()
+    main._mount_offline_run_routes(app, max_runs=1, audit_root=root)
+
+    with TestClient(app) as restarted:
+        assert restarted.get(path).status_code == 404
+        assert restarted.post(closed + "/restore", json=request).status_code == 409
+        assert restarted.post(base + "/" + "f" * 32 + "/restore", json=request).status_code == 404
+        assert restarted.post(path + "/restore", json={"context_id": "unknown"}).status_code == 404
+        assert restarted.post(path + "/restore", json={**request, "policy": {}}).status_code == 400
+
+        result = restarted.post(path + "/restore", json=request)
+        assert result.status_code == 200, result.text
+        assert result.json() == restarted.get(path).json() == metadata
+        assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*.json")}
+
+        assert restarted.post(path + "/restore", json=request).status_code == 409
+        assert restarted.post(base, json=request).status_code == 409
+        assert restarted.post(path + "/evaluate", json=body).json() == first
+
+        assert restarted.get(path + "/report").json()["decision_counts"] == {
+            "ALLOW": 2, "DENY": 0
+        }
+        assert restarted.delete(path).status_code == 200
+        assert restarted.post(path + "/restore", json=request).status_code == 409

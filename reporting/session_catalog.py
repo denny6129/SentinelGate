@@ -233,7 +233,7 @@ def read_offline_run_report(audit_root, run_id):
     return _read_offline_run_journal(audit_root, run_id)[0]
 
 
-def validate_offline_run_context(audit_root, run_id, profile):
+def restore_offline_run(audit_root, run_id, profile):
     """Validate an open local run against the current authorized profile."""
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
 
@@ -245,10 +245,14 @@ def validate_offline_run_context(audit_root, run_id, profile):
         raise ValueError("Run has no stored context")
 
     # Authorization belongs to the operator, not the archived data.
-    candidate = OfflineEvaluationRun(EvaluationSnapshot(profile))
-    expected = {**candidate.describe(), "run_id": run_id}
+    candidate = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id)
+    expected = candidate.describe()
 
     if metadata != expected or context != candidate.export_context():
         raise ValueError("Stored context differs from current authorized context")
 
-    return metadata
+    return candidate
+
+
+def validate_offline_run_context(audit_root, run_id, profile):
+    return restore_offline_run(audit_root, run_id, profile).describe()
