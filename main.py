@@ -3365,6 +3365,26 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
         lookup(run_id, remove=True)
         return {"run_id": run_id, "deleted": True}
 
+    @application.post(root + "/{run_id}/batch")
+    def evaluate_batch(run_id: str, body: Any = Body(...)):
+        from reasoning.llm_adapter import evaluate_model_output
+
+        with lock:
+            run, journal = lookup(run_id)
+            if not isinstance(body, dict) or set(body) != {"text", "format"}:
+                raise HTTPException(400, detail={"code": "INVALID_BATCH_ENVELOPE"})
+            if (not isinstance(body["text"], str)
+                    or body["format"] not in ("json", "jsonl")):
+                raise HTTPException(400, detail={"code": "INVALID_BATCH_INPUT"})
+            if journal is not None:
+                raise HTTPException(409, detail={"code": "BATCH_JOURNAL_UNSUPPORTED"})
+            try:
+                return evaluate_model_output(run, body["text"], format=body["format"])
+            except ValueError as exc:
+                raise HTTPException(400, detail={"code": "INVALID_BATCH_INPUT"}) from exc
+            except RuntimeError as exc:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_CHANGED"}) from exc
+
     @application.post(root + "/{run_id}/evaluate")
     def evaluate_run(run_id: str, body: Any = Body(...)):
         with lock:

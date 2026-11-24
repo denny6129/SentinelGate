@@ -2583,6 +2583,7 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}/evaluate",
             "/api/v1/runs/{run_id}/report",
             "/api/v1/runs/{run_id}/restore",
+            "/api/v1/runs/{run_id}/batch",
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -3218,3 +3219,55 @@ def test_sg_run_restore(sg_run_journal):
         }
         assert restarted.delete(path).status_code == 200
         assert restarted.post(path + "/restore", json=request).status_code == 409
+
+
+def test_sg_run_api_batch(sg_run_api, monkeypatch):
+    import json
+    import socket
+
+    client, catalog, profile = sg_run_api
+    root = "/api/v1/runs"
+    meta = client.post(root, json={"context_id": profile.target_id}).json()
+    path = root + "/" + meta["run_id"]
+    proposal = _sg_api_proposal(profile)["proposal"]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline batch attempted a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    catalog.clear()
+    body = {"format": "jsonl", "text": chr(10).join([
+        json.dumps(proposal), "", "not json", "{}",
+        json.dumps({**proposal, "target_url": "https://unrelated.example/health"}),
+    ])}
+
+    response = client.post(path + "/batch", json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+
+    assert result["run"] == meta
+    assert result["counts"] == {"ALLOW": 1, "DENY": 1,
+                                "DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
+    assert [row["row"] for row in result["rows"]] == [1, 3, 4, 5]
+    assert client.post(path + "/batch", json=body).json() == result
+    assert client.get(path).json() == meta
+
+    for invalid in ([], {}, {**body, "policy": {}}, {**body, "format": []},
+                    {**body, "text": []}, {"format": "json", "text": "[]"}):
+        assert client.post(path + "/batch", json=invalid).status_code == 400
+
+    assert client.delete(path).status_code == 200
+    assert client.post(path + "/batch", json=body).status_code == 404
+
+
+def test_sg_run_journal_batch(sg_run_journal):
+    client, profile, root = sg_run_journal
+    run_id = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()["run_id"]
+    before = {p: p.read_bytes() for p in root.rglob("*.json")}
+
+    response = client.post("/api/v1/runs/" + run_id + "/batch",
+                           json={"text": "{}", "format": "json"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "BATCH_JOURNAL_UNSUPPORTED"
+    assert before == {p: p.read_bytes() for p in root.rglob("*.json")}
