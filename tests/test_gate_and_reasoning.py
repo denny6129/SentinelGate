@@ -4284,6 +4284,8 @@ def test_sg_run_history_isolation(monkeypatch):
     assert b.evaluate(proposal)["rule_code"] == "DUPLICATE_ACTION"
     assert first == a.evaluate(proposal)
     assert a.run_id != b.run_id
+    assert a.describe()["context_digest"] != b.describe()["context_digest"]
+    assert a.describe()["context_digest"] == OfflineEvaluationRun(snapshot).describe()["context_digest"]
     assert first["run_id"] == a.run_id
     assert a.describe()["snapshot_history_count"] == 0
     assert b.describe()["snapshot_history_count"] == 1
@@ -4308,6 +4310,7 @@ def test_sg_run_evidence_isolation():
 
     assert a.describe()["snapshot_evidence_count"] == 1
     assert b.describe()["snapshot_evidence_count"] == 1
+    assert a.describe()["context_digest"] != b.describe()["context_digest"]
 
 
 def test_sg_run_copies_operator_inputs():
@@ -4327,11 +4330,17 @@ def test_sg_run_copies_operator_inputs():
 
     expected = run.evaluate(proposal)
 
+    digest = run.describe()["context_digest"]
+    altered = replace(profile, allowed_ip_cidrs=frozenset({"192.0.2.0/24"}))
+    assert OfflineEvaluationRun(EvaluationSnapshot(altered)).describe()["context_digest"] != digest
+
     methods.clear()
 
     metadata = run.describe()
     metadata["strategy_ids"].clear()
     metadata["policy_digest"] = "changed"
+    metadata["context_digest"] = "changed"
+    assert run.describe()["context_digest"] == digest
 
     assert run.evaluate(proposal) == expected
 

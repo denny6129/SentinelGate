@@ -499,6 +499,16 @@ class EvaluationSnapshot:
         object.__setattr__(self, "prior_fingerprints", frozenset(self.prior_fingerprints))
 
 
+def _digest(data) -> str:
+    def encode(value):
+        if isinstance(value, (set, frozenset)):
+            return sorted(value)
+        raise TypeError(f"Unsupported digest value: {type(value).__name__}")
+
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"), default=encode)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _policy_digest(policy: GatePolicyConfig) -> str:
     canonical = {
         "version": 1,
@@ -512,8 +522,7 @@ def _policy_digest(policy: GatePolicyConfig) -> str:
         "allowed_origins": sorted(policy.allowed_origins),
         "max_payload_length": policy.max_payload_length,
     }
-    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return _digest(canonical)
 
 
 _STAGE_CODES = {
@@ -615,6 +624,14 @@ class OfflineEvaluationRun:
         self._run_id = uuid4().hex
         self._schema_version = SCHEMA_VERSION
         self._strategies = StrategyRegistry.list_all()
+        from dataclasses import asdict
+
+        self._context_digest = _digest({
+            "version": 1,
+            "snapshot": asdict(self._snapshot),
+            "schema_version": self._schema_version,
+            "strategy_ids": sorted(self._strategies),
+        })
 
         self._policy_digest = _policy_digest(
             GatePolicyConfig.from_profile(self._snapshot.profile)
@@ -630,6 +647,7 @@ class OfflineEvaluationRun:
             "target_id": self._snapshot.profile.target_id,
             "schema_version": self._schema_version,
             "policy_digest": self._policy_digest,
+            "context_digest": self._context_digest,
             "strategy_ids": sorted(self._strategies),
             "mode": "offline",
             "snapshot_evidence_count": len(
