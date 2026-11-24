@@ -604,12 +604,28 @@ class OpenAICompatibleAdapter(ILLMProvider):
         max_output_tokens: Optional[int] = None,
         *, json_mode: Optional[bool] = None,
     ):
-        self.base_url = base_url or os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
-        self.api_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "ollama-local-key")
-        self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
-        self.timeout_seconds = timeout_seconds
         if json_mode is not None and type(json_mode) is not bool:
             raise ValueError("json_mode must be a boolean")
+
+        for name, value in (("base_url", base_url), ("model", model), ("api_key", api_key)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Explicit {name} is required")
+
+        # Never inherit another provider's credentials or endpoint.
+        self.base_url = base_url.strip()
+        self.model = model.strip()
+        self.api_key = api_key.strip()
+        endpoint = urlparse(self.base_url)
+        if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname
+                or endpoint.username is not None or endpoint.password is not None
+                or endpoint.query or endpoint.fragment
+                or any(ch.isspace() or ord(ch) < 32 for ch in self.base_url)):
+            raise ValueError("Invalid provider base_url")
+        if endpoint.scheme == "http" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("Provider base_url requires HTTPS or loopback HTTP")
+        if endpoint.port is not None and not 1 <= endpoint.port <= 65535:
+            raise ValueError("Invalid provider port")
+        self.timeout_seconds = timeout_seconds
         self.json_mode = (os.getenv("LLM_JSON_MODE", "true").strip().lower()
                           not in {"0", "false", "no"}) if json_mode is None else json_mode
         self.profile = profile or resolve_profile()

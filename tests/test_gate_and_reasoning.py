@@ -4565,3 +4565,57 @@ def test_sg_import_batch_evaluation(monkeypatch):
     ))
     assert evaluate_model_output(previous, valid)["rows"][0]["decision_result"]["rule_code"] == "DUPLICATE_ACTION"
     assert evaluate_model_output(run, "{}")["counts"]["VALIDATION_ERROR"] == 1
+
+
+def test_sg_provider_requires_explicit_settings(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import OpenAICompatibleAdapter, GroqLLMAdapter
+
+    calls = []
+    monkeypatch.setitem(sys.modules, "openai",
+                        SimpleNamespace(OpenAI=lambda **kw: calls.append(kw)))
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://legacy.example/v1")
+    monkeypatch.setenv("LLM_MODEL", "legacy-model")
+    monkeypatch.setenv("LLM_API_KEY", "legacy-test-key")
+
+    settings = {
+        "base_url": "https://provider.example/v1",
+        "api_key": "test-only",
+        "model": "unknown-model",
+        "profile": _sg_provider_portable_profile(),
+    }
+
+    for field in ("base_url", "api_key", "model"):
+        with pytest.raises(ValueError, match=field):
+            OpenAICompatibleAdapter(**{**settings, field: None})
+
+    for invalid in (
+        "https://user:pass@provider.example/v1",
+        "https://provider.example/v1?key=x",
+        "ftp://provider.example",
+        "http://provider.example/v1",
+        "https://provider.example:0/v1",
+    ):
+        with pytest.raises(ValueError):
+            OpenAICompatibleAdapter(**{**settings, "base_url": invalid})
+
+    assert not calls
+
+    adapter = OpenAICompatibleAdapter(**settings, json_mode=False)
+    assert calls[-1]["api_key"] == "test-only"
+    assert adapter.model == "unknown-model"
+    assert adapter.json_mode is False
+
+    local = OpenAICompatibleAdapter(**{
+        **settings, "base_url": "http://127.0.0.1:11434/v1",
+        "api_key": "local-only",
+    })
+    assert calls[-1]["base_url"] == local.base_url
+
+    # The named legacy preset still resolves its environment settings.
+    legacy = GroqLLMAdapter(profile=settings["profile"])
+    assert legacy.model == "legacy-model"
+    assert calls[-1]["api_key"] == "legacy-test-key"
+    assert calls[-1]["base_url"] == "https://legacy.example/v1"
