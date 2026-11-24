@@ -18,6 +18,7 @@ from contracts.schemas import (
     FindingTag,
     GateVerdict,
     ParamLocation,
+    ProposalInputError,
     TargetProfile,
     VulnClass,
     normalize_vuln_class,
@@ -293,7 +294,7 @@ def decode_model_output(text: str, *, format: str = "json") -> List[Dict[str, An
             return None, "INVALID_JSON"
 
     if format == "jsonl":
-        records = [(i, line) for i, line in enumerate(text.split("\\n"), 1)
+        records = [(i, line) for i, line in enumerate(text.split("\n"), 1)
                    if line.strip()]
         if len(records) > 256:
             raise ValueError("Import exceeds 256 records")
@@ -311,6 +312,25 @@ def decode_model_output(text: str, *, format: str = "json") -> List[Dict[str, An
     return [{"row": i, "data": item if isinstance(item, dict) else None,
              "error": error or (None if isinstance(item, dict) else "EXPECTED_OBJECT")}
             for i, item, error in entries]
+
+
+def normalize_model_output(text: str, *, format: str = "json") -> List[Dict[str, Any]]:
+    """Return one typed proposal or a structured error per imported record."""
+    results = []
+    for row in decode_model_output(text, format=format):
+        result = {"row": row["row"], "proposal": None,
+                  "error": row["error"], "error_field": None}
+        if row["error"] is not None:
+            result["status"] = "DECODE_ERROR"
+        else:
+            try:
+                result["proposal"] = ActionProposal.from_external_dict(row["data"])
+            except ProposalInputError as exc:
+                result.update(status="VALIDATION_ERROR", error=exc.code, error_field=exc.field)
+            else:
+                result["status"] = "VALID_PROPOSAL"
+        results.append(result)
+    return results
 
 
 class JSONProposalParser:

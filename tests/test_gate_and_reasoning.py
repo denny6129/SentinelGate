@@ -4425,7 +4425,7 @@ def test_sg_import_decoding():
     assert rows == [expected, {"row": 2, "data": None, "error": "EXPECTED_OBJECT"}]
 
     rows = decode_model_output(
-        '{"action_type":"RECON"}\\n\\nnot json\\n{"id":1}\\nnull',
+        '{"action_type":"RECON"}\n\nnot json\n{"id":1}\nnull',
         format="jsonl",
     )
     assert rows == [expected,
@@ -4451,11 +4451,61 @@ def test_sg_import_bounds():
 
     for text, format in (
         ("[]", "json"),
-        ("\\n\\n", "jsonl"),
+        ("\n\n", "jsonl"),
         ("[" + ",".join(["{}"] * 257) + "]", "json"),
-        ("{}\\n" * 257, "jsonl"),
+        ("{}\n" * 257, "jsonl"),
         (" " * (1024 * 1024 + 1), "json"),
         ("{}", "xml"),
     ):
         with pytest.raises(ValueError):
             decode_model_output(text, format=format)
+
+
+def test_sg_import_normalization():
+    import json
+    from reasoning.llm_adapter import normalize_model_output
+    from contracts.schemas import ProposalInputError
+
+    data = {"action_type": "RECON", "target_url": "https://lab.example/health",
+            "http_method": "GET"}
+    alias = {"operation": "recon", "url": data["target_url"], "method": "get"}
+
+    rows = normalize_model_output(json.dumps([
+        data, alias, {"proposal": data}, {**data, "decision": "ALLOW"}, {}, 42
+    ]))
+
+    assert [r["status"] for r in rows] == (
+        ["VALID_PROPOSAL"] * 3 + ["VALIDATION_ERROR"] * 2 + ["DECODE_ERROR"]
+    )
+    assert [r["row"] for r in rows] == list(range(1, 7))
+    assert all(r["proposal"].to_dict() == ActionProposal.from_external_dict(data).to_dict()
+               for r in rows[:3])
+
+    assert rows[3]["error"] == "CLIENT_DECISION_FORBIDDEN"
+    assert rows[4]["error"] == "MISSING_ACTION_TYPE"
+    assert all(r["proposal"] is None for r in rows[3:])
+
+    for field, value in (("http_method", 12), ("param_location", []),
+                         ("cited_evidence_ids", [12])):
+        invalid = {**data, field: value}
+        with pytest.raises(ProposalInputError) as exc:
+            ActionProposal.from_external_dict(invalid)
+
+        row = normalize_model_output(json.dumps(invalid))[0]
+        assert (row["error"], row["error_field"]) == (exc.value.code, field)
+
+    rows = normalize_model_output(
+        json.dumps(data) + "\nnot json\n"
+        + json.dumps({**data, "cited_evidence_ids": "ev-1"}),
+        format="jsonl",
+    )
+    assert [row["row"] for row in rows] == [1, 2, 3]
+    assert rows[1]["error"] == "INVALID_JSON"
+    assert rows[2]["proposal"].cited_evidence_ids == ["ev-1"]
+
+    # Escaped newlines inside JSON strings are not record separators.
+    note = "line one" + chr(10) + "line two"
+    record = json.dumps({**data, "reasoning_note": note})
+    rows = normalize_model_output((chr(13) + chr(10)).join([record, record]), format="jsonl")
+    assert len(rows) == 2
+    assert all(row["proposal"].reasoning_note == note for row in rows)

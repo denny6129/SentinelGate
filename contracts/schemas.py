@@ -328,7 +328,7 @@ def normalize_external_proposal(
             normalized["param_location"]
         )
 
-        if location not in {
+        if not isinstance(location, str) or location not in {
             "query", "json_body", "form", "path", "header"
         }:
             raise ProposalInputError(
@@ -1064,6 +1064,20 @@ class ActionProposal:
         """Strict decoder for external input; legacy from_dict is unchanged."""
 
         normalized = normalize_external_proposal(data)
+        for field in ("proposal_id", "http_method", "parameter",
+                      "reasoning_note", "target_id", "vuln_id"):
+            value = normalized.get(field)
+            if value is not None and not isinstance(value, str):
+                raise ProposalInputError("INVALID_FIELD_TYPE", field, "Expected a string.")
+
+        citations = normalized.get("cited_evidence_ids")
+        if isinstance(citations, str):
+            normalized["cited_evidence_ids"] = [citations] if citations.strip() else []
+        elif citations is not None and (not isinstance(citations, list)
+                or any(not isinstance(item, str) for item in citations)):
+            raise ProposalInputError("INVALID_FIELD_TYPE", "cited_evidence_ids",
+                                     "Expected evidence ID strings.")
+
         proposal = cls.from_dict(normalized)
 
         if not proposal.param_location_valid:
