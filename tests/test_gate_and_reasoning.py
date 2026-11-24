@@ -4286,6 +4286,13 @@ def test_sg_run_history_isolation(monkeypatch):
     assert a.run_id != b.run_id
     assert a.describe()["context_digest"] != b.describe()["context_digest"]
     assert a.describe()["context_digest"] == OfflineEvaluationRun(snapshot).describe()["context_digest"]
+    restored = OfflineEvaluationRun(snapshot, run_id=a.run_id)
+    assert restored.describe() == a.describe()
+    assert restored.evaluate(proposal) == first
+
+    with pytest.raises(ValueError, match="Invalid run ID"):
+        OfflineEvaluationRun(snapshot, run_id="../outside")
+
     assert first["run_id"] == a.run_id
     assert a.describe()["snapshot_history_count"] == 0
     assert b.describe()["snapshot_history_count"] == 1

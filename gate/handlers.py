@@ -576,7 +576,7 @@ def evaluate_preview(proposal: ActionProposal, snapshot: EvaluationSnapshot) -> 
 class OfflineEvaluationRun:
     """One process-local, decision-only experiment with pinned inputs."""
 
-    def __init__(self, snapshot: EvaluationSnapshot):
+    def __init__(self, snapshot: EvaluationSnapshot, *, run_id: Optional[str] = None):
         from uuid import uuid4
         from contracts.schemas import SCHEMA_VERSION
 
@@ -624,7 +624,11 @@ class OfflineEvaluationRun:
 
         # These inputs belong to this experiment, not to its caller.
         self._snapshot = deepcopy(snapshot)
-        self._run_id = uuid4().hex
+        if run_id is not None:
+            import re
+            if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+                raise ValueError("Invalid run ID")
+        self._run_id = uuid4().hex if run_id is None else run_id
         self._schema_version = SCHEMA_VERSION
         self._strategies = StrategyRegistry.list_all()
         self._context_digest = _digest(self.export_context())
