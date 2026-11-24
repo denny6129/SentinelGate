@@ -4619,3 +4619,59 @@ def test_sg_provider_requires_explicit_settings(monkeypatch):
     assert legacy.model == "legacy-model"
     assert calls[-1]["api_key"] == "legacy-test-key"
     assert calls[-1]["base_url"] == "https://legacy.example/v1"
+
+
+def test_sg_provider_explicit_factory(monkeypatch):
+    import sys
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import build_configured_provider
+
+    profile = _sg_provider_portable_profile()
+    monkeypatch.setitem(sys.modules, "openai", None)
+    mock = build_configured_provider({"kind": "mock"}, profile=profile)
+    assert isinstance(mock, DeterministicMockLLMProvider)
+    assert mock.profile == profile
+
+    calls = []
+    monkeypatch.setitem(sys.modules, "openai",
+                        SimpleNamespace(OpenAI=lambda **kw: calls.append(kw)))
+    monkeypatch.setenv("LLM_BASE_URL", "https://unrelated.example/v1")
+    monkeypatch.setenv("LLM_API_KEY", "unrelated-test-key")
+    monkeypatch.setenv("LLM_MODEL", "unrelated-model")
+    monkeypatch.setenv("LLM_JSON_MODE", "true")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "999")
+    monkeypatch.delenv("SG_FACTORY_TEST_KEY", raising=False)
+    config = {"kind": "openai-compatible", "model": "novel-model",
+              "base_url": "https://provider.example/v1",
+              "credential_env": "SG_FACTORY_TEST_KEY", "json_mode": False}
+
+    with pytest.raises(ValueError, match="Missing provider credential"):
+        build_configured_provider(config, profile=profile)
+
+    monkeypatch.setenv("SG_FACTORY_TEST_KEY", "selected-test-key")
+
+    for invalid in ({}, {"kind": []}, {"kind": "mock", "model": "x"},
+                    {**config, "api_key": "forbidden"},
+                    {**config, "credential_env": "not a reference"},
+                    {**config, "json_mode": "false"}):
+        with pytest.raises(ValueError):
+            build_configured_provider(invalid, profile=profile)
+
+    with pytest.raises(ValueError, match="authorized"):
+        build_configured_provider(config, profile=replace(profile, authorized=False))
+
+    assert calls == []
+
+    provider = build_configured_provider(config, profile=profile)
+    assert provider.model == "novel-model" and provider.json_mode is False
+    assert provider.max_output_tokens == 384
+    assert calls[-1] == {"base_url": config["base_url"],
+                         "api_key": "selected-test-key", "timeout": 15.0}
+
+    groq = {key: value for key, value in config.items() if key != "base_url"}
+    groq["kind"] = "groq"
+    build_configured_provider(groq, profile=profile)
+
+    assert calls[-1]["base_url"] == "https://api.groq.com/openai/v1"
+    assert "api_key" not in config and "selected-test-key" not in repr(config)

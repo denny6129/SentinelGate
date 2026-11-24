@@ -955,3 +955,39 @@ class DeterministicMockLLMProvider(ILLMProvider):
             cited_evidence_ids=[],
             reasoning_note="Surface exhausted.",
         )
+
+
+def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile) -> ILLMProvider:
+    """Construct a provider from trusted operator settings, without making requests."""
+    if not isinstance(profile, TargetProfile) or not profile.authorized:
+        raise ValueError("Expected an authorized target profile")
+    if not isinstance(config, dict):
+        raise ValueError("Expected provider configuration object")
+
+    kind = config.get("kind")
+    if kind == "mock" and set(config) == {"kind"}:
+        return DeterministicMockLLMProvider(profile=profile)
+    if kind not in ("groq", "openai-compatible"):
+        raise ValueError("Unsupported provider kind")
+
+    fields = {"kind", "model", "credential_env", "json_mode"}
+    if kind == "openai-compatible":
+        fields.add("base_url")
+    if set(config) != fields:
+        raise ValueError("Invalid provider configuration fields")
+    if type(config["json_mode"]) is not bool:
+        raise ValueError("json_mode must be a boolean")
+
+    reference = config["credential_env"]
+    if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", reference):
+        raise ValueError("Invalid credential_env reference")
+    key = os.getenv(reference)
+    if not key or not key.strip():
+        raise ValueError("Missing provider credential")
+
+    # Named presets must not silently inherit another provider's endpoint.
+    endpoint = ("https://api.groq.com/openai/v1" if kind == "groq"
+                else config["base_url"])
+    return OpenAICompatibleAdapter(base_url=endpoint, api_key=key, model=config["model"],
+                                   profile=profile, json_mode=config["json_mode"],
+                                   timeout_seconds=15.0, max_output_tokens=384)
