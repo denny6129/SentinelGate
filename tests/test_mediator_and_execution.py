@@ -2243,3 +2243,186 @@ def test_sg_readonly_http_refuses_forged_gate_decision():
 
     assert response.status_code == 400
     assert response.json()["detail"]["code"] == "CLIENT_DECISION_FORBIDDEN"
+
+# Operator-configured offline contexts, independent of live execution scope.
+def _sg_write_preview_file(root, name, target_id, host):
+    import json
+
+    path = root / name
+
+    path.write_text(json.dumps({
+        "version": 1,
+        "target_id": target_id,
+        "base_url": f"https://{host}",
+        "authorized": True,
+        "allowed_origins": [f"https://{host}"],
+        "allowed_methods": ["GET"],
+        "max_payload_length": 512,
+    }), encoding="utf-8")
+
+    return path
+
+
+@pytest.fixture
+def sg_offline_catalog(tmp_path, monkeypatch):
+    import main
+
+    _sg_write_preview_file(
+        tmp_path, "a.json", "sg-catalog", "catalog.example"
+    )
+    _sg_write_preview_file(
+        tmp_path, "b.json", "sg-tickets", "tickets.example"
+    )
+
+    profiles = main._load_preview_profiles(
+        str(tmp_path),
+        set(main.TARGET_PROFILES) | {main.active_profile.target_id},
+    )
+
+    monkeypatch.setattr(main, "_FILE_PREVIEW_PROFILES", profiles)
+
+    return profiles
+
+
+@pytest.mark.parametrize("context_id,host", [
+    ("sg-catalog", "catalog.example"),
+    ("sg-tickets", "tickets.example"),
+])
+def test_sg_file_context_evaluation(
+    sg_offline_catalog, monkeypatch, context_id, host
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline context attempted execution")
+
+    monkeypatch.setattr(
+        main.mediator, "evaluate_and_execute", forbidden
+    )
+    monkeypatch.setattr(
+        main.http_client, "send_request", forbidden
+    )
+
+    live_profile = main.active_profile
+    registered = dict(main.TARGET_PROFILES)
+
+    body = {
+        "context_id": context_id,
+        "proposal": {
+            "proposal_id": "offline-catalog-01",
+            "action_type": "RECON",
+            "target_id": context_id,
+            "target_url": f"https://{host}/health",
+            "http_method": "GET",
+        },
+    }
+
+    client = TestClient(main.app)
+
+    response = client.post("/api/v1/evaluate", json=body)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["decision"] == "ALLOW"
+    assert response.json() == client.post(
+        "/api/v1/evaluate", json=body
+    ).json()
+
+    body["proposal"]["target_url"] = (
+        "https://unrelated.example/health"
+    )
+
+    response = client.post("/api/v1/evaluate", json=body)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["decision"] == "DENY"
+    assert main.active_profile is live_profile
+    assert main.TARGET_PROFILES == registered
+    assert context_id not in registered
+
+
+def test_sg_file_contexts_no_legacy_fallback(sg_offline_catalog):
+    import main
+    from fastapi.testclient import TestClient
+
+    client = TestClient(main.app)
+
+    listing = client.get("/api/v1/evaluation-contexts").json()
+
+    assert listing["source"] == "file"
+    assert [
+        x["context_id"] for x in listing["contexts"]
+    ] == ["sg-catalog", "sg-tickets"]
+
+    response = client.post("/api/v1/evaluate", json={
+        "context_id": main.active_profile.target_id,
+        "proposal": {},
+    })
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "UNKNOWN_CONTEXT_ID"
+
+
+def test_sg_file_contexts_legacy_compatibility(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "_FILE_PREVIEW_PROFILES", None)
+
+    data = TestClient(main.app).get(
+        "/api/v1/evaluation-contexts"
+    ).json()
+
+    assert data["source"] == "legacy"
+    assert main.active_profile.target_id in {
+        x["context_id"] for x in data["contexts"]
+    }
+
+    assert main._load_preview_profiles(None, set()) is None
+
+
+@pytest.mark.parametrize("kind", [
+    "duplicate",
+    "reserved",
+    "empty",
+    "missing",
+    "invalid",
+    "blank",
+])
+def test_sg_file_contexts_invalid_configuration(tmp_path, kind):
+    import main
+
+    reserved = set(main.TARGET_PROFILES) | {
+        main.active_profile.target_id
+    }
+    directory = str(tmp_path)
+
+    if kind == "duplicate":
+        _sg_write_preview_file(
+            tmp_path, "a.json", "same", "one.example"
+        )
+        _sg_write_preview_file(
+            tmp_path, "b.json", "same", "two.example"
+        )
+
+    elif kind == "reserved":
+        _sg_write_preview_file(
+            tmp_path,
+            "a.json",
+            main.active_profile.target_id,
+            "one.example",
+        )
+
+    elif kind == "missing":
+        directory = str(tmp_path / "missing")
+
+    elif kind == "invalid":
+        (tmp_path / "invalid.json").write_text(
+            "{}", encoding="utf-8"
+        )
+
+    elif kind == "blank":
+        directory = " "
+
+    with pytest.raises(ValueError):
+        main._load_preview_profiles(directory, reserved)

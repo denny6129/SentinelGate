@@ -67,6 +67,69 @@ active_profile = resolve_profile(os.getenv("TARGET_PROFILE_ID"))
 target_url = active_profile.base_url
 
 
+# File-backed contexts are offline-only and never enter the execution registry.
+def _load_preview_profiles(directory, reserved_ids):
+    from types import MappingProxyType
+    from contracts.schemas import load_target_profile
+
+    if directory is None:
+        return None
+    if not directory.strip():
+        raise ValueError("Empty SENTINELGATE_PREVIEW_PROFILE_DIR")
+
+    root = pathlib.Path(directory)
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError("Preview profile directory must be an existing absolute path")
+
+    files = sorted(root.glob("*.json"))
+    if not files or len(files) > 64:
+        raise ValueError("Expected 1 to 64 JSON profile files")
+
+    profiles = {}
+
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Invalid profile file: {path.name}")
+
+        profile = load_target_profile(path)
+
+        if profile.target_id in reserved_ids or profile.target_id in profiles:
+            raise ValueError(f"Conflicting profile ID: {profile.target_id}")
+
+        profiles[profile.target_id] = profile
+
+    return MappingProxyType(profiles)
+
+
+_FILE_PREVIEW_PROFILES = _load_preview_profiles(
+    os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"),
+    set(TARGET_PROFILES) | {active_profile.target_id},
+)
+
+
+def _preview_profiles():
+    if _FILE_PREVIEW_PROFILES is not None:
+        return _FILE_PREVIEW_PROFILES
+
+    # Compatibility mode only when no file directory was selected.
+    return {**TARGET_PROFILES, active_profile.target_id: active_profile}
+
+
+@app.get("/api/v1/evaluation-contexts")
+def list_evaluation_contexts():
+    source = "file" if _FILE_PREVIEW_PROFILES is not None else "legacy"
+
+    return {
+        "source": source,
+        "contexts": [
+            {"context_id": key, "target_id": profile.target_id}
+            for key, profile in sorted(_preview_profiles().items())
+            if profile.authorized
+        ],
+    }
+
+
+
 def _instantiate_groq_adapter(api_key: str, model: str, profile: Any) -> ILLMProvider:
     base_url = (os.getenv("LLM_BASE_URL") or "").strip()
     kwargs: Dict[str, Any] = {"api_key": api_key, "model": model, "profile": profile}
@@ -238,9 +301,7 @@ def evaluate_readonly(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
     # Only server-registered target profiles can be selected.
     # Versioned custom profiles arrive with PR 3.
-    available = dict(TARGET_PROFILES)
-    available[active_profile.target_id] = active_profile
-    profile = available.get(context_id)
+    profile = _preview_profiles().get(context_id)
 
     if profile is None or not profile.authorized:
         raise HTTPException(

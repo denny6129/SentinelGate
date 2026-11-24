@@ -22,3 +22,39 @@ sentinelgate/
 ├── Dockerfile              # Container build definition for the SentinelGate service
 ├── docker-compose.yml      # Spins up SentinelGate + OWASP Juice Shop (target-app) on an isolated network
 └── main.py                 # FastAPI entrypoint running the Reason -> Gate -> Execute -> Store loop
+
+
+## Offline evaluation with custom profiles
+
+The operator can set `SENTINELGATE_PREVIEW_PROFILE_DIR` to the absolute path of
+an existing directory containing 1 to 64 version 1 JSON profiles before starting
+SentinelGate. The service loads the files once at startup. Restart to change
+this catalog. Invalid files, an empty catalog, or duplicate IDs (including IDs
+reserved by the live registry) stop startup. If the variable is unset, the
+legacy preview contexts remain available for compatibility.
+
+For example, create a directory outside the repository and save `catalog.json`:
+
+```json
+{
+  "version": 1,
+  "target_id": "catalog-offline",
+  "base_url": "https://catalog.example",
+  "authorized": true,
+  "allowed_origins": ["https://catalog.example"],
+  "allowed_methods": ["GET"],
+  "max_payload_length": 512
+}
+```
+
+In PowerShell set `$env:SENTINELGATE_PREVIEW_PROFILE_DIR` to that directory and
+start the API with `py -m uvicorn main:app --host 127.0.0.1 --port 8000`.
+
+`GET /api/v1/evaluation-contexts` lists the selected offline context IDs.
+
+`POST /api/v1/evaluate` takes `context_id` and a `proposal` object. File profiles
+are authoritative for this endpoint when configured; there is no legacy fallback.
+
+No target request is sent by this endpoint. The catalog does not configure the
+live executor or alter its authorization. The legacy execution setup remains
+separate; standalone offline startup is a later milestone.
