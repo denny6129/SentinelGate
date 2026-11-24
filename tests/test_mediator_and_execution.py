@@ -3260,14 +3260,71 @@ def test_sg_run_api_batch(sg_run_api, monkeypatch):
     assert client.post(path + "/batch", json=body).status_code == 404
 
 
-def test_sg_run_journal_batch(sg_run_journal):
+def test_sg_run_journal_batch(sg_run_journal, monkeypatch):
+    import json
+    import main
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
     client, profile, root = sg_run_journal
-    run_id = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()["run_id"]
+    request = {"context_id": profile.target_id}
+    meta = client.post("/api/v1/runs", json=request).json()
+    path = "/api/v1/runs/" + meta["run_id"]
+    proposal = _sg_api_proposal(profile)
+    assert client.post(path + "/evaluate", json=proposal).status_code == 200
+
+    body = {"format": "jsonl", "text": chr(10).join([
+        json.dumps(proposal["proposal"]), "not json", "{}",
+        json.dumps({**proposal["proposal"], "target_url": "https://unrelated.example/health"}),
+    ])}
+
     before = {p: p.read_bytes() for p in root.rglob("*.json")}
 
-    response = client.post("/api/v1/runs/" + run_id + "/batch",
-                           json={"text": "{}", "format": "json"})
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise OSError("simulated write failure")
 
-    assert response.status_code == 409
-    assert response.json()["detail"]["code"] == "BATCH_JOURNAL_UNSUPPORTED"
+        patch.setattr(EvidenceRepository, "save_evidence", fail)
+        assert client.post(path + "/batch", json=body).status_code == 503
+
     assert before == {p: p.read_bytes() for p in root.rglob("*.json")}
+
+    with monkeypatch.context() as patch:
+        from reasoning import llm_adapter
+
+        patch.setattr(llm_adapter, "evaluate_model_output",
+                      lambda *a, **kw: {"oversized": "x" * (512 * 1024)})
+        assert client.post(path + "/batch", json=body).status_code == 413
+
+    assert before == {p: p.read_bytes() for p in root.rglob("*.json")}
+
+    response = client.post(path + "/batch", json=body)
+    assert response.status_code == 200, response.text
+
+    files = set(root.rglob("*.json")) - before.keys()
+    assert len(files) == 1
+
+    file = files.pop()
+    event = json.loads(file.read_text(encoding="utf-8"))
+
+    assert event["status"] == "RUN_BATCH"
+    assert event["batch_result"] == response.json()
+    assert event["observed_http_response"] is False
+    assert not EvidenceRepository(storage_dir=str(file.parent)).get_evidence_records()
+
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=root)
+
+    with TestClient(app) as restarted:
+        report = restarted.get(path + "/report").json()
+        assert report["decision_counts"] == {"ALLOW": 2, "DENY": 1}
+        assert report["decision_events"] == 3 and report["batch_events"] == 1
+        assert report["input_error_counts"] == {"DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
+
+        assert restarted.post(path + "/restore", json=request).status_code == 200
+        assert restarted.post(path + "/batch", json=body).status_code == 200
+        assert restarted.get(path + "/report").json()["batch_events"] == 2
+
+        event["batch_result"]["counts"]["ALLOW"] += 1
+        file.write_text(json.dumps(event), encoding="utf-8")
+        assert restarted.get(path + "/report").status_code == 409

@@ -130,7 +130,7 @@ def _read_offline_run_journal(audit_root, run_id):
         raise ValueError("Unsafe run directory")
 
     metadata = context = None
-    decisions = []
+    decisions, batches = [], []
     closed = 0
     targets = set()
     total_bytes = 0
@@ -177,6 +177,8 @@ def _read_offline_run_journal(audit_root, run_id):
                 raise ValueError("Inconsistent target ID")
         elif status == "RUN_DECISION":
             decisions.append(event)
+        elif status == "RUN_BATCH":
+            batches.append(event.get("batch_result"))
         elif status == "RUN_CLOSED":
             closed += 1
         else:
@@ -202,17 +204,53 @@ def _read_offline_run_journal(audit_root, run_id):
             raise ValueError("Run context fingerprint mismatch")
 
     counts = {"ALLOW": 0, "DENY": 0}
+    errors = {"DECODE_ERROR": 0, "VALIDATION_ERROR": 0}
 
-    for event in decisions:
-        result = event.get("decision_result")
+    def decision_key(result):
         if (not isinstance(result, dict)
-                or event.get("target_id") != metadata["target_id"]
                 or any(result.get(key) != metadata[key] for key in keys)
                 or result.get("decision") not in ("ALLOW", "DENY")
                 or result.get("approved") is not (result.get("decision") == "ALLOW")):
             raise ValueError("Inconsistent run decision")
+        return result["decision"]
 
-        counts[result["decision"]] += 1
+    for event in decisions:
+        counts[decision_key(event.get("decision_result"))] += 1
+
+    for batch in batches:
+        if not isinstance(batch, dict) or batch.get("run") != metadata:
+            raise ValueError("Inconsistent batch context")
+        rows = batch.get("rows")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 256:
+            raise ValueError("Invalid batch rows")
+
+        actual = dict.fromkeys((*counts, *errors), 0)
+        previous = 0
+
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("row")) is not int or row["row"] <= previous:
+                raise ValueError("Invalid batch row number")
+            previous = row["row"]
+            status = row.get("status")
+            result = row.get("decision_result")
+
+            if status == "GATE_DECISION" and row.get("error") is None:
+                actual[decision_key(result)] += 1
+            elif (status in ("DECODE_ERROR", "VALIDATION_ERROR") and result is None
+                  and isinstance(row.get("error"), str) and row["error"]):
+                actual[status] += 1
+            else:
+                raise ValueError("Invalid batch row outcome")
+
+        stored = batch.get("counts")
+        if (not isinstance(stored, dict) or stored != actual
+                or any(type(value) is not int for value in stored.values())):
+            raise ValueError("Inconsistent batch counts")
+
+        for key in counts:
+            counts[key] += actual[key]
+        for key in errors:
+            errors[key] += actual[key]
 
     integrity = verify_audit_directory(folder)
 
@@ -220,8 +258,9 @@ def _read_offline_run_journal(audit_root, run_id):
         **{key: metadata[key] for key in keys},
         "mode": "offline",
         "closed": bool(closed),
-        "decision_events": len(decisions),
+        "decision_events": sum(counts.values()),
         "decision_counts": counts,
+        "batch_events": len(batches), "input_error_counts": errors,
         "http_observed": 0,
         "integrity_state": integrity["state"],
         "signature_valid": integrity["signature_valid"],
