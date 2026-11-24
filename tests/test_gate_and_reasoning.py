@@ -4340,6 +4340,10 @@ def test_sg_run_copies_operator_inputs():
     metadata["strategy_ids"].clear()
     metadata["policy_digest"] = "changed"
     metadata["context_digest"] = "changed"
+    exported = run.export_context()
+    assert exported["snapshot"]["profile"]["allowed_methods"] == ["GET"]
+    exported["snapshot"]["profile"]["allowed_methods"].clear()
+    assert run.export_context()["snapshot"]["profile"]["allowed_methods"] == ["GET"]
     assert run.describe()["context_digest"] == digest
 
     assert run.evaluate(proposal) == expected

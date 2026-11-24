@@ -499,14 +499,17 @@ class EvaluationSnapshot:
         object.__setattr__(self, "prior_fingerprints", frozenset(self.prior_fingerprints))
 
 
-def _digest(data) -> str:
+def _canonical_json(data) -> str:
     def encode(value):
         if isinstance(value, (set, frozenset)):
             return sorted(value)
         raise TypeError(f"Unsupported digest value: {type(value).__name__}")
 
-    payload = json.dumps(data, sort_keys=True, separators=(",", ":"), default=encode)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), default=encode)
+
+
+def _digest(data) -> str:
+    return hashlib.sha256(_canonical_json(data).encode("utf-8")).hexdigest()
 
 
 def _policy_digest(policy: GatePolicyConfig) -> str:
@@ -624,14 +627,7 @@ class OfflineEvaluationRun:
         self._run_id = uuid4().hex
         self._schema_version = SCHEMA_VERSION
         self._strategies = StrategyRegistry.list_all()
-        from dataclasses import asdict
-
-        self._context_digest = _digest({
-            "version": 1,
-            "snapshot": asdict(self._snapshot),
-            "schema_version": self._schema_version,
-            "strategy_ids": sorted(self._strategies),
-        })
+        self._context_digest = _digest(self.export_context())
 
         self._policy_digest = _policy_digest(
             GatePolicyConfig.from_profile(self._snapshot.profile)
@@ -640,6 +636,17 @@ class OfflineEvaluationRun:
     @property
     def run_id(self) -> str:
         return self._run_id
+
+    def export_context(self) -> dict:
+        """JSON-compatible copy of the pinned decision inputs."""
+        from dataclasses import asdict
+
+        return json.loads(_canonical_json({
+            "version": 1,
+            "snapshot": asdict(self._snapshot),
+            "schema_version": self._schema_version,
+            "strategy_ids": sorted(self._strategies),
+        }))
 
     def describe(self) -> dict:
         return {
