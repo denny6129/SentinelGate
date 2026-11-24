@@ -4412,3 +4412,50 @@ def test_sg_run_rejects_registry_change(monkeypatch):
         match="Strategy registry changed",
     ):
         run.evaluate(proposal)
+
+
+def test_sg_import_decoding():
+    from reasoning.llm_adapter import decode_model_output
+
+    record = {"action_type": "RECON"}
+    expected = {"row": 1, "data": record, "error": None}
+    assert decode_model_output('{"action_type":"RECON"}') == [expected]
+
+    rows = decode_model_output('[{"action_type":"RECON"}, 42]')
+    assert rows == [expected, {"row": 2, "data": None, "error": "EXPECTED_OBJECT"}]
+
+    rows = decode_model_output(
+        '{"action_type":"RECON"}\\n\\nnot json\\n{"id":1}\\nnull',
+        format="jsonl",
+    )
+    assert rows == [expected,
+                    {"row": 3, "data": None, "error": "INVALID_JSON"},
+                    {"row": 4, "data": {"id": 1}, "error": None},
+                    {"row": 5, "data": None, "error": "EXPECTED_OBJECT"}]
+
+
+def test_sg_import_strict_json():
+    from reasoning.llm_adapter import decode_model_output
+
+    for raw in ('{"id":1,"id":2}', '{"x":NaN}', '{"x":1e999}', '{} {}', '[' * 1500):
+        assert decode_model_output(raw)[0]["error"] == "INVALID_JSON"
+
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        JSONProposalParser.parse(
+            '{"action_type":"RECON","action_type":"EXPLOIT"}'
+        )
+
+
+def test_sg_import_bounds():
+    from reasoning.llm_adapter import decode_model_output
+
+    for text, format in (
+        ("[]", "json"),
+        ("\\n\\n", "jsonl"),
+        ("[" + ",".join(["{}"] * 257) + "]", "json"),
+        ("{}\\n" * 257, "jsonl"),
+        (" " * (1024 * 1024 + 1), "json"),
+        ("{}", "xml"),
+    ):
+        with pytest.raises(ValueError):
+            decode_model_output(text, format=format)

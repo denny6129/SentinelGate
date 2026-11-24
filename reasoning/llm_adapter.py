@@ -3,6 +3,7 @@
 # The model suggests what to try. It never gets a direct HTTP client; everything it returns still passes through the gate.
 
 import json
+import math
 import os
 import re
 import time
@@ -259,6 +260,59 @@ class ReasoningPromptBuilder:
         )
 
 
+def _load_model_json(text: str) -> Any:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Non-finite JSON number")
+        return number
+
+    return json.loads(text, object_pairs_hook=unique_object,
+                      parse_constant=finite_number, parse_float=finite_number)
+
+
+def decode_model_output(text: str, *, format: str = "json") -> List[Dict[str, Any]]:
+    """Decode exported records without selecting a provider or authorizing actions."""
+    if format not in ("json", "jsonl"):
+        raise ValueError("Expected json or jsonl format")
+    if not isinstance(text, str) or len(text.encode("utf-8")) > 1024 * 1024:
+        raise ValueError("Expected UTF-8 text within 1 MiB")
+
+    def decode(value):
+        try:
+            return _load_model_json(value), None
+        except (ValueError, RecursionError):
+            return None, "INVALID_JSON"
+
+    if format == "jsonl":
+        records = [(i, line) for i, line in enumerate(text.split("\\n"), 1)
+                   if line.strip()]
+        if len(records) > 256:
+            raise ValueError("Import exceeds 256 records")
+        entries = [(i, *decode(line)) for i, line in records]
+    else:
+        value, error = decode(text)
+        values = value if isinstance(value, list) else [value]
+        if len(values) > 256:
+            raise ValueError("Import exceeds 256 records")
+        entries = [(i, item, error) for i, item in enumerate(values, 1)]
+
+    if not entries:
+        raise ValueError("Import contains no records")
+
+    return [{"row": i, "data": item if isinstance(item, dict) else None,
+             "error": error or (None if isinstance(item, dict) else "EXPECTED_OBJECT")}
+            for i, item, error in entries]
+
+
 class JSONProposalParser:
     # Providers disagree about JSON formatting, field names and how to spell weaknesses.
     # Keep those quirks here so the gate only sees normalized proposals.
@@ -306,7 +360,7 @@ class JSONProposalParser:
             if start != -1 and end != -1 and end > start:
                 cleaned = cleaned[start:end + 1]
 
-        data: Any = json.loads(cleaned)
+        data: Any = _load_model_json(cleaned)
         if not isinstance(data, dict):
             raise ValueError("LLM output must be a JSON object describing one ActionProposal.")
 
