@@ -3307,6 +3307,21 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
 
         return run.describe()
 
+    @application.get(root + "/{run_id}/report")
+    def get_run_report(run_id: str):
+        from reporting.session_catalog import read_offline_run_report
+
+        if audit_root is None:
+            raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"})
+
+        with lock:
+            try:
+                return read_offline_run_report(audit_root, run_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"}) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+
     @application.get(root + "/{run_id}")
     def get_run(run_id: str):
         return lookup(run_id)[0].describe()

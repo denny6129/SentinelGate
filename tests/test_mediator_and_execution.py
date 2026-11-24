@@ -2581,6 +2581,7 @@ with ExitStack() as stack:
             "/api/v1/runs",
             "/api/v1/runs/{run_id}",
             "/api/v1/runs/{run_id}/evaluate",
+            "/api/v1/runs/{run_id}/report",
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -3014,3 +3015,85 @@ def test_sg_run_journal_requires_absolute_existing_root(tmp_path):
             main._mount_offline_run_routes(FastAPI(), audit_root=invalid)
 
     assert not list(tmp_path.iterdir())
+
+
+def test_sg_run_report_after_restart(sg_run_journal, monkeypatch):
+    import main
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from reporting.integrity_manifest import seal_audit_directory, KEY_ENV
+    from reporting.session_catalog import read_offline_run_report
+
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+
+    a, b = [client.post(base, json={"context_id": profile.target_id}).json()["run_id"]
+            for _ in range(2)]
+
+    body = _sg_api_proposal(profile)
+    path = base + "/" + a
+
+    assert client.post(path + "/evaluate", json=body).status_code == 200
+
+    body["proposal"]["target_url"] = "https://unrelated.example/health"
+    assert client.post(path + "/evaluate", json=body).json()["decision"] == "DENY"
+    assert client.delete(path).status_code == 200
+
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*.json")}
+
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=root)
+
+    with TestClient(app) as restarted:
+        assert restarted.get(path).status_code == 404
+        result = restarted.get(path + "/report")
+        assert result.status_code == 200, result.text
+
+        report = result.json()
+        assert report["run_id"] == a and report["closed"] is True
+        assert report["decision_counts"] == {"ALLOW": 1, "DENY": 1}
+        assert report["http_observed"] == 0
+        assert report["integrity_state"] == "UNSEALED"
+
+        other = restarted.get(base + "/" + b + "/report").json()
+        assert other["decision_events"] == 0 and other["closed"] is False
+
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*.json")}
+
+    # The reader also supports the existing signed-session tools.
+    monkeypatch.setenv(KEY_ENV, "test-key-" * 4)
+    seal_audit_directory(root / a)
+
+    assert read_offline_run_report(root, a)["integrity_state"] == "VERIFIED"
+
+    file = next((root / a).glob("*.json"))
+    event = json.loads(file.read_text(encoding="utf-8"))
+    event["timestamp"] = "changed"
+    file.write_text(json.dumps(event), encoding="utf-8")
+
+    assert read_offline_run_report(root, a)["integrity_state"] == "MISMATCH"
+
+
+def test_sg_run_report_rejects_invalid_journal(sg_run_journal):
+    import json
+    from reporting.session_catalog import read_offline_run_report
+
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+
+    with pytest.raises(ValueError, match="Invalid run ID"):
+        read_offline_run_report(root, "../outside")
+
+    assert client.get(base + "/" + "f" * 32 + "/report").status_code == 404
+    assert not list(root.iterdir())
+
+    run_id = client.post(base, json={"context_id": profile.target_id}).json()["run_id"]
+    path = base + "/" + run_id + "/report"
+
+    file = next((root / run_id).glob("*.json"))
+    event = json.loads(file.read_text(encoding="utf-8"))
+    event["run_id"] = "f" * 32
+    file.write_text(json.dumps(event), encoding="utf-8")
+
+    assert client.get(path).status_code == 409

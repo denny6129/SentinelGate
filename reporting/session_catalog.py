@@ -109,3 +109,109 @@ def list_session_integrity(
             "of the original events."
         ),
     }
+
+
+def read_offline_run_report(audit_root, run_id):
+    """Read an existing offline journal; never create or resume a run."""
+    import json
+    from reporting.integrity_manifest import MANIFEST_NAME
+
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("Invalid run ID")
+
+    root = Path(audit_root)
+    folder = root / run_id
+
+    if root.resolve(strict=True) != root or folder.is_symlink():
+        raise ValueError("Unsafe audit path")
+    if not folder.is_dir():
+        raise FileNotFoundError("Run journal not found")
+    if folder.resolve(strict=True) != folder:
+        raise ValueError("Unsafe run directory")
+
+    metadata = None
+    decisions = []
+    closed = 0
+    targets = set()
+    total_bytes = 0
+
+    for entry in folder.iterdir():
+        if entry.name != MANIFEST_NAME and entry.suffix != ".json":
+            continue
+
+        if entry.is_symlink() or not entry.is_file() or entry.resolve(strict=True) != entry:
+            raise ValueError("Unsafe journal entry")
+
+        size = entry.stat().st_size
+        total_bytes += size
+
+        if size > 1024 * 1024 or total_bytes > 32 * 1024 * 1024:
+            raise ValueError("Journal exceeds report size limit")
+
+        if entry.name == MANIFEST_NAME:
+            continue
+
+        event = json.loads(entry.read_text(encoding="utf-8"))
+
+        if (not isinstance(event, dict) or event.get("run_id") != run_id
+                or event.get("mode") != "offline"
+                or event.get("observed_http_response") is not False):
+            raise ValueError("Invalid or foreign run event")
+
+        target_id = event.get("target_id")
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError("Invalid target ID")
+        targets.add(target_id)
+
+        status = event.get("status")
+
+        if status == "RUN_CREATED" and metadata is None:
+            metadata = event.get("metadata")
+            if not isinstance(metadata, dict):
+                raise ValueError("Invalid run metadata")
+            if metadata.get("target_id") != event.get("target_id"):
+                raise ValueError("Inconsistent target ID")
+        elif status == "RUN_DECISION":
+            decisions.append(event)
+        elif status == "RUN_CLOSED":
+            closed += 1
+        else:
+            raise ValueError("Unexpected run event")
+
+    if metadata is None or closed > 1:
+        raise ValueError("Incomplete or ambiguous run journal")
+
+    keys = ("run_id", "target_id", "schema_version", "policy_digest")
+
+    if (metadata.get("run_id") != run_id or metadata.get("mode") != "offline"
+            or type(metadata.get("schema_version")) is not int
+            or any(not isinstance(metadata.get(key), str) or not metadata[key]
+                   for key in ("run_id", "target_id", "policy_digest"))
+            or targets != {metadata["target_id"]}):
+        raise ValueError("Invalid run metadata")
+
+    counts = {"ALLOW": 0, "DENY": 0}
+
+    for event in decisions:
+        result = event.get("decision_result")
+        if (not isinstance(result, dict)
+                or event.get("target_id") != metadata["target_id"]
+                or any(result.get(key) != metadata[key] for key in keys)
+                or result.get("decision") not in ("ALLOW", "DENY")
+                or result.get("approved") is not (result.get("decision") == "ALLOW")):
+            raise ValueError("Inconsistent run decision")
+
+        counts[result["decision"]] += 1
+
+    integrity = verify_audit_directory(folder)
+
+    return {
+        **{key: metadata[key] for key in keys},
+        "mode": "offline",
+        "closed": bool(closed),
+        "decision_events": len(decisions),
+        "decision_counts": counts,
+        "http_observed": 0,
+        "integrity_state": integrity["state"],
+        "signature_valid": integrity["signature_valid"],
+    }
