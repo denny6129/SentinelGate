@@ -11,9 +11,53 @@ from reporting.campaign_outcomes import (
 
 
 from collections import Counter
+from evidence_store.repository import EvidenceRepository
 from hashlib import sha256
 import json
 from typing import Any, Dict, Iterable
+
+
+# Use the same structural validation as the evidence repository.
+_AUDIT_ONLY = (
+    "SYNTHETIC_FIXTURE",
+    "RECORDED_REPLAY",
+    "UNKNOWN_LEGACY",
+)
+
+_PROVENANCE_CLASSES = (
+    "HTTP_RESPONSE",
+    *_AUDIT_ONLY,
+    "UNVERIFIED_HTTP_CLAIM",
+)
+
+
+def _explicit_audit_only(event):
+    return event.get("evidence_provenance") in _AUDIT_ONLY
+
+
+def _report_provenance(event):
+    if not isinstance(event, dict):
+        return None
+
+    label = event.get("evidence_provenance")
+
+    if _explicit_audit_only(event):
+        return label
+
+    status = str(event.get("status") or "").upper()
+
+    if label == "HTTP_RESPONSE" or (
+        status in {"EXECUTED", "RECORD"}
+        and event.get("observed_http_response") is True
+    ):
+        if EvidenceRepository._dict_to_evidence_record(event) is not None:
+            return "HTTP_RESPONSE"
+        return "UNVERIFIED_HTTP_CLAIM"
+
+    if status in {"EXECUTED", "RECORD"}:
+        return "UNKNOWN_LEGACY"
+
+    return None
 
 
 def build_audit_report(
@@ -47,6 +91,7 @@ def build_audit_report(
         "other": 0,
     }
 
+    provenance_counts = dict.fromkeys(_PROVENANCE_CLASSES, 0)
     rejected_stages = Counter()
     observed_tags = Counter()
     observed_ids = set()
@@ -57,6 +102,16 @@ def build_audit_report(
             continue
 
         status = str(event.get("status") or "").upper()
+
+        provenance = _report_provenance(event)
+
+        if provenance is not None:
+            provenance_counts[provenance] += 1
+
+        if _explicit_audit_only(event):
+            key = "legacy_or_unverified" if status == "EXECUTED" else "other"
+            counts[key] += 1
+            continue
 
         if status == "REJECTED":
             counts["gate_rejected"] += 1
@@ -76,28 +131,7 @@ def build_audit_report(
             if not isinstance(execution, dict):
                 execution = {}
 
-            code = execution.get(
-                "status_code",
-                event.get("status_code"),
-            )
-
-            error = (
-                execution.get("error")
-                or event.get("error")
-            )
-
-            # Explicit provenance must agree with the HTTP result.
-            verified = (
-                event.get("observed_http_response") is True
-                and event.get("evidence_provenance")
-                    == "HTTP_RESPONSE"
-                and isinstance(code, int)
-                and not isinstance(code, bool)
-                and 100 <= code <= 599
-                and not error
-            )
-
-            if not verified:
+            if provenance != "HTTP_RESPONSE":
                 counts["legacy_or_unverified"] += 1
                 continue
 
@@ -134,6 +168,7 @@ def build_audit_report(
         "event_count": len(records),
         "source_sha256": fingerprint,
         "counts": counts,
+        "evidence_provenance_counts": provenance_counts,
         "rejections_by_stage": dict(
             sorted(rejected_stages.items())
         ),
@@ -147,9 +182,11 @@ def build_audit_report(
             "execution_failed":
                 "Execution errors; not HTTP response evidence.",
             "http_observed":
-                "Explicitly labeled HTTP responses; not confirmed vulnerabilities.",
+                "Structurally valid HTTP response events; not unique citations or confirmed vulnerabilities.",
             "legacy_or_unverified":
-                "Executed records missing consistent provenance.",
+                "Executed records without valid HTTP provenance.",
+            "evidence_provenance_counts":
+                "Evidence event counts, including audit-only records and invalid HTTP claims; not authenticity proof.",
             "tags":
                 "Indicators only; require independent validation.",
             "source_sha256":
@@ -178,6 +215,7 @@ def build_campaign_metrics(
         item for item in records
         if isinstance(item, dict)
         and str(item.get("status") or "").upper() in terminal
+        and not _explicit_audit_only(item)
         and str(item.get("action_id") or "").strip()
         and str(item.get("proposal_id") or "").strip()
     ]
@@ -187,10 +225,18 @@ def build_campaign_metrics(
     terminal_count = sum(
         isinstance(item, dict)
         and str(item.get("status") or "").upper() in terminal
+        and not _explicit_audit_only(item)
         for item in records
     )
 
     excluded = terminal_count - len(eligible)
+
+    audit_only_terminal = sum(
+        isinstance(item, dict)
+        and str(item.get("status") or "").upper() in terminal
+        and _explicit_audit_only(item)
+        for item in records
+    )
 
     rejected = [
         item for item in eligible
@@ -224,29 +270,11 @@ def build_campaign_metrics(
         if not isinstance(execution, dict):
             execution = {}
 
-        status_code = execution.get(
-            "status_code",
-            item.get("status_code"),
-        )
-
-        error = (
-            execution.get("error")
-            or item.get("error")
-        )
-
-        verified = (
-            item.get("observed_http_response") is True
-            and item.get("evidence_provenance")
-                == "HTTP_RESPONSE"
-            and isinstance(status_code, int)
-            and not isinstance(status_code, bool)
-            and 100 <= status_code <= 599
-            and not error
-        )
-
-        if not verified:
+        if _report_provenance(item) != "HTTP_RESPONSE":
             unverified.append(item)
             continue
+
+        status_code = execution["status_code"]
 
         observed.append(item)
 
@@ -305,6 +333,8 @@ def build_campaign_metrics(
         "source_sha256": summary["source_sha256"],
         "source_event_count": len(records),
         "decision_events": len(eligible),
+        "excluded_audit_only_terminal_events": audit_only_terminal,
+        "evidence_provenance_counts": summary["evidence_provenance_counts"],
         "excluded_terminal_events_without_action_identity":
             excluded,
 
@@ -357,7 +387,7 @@ def build_campaign_metrics(
 
         "interpretation": {
             "denominator":
-                "Persisted terminal events with action_id and proposal_id; not a deduplicated campaign run.",
+                "Persisted terminal events with action_id and proposal_id, excluding explicitly audit-only records; not a deduplicated campaign run.",
             "no_data":
                 "A null percentage means its denominator is zero.",
             "target_scope":

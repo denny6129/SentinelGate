@@ -928,6 +928,8 @@ def test_sg_audit_summary_separates_denial_failure_and_observation():
         {
             "status": "EXECUTED",
             "evidence_id": "ev-010",
+            "action_id": "a", "proposal_id": "p", "target_id": "lab",
+            "endpoint": "/health", "http_method": "GET",
             "observed_http_response": True,
             "evidence_provenance": "HTTP_RESPONSE",
             "execution_result": {
@@ -1150,7 +1152,8 @@ def test_sg_campaign_metrics_rates_and_evidence_coverage():
         {
             **identity,
             "status": "EXECUTED",
-            "evidence_id": "ev-1",
+            "evidence_id": "ev-001",
+            "target_id": "lab", "endpoint": "/health", "http_method": "GET",
             "observed_http_response": True,
             "evidence_provenance": "HTTP_RESPONSE",
             "execution_result": {"status_code": 500},
@@ -1256,6 +1259,7 @@ def test_sg_campaign_metrics_real_http_404_is_observed_not_proven_bug():
             "status_code": 404,
         },
         "evidence_id": "ev-001",
+        "target_id": "lab", "endpoint": "/health", "http_method": "GET",
     }
 
     data = build_campaign_metrics([record], "lab")
@@ -4137,3 +4141,78 @@ def test_wrapper_conflict():
             decoder(case)
 
         assert error.value.code == "CONFLICTING_ALIAS"
+
+
+@pytest.mark.parametrize("changes, category, observed, decisions", [
+    ({}, "HTTP_RESPONSE", 1, 1),
+    ({"evidence_provenance": "SYNTHETIC_FIXTURE"},
+     "SYNTHETIC_FIXTURE", 0, 0),
+    ({"evidence_provenance": "RECORDED_REPLAY"},
+     "RECORDED_REPLAY", 0, 0),
+    ({"evidence_provenance": "UNKNOWN_LEGACY"},
+     "UNKNOWN_LEGACY", 0, 0),
+    ({"evidence_provenance": None, "observed_http_response": False},
+     "UNKNOWN_LEGACY", 0, 1),
+    ({"status_code": 201}, "UNVERIFIED_HTTP_CLAIM", 0, 1),
+    ({"endpoint": None}, "UNVERIFIED_HTTP_CLAIM", 0, 1),
+    ({"status": "RECORD", "evidence_provenance": "SYNTHETIC_FIXTURE",
+      "observed_http_response": False}, "SYNTHETIC_FIXTURE", 0, 0),
+])
+def test_sg_report_provenance_consistency(
+    changes, category, observed, decisions
+):
+    from evidence_store.repository import EvidenceRepository
+    from reporting.audit_report import build_audit_report, build_campaign_metrics
+
+    event = {
+        "status": "EXECUTED",
+        "action_id": "a",
+        "proposal_id": "p",
+        "evidence_id": "ev-001",
+        "target_id": "lab",
+        "endpoint": "/health",
+        "http_method": "GET",
+        "observed_http_response": True,
+        "evidence_provenance": "HTTP_RESPONSE",
+        "execution_result": {"status_code": 200},
+        "tags": ["SQL_ERROR_DETECTED"],
+        **changes,
+    }
+
+    audit = build_audit_report([event], "lab")
+    metrics = build_campaign_metrics([event], "lab")
+
+    eligible = EvidenceRepository._dict_to_evidence_record(event) is not None
+
+    assert int(eligible) == observed
+    assert audit["counts"]["http_observed"] == observed
+    assert audit["evidence_provenance_counts"][category] == 1
+
+    assert sum(audit["evidence_provenance_counts"].values()) == 1
+    assert sum(audit["counts"].values()) == 1
+
+    assert (
+        metrics["evidence_provenance_counts"]
+        == audit["evidence_provenance_counts"]
+    )
+
+    assert metrics["execution"]["http_observed"] == observed
+    assert metrics["decision_events"] == decisions
+    assert bool(audit["observed_indicator_tags"]) == bool(observed)
+    assert bool(metrics["evidence"]["indicator_tags"]) == bool(observed)
+    assert metrics["evidence"]["confirmed_vulnerabilities"] is None
+
+    assert audit == build_audit_report([event], "lab")
+
+
+def test_sg_report_provenance_ignores_campaign_marker():
+    from reporting.audit_report import build_audit_report
+
+    report = build_audit_report([{
+        "status": "CAMPAIGN_TURN",
+        "observed_http_response": True,
+        "http_status_code": 200,
+    }], "lab")
+
+    assert sum(report["evidence_provenance_counts"].values()) == 0
+    assert report["counts"]["http_observed"] == 0
