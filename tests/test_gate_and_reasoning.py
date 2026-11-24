@@ -3775,3 +3775,82 @@ def test_sg_campaign_reasoning_nonaborted_run_cannot_claim_failure():
     )
 
     assert result["state"] == "UNVERIFIED"
+
+from dataclasses import replace
+import socket
+from contracts.schemas import TargetProfile
+from gate.handlers import EvaluationSnapshot, evaluate_preview
+
+def _sg_preview_profile():
+    return TargetProfile(
+        target_id="example-profile",
+        base_url="https://example.test:8443",
+        allowed_hosts=frozenset({"example.test"}),
+        allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({8443}),
+        allowed_methods=frozenset({"GET"}),
+        allowed_origins=frozenset({"https://example.test:8443"}),
+        authorized=True,
+    )
+
+
+def _sg_preview_proposal():
+    return ActionProposal.from_external_dict({
+        "proposal_id": "preview-01",
+        "action_type": "RECON",
+        "http_method": "GET",
+        "target_id": "example-profile",
+        "target_url": "https://example.test:8443/health",
+    })
+
+
+def test_preview_is_repeatable_without_network(monkeypatch):
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    def forbid_socket(*args, **kwargs):
+        raise AssertionError("preview must not connect to a target")
+
+    monkeypatch.setattr(socket.socket, "connect", forbid_socket)
+    snapshot = EvaluationSnapshot(profile=profile)
+    first = evaluate_preview(proposal, snapshot)
+    second = evaluate_preview(proposal, snapshot)
+    assert first == second
+    assert first["rule_code"] == "APPROVED"
+    assert first["decision"] == "ALLOW"
+    assert first["target_id"] == "example-profile"
+    assert len(first["trace"]) == 5
+    assert snapshot.prior_fingerprints == frozenset()
+
+
+def test_prior_action_is_denied_but_preview_does_not_consume_history():
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    snapshot = EvaluationSnapshot(profile=profile, prior_fingerprints={proposal.fingerprint()})
+    result = evaluate_preview(proposal, snapshot)
+    assert result["rule_code"] == "DUPLICATE_ACTION"
+    assert result["failed_stage"] == "DuplicateActionSuppressionFilter"
+    assert snapshot.prior_fingerprints == frozenset({proposal.fingerprint()})
+
+
+def test_outside_origin_is_denied():
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    out_of_scope = ActionProposal.from_external_dict({
+        **proposal.to_dict(), "target_url": "https://elsewhere.test:8443/health"
+    })
+    result = evaluate_preview(out_of_scope, EvaluationSnapshot(profile=profile))
+    assert result["rule_code"] == "SCOPE_REJECTED"
+    assert result["decision"] == "DENY"
+
+
+def test_policy_change_updates_digest():
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    changed = replace(profile, allowed_methods=frozenset({"GET", "HEAD"}))
+    a = evaluate_preview(proposal, EvaluationSnapshot(profile=profile))
+    b = evaluate_preview(proposal, EvaluationSnapshot(profile=changed))
+    assert a["policy_digest"] != b["policy_digest"]
+
+
+def test_preview_requires_explicit_snapshot_and_proposal():
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    with pytest.raises(TypeError):
+        evaluate_preview({"action_type": "RECON"}, EvaluationSnapshot(profile=profile))
+    with pytest.raises(TypeError):
+        evaluate_preview(proposal, None)

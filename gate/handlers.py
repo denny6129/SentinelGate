@@ -475,3 +475,87 @@ class VerificationGatePipeline:
             obs.on_verdict_issued(proposal, verdict)
 
         return verdict
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+import hashlib
+import json
+from typing import FrozenSet, Tuple
+
+from contracts.schemas import ActionProposal, EvidenceRecord, TargetProfile
+
+
+@dataclass(frozen=True)
+class EvaluationSnapshot:
+    """Operator-owned decision inputs. No ambient target or audit state is read."""
+
+    profile: TargetProfile
+    evidence_records: Tuple[EvidenceRecord, ...] = ()
+    prior_fingerprints: FrozenSet[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        # Do not keep references to a caller's mutable evidence list or tags.
+        object.__setattr__(self, "evidence_records", tuple(deepcopy(self.evidence_records)))
+        object.__setattr__(self, "prior_fingerprints", frozenset(self.prior_fingerprints))
+
+
+def _policy_digest(policy: GatePolicyConfig) -> str:
+    canonical = {
+        "version": 1,
+        "target_id": policy.target_id,
+        "authorized": policy.authorized,
+        "allowed_schemes": sorted(policy.allowed_schemes),
+        "allowed_hosts": sorted(policy.allowed_hosts),
+        "allowed_ports": sorted(policy.allowed_ports),
+        "allowed_methods": sorted(policy.allowed_methods),
+        "allowed_header_names": sorted(policy.allowed_header_names),
+        "allowed_origins": sorted(policy.allowed_origins),
+        "max_payload_length": policy.max_payload_length,
+    }
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+_STAGE_CODES = {
+    "SyntacticSanityFilter": "SYNTAX_REJECTED",
+    "NetworkScopeBoundaryFilter": "SCOPE_REJECTED",
+    "DuplicateActionSuppressionFilter": "DUPLICATE_ACTION",
+    "EvidenceCitationIntegrityFilter": "EVIDENCE_REJECTED",
+    "VulnerabilityStrategyFilter": "STRATEGY_REJECTED",
+}
+
+
+def evaluate_preview(proposal: ActionProposal, snapshot: EvaluationSnapshot) -> dict:
+    """Evaluate a proposal offline without observers, network or persisted state.
+
+    Timing is excluded from the response to make semantic replay byte-stable.
+    Caller history is never updated on approval; previews cannot consume actions.
+    """
+    if not isinstance(proposal, ActionProposal):
+        raise TypeError("proposal must be an externally validated ActionProposal")
+    if not isinstance(snapshot, EvaluationSnapshot):
+        raise TypeError("snapshot must be an EvaluationSnapshot")
+
+    config = GatePolicyConfig.from_profile(snapshot.profile)
+    pipeline = VerificationGatePipeline(config=config, observers=[])
+    # A fresh pipeline is disposable. Any approved fingerprint it records dies
+    # with this call; the caller's snapshot remains unchanged.
+    pipeline._executed_fingerprints = set(snapshot.prior_fingerprints)
+    verdict = pipeline.evaluate_proposal(proposal, list(deepcopy(snapshot.evidence_records)))
+
+    return {
+        "proposal_id": proposal.proposal_id,
+        "target_id": snapshot.profile.target_id,
+        "decision": "ALLOW" if verdict.approved else "DENY",
+        "approved": verdict.approved,
+        "rule_code": "APPROVED" if verdict.approved else _STAGE_CODES.get(
+            verdict.failed_stage, "POLICY_REJECTED"
+        ),
+        "failed_stage": verdict.failed_stage,
+        "explanation": verdict.reason,
+        "policy_digest": _policy_digest(config),
+        "trace": [
+            {"stage": step.filter_name, "passed": step.passed, "explanation": step.detail}
+            for step in verdict.filter_traces
+        ],
+    }
