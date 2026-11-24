@@ -640,6 +640,196 @@ def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
     return profile
 
 
+# Versioned file profiles are explicit inputs, not implicit live registrations.
+def load_target_profile(path: Any) -> TargetProfile:
+    """Load a v1 offline profile without changing the global registry."""
+    from pathlib import Path
+    import re
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate profile field: {key}")
+            result[key] = value
+        return result
+
+    with Path(path).open("rb") as stream:
+        raw = stream.read(65537)
+
+    if len(raw) > 65536:
+        raise ValueError("Profile file exceeds 64 KiB")
+
+    data = json.loads(
+        raw.decode("utf-8-sig"),
+        object_pairs_hook=unique_object,
+    )
+
+    if not isinstance(data, dict):
+        raise ValueError("Profile must be a JSON object")
+
+    required = {
+        "version", "target_id", "base_url", "authorized",
+        "allowed_origins", "allowed_methods", "max_payload_length",
+    }
+
+    optional = {
+        "allowed_header_names", "allowed_ip_cidrs",
+        "scope_description", "tech_stack",
+    }
+
+    unknown = set(data) - required - optional
+    missing = required - set(data)
+
+    if unknown:
+        raise ValueError(
+            f"Unsupported profile field: {sorted(unknown)[0]}"
+        )
+
+    if missing:
+        raise ValueError(
+            f"Missing profile field: {sorted(missing)[0]}"
+        )
+
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise ValueError("Unsupported profile version")
+
+    if data["authorized"] is not True:
+        raise ValueError("Explicit authorization required")
+
+    target_id = data["target_id"]
+
+    if not isinstance(target_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", target_id
+    ):
+        raise ValueError("Invalid target_id")
+
+    def strings(key, default=None, required_nonempty=False):
+        values = data.get(key, default)
+
+        if (
+            not isinstance(values, list)
+            or (required_nonempty and not values)
+            or any(
+                not isinstance(x, str)
+                or not x
+                or x != x.strip()
+                for x in values
+            )
+        ):
+            raise ValueError(f"Invalid {key}")
+
+        return values
+
+    def origin(value):
+        normalized = TargetProfile._origin(value)
+
+        if normalized is None:
+            raise ValueError("Invalid HTTP(S) origin")
+
+        parts = urlsplit(value)
+
+        # Path restrictions cannot be silently interpreted as origin scope.
+        if (
+            parts.path not in ("", "/")
+            or "?" in value
+            or "#" in value
+            or parts.port == 0
+        ):
+            raise ValueError(
+                "Only exact origins are supported; "
+                "path/query restrictions are not"
+            )
+
+        host = parts.hostname.rstrip(".")
+
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            labels = host.split(".")
+
+            if len(host) > 253 or any(
+                not re.fullmatch(
+                    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?",
+                    x,
+                )
+                for x in labels
+            ):
+                raise ValueError("Invalid origin hostname")
+
+        return normalized
+
+    base = origin(data["base_url"])
+
+    origins = frozenset(
+        origin(x)
+        for x in strings(
+            "allowed_origins",
+            required_nonempty=True,
+        )
+    )
+
+    if base not in origins:
+        raise ValueError(
+            "Base origin must be included in allowed_origins"
+        )
+
+    parts = [urlsplit(x) for x in origins]
+
+    methods = frozenset(
+        strings("allowed_methods", required_nonempty=True)
+    )
+
+    if not methods <= {
+        "GET", "HEAD", "POST", "PUT",
+        "PATCH", "DELETE", "OPTIONS",
+    }:
+        raise ValueError("Invalid allowed_methods")
+
+    headers = strings("allowed_header_names", [])
+
+    if any(
+        not re.fullmatch(
+            r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", x
+        )
+        for x in headers
+    ):
+        raise ValueError("Invalid allowed_header_names")
+
+    ranges = frozenset(
+        str(ipaddress.ip_network(x, strict=True))
+        for x in strings("allowed_ip_cidrs", [])
+    )
+
+    limit = data["max_payload_length"]
+
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("Invalid max_payload_length")
+
+    description = data.get("scope_description", "")
+
+    if not isinstance(description, str):
+        raise ValueError("Invalid scope_description")
+
+    return TargetProfile(
+        target_id=target_id,
+        base_url=base,
+        authorized=True,
+        allowed_hosts=frozenset(p.hostname for p in parts),
+        allowed_schemes=frozenset(p.scheme for p in parts),
+        allowed_ports=frozenset(p.port for p in parts),
+        allowed_origins=origins,
+        allowed_methods=methods,
+        allowed_header_names=frozenset(
+            x.lower() for x in headers
+        ),
+        allowed_ip_cidrs=ranges,
+        max_payload_length=limit,
+        tech_stack=tuple(strings("tech_stack", [])),
+        scope_description=description,
+    )
+
+
 def register_target_profile(profile: TargetProfile) -> TargetProfile:
     """Register an explicit target scope for an embedding application."""
     if not profile.target_id.strip():

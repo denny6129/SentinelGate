@@ -3854,3 +3854,104 @@ def test_preview_requires_explicit_snapshot_and_proposal():
         evaluate_preview({"action_type": "RECON"}, EvaluationSnapshot(profile=profile))
     with pytest.raises(TypeError):
         evaluate_preview(proposal, None)
+
+# File profiles: independent fixtures, no network or registry changes.
+def _sg_file_profile(**overrides):
+    return {
+        "version": 1,
+        "target_id": "catalog-test",
+        "base_url": "https://catalog.example",
+        "authorized": True,
+        "allowed_origins": ["https://catalog.example"],
+        "allowed_methods": ["GET"],
+        "max_payload_length": 512,
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize("host,port", [
+    ("catalog.example", 443),
+    ("tickets.example", 8443),
+])
+def test_file_profile_offline_preview(tmp_path, host, port):
+    import json
+    from contracts.schemas import TARGET_PROFILES, load_target_profile
+    from gate.handlers import EvaluationSnapshot, evaluate_preview
+
+    before = dict(TARGET_PROFILES)
+    url = f"https://{host}:{port}"
+
+    path = tmp_path / "profile.json"
+
+    path.write_text(
+        json.dumps(_sg_file_profile(
+            target_id=host,
+            base_url=url,
+            allowed_origins=[url],
+        )),
+        encoding="utf-8",
+    )
+
+    profile = load_target_profile(path)
+
+    data = {
+        "proposal_id": "file-profile-1",
+        "action_type": "RECON",
+        "target_id": profile.target_id,
+        "target_url": url + "/health",
+        "http_method": "GET",
+    }
+
+    result = evaluate_preview(
+        ActionProposal.from_external_dict(data),
+        EvaluationSnapshot(profile),
+    )
+
+    assert result["decision"] == "ALLOW"
+    assert profile.attack_surface == ()
+    assert not profile.is_url_allowed(
+        "https://other.example/health"
+    )
+    assert TARGET_PROFILES == before
+
+
+@pytest.mark.parametrize("overrides", [
+    {"version": 2},
+    {"authorized": False},
+    {"authorized": 1},
+    {"allowed_paths": ["/health"]},
+    {"allowed_origins": ["https://catalog.example/health"]},
+    {"base_url": "https://catalog.example:0"},
+    {"allowed_origins": ["https://other.example"]},
+    {"allowed_methods": ["GET", "CONNECT"]},
+    {"max_payload_length": True},
+    {"allowed_header_names": ["bad header"]},
+    {"allowed_ip_cidrs": ["not-a-network"]},
+])
+def test_file_profile_rejects_invalid_scope(tmp_path, overrides):
+    import json
+    from contracts.schemas import load_target_profile
+
+    path = tmp_path / "profile.json"
+
+    path.write_text(
+        json.dumps(_sg_file_profile(**overrides)),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError):
+        load_target_profile(path)
+
+
+def test_file_profile_rejects_duplicate_fields(tmp_path):
+    from contracts.schemas import load_target_profile
+
+    path = tmp_path / "profile.json"
+
+    path.write_text(
+        '{"authorized": false, "authorized": true}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Duplicate profile field"):
+        load_target_profile(path)
