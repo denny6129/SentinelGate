@@ -3302,7 +3302,8 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                     journal = EvidenceRepository(storage_dir=str(folder))
                 except OSError as exc:
                     raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
-                persist(journal, run, "RUN_CREATED", metadata=run.describe())
+                persist(journal, run, "RUN_CREATED", metadata=run.describe(),
+                        context=run.export_context())
             runs[run.run_id] = (run, journal)
 
         return run.describe()

@@ -2948,6 +2948,9 @@ def sg_run_journal(monkeypatch, profile, tmp_path):
 
 
 def test_sg_run_journal_isolation(sg_run_journal):
+    import hashlib
+    import json
+
     client, profile, root = sg_run_journal
     base = "/api/v1/runs"
     assert not list(root.iterdir())
@@ -2974,6 +2977,14 @@ def test_sg_run_journal_isolation(sg_run_journal):
         )
         assert all(e["run_id"] == run_id and e["observed_http_response"] is False
                    for e in events)
+        created = next(e for e in events if e["status"] == "RUN_CREATED")
+        context = created["context"]
+        encoded = json.dumps(context, sort_keys=True, separators=(",", ":"))
+        assert hashlib.sha256(encoded.encode("utf-8")).hexdigest() == created["metadata"]["context_digest"]
+        assert context["snapshot"]["profile"]["target_id"] == profile.target_id
+        assert context["snapshot"]["evidence_records"] == []
+        assert context["snapshot"]["prior_fingerprints"] == []
+
         decision = next(e for e in events if e["status"] == "RUN_DECISION")
         assert decision["decision_result"]["run_id"] == run_id
         assert decision["decision_result"]["decision"] == "ALLOW"
