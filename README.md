@@ -30,8 +30,8 @@ The operator can set `SENTINELGATE_PREVIEW_PROFILE_DIR` to the absolute path of
 an existing directory containing 1 to 64 version 1 JSON profiles before starting
 SentinelGate. The service loads the files once at startup. Restart to change
 this catalog. Invalid files, an empty catalog, or duplicate IDs (including IDs
-reserved by the live registry) stop startup. If the variable is unset, the
-legacy preview contexts remain available for compatibility.
+reserved by the live registry) stop startup. With no catalog configured, the
+default offline mode exposes an empty context list, not a built-in lab.
 
 For example, create a directory outside the repository and save `catalog.json`:
 
@@ -56,5 +56,24 @@ start the API with `py -m uvicorn main:app --host 127.0.0.1 --port 8000`.
 are authoritative for this endpoint when configured; there is no legacy fallback.
 
 No target request is sent by this endpoint. The catalog does not configure the
-live executor or alter its authorization. The legacy execution setup remains
-separate; standalone offline startup is a later milestone.
+live executor or alter its authorization.
+
+### Runtime modes
+
+The default is offline. Start with:
+
+    py -m uvicorn main:app --host 127.0.0.1 --port 8000
+
+Configure the profile directory in the process environment before startup.
+Only health, context listing, and decision routes are exposed, along with
+API documentation. No model provider, HTTP executor, or evidence repository
+is constructed. An empty catalog authorizes no target.
+
+For the historical local lab console, explicitly set
+`$env:SENTINELGATE_MODE = "demo"` in PowerShell before startup.
+The existing Docker Compose lab sets this mode itself.
+Use it only in an authorized isolated lab.
+The demo retains its existing target-selection behavior.
+
+To return to normal offline operation, remove the environment variable
+and restart. The offline API does not yet provide the graphical console.

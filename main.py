@@ -44,7 +44,14 @@ from reasoning.llm_adapter import (
 )
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
-load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
+# Live lab operation is opt-in. Offline startup does not load lab secrets.
+RUNTIME_MODE = os.environ.get("SENTINELGATE_MODE", "offline").strip().lower()
+
+if RUNTIME_MODE not in {"offline", "demo"}:
+    raise ValueError("SENTINELGATE_MODE must be offline or demo")
+
+if RUNTIME_MODE == "demo":
+    load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
 
 # Pull allowed targets directly from the schemas so the gate and GUI match
 ALLOWED_TARGETS: List[str] = [p.base_url for p in TARGET_PROFILES.values()]
@@ -63,8 +70,12 @@ app = FastAPI(
 )
 
 # Resolve active profile at boot
-active_profile = resolve_profile(os.getenv("TARGET_PROFILE_ID"))
-target_url = active_profile.base_url
+active_profile = (
+    resolve_profile(os.getenv("TARGET_PROFILE_ID"))
+    if RUNTIME_MODE == "demo" else None
+)
+
+target_url = active_profile.base_url if active_profile is not None else None
 
 
 # File-backed contexts are offline-only and never enter the execution registry.
@@ -103,7 +114,9 @@ def _load_preview_profiles(directory, reserved_ids):
 
 _FILE_PREVIEW_PROFILES = _load_preview_profiles(
     os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"),
-    set(TARGET_PROFILES) | {active_profile.target_id},
+    set(TARGET_PROFILES) | (
+        {active_profile.target_id} if active_profile is not None else set()
+    ),
 )
 
 
@@ -111,13 +124,19 @@ def _preview_profiles():
     if _FILE_PREVIEW_PROFILES is not None:
         return _FILE_PREVIEW_PROFILES
 
-    # Compatibility mode only when no file directory was selected.
+    if RUNTIME_MODE == "offline":
+        return {}
+
+    # The built-in catalog is available only in the explicit lab demo.
     return {**TARGET_PROFILES, active_profile.target_id: active_profile}
 
 
 @app.get("/api/v1/evaluation-contexts")
 def list_evaluation_contexts():
-    source = "file" if _FILE_PREVIEW_PROFILES is not None else "legacy"
+    source = (
+        "file" if _FILE_PREVIEW_PROFILES is not None
+        else "none" if RUNTIME_MODE == "offline" else "legacy"
+    )
 
     return {
         "source": source,
@@ -159,24 +178,27 @@ def _build_llm_provider(profile=None) -> ILLMProvider:
     return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
 
 
-# Initialize core components with the active profile
-http_client = HTTPClient(target_base_url=target_url, profile=active_profile)
-evidence_repo = EvidenceRepository()
-audit_observer = AuditObserver()
-gate_pipeline = VerificationGatePipeline(
-    config=GatePolicyConfig.from_profile(active_profile),
-    observers=[audit_observer],
-)
-llm_provider = _build_llm_provider(active_profile)
+# The offline service must never construct any live runtime components.
+http_client = evidence_repo = audit_observer = gate_pipeline = llm_provider = mediator = None
 
-mediator = PipelineMediator(
-    execution_client=http_client,
-    evidence_repo=evidence_repo,
-    audit_observer=audit_observer,
-    gate_pipeline=gate_pipeline,
-    llm_provider=llm_provider,
-    profile=active_profile,
-)
+if RUNTIME_MODE == "demo":
+    http_client = HTTPClient(target_base_url=target_url, profile=active_profile)
+    evidence_repo = EvidenceRepository()
+    audit_observer = AuditObserver()
+    gate_pipeline = VerificationGatePipeline(
+        config=GatePolicyConfig.from_profile(active_profile),
+        observers=[audit_observer],
+    )
+    llm_provider = _build_llm_provider(active_profile)
+
+    mediator = PipelineMediator(
+        execution_client=http_client,
+        evidence_repo=evidence_repo,
+        audit_observer=audit_observer,
+        gate_pipeline=gate_pipeline,
+        llm_provider=llm_provider,
+        profile=active_profile,
+    )
 
 
 def _save_env_key(key: str, value: str, env_file: str = ".env") -> None:
@@ -3234,8 +3256,49 @@ _GUI_HTML = """<!DOCTYPE html>
 """
 
 
+def _offline_health():
+    return {
+        "status": "healthy",
+        "mode": "offline",
+        "execution_enabled": False,
+        "context_count": len(_preview_profiles()),
+    }
+
+
+if RUNTIME_MODE == "offline":
+    # No legacy execution or administrative routes are mounted.
+    app = FastAPI(
+        title="SentinelGate Offline Evaluator",
+        version="1.0.0",
+    )
+
+    app.add_api_route(
+        "/health", _offline_health, methods=["GET"]
+    )
+
+    app.add_api_route(
+        "/api/v1/evaluation-contexts",
+        list_evaluation_contexts,
+        methods=["GET"],
+    )
+
+    app.add_api_route(
+        "/api/v1/evaluate",
+        evaluate_readonly,
+        methods=["POST"],
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
+
+    if RUNTIME_MODE == "offline":
+        uvicorn.run(
+            app,
+            host="127.0.0.1",
+            port=int(os.getenv("GUI_PORT", "8000")),
+        )
+        raise SystemExit(0)
 
     if os.name == "nt" and target_url == "http://target-app:3000":
         target_url = "http://localhost:3000"

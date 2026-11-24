@@ -2426,3 +2426,164 @@ def test_sg_file_contexts_invalid_configuration(tmp_path, kind):
 
     with pytest.raises(ValueError):
         main._load_preview_profiles(directory, reserved)
+
+
+@pytest.mark.parametrize("mode", [None, "offline", "file", "invalid"])
+def test_sg_offline_startup(tmp_path, mode):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+
+    env.pop("SENTINELGATE_MODE", None)
+    env.pop("SENTINELGATE_PREVIEW_PROFILE_DIR", None)
+
+    env["PYTHONPATH"] = str(root)
+    env["TARGET_PROFILE_ID"] = "not-a-configured-target"
+    env["LLM_API_KEY"] = "unused-test-key"
+    env["AUDIT_LOG_DIR"] = str(tmp_path / "audit")
+
+    if mode is not None:
+        env["SENTINELGATE_MODE"] = (
+            "offline" if mode == "file" else mode
+        )
+
+    if mode == "file":
+        catalog = tmp_path / "profiles"
+        catalog.mkdir()
+
+        _sg_write_preview_file(
+            catalog, "one.json", "sg-offline", "catalog.example"
+        )
+
+        env["SENTINELGATE_PREVIEW_PROFILE_DIR"] = str(catalog)
+
+    child = """
+import os
+from unittest.mock import patch
+from contextlib import ExitStack
+from pathlib import Path
+from fastapi.testclient import TestClient
+
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("Offline startup touched live infrastructure")
+
+
+with ExitStack() as stack:
+    for name in (
+        "contracts.schemas.resolve_profile",
+        "execution.http_client.HTTPClient",
+        "evidence_store.repository.EvidenceRepository",
+        "evidence_store.audit_observer.AuditObserver",
+        "mediator.pipeline_mediator.PipelineMediator",
+        "reasoning.llm_adapter.GroqLLMAdapter",
+        "reasoning.llm_adapter.DeterministicMockLLMProvider",
+        "socket.create_connection",
+        "urllib.request.urlopen",
+        "subprocess.run",
+    ):
+        stack.enter_context(patch(name, side_effect=forbidden))
+
+    if os.getenv("SENTINELGATE_MODE") == "invalid":
+        try:
+            import main
+        except ValueError as exc:
+            assert "SENTINELGATE_MODE" in str(exc)
+        else:
+            raise AssertionError("Invalid mode was accepted")
+
+    else:
+        import main
+
+        assert main.active_profile is None
+        assert main.mediator is None
+        assert main.llm_provider is None
+        assert main.http_client is None
+        assert main.evidence_repo is None
+
+        client = TestClient(main.app)
+
+        health = client.get("/health").json()
+
+        assert health["mode"] == "offline"
+        assert health["execution_enabled"] is False
+
+        listing = client.get("/api/v1/evaluation-contexts").json()
+
+        if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
+            assert listing["source"] == "file"
+            assert listing["contexts"] == [
+                {
+                    "context_id": "sg-offline",
+                    "target_id": "sg-offline",
+                }
+            ]
+
+            body = {
+                "context_id": "sg-offline",
+                "proposal": {
+                    "proposal_id": "offline-1",
+                    "action_type": "RECON",
+                    "target_id": "sg-offline",
+                    "target_url": "https://catalog.example/health",
+                    "http_method": "GET",
+                },
+            }
+
+            response = client.post(
+                "/api/v1/evaluate", json=body
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["decision"] == "ALLOW"
+
+        else:
+            assert listing == {
+                "source": "none",
+                "contexts": [],
+            }
+
+        response = client.post(
+            "/api/v1/evaluate",
+            json={
+                "context_id": "juice-shop-local",
+                "proposal": {},
+            },
+        )
+
+        assert response.status_code == 404
+
+        for route in (
+            "/api/v1/evaluate-and-execute",
+            "/api/v1/autonomous-turn",
+            "/api/v1/gui/config",
+            "/api/v1/gui/docker",
+            "/api/v1/gui/verify",
+        ):
+            assert client.post(route, json={}).status_code == 404
+
+        assert client.get("/api/v1/gui/status").status_code == 404
+
+        assert set(client.get("/openapi.json").json()["paths"]) == {
+            "/health",
+            "/api/v1/evaluation-contexts",
+            "/api/v1/evaluate",
+        }
+
+    assert not Path(os.environ["AUDIT_LOG_DIR"]).exists()
+"""
+
+    result = subprocess.run(
+        [sys.executable, "-c", child],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
