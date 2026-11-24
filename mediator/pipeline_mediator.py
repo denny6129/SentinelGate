@@ -306,9 +306,8 @@ class PipelineMediator:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         # Observers also receive successful action events for the control console and trace files.
-        self.evidence_repo.save_evidence(audit_record)
-        # Never cite an HTTP response that failed audit persistence.
-        self.evidence_repo._records[evidence_id] = evidence_record
+        # The repository alone validates and registers persisted observations.
+        self.evidence_repo.save_http_observation(audit_record)
         self.audit_observer.notify("ACTION_EXECUTED", audit_record)
 
         return {

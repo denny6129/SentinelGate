@@ -2688,3 +2688,108 @@ def test_invalid_requests_never_execute(
     assert error.value.status_code == 400
     assert error.value.detail["code"] == error_code
     assert fake.calls == []
+
+
+# Evidence provenance must survive persistence and restart.
+@pytest.mark.parametrize("mode,provenance", [
+    ("direct", "UNKNOWN_LEGACY"),
+    ("typed", "UNKNOWN_LEGACY"),
+    ("typed", "SYNTHETIC_FIXTURE"),
+    ("typed", "RECORDED_REPLAY"),
+])
+def test_sg_provenance_audit_only_records(
+    tmp_path, mode, provenance
+):
+    from contracts.schemas import EvidenceRecord
+    from reporting.audit_report import build_audit_report
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    record = EvidenceRecord(
+        evidence_id="ev-001",
+        endpoint="/health",
+        http_method="GET",
+        parameter="",
+        payload_sent="",
+        status_code=200,
+        response_snippet="fixture",
+    )
+
+    if mode == "direct":
+        repo.save_evidence(record)
+    else:
+        repo.save_record(
+            record,
+            provenance=provenance,
+        )
+
+    events = repo.get_all_evidences()
+
+    assert len(events) == 1
+    assert events[0]["evidence_provenance"] == provenance
+    assert events[0]["observed_http_response"] is False
+
+    # Audit-only records must never become live Gate citations.
+    assert repo.get_evidence_records() == []
+
+    restarted = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    assert restarted.get_evidence_records() == []
+    assert restarted.get_all_evidences() == events
+
+    report = build_audit_report(
+        events, record.target_id
+    )
+
+    assert report["counts"]["http_observed"] == 0
+
+
+def test_sg_provenance_invalid_http_observation_is_not_saved(
+    tmp_path
+):
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid HTTP observation",
+    ):
+        repo.save_http_observation({
+            "status": "EXECUTED",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "execution_result": {
+                "status_code": 200,
+            },
+        })
+
+    assert repo.get_evidence_records() == []
+    assert repo.get_all_evidences() == []
+
+
+def test_sg_provenance_seed_route_removed(
+    monkeypatch, tmp_path
+):
+    import main
+    from fastapi.testclient import TestClient
+
+    repo = EvidenceRepository(
+        storage_dir=str(tmp_path)
+    )
+
+    monkeypatch.setattr(
+        main, "evidence_repo", repo
+    )
+
+    response = TestClient(main.app).post(
+        "/api/v1/gui/ensure-stage5-precondition"
+    )
+
+    assert response.status_code == 404
+    assert repo.get_evidence_records() == []
+    assert repo.get_all_evidences() == []

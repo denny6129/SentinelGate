@@ -684,26 +684,6 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 
 
-@app.post("/api/v1/gui/ensure-stage5-precondition")
-def ensure_stage5_precondition() -> Dict[str, Any]:
-    for rec in evidence_repo.get_evidence_records():
-        if FindingTag.SQL_ERROR_DETECTED in rec.tags and "/rest/products/search" in rec.endpoint:
-            return {"evidence_id": rec.evidence_id, "seeded": False}
-
-    seeded_id = "ev-preset-sqli"
-    seeded_record = EvidenceRecord(
-        evidence_id=seeded_id,
-        endpoint="/rest/products/search",
-        http_method="GET",
-        parameter="q",
-        payload_sent="apple'",
-        status_code=500,
-        response_snippet="SQLITE_ERROR: near \"'\": syntax error",
-        tags=[FindingTag.SQL_ERROR_DETECTED, FindingTag.SERVER_ERROR_5XX],
-        response_length=142,
-    )
-    evidence_repo.save_evidence_record(seeded_record)
-    return {"evidence_id": seeded_id, "seeded": True}
 
 
 @app.post("/api/v1/gui/verify")

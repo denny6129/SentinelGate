@@ -236,8 +236,7 @@ class EvidenceRepository:
         """Only explicitly HTTP-observed execution events can be rehydrated.
 
         EXECUTED alone never proves that an HTTP response existed.
-        Synthetic preset records can still be used in memory,
-        but unverified legacy JSON is not restored as HTTP evidence.
+        Fixtures, replay data and unverified records are audit-only.
         """
         if (
             not isinstance(data, dict)
@@ -379,18 +378,34 @@ class EvidenceRepository:
     def save_record(
         self,
         record: EvidenceRecord,
+        *,
+        provenance: str = "UNKNOWN_LEGACY",
     ) -> EvidenceRecord:
-        """Persist a record before registering it in memory."""
+        """Persist an audit-only record; a typed record is not proof of HTTP."""
+        if provenance not in {
+            "UNKNOWN_LEGACY",
+            "SYNTHETIC_FIXTURE",
+            "RECORDED_REPLAY",
+        }:
+            raise ValueError("Unsupported non-observed provenance")
 
         payload = _to_serializable(record)
-        payload["status"] = "EXECUTED"
+
+        payload.update(
+            status="RECORD",
+            observed_http_response=False,
+            evidence_provenance=provenance,
+        )
 
         self.save_evidence(payload)
-
-        # The audit write has succeeded.
-        self._records[record.evidence_id] = record
-
         return record
+
+    def save_http_observation(self, event: Dict[str, Any]) -> str:
+        """Trusted runtime entry point; reject malformed observations before writing."""
+        if self._dict_to_evidence_record(event) is None:
+            raise ValueError("Invalid HTTP observation")
+
+        return self.save_evidence(event)
 
 
 
@@ -412,7 +427,12 @@ class EvidenceRepository:
 
         if isinstance(evidence, EvidenceRecord):
             serialized = _to_serializable(evidence)
-            candidate = evidence
+            serialized.update(
+                status="RECORD",
+                observed_http_response=False,
+                evidence_provenance="UNKNOWN_LEGACY",
+            )
+            candidate = None
         else:
             serialized = _to_serializable(dict(evidence))
 
