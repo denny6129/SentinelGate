@@ -2572,7 +2572,28 @@ with ExitStack() as stack:
             "/health",
             "/api/v1/evaluation-contexts",
             "/api/v1/evaluate",
+            "/api/v1/runs",
+            "/api/v1/runs/{run_id}",
+            "/api/v1/runs/{run_id}/evaluate",
         }
+
+        if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
+            created = client.post(
+                "/api/v1/runs", json={"context_id": "sg-offline"}
+            )
+            assert created.status_code == 201, created.text
+            path = "/api/v1/runs/" + created.json()["run_id"]
+
+            result = client.post(
+                path + "/evaluate", json={"proposal": body["proposal"]}
+            )
+            assert result.status_code == 200
+            assert result.json()["decision"] == "ALLOW"
+            assert client.delete(path).status_code == 200
+        else:
+            assert client.post(
+                "/api/v1/runs", json={"context_id": "juice-shop-local"}
+            ).status_code == 404
 
     assert not Path(os.environ["AUDIT_LOG_DIR"]).exists()
 """
@@ -2793,3 +2814,109 @@ def test_sg_provenance_seed_route_removed(
     assert response.status_code == 404
     assert repo.get_evidence_records() == []
     assert repo.get_all_evidences() == []
+
+
+@pytest.fixture
+def sg_run_api(monkeypatch, profile):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import main
+
+    catalog = {profile.target_id: profile}
+    monkeypatch.setattr(main, "_preview_profiles", lambda: catalog)
+    app = FastAPI()
+    main._mount_offline_run_routes(app, max_runs=2)
+
+    with TestClient(app) as client:
+        yield client, catalog, profile
+
+
+def _sg_api_proposal(profile):
+    return {"proposal": {
+        "proposal_id": "run-api-1", "action_type": "RECON",
+        "target_id": profile.target_id, "http_method": "GET",
+        "target_url": profile.base_url + "/health",
+    }}
+
+
+def test_sg_run_api_lifecycle(sg_run_api):
+    client, catalog, profile = sg_run_api
+    root = "/api/v1/runs"
+    request = {"context_id": profile.target_id}
+
+    a, b = (client.post(root, json=request) for _ in range(2))
+    assert a.status_code == b.status_code == 201
+    first, second = a.json(), b.json()
+
+    assert first["run_id"] != second["run_id"]
+    assert first["policy_digest"] == second["policy_digest"]
+    assert first["snapshot_evidence_count"] == first["snapshot_history_count"] == 0
+
+    path, other = (root + "/" + r["run_id"] for r in (first, second))
+    assert client.get(path).json() == first
+
+    body = _sg_api_proposal(profile)
+    result = client.post(path + "/evaluate", json=body)
+    assert result.status_code == 200, result.text
+    assert result.json()["decision"] == "ALLOW"
+
+    # The existing run keeps its original profile.
+    catalog.clear()
+    assert client.post(path + "/evaluate", json=body).json() == result.json()
+    assert client.post(other + "/evaluate", json=body).json()["decision"] == "ALLOW"
+
+    body["proposal"]["target_url"] = "https://unrelated.example/health"
+    assert client.post(path + "/evaluate", json=body).json()["decision"] == "DENY"
+
+    assert client.delete(path).status_code == 200
+    assert client.get(path).status_code == 404
+    assert client.post(path + "/evaluate", json=body).status_code == 404
+    assert client.get(other).status_code == 200
+
+
+def test_sg_run_api_rejects_untrusted_context(sg_run_api):
+    client, _, profile = sg_run_api
+    root = "/api/v1/runs"
+
+    for field in ("evidence_records", "prior_fingerprints", "policy", "run_id"):
+        body = {"context_id": profile.target_id, field: []}
+        assert client.post(root, json=body).status_code == 400
+
+    for body in ([], {"context_id": []}, {"context_id": " "}):
+        assert client.post(root, json=body).status_code == 400
+
+    assert client.post(root, json={"context_id": "unknown"}).status_code == 404
+
+
+def test_sg_run_api_rejects_untrusted_proposal(sg_run_api):
+    client, _, profile = sg_run_api
+    run = client.post(
+        "/api/v1/runs", json={"context_id": profile.target_id}
+    ).json()
+    path = "/api/v1/runs/" + run["run_id"] + "/evaluate"
+
+    forged = _sg_api_proposal(profile)
+    forged["proposal"]["decision"] = "ALLOW"
+
+    for body in ([], {"proposal": {}, "approved": True},
+                 {"proposal": []}, {"proposal": {}}, forged):
+        assert client.post(path, json=body).status_code == 400
+
+
+def test_sg_run_api_capacity(sg_run_api):
+    client, _, profile = sg_run_api
+    root = "/api/v1/runs"
+    request = {"context_id": profile.target_id}
+
+    a = client.post(root, json=request)
+    assert a.status_code == 201
+    assert client.post(root, json=request).status_code == 201
+
+    rejected = client.post(root, json=request)
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "RUN_LIMIT_REACHED"
+
+    path = root + "/" + a.json()["run_id"]
+    assert client.delete(path).status_code == 200
+    assert client.delete(path).status_code == 404
+    assert client.post(root, json=request).status_code == 201

@@ -3236,6 +3236,76 @@ _GUI_HTML = """<!DOCTYPE html>
 """
 
 
+
+def _mount_offline_run_routes(application, *, max_runs=64):
+    """Bounded local registry of decision-only runs."""
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    from contracts.schemas import ProposalInputError
+
+    runs = {}
+    lock = threading.RLock()
+    root = "/api/v1/runs"
+
+    def field(body, name, kind):
+        if not isinstance(body, dict) or set(body) != {name}:
+            raise HTTPException(400, detail={"code": "INVALID_RUN_ENVELOPE"})
+        value = body[name]
+        if not isinstance(value, kind) or (kind is str and not value.strip()):
+            raise HTTPException(400, detail={"code": "INVALID_" + name.upper()})
+        return value
+
+    def lookup(run_id, remove=False):
+        with lock:
+            run = runs.pop(run_id, None) if remove else runs.get(run_id)
+        if run is None:
+            raise HTTPException(404, detail={"code": "UNKNOWN_RUN_ID"})
+        return run
+
+    @application.post(root, status_code=201)
+    def create_run(body: Any = Body(...)):
+        context_id = field(body, "context_id", str)
+        profile = _preview_profiles().get(context_id)
+        if profile is None or profile.authorized is not True:
+            raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
+
+        with lock:
+            if len(runs) >= max_runs:
+                raise HTTPException(409, detail={"code": "RUN_LIMIT_REACHED"})
+            run = OfflineEvaluationRun(EvaluationSnapshot(profile))
+            runs[run.run_id] = run
+
+        return run.describe()
+
+    @application.get(root + "/{run_id}")
+    def get_run(run_id: str):
+        return lookup(run_id).describe()
+
+    @application.delete(root + "/{run_id}")
+    def delete_run(run_id: str):
+        lookup(run_id, remove=True)
+        return {"run_id": run_id, "deleted": True}
+
+    @application.post(root + "/{run_id}/evaluate")
+    def evaluate_run(run_id: str, body: Any = Body(...)):
+        run = lookup(run_id)
+
+        try:
+            proposal = _parse_proposal(field(body, "proposal", dict))
+        except ProposalInputError as exc:
+            raise HTTPException(400, detail={
+                "code": exc.code,
+                "field": exc.field,
+                "message": str(exc),
+            }) from exc
+
+        try:
+            return run.evaluate(proposal)
+        except RuntimeError as exc:
+            raise HTTPException(
+                409, detail={"code": "RUN_CONTEXT_CHANGED"}
+            ) from exc
+
+
 def _offline_health():
     return {
         "status": "healthy",
@@ -3267,6 +3337,7 @@ if RUNTIME_MODE == "offline":
         evaluate_readonly,
         methods=["POST"],
     )
+    _mount_offline_run_routes(app)
 
 
 if __name__ == "__main__":
