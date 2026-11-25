@@ -3521,20 +3521,53 @@ def test_sg_provider_json_mode_is_explicit_and_testable(
 
 
 def test_sg_provider_failure_does_not_create_implicit_proposal():
+    from reasoning.llm_adapter import ProviderFailure, ProviderOutputError
+
     profile = _sg_provider_portable_profile()
+    secret = "test-secret-must-not-be-reported"
 
-    adapter, calls = _sg_simulated_compatible_adapter(
-        profile,
-        RuntimeError("simulated model outage"),
-    )
+    def sdk_error(status, **fields):
+        error = RuntimeError(secret)
+        error.status_code = status
+        for key, value in fields.items():
+            setattr(error, key, value)
+        return error
 
-    with pytest.raises(
-        RuntimeError,
-        match="simulated model outage",
-    ):
-        adapter.generate_proposal([])
+    cases = [
+        (TimeoutError(secret), "PROVIDER_TIMEOUT", 2),
+        (ConnectionError(secret), "PROVIDER_CONNECTION", 2),
+        (sdk_error(401), "PROVIDER_AUTH", 1),
+        (sdk_error(429), "PROVIDER_RATE_LIMIT", 2),
+        (sdk_error(503), "PROVIDER_UNAVAILABLE", 2),
+        (sdk_error(400), "PROVIDER_REQUEST_REJECTED", 1),
+        (sdk_error(400, code="unsupported_parameter", param="response_format"),
+         "PROVIDER_UNSUPPORTED_CAPABILITY", 1),
+        (RuntimeError(secret), "PROVIDER_ERROR", 1),
+        (None, "EMPTY_MODEL_OUTPUT", 1),
+        ("not JSON", "INVALID_JSON", 1),
+        ('{"action_type":"RECON"}', "INVALID_MODEL_OUTPUT", 1),
+        ([], "INVALID_PROVIDER_RESPONSE", 1),
+    ]
 
-    assert len(calls) == 1
+    for content, code, attempts in cases:
+        adapter, calls = _sg_simulated_compatible_adapter(profile, content)
+        breaker = CircuitBreakerLLMDecorator(
+            wrapped_provider=adapter,
+            max_retries_per_call=1,
+            backoff_base_sec=0,
+        )
+
+        with pytest.raises(ProviderFailure) as failure:
+            breaker.generate_proposal([])
+
+        assert failure.value.code == code
+        assert secret not in str(failure.value)
+        assert len(calls) == attempts
+
+        if not isinstance(content, Exception):
+            assert isinstance(failure.value, (ProviderOutputError, ValueError))
+        if attempts == 1:
+            assert breaker._consecutive_failures == 0
 
 
 @pytest.mark.parametrize(

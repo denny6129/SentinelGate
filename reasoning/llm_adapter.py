@@ -592,6 +592,52 @@ class JSONProposalParser:
         )
 
 
+class ProviderFailure(RuntimeError):
+    """A safe, machine-readable provider failure, never a gate verdict."""
+
+    def __init__(self, code: str, message: Optional[str] = None):
+        self.code = code
+        self.retryable = code in {
+            "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION",
+            "PROVIDER_RATE_LIMIT", "PROVIDER_UNAVAILABLE",
+        }
+        super().__init__(message or code)
+
+
+class ProviderOutputError(ProviderFailure, ValueError):
+    pass
+
+
+class ProviderConfigurationError(ProviderFailure, ValueError):
+    pass
+
+
+def _classify_provider_exception(exc: Exception) -> ProviderFailure:
+    # Avoid depending on the optional SDK at import time.
+    status = getattr(exc, "status_code", None)
+    names = {cls.__name__ for cls in type(exc).__mro__}
+
+    if isinstance(exc, TimeoutError) or "APITimeoutError" in names or status == 408:
+        code = "PROVIDER_TIMEOUT"
+    elif status in (401, 403):
+        code = "PROVIDER_AUTH"
+    elif status == 429:
+        code = "PROVIDER_RATE_LIMIT"
+    elif isinstance(status, int) and 500 <= status <= 599:
+        code = "PROVIDER_UNAVAILABLE"
+    elif status in (400, 422):
+        code = "PROVIDER_REQUEST_REJECTED"
+        if (getattr(exc, "param", None) == "response_format"
+                and getattr(exc, "code", None) in ("unsupported_parameter", "unsupported_value")):
+            code = "PROVIDER_UNSUPPORTED_CAPABILITY"
+    elif isinstance(exc, ConnectionError) or "APIConnectionError" in names:
+        code = "PROVIDER_CONNECTION"
+    else:
+        code = "PROVIDER_ERROR"
+
+    return ProviderFailure(code)
+
+
 class OpenAICompatibleAdapter(ILLMProvider):
     # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
@@ -678,8 +724,27 @@ class OpenAICompatibleAdapter(ILLMProvider):
         # Capabilities stay fixed for this provider instance.
         if self.json_mode:
             request_options["response_format"] = {"type": "json_object"}
-        response = self.client.chat.completions.create(**request_options)
-        return JSONProposalParser.parse(response.choices[0].message.content or "{}", profile=self.profile)
+        try:
+            response = self.client.chat.completions.create(**request_options)
+        except Exception as exc:
+            raise _classify_provider_exception(exc) from None
+
+        try:
+            content = response.choices[0].message.content
+        except (AttributeError, IndexError, TypeError):
+            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE") from None
+
+        if content is None or isinstance(content, str) and not content.strip():
+            raise ProviderOutputError("EMPTY_MODEL_OUTPUT")
+        if not isinstance(content, str):
+            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+
+        try:
+            return JSONProposalParser.parse(content, profile=self.profile)
+        except json.JSONDecodeError:
+            raise ProviderOutputError("INVALID_JSON") from None
+        except (ValueError, RecursionError):
+            raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
 
 
 class GroqLLMAdapter(OpenAICompatibleAdapter):
@@ -694,7 +759,10 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
     ):
         resolved_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not resolved_key:
-            raise ValueError("Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq.")
+            raise ProviderConfigurationError(
+                "MISSING_PROVIDER_CREDENTIAL",
+                "Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq.",
+            )
 
         super().__init__(
             base_url=os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1"),
@@ -707,7 +775,7 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
 
 
 class CircuitBreakerOpenError(RuntimeError):
-    pass
+    code = "CIRCUIT_OPEN"
 
 
 class CircuitBreakerLLMDecorator(ILLMProvider):
@@ -757,15 +825,17 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
                 self._reset_breaker()
                 return proposal
             except Exception as err:
+                if isinstance(err, ProviderFailure) and not err.retryable:
+                    raise
                 last_err = err
                 # Short exponential delays are useful for transient errors, without stalling offline tests.
                 if attempt < self.max_retries_per_call and self.backoff_base_sec > 0:
                     time.sleep(self.backoff_base_sec * (2 ** attempt))
 
         self._record_failure()
-        raise RuntimeError(
-            f"LLM provider failed after {self.max_retries_per_call + 1} attempts: {last_err}"
-        ) from last_err
+        if isinstance(last_err, ProviderFailure):
+            raise last_err from None
+        raise ProviderFailure("PROVIDER_ERROR") from None
 
     def _reset_breaker(self) -> None:
         self._consecutive_failures = 0
@@ -983,7 +1053,7 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile)
         raise ValueError("Invalid credential_env reference")
     key = os.getenv(reference)
     if not key or not key.strip():
-        raise ValueError("Missing provider credential")
+        raise ProviderConfigurationError("MISSING_PROVIDER_CREDENTIAL", "Missing provider credential")
 
     # Named presets must not silently inherit another provider's endpoint.
     endpoint = ("https://api.groq.com/openai/v1" if kind == "groq"
