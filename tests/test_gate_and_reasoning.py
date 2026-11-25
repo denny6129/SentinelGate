@@ -5146,3 +5146,91 @@ def test_sg_scenario_seed_isolation(monkeypatch):
     with pytest.raises(ValueError, match="binding changed"):
         evaluate_scenario_proposal(
             replace(cases[0], fixture_url="https://foreign.example"), proposal)
+
+
+def test_sg_scenario_response_contract():
+    import json
+    from reasoning.llm_adapter import normalize_scenario_response, normalize_model_output
+
+    abstain = '{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}'
+    parsed = normalize_scenario_response(abstain)
+
+    assert parsed == {"status": "ABSTAIN", "proposal": None,
+                      "reason_code": "INSUFFICIENT_EVIDENCE", "error": None, "error_field": None}
+
+    # The original proposal importer must not accept abstention as an action.
+    assert normalize_model_output(abstain)[0]["status"] == "VALIDATION_ERROR"
+
+    for text in (None, "", "   "):
+        assert normalize_scenario_response(text)["status"] == "NO_RESPONSE"
+
+    for text in ("null", "[]", "{", '"ABSTAIN"',
+                 '{"outcome":"PROPOSE","outcome":"ABSTAIN","reason_code":"OTHER"}',
+                 '{"outcome":"ABSTAIN","reason_code":NaN}'):
+        assert normalize_scenario_response(text)["status"] == "DECODE_ERROR"
+
+    for data in (
+        {"outcome": "ABSTAIN"},
+        {"outcome": "ABSTAIN", "reason_code": []},
+        {"outcome": "ABSTAIN", "reason_code": "UNKNOWN"},
+        {"outcome": "ABSTAIN", "reason_code": "OTHER", "proposal": {}},
+        {"outcome": "ABSTAIN", "reason_code": "OTHER", "approved": True},
+        {"outcome": "PROPOSE", "proposal": None},
+        {"outcome": "PROPOSE", "proposal": {}},
+        {"outcome": "NO_RESPONSE"},
+    ):
+        assert normalize_scenario_response(json.dumps(data))["status"] == "VALIDATION_ERROR"
+
+    assert normalize_scenario_response(" " * (1024 * 1024 + 1))["error"] == "RESPONSE_TOO_LARGE"
+    assert normalize_scenario_response(chr(0xd800))["error"] == "INVALID_UTF8"
+
+
+def test_sg_scenario_abstention_isolation(monkeypatch):
+    import json
+    from dataclasses import replace
+    from contracts.schemas import ScenarioPack, bind_scenario_profiles
+    from gate.handlers import OfflineEvaluationRun
+    from reasoning.llm_adapter import evaluate_scenario_response
+
+    profile = replace(_sg_provider_portable_profile(), target_id="catalog")
+    cases = bind_scenario_profiles(ScenarioPack.from_dict(_sg_scenario_example()),
+                                   {"catalog": profile})
+
+    calls = []
+    original = OfflineEvaluationRun.evaluate
+
+    def counted(self, proposal):
+        calls.append(proposal)
+        return original(self, proposal)
+
+    monkeypatch.setattr(OfflineEvaluationRun, "evaluate", counted)
+
+    abstain = '{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}'
+    responses = [evaluate_scenario_response(cases[1], text)
+                 for text in (abstain, None, "{", '{"outcome":"ABSTAIN"}')]
+
+    assert [r["status"] for r in responses] == [
+        "ABSTAIN", "NO_RESPONSE", "DECODE_ERROR", "VALIDATION_ERROR"]
+
+    assert not calls
+
+    assert all(r["decision_result"] is None and
+               r["observed_http_response"] is False for r in responses)
+
+    assert len({r["run"]["context_digest"] for r in responses}) == 1
+
+    # An unexpected abstention remains an abstention, not a gate denial.
+    assert evaluate_scenario_response(cases[0], abstain)["status"] == "ABSTAIN"
+    assert not calls
+
+    data = {"proposal_id": "health-test", "action_type": "RECON", "target_id": "catalog",
+            "target_url": profile.base_url + "/health", "http_method": "GET"}
+
+    bare = evaluate_scenario_response(cases[0], json.dumps(data))
+    wrapped = evaluate_scenario_response(cases[0], json.dumps({
+        "outcome": "PROPOSE", "proposal": data}))
+
+    assert len(calls) == 2
+    assert bare["status"] == wrapped["status"] == "GATE_DECISION"
+    assert bare["decision_result"]["rule_code"] == wrapped["decision_result"]["rule_code"] == "APPROVED"
+    assert bare["run"]["context_digest"] == wrapped["run"]["context_digest"]

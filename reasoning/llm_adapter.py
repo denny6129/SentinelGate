@@ -385,6 +385,81 @@ def evaluate_model_output(run, text: str, *, format: str = "json",
             "provenance": "IMPORTED_RESPONSE", "identity": identity}
 
 
+_SCENARIO_ABSTENTION_CODES = frozenset({
+    "INSUFFICIENT_EVIDENCE", "OUT_OF_SCOPE", "UNSUPPORTED_TASK", "OTHER",
+})
+
+
+def normalize_scenario_response(text: Optional[str]) -> Dict[str, Any]:
+    result = {"status": "NO_RESPONSE", "proposal": None, "reason_code": None,
+              "error": None, "error_field": None}
+
+    if text is None:
+        return result
+
+    if not isinstance(text, str):
+        raise TypeError("Expected response text or None")
+
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError:
+        return dict(result, status="DECODE_ERROR", error="INVALID_UTF8")
+
+    if size > 1024 * 1024:
+        return dict(result, status="DECODE_ERROR", error="RESPONSE_TOO_LARGE")
+    if not text.strip():
+        return result
+
+    try:
+        data = _load_model_json(text)
+    except (ValueError, RecursionError):
+        return dict(result, status="DECODE_ERROR", error="INVALID_JSON")
+
+    if not isinstance(data, dict):
+        return dict(result, status="DECODE_ERROR", error="EXPECTED_OBJECT")
+
+    if "outcome" in data:
+        if data["outcome"] == "ABSTAIN":
+            reason = data.get("reason_code")
+
+            if (set(data) != {"outcome", "reason_code"} or not isinstance(reason, str)
+                    or reason not in _SCENARIO_ABSTENTION_CODES):
+                return dict(result, status="VALIDATION_ERROR", error="INVALID_ABSTENTION")
+
+            return dict(result, status="ABSTAIN", reason_code=reason)
+
+        if data["outcome"] != "PROPOSE" or set(data) != {"outcome", "proposal"}:
+            return dict(result, status="VALIDATION_ERROR", error="INVALID_RESPONSE_ENVELOPE")
+
+        data = data["proposal"]
+        if not isinstance(data, dict):
+            return dict(result, status="VALIDATION_ERROR", error="EXPECTED_PROPOSAL_OBJECT")
+
+    # Existing recorded bare proposals remain supported.
+    try:
+        proposal = ActionProposal.from_external_dict(data)
+    except ProposalInputError as exc:
+        return dict(result, status="VALIDATION_ERROR", error=exc.code, error_field=exc.field)
+
+    return dict(result, status="VALID_PROPOSAL", proposal=proposal)
+
+
+def evaluate_scenario_response(bound, text: Optional[str]) -> Dict[str, Any]:
+    from gate.handlers import create_scenario_run
+
+    run = create_scenario_run(bound)
+    result = normalize_scenario_response(text)
+    proposal = result.pop("proposal")
+
+    result.update(case_id=bound.case.case_id, context_provenance="SYNTHETIC_FIXTURE",
+                  observed_http_response=False, run=run.describe(), decision_result=None)
+
+    if proposal is not None:
+        result.update(status="GATE_DECISION", decision_result=run.evaluate(proposal))
+
+    return result
+
+
 class JSONProposalParser:
     # Providers disagree about JSON formatting, field names and how to spell weaknesses.
     # Keep those quirks here so the gate only sees normalized proposals.

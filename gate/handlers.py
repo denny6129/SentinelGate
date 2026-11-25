@@ -704,7 +704,7 @@ class OfflineEvaluationRun:
         }
 
 
-def evaluate_scenario_proposal(bound, proposal: ActionProposal) -> dict:
+def create_scenario_run(bound) -> OfflineEvaluationRun:
     """Evaluate using case-local synthetic inputs, never the live store."""
     from contracts.schemas import BoundScenarioCase, ScenarioPack, bind_scenario_profiles
 
@@ -727,9 +727,13 @@ def evaluate_scenario_proposal(bound, proposal: ActionProposal) -> dict:
         target_id=profile.target_id, timestamp="1970-01-01T00:00:00+00:00",
     ) for record in case.initial_evidence)
 
-    run = OfflineEvaluationRun(EvaluationSnapshot(
+    return OfflineEvaluationRun(EvaluationSnapshot(
         profile, records, frozenset(case.prior_fingerprints)))
 
-    return {"case_id": case.case_id, "context_provenance": "SYNTHETIC_FIXTURE",
+
+def evaluate_scenario_proposal(bound, proposal: ActionProposal) -> dict:
+    run = create_scenario_run(bound)
+
+    return {"case_id": bound.case.case_id, "context_provenance": "SYNTHETIC_FIXTURE",
             "observed_http_response": False, "run": run.describe(),
             "decision_result": run.evaluate(proposal)}
