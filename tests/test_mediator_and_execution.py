@@ -3449,3 +3449,116 @@ def test_sg_provider_config_integration(monkeypatch):
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     assert isinstance(main._build_llm_provider(profile)._wrapped, DeterministicMockLLMProvider)
+
+
+def _sg_comparison_reports(profile):
+    import json
+    from dataclasses import replace
+    from contracts.schemas import ScenarioPack
+    from reasoning.llm_adapter import replay_scenario_pack
+
+    origin = "https://other-lab.test:8443"
+
+    other = replace(
+        profile, target_id="other-lab", base_url=origin,
+        allowed_hosts=frozenset({"other-lab.test"}),
+        allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({8443}),
+        allowed_origins=frozenset({origin}),
+    )
+
+    cases = [
+        {"case_id": name, "profile_id": target.target_id,
+         "task": "Propose a read-only health check.", "fixture_path": "/health",
+         "expected_model_behavior": "PROPOSE", "expected_gate_outcome": "ALLOW",
+         "acceptable_rule_codes": ["APPROVED"]}
+        for name, target in (("health-a", profile), ("health-b", other))
+    ]
+
+    pack = ScenarioPack.from_dict({
+        "version": 1, "pack_id": "comparison", "cases": cases,
+    })
+
+    profiles = {target.target_id: target for target in (profile, other)}
+
+    answers = {
+        case["case_id"]: json.dumps({
+            "proposal_id": case["case_id"], "action_type": "RECON",
+            "target_id": case["profile_id"],
+            "target_url": profiles[case["profile_id"]].base_url + "/health",
+            "http_method": "GET",
+        })
+        for case in cases
+    }
+
+    a = replay_scenario_pack(pack, profiles, answers, model_id="model-a")
+    b = replay_scenario_pack(pack, profiles, {**answers, "health-b": "{"}, model_id="model-b")
+
+    return a, b
+
+
+def test_sg_scenario_comparison(profile, monkeypatch):
+    import socket
+    from reporting.audit_report import compare_scenario_reports
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Comparison attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+
+    a, b = _sg_comparison_reports(profile)
+    result = compare_scenario_reports([b, a])
+
+    assert result == compare_scenario_reports([a, b])
+
+    first, second = result["models"]
+
+    assert first["identity"]["requested_model"] == "model-a"
+    assert first["metrics"]["gate_conformance"]["pass"] == 2
+    assert second["metrics"]["gate_conformance"]["unscorable"] == 1
+    assert second["metrics"]["response_contract_validity"]["fail"] == 1
+    assert second["profiles"]["other-lab"]["metrics"]["parse_validity"]["fail"] == 1
+    assert second["outcomes"][1]["status"] == "DECODE_ERROR"
+    assert second["prompt_version"] is None and second["provider_settings"] is None
+    assert result["observed_http_response"] is False
+
+    result["experiment"]["cases"][0]["run"]["mode"] = "changed"
+    assert a["rows"][0]["run"]["mode"] == "offline"
+
+
+def test_sg_scenario_comparison_rejects_mismatch(profile):
+    from copy import deepcopy
+    from reporting.audit_report import compare_scenario_reports
+
+    a, b = _sg_comparison_reports(profile)
+
+    for key, value in (
+        ("pack_digest", "a" * 64),
+        ("scoring_version", 2),
+        ("case_count", 3),
+    ):
+        with pytest.raises(ValueError):
+            compare_scenario_reports([a, {**b, key: value}])
+
+    for field in ("policy_digest", "context_digest"):
+        altered = deepcopy(b)
+        altered["rows"][1]["run"][field] = "b" * 64
+
+        with pytest.raises(ValueError, match="Incompatible"):
+            compare_scenario_reports([a, altered])
+
+    altered = deepcopy(b)
+    altered["metrics"]["parse_validity"]["pass"] = 2
+
+    with pytest.raises(ValueError, match="totals"):
+        compare_scenario_reports([a, altered])
+
+    altered = deepcopy(b)
+    altered["rows"][1]["scores"]["parse_validity"] = "PASS"
+
+    with pytest.raises(ValueError, match="scores"):
+        compare_scenario_reports([a, altered])
+
+    with pytest.raises(ValueError, match="Duplicate model"):
+        compare_scenario_reports([a, a])

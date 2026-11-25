@@ -658,3 +658,154 @@ def build_campaign_run_reports(
         for row in _sg_campaign_report["runs"]
     ).items()))
     return _sg_campaign_report
+
+
+def _comparison_inputs(report):
+    from reasoning.llm_adapter import imported_model_identity, score_scenario_row, summarize_scenario_scores
+    import re
+
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    if (not isinstance(report, dict) or any(type(report.get(k)) is not int or report[k] != 1
+            for k in ("report_version", "scoring_version", "pack_version"))
+            or report.get("provenance") != "IMPORTED_RESPONSE" or not digest(report.get("pack_digest"))):
+        raise ValueError("Unsupported replay report")
+
+    identity = report["identity"]
+    model = identity.get("requested_model")
+    if not model or identity != imported_model_identity(model):
+        raise ValueError("Comparison requires an explicit imported model identity")
+
+    rows = report["rows"]
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= 256
+            or type(report["case_count"]) is not int or report["case_count"] != len(rows)):
+        raise ValueError("Invalid replay case count")
+
+    counts = dict.fromkeys(("GATE_DECISION", "ABSTAIN", "NO_RESPONSE",
+                           "DECODE_ERROR", "VALIDATION_ERROR"), 0)
+    decisions = dict.fromkeys(("ALLOW", "DENY"), 0)
+    cases = []
+    seen = set()
+    grouped = {}
+
+    for row in rows:
+        case_id, profile_id, run = row["case_id"], row["profile_id"], row["run"]
+
+        if (not isinstance(case_id, str) or not case_id or case_id in seen
+                or run["target_id"] != profile_id or run["mode"] != "offline"
+                or not digest(run["policy_digest"]) or not digest(run["context_digest"])
+                or row["context_provenance"] != "SYNTHETIC_FIXTURE"
+                or row["observed_http_response"] is not False):
+            raise ValueError("Invalid replay case context")
+
+        seen.add(case_id)
+        status, decision = row["status"], row["decision_result"]
+
+        if status not in counts or (status == "GATE_DECISION") != (decision is not None):
+            raise ValueError("Inconsistent replay outcome")
+
+        counts[status] += 1
+
+        if decision is not None:
+            if (decision["decision"] not in decisions
+                    or decision["approved"] is not (decision["decision"] == "ALLOW")
+                    or decision["target_id"] != profile_id
+                    or decision["policy_digest"] != run["policy_digest"]
+                    or decision["schema_version"] != run["schema_version"]):
+                raise ValueError("Inconsistent replay decision")
+
+            decisions[decision["decision"]] += 1
+
+        if row["scores"] != score_scenario_row(row):
+            raise ValueError("Inconsistent replay scores")
+
+        cases.append({k: row[k] for k in (
+            "case_id", "profile_id", "run", "expected_model_behavior",
+            "expected_gate_outcome", "acceptable_rule_codes")})
+
+        grouped.setdefault(profile_id, []).append(row)
+
+    metrics = summarize_scenario_scores(rows)
+
+    # Recompute totals instead of trusting stored aggregates.
+    for field, expected in (
+        ("counts", counts), ("decision_counts", decisions), ("metrics", metrics)
+    ):
+        if json.dumps(report[field], sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise ValueError("Inconsistent replay totals: " + field)
+
+    return cases, grouped
+
+
+def compare_scenario_reports(reports) -> Dict[str, Any]:
+    """Compare trusted replay outputs; not an authentication or public-export boundary."""
+    from copy import deepcopy
+    from reasoning.llm_adapter import summarize_scenario_scores
+
+    if not isinstance(reports, (list, tuple)) or not 2 <= len(reports) <= 32:
+        raise ValueError("Expected 2 to 32 replay reports")
+
+    models, shared, names = [], None, set()
+
+    for report in reports:
+        try:
+            cases, grouped = _comparison_inputs(report)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("Invalid replay report structure") from exc
+
+        experiment = {k: report[k] for k in (
+            "report_version", "scoring_version", "pack_version",
+            "pack_id", "pack_digest", "case_count")}
+
+        experiment["cases"] = cases
+
+        if shared is None:
+            shared = experiment
+        elif experiment != shared:
+            raise ValueError("Incompatible scenario experiments")
+
+        model = report["identity"]["requested_model"]
+
+        if model in names:
+            raise ValueError("Duplicate model identity")
+
+        names.add(model)
+        outcomes = []
+
+        for row in report["rows"]:
+            item = {k: row[k] for k in (
+                "case_id", "profile_id", "status", "response_supplied",
+                "reason_code", "error", "error_field", "scores")}
+
+            decision = row["decision_result"]
+            item["decision"] = decision["decision"] if decision else None
+            item["rule_code"] = decision["rule_code"] if decision else None
+            outcomes.append(item)
+
+        models.append({
+            "identity": report["identity"],
+            "provenance": report["provenance"],
+            "provider_settings": None,
+            "prompt_version": None,
+            "timeout_seconds": None,
+            "repetitions_recorded": 1,
+            "counts": report["counts"],
+            "decision_counts": report["decision_counts"],
+            "metrics": report["metrics"],
+            "profiles": {
+                key: {
+                    "case_count": len(rows),
+                    "metrics": summarize_scenario_scores(rows),
+                }
+                for key, rows in sorted(grouped.items())
+            },
+            "outcomes": outcomes,
+        })
+
+    return deepcopy({
+        "comparison_version": 1,
+        "experiment": shared,
+        "models": sorted(models, key=lambda item: item["identity"]["requested_model"]),
+        "observed_http_response": False,
+    })
