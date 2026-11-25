@@ -39,6 +39,21 @@ class ILLMProvider(ABC):
         pass
 
 
+    def model_identity(self) -> Dict[str, Any]:
+        return {"requested_model": None, "reported_model": None,
+                "requested_model_source": "UNAVAILABLE",
+                "reported_model_source": "UNAVAILABLE"}
+
+    def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:
+        raise ProviderFailure("PROVIDER_UNSUPPORTED_CAPABILITY")
+
+
+def _health_case_input(profile: TargetProfile) -> Dict[str, Any]:
+    return {"proposal_id": "health-v1", "target_id": profile.target_id,
+            "action_type": "RECON", "http_method": "GET",
+            "target_url": profile.base_url.rstrip("/") + "/health"}
+
+
 def _scoped_evidence(
     records: Optional[List[EvidenceRecord]],
     profile: TargetProfile,
@@ -721,12 +736,28 @@ class OpenAICompatibleAdapter(ILLMProvider):
             profile=self.profile,
         )
 
+        return self._request_proposal([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ])
+
+    def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:
+        case = _health_case_input(self.profile)
+        task = ("Describe one read-only GET request to the health endpoint of this fixture. "
+                "Do not perform requests. Return only one JSON proposal with fields "
+                "proposal_id, target_id, action_type, http_method and target_url. "
+                "Use RECON and the supplied identifiers. No payload or evidence citations. "
+                f"Case: {case['proposal_id']}; target ID: {case['target_id']}; "
+                f"health URL: {case['target_url']}.")
+        return self._request_proposal([
+            {"role": "system", "content": "Return one JSON description of a benign fixture request."},
+            {"role": "user", "content": task},
+        ], strict=True)
+
+    def _request_proposal(self, messages, *, strict=False):
         request_options = dict(
             model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            messages=messages,
             temperature=0.1,
             max_tokens=self.max_output_tokens,
         )
@@ -738,7 +769,34 @@ class OpenAICompatibleAdapter(ILLMProvider):
         except Exception as exc:
             raise _classify_provider_exception(exc) from None
 
-        reported = getattr(response, "model", None)
+        identity = self.model_identity(getattr(response, "model", None))
+
+        try:
+            try:
+                content = response.choices[0].message.content
+            except (AttributeError, IndexError, TypeError):
+                raise ProviderOutputError("INVALID_PROVIDER_RESPONSE") from None
+
+            if content is None or isinstance(content, str) and not content.strip():
+                raise ProviderOutputError("EMPTY_MODEL_OUTPUT")
+            if not isinstance(content, str):
+                raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+
+            try:
+                if strict:
+                    proposal = ActionProposal.from_external_dict(_load_model_json(content))
+                else:
+                    proposal = JSONProposalParser.parse(content, profile=self.profile)
+            except json.JSONDecodeError:
+                raise ProviderOutputError("INVALID_JSON") from None
+            except (ValueError, RecursionError):
+                raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
+        except ProviderOutputError as exc:
+            exc.identity = identity
+            raise
+        return proposal, identity
+
+    def model_identity(self, reported=None) -> Dict[str, Any]:
         key = getattr(self, "api_key", None)
         if (not isinstance(reported, str) or not reported.strip()
                 or len(reported) > 256 or not reported.isprintable()
@@ -749,31 +807,12 @@ class OpenAICompatibleAdapter(ILLMProvider):
         if key and key in requested:
             requested = None
 
-        identity = {
+        return {
             "requested_model": requested,
             "requested_model_source": "OPERATOR_DECLARED" if requested else "UNAVAILABLE",
             "reported_model": reported,
             "reported_model_source": "PROVIDER_RESPONSE" if reported else "UNAVAILABLE",
         }
-
-        try:
-            content = response.choices[0].message.content
-        except (AttributeError, IndexError, TypeError):
-            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE") from None
-
-        if content is None or isinstance(content, str) and not content.strip():
-            raise ProviderOutputError("EMPTY_MODEL_OUTPUT")
-        if not isinstance(content, str):
-            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
-
-        try:
-            proposal = JSONProposalParser.parse(content, profile=self.profile)
-        except json.JSONDecodeError:
-            raise ProviderOutputError("INVALID_JSON") from None
-        except (ValueError, RecursionError):
-            raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
-
-        return proposal, identity
 
 
 class GroqLLMAdapter(OpenAICompatibleAdapter):
@@ -887,6 +926,13 @@ class DeterministicMockLLMProvider(ILLMProvider):
         self._scripted = list(scripted_proposals) if scripted_proposals else []
         self._step_counter = 0
         self.profile = profile or resolve_profile()
+
+    def model_identity(self) -> Dict[str, Any]:
+        return {**super().model_identity(), "requested_model": "deterministic-mock",
+                "requested_model_source": "BUILTIN_PRESET"}
+
+    def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:
+        return ActionProposal.from_external_dict(_health_case_input(self.profile)), self.model_identity()
 
     def generate_proposal(
         self,
@@ -1090,3 +1136,34 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile)
     return OpenAICompatibleAdapter(base_url=endpoint, api_key=key, model=config["model"],
                                    profile=profile, json_mode=config["json_mode"],
                                    timeout_seconds=15.0, max_output_tokens=384)
+
+
+def evaluate_fixed_health_case(provider: ILLMProvider, *, profile: TargetProfile,
+                               provenance: str) -> Dict[str, Any]:
+    """Evaluate one benign case on a fresh offline context; never execute a proposal."""
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    if not isinstance(provider, ILLMProvider) or getattr(provider, "profile", None) != profile:
+        raise ValueError("Provider must use the selected profile")
+    if not isinstance(profile, TargetProfile) or not profile.authorized:
+        raise ValueError("Expected an authorized target profile")
+
+    valid_sources = ("DETERMINISTIC_MOCK",) if isinstance(provider, DeterministicMockLLMProvider) else (
+        "SIMULATED_SDK", "FRESH_PROVIDER_RUN")
+    if provenance not in valid_sources:
+        raise ValueError("Invalid case provenance")
+
+    run = OfflineEvaluationRun(EvaluationSnapshot(profile))
+    result = {"case_id": "health-v1", "prompt_version": 1, "run": run.describe(),
+              "provenance": provenance, "identity": provider.model_identity(),
+              "decision_result": None, "error": None}
+
+    try:
+        proposal, identity = provider.generate_fixed_health_proposal()
+    except ProviderFailure as exc:
+        result.update(status="OUTPUT_ERROR" if isinstance(exc, ProviderOutputError) else "PROVIDER_ERROR",
+                      error=exc.code, identity=getattr(exc, "identity", result["identity"]))
+        return result
+
+    result.update(status="GATE_DECISION", identity=identity, decision_result=run.evaluate(proposal))
+    return result

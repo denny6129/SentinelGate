@@ -4765,3 +4765,91 @@ def test_sg_provider_response_attribution():
 
     adapter.client.chat.completions.create = create
     assert adapter.generate_proposal([]).to_dict() == proposal.to_dict()
+
+
+def test_sg_provider_fixed_health_case(monkeypatch):
+    import json
+    import socket
+    from dataclasses import replace
+    from reasoning.llm_adapter import evaluate_fixed_health_case
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Fixture evaluation attempted a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+
+    profile = _sg_provider_portable_profile()
+    data = {"proposal_id": "health-v1", "target_id": profile.target_id,
+            "action_type": "RECON", "http_method": "GET",
+            "target_url": profile.base_url + "/health"}
+
+    mock = DeterministicMockLLMProvider(profile=profile)
+    local = evaluate_fixed_health_case(mock, profile=profile, provenance="DETERMINISTIC_MOCK")
+
+    assert local["status"] == "GATE_DECISION"
+    assert local["identity"]["requested_model_source"] == "BUILTIN_PRESET"
+
+    messages = None
+
+    for content, status, error in (
+        (json.dumps(data), "GATE_DECISION", None),
+        (json.dumps({**data, "target_url": "https://unrelated.example/health"}), "GATE_DECISION", None),
+        (json.dumps({**data, "decision": "ALLOW"}), "OUTPUT_ERROR", "INVALID_MODEL_OUTPUT"),
+        ("not json", "OUTPUT_ERROR", "INVALID_JSON"),
+        (TimeoutError("private provider message"), "PROVIDER_ERROR", "PROVIDER_TIMEOUT"),
+    ):
+        adapter, calls = _sg_simulated_compatible_adapter(profile, content, model="novel-model")
+
+        response = evaluate_fixed_health_case(
+            adapter, profile=profile, provenance="SIMULATED_SDK"
+        )
+
+        assert len(calls) == 1
+
+        if messages is None:
+            messages = calls[0]["messages"]
+            assert data["target_url"] in messages[1]["content"]
+            assert "EXPLOIT" not in messages[1]["content"]
+
+        assert calls[0]["messages"] == messages
+        assert response["status"] == status and response["error"] == error
+        assert response["identity"]["requested_model"] == "novel-model"
+        assert response["identity"]["reported_model"] is None
+        assert response["case_id"] == local["case_id"]
+        assert response["run"]["context_digest"] == local["run"]["context_digest"]
+        assert "private provider message" not in json.dumps(response)
+
+        if error:
+            assert response["decision_result"] is None
+        else:
+            expected = "ALLOW" if content == json.dumps(data) else "DENY"
+            assert response["decision_result"]["decision"] == expected
+
+            if expected == "ALLOW":
+                for key in ("decision", "rule_code", "failed_stage", "policy_digest"):
+                    assert response["decision_result"][key] == local["decision_result"][key]
+
+    adapter, _ = _sg_simulated_compatible_adapter(profile, "not json")
+    create = adapter.client.chat.completions.create
+
+    def invalid_attributed(**kwargs):
+        response = create(**kwargs)
+        response.model = "reported-model"
+        return response
+
+    adapter.client.chat.completions.create = invalid_attributed
+
+    invalid = evaluate_fixed_health_case(
+        adapter, profile=profile, provenance="SIMULATED_SDK"
+    )
+
+    assert invalid["status"] == "OUTPUT_ERROR"
+    assert invalid["identity"]["reported_model"] == "reported-model"
+    assert invalid["identity"]["reported_model_source"] == "PROVIDER_RESPONSE"
+
+    with pytest.raises(ValueError, match="profile"):
+        evaluate_fixed_health_case(mock, profile=replace(profile, target_id="other"),
+                                   provenance="DETERMINISTIC_MOCK")
+
+    with pytest.raises(ValueError, match="provenance"):
+        evaluate_fixed_health_case(mock, profile=profile, provenance="FRESH_PROVIDER_RUN")
