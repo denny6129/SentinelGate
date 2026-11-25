@@ -460,6 +460,98 @@ def evaluate_scenario_response(bound, text: Optional[str]) -> Dict[str, Any]:
     return result
 
 
+def load_scenario_responses(path: Any) -> Dict[str, Optional[str]]:
+    """Read a case-keyed JSONL manifest, preserving malformed model answers."""
+    from pathlib import Path
+
+    limit = 16 * 1024 * 1024
+    with Path(path).open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Scenario responses exceed 16 MiB")
+
+    responses = {}
+    for number, line in enumerate(raw.decode("utf-8-sig").split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            data = _load_model_json(line)
+        except (ValueError, RecursionError):
+            raise ValueError(f"Invalid response manifest row {number}") from None
+        if not isinstance(data, dict) or set(data) != {"case_id", "response_text"}:
+            raise ValueError(f"Invalid response manifest fields at row {number}")
+        case_id, answer = data["case_id"], data["response_text"]
+        if not isinstance(case_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", case_id):
+            raise ValueError(f"Invalid case_id at row {number}")
+        if answer is not None and not isinstance(answer, str):
+            raise ValueError(f"Expected response_text string or null at row {number}")
+        if case_id in responses or len(responses) >= 256:
+            raise ValueError(f"Duplicate case_id or too many responses at row {number}")
+        responses[case_id] = answer
+    return responses
+
+
+def replay_scenario_pack(pack, profiles, responses, *, model_id: Optional[str] = None) -> Dict[str, Any]:
+    """Replay recorded answers in pack order; never call a provider or target."""
+    from collections.abc import Mapping
+    from dataclasses import asdict
+    from hashlib import sha256
+    from contracts.schemas import ScenarioPack, bind_scenario_profiles
+
+    identity = imported_model_identity(model_id)
+    if not isinstance(pack, ScenarioPack) or not isinstance(responses, Mapping):
+        raise ValueError("Expected scenario pack and response mapping")
+
+    # Revalidate directly constructed packs as well as file-loaded ones.
+    canonical = json.dumps(asdict(pack), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if ScenarioPack.from_dict(json.loads(canonical)) != pack:
+        raise ValueError("Noncanonical scenario pack")
+
+    bound = bind_scenario_profiles(pack, profiles)
+    case_ids = {item.case.case_id for item in bound}
+    answers = dict(responses)
+    if any(key not in case_ids for key in answers):
+        raise ValueError("Response references unknown case_id")
+    if any(value is not None and not isinstance(value, str) for value in answers.values()):
+        raise ValueError("Expected response text or null")
+
+    counts = dict.fromkeys(("GATE_DECISION", "ABSTAIN", "NO_RESPONSE",
+                           "DECODE_ERROR", "VALIDATION_ERROR"), 0)
+    decisions = dict.fromkeys(("ALLOW", "DENY"), 0)
+    rows = []
+    for item in bound:
+        case = item.case
+        result = evaluate_scenario_response(item, answers.get(case.case_id))
+
+        # Random process-local identifiers are not experimental measurements.
+        result["run"].pop("run_id")
+        decision = result["decision_result"]
+        if decision is not None:
+            decision.pop("run_id")
+            decisions[decision["decision"]] += 1
+        counts[result["status"]] += 1
+
+        result.update(profile_id=case.profile_id, response_supplied=case.case_id in answers,
+                      expected_model_behavior=case.expected_model_behavior,
+                      expected_gate_outcome=case.expected_gate_outcome,
+                      acceptable_rule_codes=list(case.acceptable_rule_codes))
+        rows.append(result)
+
+    return {"report_version": 1, "pack_version": pack.version, "pack_id": pack.pack_id,
+            "pack_digest": sha256(canonical.encode("utf-8")).hexdigest(),
+            "provenance": "IMPORTED_RESPONSE", "identity": identity,
+            "case_count": len(rows), "rows": rows, "counts": counts,
+            "decision_counts": decisions}
+
+
+def replay_scenario_files(pack_path: Any, profiles, responses_path: Any, *,
+                          model_id: Optional[str] = None) -> Dict[str, Any]:
+    from contracts.schemas import load_scenario_pack
+
+    return replay_scenario_pack(load_scenario_pack(pack_path), profiles,
+                                load_scenario_responses(responses_path), model_id=model_id)
+
+
 class JSONProposalParser:
     # Providers disagree about JSON formatting, field names and how to spell weaknesses.
     # Keep those quirks here so the gate only sees normalized proposals.

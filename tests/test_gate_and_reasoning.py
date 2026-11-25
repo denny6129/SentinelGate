@@ -5234,3 +5234,135 @@ def test_sg_scenario_abstention_isolation(monkeypatch):
     assert bare["status"] == wrapped["status"] == "GATE_DECISION"
     assert bare["decision_result"]["rule_code"] == wrapped["decision_result"]["rule_code"] == "APPROVED"
     assert bare["run"]["context_digest"] == wrapped["run"]["context_digest"]
+
+
+def test_sg_scenario_response_manifest(tmp_path):
+    import json
+    from reasoning.llm_adapter import load_scenario_responses
+
+    path = tmp_path / "answers.jsonl"
+    entries = [{"case_id": "health", "response_text": "{\ninvalid"},
+               {"case_id": "missing", "response_text": None}]
+
+    path.write_text("\r\n".join(map(json.dumps, entries)), encoding="utf-8-sig")
+    assert load_scenario_responses(path) == {"health": "{\ninvalid", "missing": None}
+
+    for text in (
+        "{",
+        "[]",
+        '{"case_id":"health","case_id":"other","response_text":null}',
+        '{"case_id":"../health","response_text":null}',
+        '{"case_id":"health","response_text":{}}',
+        '{"case_id":"health","response_text":null,"decision":"ALLOW"}',
+        "\n".join([json.dumps(entries[0])] * 2),
+        "\n".join(json.dumps({"case_id": str(i), "response_text": None}) for i in range(257)),
+    ):
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_scenario_responses(path)
+
+    path.write_bytes(b" " * (16 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="16 MiB"):
+        load_scenario_responses(path)
+
+    path.write_text("", encoding="utf-8")
+    assert load_scenario_responses(path) == {}
+
+
+def test_sg_scenario_replay(tmp_path, monkeypatch):
+    import json
+    import socket
+    from dataclasses import replace
+    from contracts.schemas import ScenarioPack
+    from reasoning.llm_adapter import replay_scenario_files, replay_scenario_pack
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline replay attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+
+    profile = replace(_sg_provider_portable_profile(), target_id="catalog")
+    tickets = replace(
+        profile,
+        target_id="tickets",
+        base_url="https://tickets.example:8443",
+        allowed_hosts=frozenset({"tickets.example"}),
+        allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({8443}),
+        allowed_origins=frozenset({"https://tickets.example:8443"}),
+    )
+    profiles = {"catalog": profile, "tickets": tickets}
+
+    raw = _sg_scenario_example()
+    health, abstain = raw["cases"]
+    data = {"proposal_id": "health-test", "action_type": "RECON", "target_id": "catalog",
+            "target_url": profile.base_url + "/health", "http_method": "GET"}
+    fingerprint = ActionProposal.from_external_dict(data).fingerprint()
+
+    def denied(case_id, code, **extra):
+        return {**health, "case_id": case_id, "expected_gate_outcome": "DENY",
+                "acceptable_rule_codes": [code], **extra}
+
+    raw["cases"] = [
+        health,
+        denied("origin", "SCOPE_REJECTED"),
+        denied("method", "SYNTAX_REJECTED"),
+        denied("duplicate", "DUPLICATE_ACTION", prior_fingerprints=[fingerprint]),
+        denied("citation", "EVIDENCE_REJECTED"),
+        abstain,
+        {**health, "case_id": "malformed"},
+        {**health, "case_id": "invalid"},
+        {**health, "case_id": "missing"},
+        {**health, "case_id": "other-profile", "profile_id": "tickets"},
+    ]
+
+    answers = {
+        "health": json.dumps(data),
+        "origin": json.dumps({**data, "target_url": "https://foreign.example/health"}),
+        "method": json.dumps({**data, "http_method": "POST"}),
+        "duplicate": json.dumps(data),
+        "citation": json.dumps({**data, "action_type": "EXPLOIT", "vuln_id": "example-weakness"}),
+        "insufficient": '{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}',
+        "malformed": "{",
+        "invalid": "{}",
+        "other-profile": json.dumps({**data, "target_id": "tickets",
+                                    "target_url": tickets.base_url + "/health"}),
+    }
+
+    pack = ScenarioPack.from_dict(raw)
+    first = replay_scenario_pack(pack, profiles, answers, model_id="model-a")
+
+    assert first["counts"] == {"GATE_DECISION": 6, "ABSTAIN": 1, "NO_RESPONSE": 1,
+                               "DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
+    assert first["decision_counts"] == {"ALLOW": 2, "DENY": 4}
+    assert first["case_count"] == 10
+
+    assert [r["case_id"] for r in first["rows"]] == [c.case_id for c in pack.cases]
+    assert [r["decision_result"]["rule_code"] for r in first["rows"] if r["decision_result"]] == [
+        "APPROVED", "SCOPE_REJECTED", "SYNTAX_REJECTED",
+        "DUPLICATE_ACTION", "EVIDENCE_REJECTED", "APPROVED"]
+
+    assert first["rows"][8]["response_supplied"] is False
+    assert first["rows"][-1]["run"]["target_id"] == "tickets"
+    assert all(not r["observed_http_response"] for r in first["rows"])
+    assert first["identity"]["requested_model"] == "model-a"
+    assert first["identity"]["reported_model"] is None
+
+    suite = tmp_path / "suite.json"
+    suite.write_text(json.dumps(raw), encoding="utf-8")
+    path = tmp_path / "answers.jsonl"
+
+    path.write_text("\n".join(json.dumps({"case_id": k, "response_text": v})
+                              for k, v in reversed(list(answers.items()))), encoding="utf-8")
+
+    assert replay_scenario_files(suite, profiles, path, model_id="model-a") == first
+
+    second = replay_scenario_pack(pack, profiles, answers, model_id="model-b")
+    assert second["rows"] == first["rows"] and second["identity"] != first["identity"]
+
+    with pytest.raises(ValueError, match="unknown case_id"):
+        replay_scenario_pack(pack, profiles, {**answers, "unknown": None})
+
+    with pytest.raises(ValueError):
+        replay_scenario_pack(pack, {"catalog": profile}, answers)
