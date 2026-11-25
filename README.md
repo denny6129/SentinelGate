@@ -133,3 +133,36 @@ provenance, and outcome counts of each recorded batch. Older batches
 without identity metadata remain readable with an unavailable identity.
 
 Never use credentials or other secrets as model labels.
+
+## Docker network security boundary
+
+The default Compose deployment publishes only the SentinelGate
+interface at `http://127.0.0.1:8000`.
+
+The Juice Shop lab target has no published host port. Its internal
+address is `http://target-app:3000`, reachable by the trusted core
+over the internal assessment network.
+
+Provider connectivity uses a separate bridge network. Only the
+trusted core participates in both networks.
+
+Both containers drop Linux capabilities and disable privilege
+escalation. Local credentials, audit records and generated package
+artifacts are excluded from the Docker build context.
+
+After updating an existing deployment, recreate the containers:
+
+```powershell
+docker compose up -d --build --force-recreate
+```
+
+Use SentinelGate's managed assessment interface to interact with the
+target. Direct access through localhost port 3000 is no longer part
+of the default deployment.
+
+This topology reduces accidental exposure but is not a sandbox for
+arbitrary executable agents. Trusted host administrators may still
+access Docker networks. Provider-side tools, application control
+endpoints and network egress require additional enforcement.
+
+Only assess explicitly authorized targets.

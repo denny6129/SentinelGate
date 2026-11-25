@@ -671,24 +671,53 @@ def test_compose_local_only_network_configuration():
     config = json.loads(result.stdout)
     services = config["services"]
 
-    # The development environment needs only two containers.
     assert set(services) == {"sentinelgate-core", "target-app"}
 
-    # Both interfaces are accessible locally, not bound to all host interfaces.
-    for name, expected_port in [
-        ("sentinelgate-core", "8000"),
-        ("target-app", "3000"),
-    ]:
-        ports = services[name]["ports"]
-        assert any(
-            port.get("host_ip") == "127.0.0.1"
-            and str(port.get("published")) == expected_port
-            for port in ports
-        )
+    core = services["sentinelgate-core"]
+    target = services["target-app"]
 
-    # SentinelGate reaches the target over a shared Docker bridge.
-    assert set(services["sentinelgate-core"]["networks"]) == {"assessment-net"}
-    assert set(services["target-app"]["networks"]) == {"assessment-net"}
+    # Only SentinelGate's operator interface is published.
+    assert len(core["ports"]) == 1
+
+    port = core["ports"][0]
+
+    assert port["host_ip"] == "127.0.0.1"
+    assert str(port["published"]) == "8000"
+    assert int(port["target"]) == 8000
+
+    assert not target.get("ports")
+
+    assert set(core["networks"]) == {
+        "assessment-net", "provider-net"
+    }
+
+    assert set(target["networks"]) == {"assessment-net"}
+
+    networks = config["networks"]
+
+    assert networks["assessment-net"]["internal"] is True
+    assert not networks["provider-net"].get("internal", False)
+
+    for service in (core, target):
+        assert "ALL" in service["cap_drop"]
+        assert not service.get("cap_add")
+        assert not service.get("privileged", False)
+
+        security = [
+            value.replace("=", ":")
+            for value in service["security_opt"]
+        ]
+
+        assert "no-new-privileges:true" in security
+        assert service.get("network_mode") != "host"
+        assert not service.get("devices")
+
+    # Containers must not control the host Docker daemon.
+    for service in (core, target):
+        for mount in service.get("volumes", []):
+            assert "docker.sock" not in str(mount).lower()
+
+    assert not target.get("volumes")
 
 
 
@@ -1567,3 +1596,34 @@ def test_sg_application_requires_execution_authorization(monkeypatch):
 
     assert status["target_online"] is None
     assert status["target_http_code"] is None
+
+
+def test_sg_container_build_excludes_private_artifacts():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+
+    patterns = {
+        line.strip()
+        for line in (root / ".dockerignore").read_text(
+            encoding="utf-8-sig"
+        ).splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+
+    assert {
+        ".git",
+        ".env",
+        ".env.*",
+        "**/.env",
+        "**/.env.*",
+        "audit_logs/",
+        "**/audit_logs/",
+        "*.egg-info/",
+        "build/",
+        "dist/",
+    }.issubset(patterns)
+
+    assert not any(
+        pattern.startswith("!") for pattern in patterns
+    )

@@ -5,3 +5,13 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# Local credentials, observations and generated packages
+.env.*
+**/.env
+**/.env.*
+audit_logs/
+**/audit_logs/
+*.egg-info/
+build/
+dist/

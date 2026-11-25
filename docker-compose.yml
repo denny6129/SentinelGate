@@ -16,20 +16,30 @@ services:
       - SG_AUDIT_INTEGRITY_KEY=${SG_AUDIT_INTEGRITY_KEY:-}
     volumes:
       - ./audit_logs:/app/audit_logs
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - assessment-net
+      - provider-net
     depends_on:
       - target-app
 
-  # Local authorized vulnerable target.
+  # Local lab target; intentionally has no published host port.
   target-app:
     image: bkimminich/juice-shop:latest
     container_name: target-app
-    ports:
-      - "127.0.0.1:3000:3000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - assessment-net
 
 networks:
   assessment-net:
+    driver: bridge
+    internal: true
+  provider-net:
     driver: bridge
