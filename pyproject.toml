@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinelgate"
+version = "0.1.0.dev0"
+description = "Offline policy evaluation of LLM web testing proposals"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+sessions = ["python-dotenv>=1.0.1"]
+providers = ["openai>=1.12.0"]
+
+[project.scripts]
+sentinelgate = "sentinelgate.cli:main"
+
+[tool.setuptools]
+packages = ["sentinelgate", "contracts", "gate", "reasoning", "reporting", "evidence_store"]
+include-package-data = false

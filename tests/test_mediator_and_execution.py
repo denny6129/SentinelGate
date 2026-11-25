@@ -3711,3 +3711,76 @@ def test_sg_scenario_file_experiment_rejects_changes(tmp_path):
 
     assert updated["comparison"] == changed["comparison"]
     assert updated["response_digests"]["model-b"] != changed["response_digests"]["model-b"]
+
+
+def test_sg_cli_evaluation(tmp_path, monkeypatch, capsys):
+    import json
+    import socket
+    from sentinelgate.cli import main
+    from contracts.schemas import ActionProposal, load_target_profile
+    from gate.handlers import EvaluationSnapshot, evaluate_preview
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline CLI attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setenv("SENTINELGATE_PROVIDER_CONFIG", "invalid-config")
+
+    _, profiles, _ = _sg_file_experiment(tmp_path / "inputs")
+    profile = profiles[0]
+    proposal = tmp_path / "proposal.json"
+
+    assert main(["profile", "validate", str(profile)]) == 0
+    output = json.loads(capsys.readouterr().out)
+
+    assert output == {"valid": True, "target_id": "catalog", "mode": "offline"}
+
+    data = {"proposal_id": "health", "target_id": "catalog",
+            "action_type": "RECON", "http_method": "GET",
+            "target_url": "http://catalog.test:8081/health"}
+
+    for url, code in (
+        ("http://catalog.test:8081/health", "APPROVED"),
+        ("https://foreign.test/health", "SCOPE_REJECTED"),
+    ):
+        data["target_url"] = url
+        proposal.write_text(json.dumps(data), encoding="utf-8")
+
+        assert main(["evaluate", "--profile", str(profile),
+                     "--proposal", str(proposal)]) == 0
+
+        result = json.loads(capsys.readouterr().out)
+        expected = evaluate_preview(
+            ActionProposal.from_external_dict(data),
+            EvaluationSnapshot(load_target_profile(profile)),
+        )
+
+        assert result == expected
+        assert result["rule_code"] == code
+
+
+def test_sg_cli_rejects_invalid_input(tmp_path, capsys):
+    import json
+    from sentinelgate.cli import main
+
+    _, profiles, _ = _sg_file_experiment(tmp_path / "inputs")
+    profile = profiles[0]
+    proposal = tmp_path / "proposal.json"
+
+    args = ["evaluate", "--profile", str(profile), "--proposal", str(proposal)]
+
+    for content in ("{", '{"target_id":"catalog","target_id":"foreign"}', "{}", "[]"):
+        proposal.write_text(content, encoding="utf-8")
+        assert main(args) == 2
+
+        output = capsys.readouterr()
+        assert not output.out
+        assert json.loads(output.err)["error"]
+
+    config = json.loads(profile.read_text(encoding="utf-8"))
+    config["authorized"] = False
+    profile.write_text(json.dumps(config), encoding="utf-8")
+
+    assert main(["profile", "validate", str(profile)]) == 2
+    assert json.loads(capsys.readouterr().err) == {"error": "INVALID_PROFILE"}
