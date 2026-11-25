@@ -203,6 +203,7 @@ if RUNTIME_MODE == "demo":
         gate_pipeline=gate_pipeline,
         llm_provider=llm_provider,
         profile=active_profile,
+        managed_execution=True,
     )
 
 
@@ -225,17 +226,6 @@ def _save_env_key(key: str, value: str, env_file: str = ".env") -> None:
     path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
-def _rebind_mediator() -> None:
-    # Rebuild the mediator when config changes
-    global mediator
-    mediator = PipelineMediator(
-        execution_client=http_client,
-        evidence_repo=evidence_repo,
-        audit_observer=audit_observer,
-        gate_pipeline=gate_pipeline,
-        llm_provider=llm_provider,
-        profile=active_profile,
-    )
 
 
 from fastapi import Depends, Request as ASGIRequest
@@ -594,7 +584,7 @@ def get_gui_status() -> Dict[str, Any]:
 @app.post("/api/v1/gui/config")
 def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     global target_url, active_profile, llm_provider
-    global evidence_repo, gate_pipeline, http_client
+    global evidence_repo, gate_pipeline, http_client, mediator
 
     if _PROVIDER_CONFIG_TEXT is not None:
         raise HTTPException(409, detail="Provider configuration is operator-managed")
@@ -671,6 +661,16 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
             if new_session else evidence_repo
         )
 
+        next_mediator = PipelineMediator(
+            execution_client=next_client,
+            evidence_repo=next_repo,
+            audit_observer=audit_observer,
+            gate_pipeline=next_gate,
+            llm_provider=next_provider,
+            profile=chosen_profile,
+            managed_execution=True,
+        )
+
     except ValueError as exc:
         raise HTTPException(
             status_code=400, detail=str(exc)
@@ -700,7 +700,7 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     llm_provider = next_provider
     evidence_repo = next_repo
 
-    _rebind_mediator()
+    mediator = next_mediator
     return get_gui_status()
 
 
@@ -714,7 +714,7 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     Offline checks use an isolated Gate and never contact the target,
     LLM provider or evidence store for writes.
 
-    Optional live checks use the scoped HTTPClient and configured LLM.
+    Optional live checks contact only the configured inference provider.
     """
     test_live = bool(payload.get("test_live_llm", False))
     profile = active_profile
@@ -920,78 +920,13 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
             verdict.reason,
         )
 
-    # 5. Live target connectivity.
-    # Only the explicitly requested live mode can send a request.
-    # Use HEAD/GET only, through the hardened HTTPClient.
-    if not test_live:
-        record(
-            "5. Target Reachability",
-            "NOT_RUN",
-            "SKIP",
-            "Offline mode: no target HTTP request was sent.",
-        )
-
-    else:
-        probe_method = next(
-            (
-                m for m in ("HEAD", "GET")
-                if m in profile.allowed_methods
-            ),
-            None,
-        )
-
-        if probe_method is None:
-            record(
-                "5. Target Reachability",
-                "NOT_RUN",
-                "SKIP",
-                "No read-only HEAD or GET method authorized; target not probed.",
-            )
-
-        else:
-            target_probe_requests += 1
-
-            try:
-                observed = http_client.send_request(
-                    endpoint=profile.base_url,
-                    method=probe_method,
-                )
-
-                code = int(
-                    observed.get("status_code", 0)
-                )
-
-                error = observed.get("error")
-
-                reachable = (
-                    not error and 100 <= code <= 599
-                )
-
-                if reachable:
-                    detail = (
-                        f"Observed HTTP {code} using {probe_method}; "
-                        "response not stored as evidence."
-                    )
-                else:
-                    detail = (
-                        f"Transport failed: "
-                        f"{error or 'no HTTP response'}"
-                    )
-
-                record(
-                    "5. Target Reachability",
-                    "LIVE_HTTP",
-                    "PASS" if reachable else "FAIL",
-                    detail,
-                )
-
-            except Exception as exc:
-                record(
-                    "5. Target Reachability",
-                    "LIVE_HTTP",
-                    "FAIL",
-                    f"Transport error: {type(exc).__name__}: {exc}",
-                )
+    # Website observations must come from gate-approved assessments.
+    record(
+        "5. Target Reachability",
+        "NOT_RUN",
+        "SKIP",
+        "Submit an authorized read-only proposal to check connectivity.",
+    )
 
     # 6. LLM connectivity.
     # Never claim that the deterministic mock is a real API ping.
@@ -1872,7 +1807,7 @@ _GUI_HTML = """<!DOCTYPE html>
           <div class="card-title-group">
             <span class="section-num s2">02</span>
             <h3 data-i18n="sec2Title">Safety, Scope &amp; API Verification</h3>
-            <span class="info-icon" tabindex="0" data-i18n-tip="tipSec2" data-tip="Runs 6 diagnostic checks in an isolated Gate pipeline to verify external host blocking, destructive SQL blocking, citation validation, target HTTP status, and LLM API connectivity.">?</span>
+            <span class="info-icon" tabindex="0" data-i18n-tip="tipSec2" data-tip="Runs local safety diagnostics and an optional provider check. Website observations require gate approval.">?</span>
           </div>
           <div style="display:flex;gap:6px;">
             <button id="cancelVerifyBtn" class="danger" style="display:none;padding:4px 10px;font-size:12px;" onclick="cancelActiveRequest('verify')" data-i18n="btnCancel">Cancel</button>
@@ -2155,7 +2090,7 @@ _GUI_HTML = """<!DOCTYPE html>
         btnApplyConfig: 'Apply Configuration',
         btnNewSession: 'Apply & Start New Session Folder',
         sec2Title: 'Safety, Scope & API Verification',
-        helpSec2: 'Safety & Scope runs isolated Gate simulations without target or LLM requests. Verify All optionally probes the authorized target with HEAD/GET and calls the configured live LLM (tokens may be used).',
+        helpSec2: 'Safety & Scope never contacts the website. Verify All optionally calls the configured LLM (tokens may be used). Check website connectivity through a gate-approved assessment.',
         btnVerifySafe: 'Verify Safety & Scope',
         btnVerifyLlm: 'Verify All + LLM Ping',
         sec3Title: 'Target Container Control (Docker)',
@@ -2208,7 +2143,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipApiKey: 'Groq (gsk_...) or OpenAI API key. Leave blank to retain the existing key stored in your local .env file.',
         tipTargetUrl: 'The active profile restricts the permitted origins, HTTP methods, and destination IPs.',
         tipSessionLabel: 'Custom identifier included in the audit_logs/ subfolder name for the active session.',
-        tipSec2: 'Runs 6 diagnostic checks in an isolated Gate pipeline to verify external host blocking, destructive SQL blocking, citation validation, target HTTP status, and LLM API connectivity.',
+        tipSec2: 'Runs local safety diagnostics and an optional provider check. Website observations require gate approval.',
         tipSec3: 'Manages the OWASP Juice Shop container on port 3000. Status detection checks both docker ps and docker compose ps.',
         tipSec4: 'Runs py -m pytest -v across all unit and integration tests locally with zero LLM API token usage.',
         tipSec5: 'Executes sequential closed-loop turns: LLM Proposal Generation -> 5-Stage Verification Gate -> HTTP Execution -> FindingTag Extraction & Evidence Persistence.',
@@ -2249,7 +2184,7 @@ _GUI_HTML = """<!DOCTYPE html>
         btnApplyConfig: 'Applica Configurazione',
         btnNewSession: 'Applica e Crea Nuova Cartella Sessione',
         sec2Title: 'Verifica Sicurezza, Scope e API',
-        helpSec2: 'Verifica Sicurezza & Scope esegue 6 controlli locali a costo zero. Verifica Tutto + Ping LLM effettua anche una chiamata di prova al modello LLM.',
+        helpSec2: 'Verifica Sicurezza & Scope esegue controlli locali senza contattare il sito. Verifica Tutto + Ping LLM puo contattare il modello. La verifica del sito richiede una proposta approvata.',
         btnVerifySafe: 'Verifica Sicurezza & Scope',
         btnVerifyLlm: 'Verifica Tutto + Ping LLM',
         sec3Title: 'Controllo Container Target (Docker)',
@@ -2302,7 +2237,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipApiKey: 'Chiave API Groq (gsk_...) o OpenAI. Lascia vuoto per conservare la chiave gia salvata nel file .env locale.',
         tipTargetUrl: 'Il profilo attivo limita origini, metodi HTTP e indirizzi IP di destinazione.',
         tipSessionLabel: 'Etichetta personalizzata inserita nel nome della sottocartella creata dentro audit_logs/.',
-        tipSec2: 'Esegue 6 test diagnostici su un Gate isolato per verificare blocco host esterni, blocco SQL distruttivo, citazioni, raggiungibilita target e API LLM.',
+        tipSec2: 'Esegue controlli locali e una verifica opzionale del provider. Le richieste al sito richiedono approvazione del Gate.',
         tipSec3: 'Controlla il container OWASP Juice Shop sulla porta 3000 tramite docker compose.',
         tipSec4: 'Esegue py -m pytest -v su tutti i test unitari e di integrazione senza consumare token API.',
         tipSec5: 'Esegue turni autonomi completi: Ragionamento LLM -> Gate a 5 Stadi -> Esecuzione HTTP -> Estrazione FindingTag e salvataggio JSON.',
@@ -3486,12 +3421,6 @@ if __name__ == "__main__":
             port=int(os.getenv("GUI_PORT", "8000")),
         )
         raise SystemExit(0)
-
-    if os.name == "nt" and target_url == "http://target-app:3000":
-        target_url = "http://localhost:3000"
-        os.environ["TARGET_BASE_URL"] = target_url
-        http_client.target_base_url = target_url
-        _rebind_mediator()
 
     gui_port = int(os.getenv("GUI_PORT", "8000"))
     gui_url = f"http://127.0.0.1:{gui_port}"

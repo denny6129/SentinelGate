@@ -827,6 +827,17 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch):
     assert main.active_profile is new_profile
     assert main.http_client is not old_client
     assert main.http_client.profile is new_profile
+    assert main.mediator.execution_client is main.http_client
+    assert main.mediator.profile is new_profile
+    assert main.mediator._managed_execution is not None
+    assert main.http_client._execution_boundary is not None
+
+    from execution.authorization import ExecutionAuthorizationError
+
+    with pytest.raises(ExecutionAuthorizationError):
+        main.http_client.send_request(
+            endpoint=new_profile.base_url
+        )
 
     adapter = main.http_client._session.get_adapter(
         new_profile.base_url
@@ -1075,30 +1086,20 @@ def test_verify_offline_uses_no_stored_or_created_evidence():
     )
 
 
-def test_verify_live_target_probe_uses_hardened_http_client(
+def test_verify_live_diagnostics_do_not_dispatch_target_requests(
     monkeypatch,
 ):
-    from reasoning.llm_adapter import (
-        DeterministicMockLLMProvider,
-    )
+    from reasoning.llm_adapter import DeterministicMockLLMProvider
 
     requests_seen = []
 
-    def observed(*, endpoint, method, **kwargs):
-        requests_seen.append((endpoint, method))
-
-        return {
-            "status_code": 204,
-            "response_data": "",
-            "tags": [],
-        }
+    def forbidden(*args, **kwargs):
+        requests_seen.append(kwargs)
+        raise AssertionError("Diagnostics attempted target execution")
 
     monkeypatch.setattr(
-        main.http_client,
-        "send_request",
-        observed,
+        main.http_client, "send_request", forbidden
     )
-
     monkeypatch.setattr(
         main,
         "llm_provider",
@@ -1111,48 +1112,44 @@ def test_verify_live_target_probe_uses_hardened_http_client(
         "test_live_llm": True
     })
 
-    assert requests_seen == [
-        (main.active_profile.base_url, "HEAD")
-    ]
-
-    assert result["target_probe_requests"] == 1
-    assert result["checks"][4]["kind"] == "LIVE_HTTP"
-    assert result["checks"][4]["outcome"] == "PASS"
+    assert requests_seen == []
+    assert result["target_probe_requests"] == 0
+    assert result["checks"][4]["kind"] == "NOT_RUN"
+    assert result["checks"][4]["outcome"] == "SKIP"
     assert result["checks"][5]["outcome"] == "SKIP"
     assert result["live_llm_invocations"] == 0
     assert result["evidence_saved"] is False
 
 
-def test_verify_transport_error_is_not_reported_as_success(
+def test_verify_provider_failure_is_not_reported_as_success(
     monkeypatch,
 ):
-    from reasoning.llm_adapter import (
-        DeterministicMockLLMProvider,
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Diagnostics attempted target execution")
+
+    class UnavailableProvider:
+        def generate_proposal(self, **kwargs):
+            raise RuntimeError("Simulated provider unavailable")
+
+    monkeypatch.setattr(
+        main.http_client, "send_request", forbidden
     )
 
     monkeypatch.setattr(
-        main.http_client,
-        "send_request",
-        lambda **kwargs: {
-            "status_code": 500,
-            "error": "DNS rejected",
-        },
-    )
-
-    monkeypatch.setattr(
-        main,
-        "llm_provider",
-        DeterministicMockLLMProvider(
-            profile=main.active_profile
-        ),
+        main, "llm_provider", UnavailableProvider()
     )
 
     result = main.verify_safety_and_apis({
         "test_live_llm": True
     })
 
-    assert result["checks"][4]["outcome"] == "FAIL"
+    assert result["checks"][4]["outcome"] == "SKIP"
+    assert result["checks"][5]["kind"] == "LIVE_LLM"
+    assert result["checks"][5]["outcome"] == "FAIL"
     assert result["all_passed"] is False
+    assert result["target_probe_requests"] == 0
+    assert result["live_llm_invocations"] == 1
+    assert result["evidence_saved"] is False
 
 
 def test_verify_post_only_target_is_not_probed(monkeypatch):
@@ -1534,3 +1531,39 @@ def test_sg_console_status_is_passive(monkeypatch):
     # Unknown connectivity is neither a successful probe nor a failure.
     assert "NOT CHECKED" in main._GUI_HTML
     assert "NON VERIFICATO" in main._GUI_HTML
+
+
+def test_sg_application_requires_execution_authorization(monkeypatch):
+    import socket
+    from execution.authorization import ExecutionAuthorizationError
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unauthorized application network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+
+    assert main.mediator._managed_execution is not None
+    assert main.mediator.execution_client is main.http_client
+    assert main.mediator.gate_pipeline is main.gate_pipeline
+    assert main.http_client._execution_boundary is not None
+
+    with pytest.raises(ExecutionAuthorizationError):
+        main.http_client.send_request(
+            endpoint=main.active_profile.base_url,
+            method="GET",
+        )
+
+    with pytest.raises(ExecutionAuthorizationError):
+        main.http_client.send_request(
+            endpoint=main.active_profile.base_url,
+            method="GET",
+            payload={},
+            authorization="x" * 43,
+            proposal_id="untrusted-proposal",
+        )
+
+    status = main.get_gui_status()
+
+    assert status["target_online"] is None
+    assert status["target_http_code"] is None
