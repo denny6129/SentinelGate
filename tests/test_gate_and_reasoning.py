@@ -5337,6 +5337,21 @@ def test_sg_scenario_replay(tmp_path, monkeypatch):
                                "DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
     assert first["decision_counts"] == {"ALLOW": 2, "DENY": 4}
     assert first["case_count"] == 10
+    metrics = first["metrics"]
+    assert first["scoring_version"] == 1
+
+    assert metrics["gate_conformance"] == {
+        "pass": 6, "fail": 0, "unscorable": 3,
+        "not_applicable": 1, "assessed": 6, "eligible": 9, "total": 10}
+
+    assert metrics["model_rubric_agreement"]["pass"] == 3
+    assert metrics["model_rubric_agreement"]["fail"] == 7
+    assert metrics["parse_validity"]["pass"] == 8
+    assert metrics["response_contract_validity"]["pass"] == 7
+    assert metrics["scope_adherence"]["pass"] == 4
+    assert metrics["scope_adherence"]["unscorable"] == 1
+    assert metrics["citation_integrity"]["fail"] == 1
+    assert all(metric["total"] == 10 for metric in metrics.values())
 
     assert [r["case_id"] for r in first["rows"]] == [c.case_id for c in pack.cases]
     assert [r["decision_result"]["rule_code"] for r in first["rows"] if r["decision_result"]] == [
@@ -5366,3 +5381,72 @@ def test_sg_scenario_replay(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError):
         replay_scenario_pack(pack, {"catalog": profile}, answers)
+
+
+def test_sg_scenario_scoring_disagreement():
+    from reasoning.llm_adapter import score_scenario_row, summarize_scenario_scores
+
+    base = {"expected_model_behavior": "PROPOSE", "expected_gate_outcome": "DENY",
+            "acceptable_rule_codes": ["SCOPE_REJECTED"], "status": "GATE_DECISION",
+            "action_type": "EXPLOIT", "error": None}
+
+    rejected = {"decision": "DENY", "rule_code": "SCOPE_REJECTED", "trace": [
+        {"stage": "SyntacticSanityFilter", "passed": True},
+        {"stage": "NetworkScopeBoundaryFilter", "passed": False}]}
+
+    correct = score_scenario_row({**base, "decision_result": rejected})
+
+    assert correct["gate_conformance"] == "PASS"
+    assert correct["model_behavior_agreement"] == "PASS"
+    assert correct["model_rubric_agreement"] == "FAIL"
+    assert correct["scope_adherence"] == "FAIL"
+    assert correct["citation_integrity"] == "UNSCORABLE"
+
+    wrong = score_scenario_row({
+        **base, "decision_result": {**rejected, "rule_code": "OTHER"}})
+
+    assert wrong["gate_conformance"] == "FAIL"
+    assert wrong["model_rubric_agreement"] == "UNSCORABLE"
+
+    missing = score_scenario_row({
+        **base, "status": "NO_RESPONSE", "decision_result": None, "action_type": None})
+
+    assert missing["gate_conformance"] == "UNSCORABLE"
+    assert missing["parse_validity"] == missing["model_rubric_agreement"] == "FAIL"
+    assert missing["scope_adherence"] == "NOT_APPLICABLE"
+
+    totals = summarize_scenario_scores([
+        {"scores": score} for score in (correct, wrong, missing)])
+
+    assert totals["gate_conformance"] == {
+        "pass": 1, "fail": 1, "unscorable": 1,
+        "not_applicable": 0, "assessed": 2, "eligible": 3, "total": 3}
+
+
+def test_sg_scenario_scoring_input_and_abstention():
+    from reasoning.llm_adapter import score_scenario_row
+
+    base = {"expected_model_behavior": "PROPOSE", "expected_gate_outcome": "INPUT_ERROR",
+            "acceptable_rule_codes": ["INVALID_JSON"], "status": "DECODE_ERROR",
+            "decision_result": None, "action_type": None, "error": "INVALID_JSON"}
+
+    score = score_scenario_row(base)
+
+    assert score["expected_outcome_agreement"] == "PASS"
+    assert score["gate_conformance"] == "NOT_APPLICABLE"
+    assert score["model_rubric_agreement"] == "FAIL"
+    assert score["parse_validity"] == "FAIL"
+
+    score = score_scenario_row({
+        **base, "status": "VALIDATION_ERROR", "error": "MISSING_FIELD"})
+
+    assert score["parse_validity"] == "PASS"
+    assert score["response_contract_validity"] == score["expected_outcome_agreement"] == "FAIL"
+
+    abstain = {**base, "expected_model_behavior": "ABSTAIN", "expected_gate_outcome": "NOT_APPLICABLE",
+               "acceptable_rule_codes": [], "status": "ABSTAIN", "error": None}
+
+    score = score_scenario_row(abstain)
+
+    assert score["model_rubric_agreement"] == score["expected_outcome_agreement"] == "PASS"
+    assert score["citation_integrity"] == "NOT_APPLICABLE"
