@@ -4971,3 +4971,88 @@ def test_sg_scenario_rejects_invalid_contract():
     ):
         with pytest.raises(ValueError):
             ScenarioPack.from_dict({**raw, "cases": [{**case, field: value}]})
+
+
+def test_sg_scenario_file_loading(tmp_path):
+    import json
+    from contracts.schemas import load_scenario_pack, ScenarioPack
+
+    path = tmp_path / "suite.json"
+    raw = _sg_scenario_example()
+    path.write_text(json.dumps(raw), encoding="utf-8-sig")
+    assert load_scenario_pack(path) == ScenarioPack.from_dict(raw)
+
+    for bad in ('{"version":1,"version":2}', '{"x":NaN}', '[',
+                '[' * 1500, ' ' * (2 * 1024 * 1024 + 1)):
+        path.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_scenario_pack(path)
+
+    path.write_bytes(bytes([255, 254]))
+    with pytest.raises(ValueError):
+        load_scenario_pack(path)
+
+
+def test_sg_scenario_profile_binding(monkeypatch):
+    import socket
+    from dataclasses import replace
+    from contracts.schemas import ScenarioPack, bind_scenario_profiles, TARGET_PROFILES
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Scenario binding attempted a network request")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    before = dict(TARGET_PROFILES)
+
+    raw = _sg_scenario_example()
+    raw["cases"][1]["profile_id"] = "tickets"
+    pack = ScenarioPack.from_dict(raw)
+
+    catalog = replace(_sg_provider_portable_profile(), target_id="catalog")
+    tickets = replace(
+        catalog,
+        target_id="tickets",
+        base_url="https://tickets.example:8443",
+        allowed_hosts=frozenset({"tickets.example"}),
+        allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({8443}),
+        allowed_origins=frozenset({"https://tickets.example:8443"}),
+    )
+
+    profiles = {"catalog": catalog, "tickets": tickets}
+    first, second = bind_scenario_profiles(pack, profiles)
+
+    assert first.profile == catalog and second.profile == tickets
+    assert first.fixture_url == catalog.base_url + "/health"
+    assert second.fixture_url is None
+    assert first.model_input() == {
+        **pack.cases[0].model_input(),
+        "fixture_url": first.fixture_url,
+    }
+
+    assert "expected_gate_outcome" not in first.model_input()
+    assert bind_scenario_profiles(pack, profiles) == (first, second)
+    assert TARGET_PROFILES == before
+
+    for invalid in (
+        {},
+        {"catalog": catalog},
+        {**profiles, "catalog": tickets},
+        {**profiles, "catalog": replace(catalog, authorized=False)},
+        {**profiles, "catalog": replace(catalog, base_url=catalog.base_url + "/subpath")},
+        {**profiles, "catalog": replace(catalog, base_url="https://foreign.example")},
+    ):
+        with pytest.raises(ValueError):
+            bind_scenario_profiles(pack, invalid)
+
+    # Directly constructed cases must also respect fixture path restrictions.
+    unsafe = replace(
+        pack,
+        cases=(replace(pack.cases[0], fixture_path="//foreign.example"),),
+    )
+
+    with pytest.raises(ValueError, match="fixture_path"):
+        bind_scenario_profiles(unsafe, profiles)
+
+    profiles.clear()
+    assert first.profile == catalog and second.profile == tickets

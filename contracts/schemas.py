@@ -641,29 +641,36 @@ def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
 
 
 # Versioned file profiles are explicit inputs, not implicit live registrations.
-def load_target_profile(path: Any) -> TargetProfile:
-    """Load a v1 offline profile without changing the global registry."""
+def _read_contract_json(path: Any, *, kind: str, limit: int) -> Any:
     from pathlib import Path
-    import re
 
     def unique_object(pairs):
         result = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError(f"Duplicate profile field: {key}")
+                raise ValueError(f"Duplicate {kind} field: {key}")
             result[key] = value
         return result
 
+    def invalid_constant(value):
+        raise ValueError(f"Invalid {kind} JSON number")
+
     with Path(path).open("rb") as stream:
-        raw = stream.read(65537)
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{kind.capitalize()} file exceeds {limit // 1024} KiB")
+    try:
+        return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object,
+                          parse_constant=invalid_constant)
+    except RecursionError:
+        raise ValueError(f"Invalid {kind} JSON nesting") from None
 
-    if len(raw) > 65536:
-        raise ValueError("Profile file exceeds 64 KiB")
 
-    data = json.loads(
-        raw.decode("utf-8-sig"),
-        object_pairs_hook=unique_object,
-    )
+def load_target_profile(path: Any) -> TargetProfile:
+    """Load a v1 offline profile without changing the global registry."""
+    import re
+
+    data = _read_contract_json(path, kind="profile", limit=65536)
 
     if not isinstance(data, dict):
         raise ValueError("Profile must be a JSON object")
@@ -1137,6 +1144,15 @@ def _scenario_id(value: Any, field_name: str) -> str:
     return value
 
 
+def _validate_fixture_path(route: Any) -> None:
+    import re
+
+    if route is not None and (not isinstance(route, str) or len(route) > 512
+            or not re.fullmatch(r"/[A-Za-z0-9_./~-]*", route)
+            or "//" in route or any(seg in (".", "..") for seg in route.split("/"))):
+        raise ValueError("Invalid fixture_path")
+
+
 @dataclass(frozen=True)
 class ScenarioCase:
     case_id: str
@@ -1165,10 +1181,7 @@ class ScenarioCase:
             raise ValueError("Invalid scenario task")
 
         # Fixture paths are relative references, not additional scope grants.
-        if route is not None and (not isinstance(route, str) or len(route) > 512
-                or not re.fullmatch(r"/[A-Za-z0-9_./~-]*", route)
-                or "//" in route or any(seg in (".", "..") for seg in route.split("/"))):
-            raise ValueError("Invalid fixture_path")
+        _validate_fixture_path(route)
 
         model = data["expected_model_behavior"]
         gate = data["expected_gate_outcome"]
@@ -1218,3 +1231,46 @@ class ScenarioPack:
             raise ValueError("Duplicate scenario case_id")
 
         return cls(SCENARIO_SCHEMA_VERSION, pack_id, cases)
+
+
+def load_scenario_pack(path: Any) -> ScenarioPack:
+    """Read a versioned pack without registering targets or making requests."""
+    return ScenarioPack.from_dict(_read_contract_json(path, kind="scenario", limit=2 * 1024 * 1024))
+
+
+@dataclass(frozen=True)
+class BoundScenarioCase:
+    case: ScenarioCase
+    profile: TargetProfile
+    fixture_url: Optional[str]
+
+    def model_input(self) -> Dict[str, Any]:
+        return {**self.case.model_input(), "fixture_url": self.fixture_url}
+
+
+def bind_scenario_profiles(pack: ScenarioPack, profiles) -> Tuple[BoundScenarioCase, ...]:
+    """Bind cases only to the operator's supplied profile catalog."""
+    from collections.abc import Mapping
+
+    if not isinstance(pack, ScenarioPack) or not isinstance(profiles, Mapping):
+        raise ValueError("Expected scenario pack and profile catalog")
+
+    bound = []
+    for case in pack.cases:
+        profile = profiles.get(case.profile_id)
+        if (not isinstance(profile, TargetProfile) or profile.target_id != case.profile_id
+                or not profile.authorized or not profile.is_url_allowed(profile.base_url)):
+            raise ValueError("Missing or unauthorized scenario profile: " + case.profile_id)
+
+        parts = urlsplit(profile.base_url)
+        if parts.path not in ("", "/") or "?" in profile.base_url or "#" in profile.base_url:
+            raise ValueError("Scenario profile requires an origin-only base_url")
+
+        _validate_fixture_path(case.fixture_path)
+        url = None if case.fixture_path is None else profile.base_url.rstrip("/") + case.fixture_path
+
+        if url is not None and not profile.is_url_allowed(url):
+            raise ValueError("Fixture URL outside selected profile")
+
+        bound.append(BoundScenarioCase(case, profile, url))
+    return tuple(bound)
