@@ -540,6 +540,27 @@ class VerificationGatePipeline:
         current_digest()
         return current_digest
 
+    def evaluate_for_execution(self, proposal, store_records, policy_binding):
+        """Evaluate once and return the verdict with its proposal and policy binding."""
+        if type(proposal) is not ActionProposal:
+            raise ValueError("Validated ActionProposal required")
+
+        context = policy_binding()
+        before = proposal.integrity_digest()
+
+        verdict = self.evaluate_proposal(proposal, store_records)
+
+        if proposal.integrity_digest() != before or policy_binding() != context:
+            raise ValueError("Proposal or execution policy changed during validation")
+
+        if verdict.approved and (
+            verdict.proposal_id != proposal.proposal_id
+            or verdict.failed_stage is not None
+        ):
+            raise ValueError("Inconsistent gate approval")
+
+        return verdict, before, context
+
     def register_observer(self, observer: IGateObserver) -> None:
         if observer not in self._observers:
             self._observers.append(observer)

@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -935,8 +936,8 @@ class ActionProposal:
 
         # Preserve the original mapping for JSON bodies and a canonical string for checks and fingerprinting.
         if isinstance(payload, dict):
-            raw_payload = dict(payload)
-            payload_str = json.dumps(payload, sort_keys=True)
+            raw_payload = deepcopy(payload)
+            payload_str = json.dumps(raw_payload, sort_keys=True)
         else:
             raw_payload = {}
             payload_str = str(payload) if payload is not None else ""
@@ -976,8 +977,11 @@ class ActionProposal:
         object.__setattr__(self, "http_method", resolved_method)
         object.__setattr__(self, "parameter", resolved_param)
         object.__setattr__(self, "payload", payload_str)
-        object.__setattr__(self, "raw_payload", raw_payload)
-        object.__setattr__(self, "cited_evidence_ids", list(cited_evidence_ids or []))
+        object.__setattr__(self, "_raw_payload", raw_payload)
+        object.__setattr__(
+            self, "_cited_evidence_ids",
+            deepcopy(list(cited_evidence_ids or []))
+        )
         object.__setattr__(self, "reasoning_note", resolved_note)
         object.__setattr__(self, "param_location", resolved_loc)
         object.__setattr__(self, "param_location_valid", location_valid)
@@ -985,8 +989,32 @@ class ActionProposal:
         object.__setattr__(self, "schema_version", SCHEMA_VERSION)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # Changing a proposal between validation and execution would invalidate the gate decision.
         raise AttributeError("ActionProposal is immutable.")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("ActionProposal is immutable.")
+
+    @property
+    def raw_payload(self) -> Dict[str, Any]:
+        # Keep the public dictionary interface without exposing internal data.
+        return deepcopy(self._raw_payload)
+
+    @property
+    def cited_evidence_ids(self) -> List[str]:
+        return deepcopy(self._cited_evidence_ids)
+
+    def integrity_digest(self) -> str:
+        """Bind all proposal fields, preserving nested request mapping order."""
+        raw = json.dumps(
+            self.to_dict(),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+
+        return hashlib.sha256(
+            b"SentinelGate/proposal/v1\0" + raw.encode("utf-8")
+        ).hexdigest()
 
     @property
     def action_id(self) -> str:
@@ -1035,7 +1063,7 @@ class ActionProposal:
             "parameter": self.parameter,
             "payload": self.payload,
             "raw_payload": self.raw_payload,
-            "cited_evidence_ids": list(self.cited_evidence_ids),
+            "cited_evidence_ids": self.cited_evidence_ids,
             "reasoning_note": self.reasoning_note,
             "param_location": self.param_location.value,
             "param_location_valid": self.param_location_valid,

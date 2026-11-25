@@ -5663,3 +5663,158 @@ def test_sg_execution_policy_registry(monkeypatch):
                 max_payload_length=profile.max_payload_length + 1,
             )
         )
+
+
+def test_sg_proposal_integrity_nested():
+    from contracts.schemas import ActionProposal
+
+    profile = _sg_execution_policy_profile()
+
+    payload = {"items": [{"name": "original"}]}
+    evidence = ["ev-1"]
+
+    proposal = ActionProposal(
+        target_url=profile.base_url + "/health",
+        target_id=profile.target_id,
+        payload=payload,
+        cited_evidence_ids=evidence,
+    )
+
+    before = proposal.integrity_digest()
+
+    # Mutating constructor inputs must not change an existing proposal.
+    payload["items"][0]["name"] = "changed"
+    evidence.append("ev-2")
+
+    # Public properties and exported dictionaries must also be detached.
+    proposal.raw_payload["items"][0]["name"] = "changed again"
+    proposal.cited_evidence_ids.clear()
+
+    exported = proposal.to_dict()
+    exported["raw_payload"]["items"].clear()
+    exported["cited_evidence_ids"].clear()
+
+    assert proposal.raw_payload == {
+        "items": [{"name": "original"}]
+    }
+    assert proposal.cited_evidence_ids == ["ev-1"]
+    assert proposal.integrity_digest() == before
+
+    with pytest.raises(AttributeError):
+        del proposal.target_url
+
+
+def test_sg_proposal_integrity_digest():
+    from contracts.schemas import ActionProposal
+
+    profile = _sg_execution_policy_profile()
+
+    def make(**changes):
+        fields = {
+            "proposal_id": "p-1",
+            "target_id": profile.target_id,
+            "target_url": profile.base_url + "/health",
+            "http_method": "GET",
+            "payload": {"a": 1, "b": 2},
+            "cited_evidence_ids": ["ev-1"],
+            "reasoning_note": "original",
+        }
+
+        fields.update(changes)
+        return ActionProposal(**fields)
+
+    original = make()
+    digest = original.integrity_digest()
+
+    assert len(digest) == 64
+    assert digest == make().integrity_digest()
+
+    alternatives = (
+        make(payload={"b": 2, "a": 1}),
+        make(proposal_id="p-2"),
+        make(reasoning_note="changed"),
+        make(cited_evidence_ids=["ev-2"]),
+        make(http_method="HEAD"),
+        make(target_url=profile.base_url + "/other"),
+        make(target_id="another-lab"),
+    )
+
+    for changed in alternatives:
+        assert changed.integrity_digest() != digest
+
+    # Request fingerprints retain their historical duplicate semantics.
+    assert make(
+        payload={"b": 2, "a": 1}
+    ).fingerprint() == original.fingerprint()
+
+
+def test_sg_proposal_integrity_live(monkeypatch):
+    from contracts.schemas import ActionProposal
+
+    profile = _sg_execution_policy_profile()
+
+    def make_proposal():
+        return ActionProposal(
+            proposal_id="p-live-integrity",
+            target_id=profile.target_id,
+            target_url=profile.base_url + "/health",
+            http_method="GET",
+        )
+
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+    proposal = make_proposal()
+
+    verdict, digest, context = gate.evaluate_for_execution(
+        proposal, [], binding
+    )
+
+    assert verdict.approved
+    assert digest == proposal.integrity_digest()
+    assert context == binding()
+
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+
+    original_evaluation = gate.evaluate_proposal
+
+    def changed_during_validation(proposal, records):
+        verdict = original_evaluation(proposal, records)
+
+        # Simulate a faulty trusted component bypassing normal immutability.
+        object.__setattr__(
+            proposal, "target_url",
+            profile.base_url + "/changed"
+        )
+
+        return verdict
+
+    monkeypatch.setattr(
+        gate, "evaluate_proposal",
+        changed_during_validation
+    )
+
+    with pytest.raises(ValueError, match="changed during validation"):
+        gate.evaluate_for_execution(
+            make_proposal(), [], binding
+        )
+
+    # A policy change during evaluation also prevents a usable approval.
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+    original_evaluation = gate.evaluate_proposal
+
+    def changed_policy(proposal, records):
+        verdict = original_evaluation(proposal, records)
+        gate.config.allowed_methods.add("POST")
+        return verdict
+
+    monkeypatch.setattr(
+        gate, "evaluate_proposal",
+        changed_policy
+    )
+
+    with pytest.raises(ValueError):
+        gate.evaluate_for_execution(
+            make_proposal(), [], binding
+        )
