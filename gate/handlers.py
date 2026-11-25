@@ -444,6 +444,102 @@ class VerificationGatePipeline:
         f1.set_next(f2).set_next(f3).set_next(f4).set_next(f5)
         return f1
 
+    def bind_execution_policy(self, profile: TargetProfile):
+        """Pin trusted live policy; reject drift instead of silently rebinding."""
+        import hashlib
+        import json
+        from dataclasses import asdict
+        from contracts.schemas import SCHEMA_VERSION
+
+        if type(profile) is not TargetProfile or profile.authorized is not True:
+            raise ValueError("Authorized target profile required")
+
+        config = self.config
+        if type(config) is not GatePolicyConfig or config != GatePolicyConfig.from_profile(profile):
+            raise ValueError("Gate policy does not match target profile")
+
+        expected_types = (
+            SyntacticSanityFilter, NetworkScopeBoundaryFilter,
+            DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter,
+            VulnerabilityStrategyFilter,
+        )
+
+        def chain():
+            node = self._head_filter
+            nodes = []
+
+            for index, expected in enumerate(expected_types):
+                if type(node) is not expected:
+                    raise ValueError("Unexpected gate filter chain")
+
+                if index < 2 and node.config is not config:
+                    raise ValueError("Gate filter policy mismatch")
+
+                nodes.append(node)
+                node = node._successor
+
+            if node is not None:
+                raise ValueError("Unexpected gate filter successor")
+
+            return tuple(nodes)
+
+        def encode(value):
+            if isinstance(value, (set, frozenset)):
+                return sorted(value)
+            raise TypeError("Unsupported policy value")
+
+        def digest():
+            state = {
+                "binding_version": 1,
+                "schema_version": SCHEMA_VERSION,
+                "profile": asdict(profile),
+                "config": asdict(config),
+                "filters": [
+                    cls.__module__ + "." + cls.__qualname__
+                    for cls in expected_types
+                ],
+                "strategies": {
+                    key: type(strategy).__module__ + "." + type(strategy).__qualname__
+                    for key, strategy in StrategyRegistry.list_all().items()
+                },
+            }
+
+            raw = json.dumps(
+                state, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True, allow_nan=False, default=encode
+            )
+
+            return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+        original_chain = chain()
+        original_strategies = StrategyRegistry.list_all()
+        original_digest = digest()
+
+        def current_digest():
+            if self.config is not config:
+                raise ValueError("Gate policy replaced")
+
+            if any(a is not b for a, b in zip(chain(), original_chain)):
+                raise ValueError("Gate filter chain replaced")
+
+            current = StrategyRegistry.list_all()
+
+            if current.keys() != original_strategies.keys() or any(
+                current[key] is not strategy
+                for key, strategy in original_strategies.items()
+            ):
+                raise ValueError("Gate strategy registry changed")
+
+            if digest() != original_digest:
+                raise ValueError(
+                    "Execution policy changed; create a new assessment"
+                )
+
+            return original_digest
+
+        current_digest()
+        return current_digest
+
     def register_observer(self, observer: IGateObserver) -> None:
         if observer not in self._observers:
             self._observers.append(observer)

@@ -5517,3 +5517,149 @@ def test_sg_provider_strict_live_contract():
             adapter.generate_proposal([])
 
         assert len(calls) == 1
+
+
+def _sg_execution_policy_profile():
+    from contracts.schemas import TargetProfile
+
+    return TargetProfile(
+        target_id="policy-lab",
+        base_url="http://policy.test:8087",
+        allowed_hosts=frozenset({"policy.test"}),
+        allowed_ports=frozenset({8087}),
+        allowed_schemes=frozenset({"http"}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        allowed_origins=frozenset({"http://policy.test:8087"}),
+        allowed_ip_cidrs=frozenset({"127.0.0.0/8"}),
+        authorized=True,
+    )
+
+
+def _sg_execution_policy_gate(profile):
+    from gate.handlers import GatePolicyConfig, VerificationGatePipeline
+
+    return VerificationGatePipeline(
+        GatePolicyConfig.from_profile(profile)
+    )
+
+
+def test_sg_execution_policy_digest():
+    from dataclasses import replace
+
+    profile = _sg_execution_policy_profile()
+
+    first = _sg_execution_policy_gate(
+        profile
+    ).bind_execution_policy(profile)()
+
+    second = _sg_execution_policy_gate(
+        profile
+    ).bind_execution_policy(profile)()
+
+    assert len(first) == 64
+    assert all(c in "0123456789abcdef" for c in first)
+    assert first == second
+
+    # Transport policy is included, even when gate filters do not use
+    # every field directly.
+    alternatives = (
+        replace(
+            profile,
+            allowed_ip_cidrs=frozenset({"192.0.2.0/24"}),
+        ),
+        replace(
+            profile,
+            max_payload_length=profile.max_payload_length + 1,
+        ),
+        replace(
+            profile,
+            allowed_methods=frozenset({"GET"}),
+        ),
+        replace(
+            profile,
+            target_id="other-lab",
+        ),
+    )
+
+    for changed in alternatives:
+        result = _sg_execution_policy_gate(
+            changed
+        ).bind_execution_policy(changed)()
+
+        assert result != first
+
+
+def test_sg_execution_policy_drift():
+    from gate.handlers import GatePolicyConfig
+
+    profile = _sg_execution_policy_profile()
+
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+
+    gate.config.allowed_methods.add("POST")
+
+    with pytest.raises(ValueError):
+        binding()
+
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+
+    gate._head_filter._successor = None
+
+    with pytest.raises(ValueError):
+        binding()
+
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+
+    # An equal configuration is not necessarily the same trusted object.
+    gate._head_filter.config = GatePolicyConfig.from_profile(profile)
+
+    with pytest.raises(ValueError):
+        binding()
+
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+
+    gate.config = GatePolicyConfig.from_profile(profile)
+
+    with pytest.raises(ValueError):
+        binding()
+
+
+def test_sg_execution_policy_registry(monkeypatch):
+    from dataclasses import replace
+    from gate.strategies import StrategyRegistry
+
+    profile = _sg_execution_policy_profile()
+    gate = _sg_execution_policy_gate(profile)
+
+    binding = gate.bind_execution_policy(profile)
+
+    registry = StrategyRegistry.list_all()
+    key = next(iter(registry))
+
+    # Same strategy identifier and class, but a different implementation
+    # instance must invalidate the current live binding.
+    registry[key] = type(registry[key])()
+
+    monkeypatch.setattr(
+        StrategyRegistry, "_strategies", registry
+    )
+
+    with pytest.raises(ValueError):
+        binding()
+
+    with pytest.raises(ValueError):
+        _sg_execution_policy_gate(profile).bind_execution_policy(
+            replace(profile, authorized=False)
+        )
+
+    with pytest.raises(ValueError):
+        _sg_execution_policy_gate(profile).bind_execution_policy(
+            replace(
+                profile,
+                max_payload_length=profile.max_payload_length + 1,
+            )
+        )
