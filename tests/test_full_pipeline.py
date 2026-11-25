@@ -831,7 +831,7 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operat
         monkeypatch.setattr(main, name, getattr(main, name))
 
     monkeypatch.setattr(
-        main, "_save_env_key", lambda *args, **kwargs: None
+        main, "_save_env_batch", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
         main, "get_gui_status", lambda: {"result": "ok"}
@@ -1867,7 +1867,7 @@ def test_sg_runtime_failed_configuration_preserves_pipeline(
     )
 
     monkeypatch.setattr(
-        main, "_save_env_key", forbid_persistence
+        main, "_save_env_batch", forbid_persistence
     )
 
     monkeypatch.setattr(
@@ -1905,3 +1905,186 @@ def test_sg_runtime_failed_configuration_preserves_pipeline(
 
         assert main.mediator._managed_execution is not None
         assert main.http_client._execution_boundary is not None
+
+
+def test_sg_atomic_configuration_file(tmp_path, monkeypatch):
+    import os
+    from dotenv import dotenv_values
+
+    monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+
+    path = tmp_path / ".env"
+
+    path.write_text(
+        "# existing settings\n"
+        'OTHER_SETTING="line one\nline two"\n'
+        "export LLM_MODEL=old\n"
+        "LLM_MODEL=duplicate\n"
+        "# preserve this comment\n",
+        encoding="utf-8",
+    )
+
+    values = {
+        "LLM_MODEL": "model with 'quote' and \\ slash",
+        "LLM_API_KEY": "synthetic#key=value",
+        "TARGET_PROFILE_ID": "test-profile",
+        "TARGET_BASE_URL": "http://lab.test:8080",
+        "AUDIT_RUN_LABEL": "test session",
+    }
+
+    main._save_env_batch(values)
+
+    parsed = dotenv_values(path, interpolate=False)
+
+    for key, value in values.items():
+        assert parsed[key] == value
+
+    assert parsed["OTHER_SETTING"] == "line one\nline two"
+
+    content = path.read_text(encoding="utf-8")
+
+    assert content.count("LLM_MODEL=") == 1
+    assert "# existing settings" in content
+    assert "# preserve this comment" in content
+
+    previous = path.read_bytes()
+
+    for invalid in (
+        "bad\nINJECTED_SETTING=value",
+        "${OTHER_SETTING}",
+        "\x00invalid",
+        "a" * 4097,
+    ):
+        with pytest.raises(ValueError):
+            main._save_env_batch({"LLM_MODEL": invalid})
+
+        assert path.read_bytes() == previous
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("Simulated replacement failure")
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(os, "replace", fail_replace)
+
+        with pytest.raises(OSError):
+            main._save_env_batch({
+                "LLM_MODEL": "another-model",
+            })
+
+    assert path.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+    # A malformed existing file is not silently rewritten.
+    path.write_text(
+        'BROKEN="unterminated\n',
+        encoding="utf-8",
+    )
+
+    invalid_file = path.read_bytes()
+
+    with pytest.raises(ValueError):
+        main._save_env_batch({"LLM_MODEL": "valid-model"})
+
+    assert path.read_bytes() == invalid_file
+
+
+def test_sg_atomic_configuration_failure_preserves_runtime(
+    tmp_path, monkeypatch, sg_operator_headers
+):
+    import os
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+
+    path = tmp_path / ".env"
+
+    path.write_text(
+        "# original settings\n"
+        "LLM_MODEL=original-model\n"
+        "OTHER_SETTING=preserved\n",
+        encoding="utf-8",
+    )
+
+    original_file = path.read_bytes()
+
+    original_runtime = {
+        name: getattr(main, name)
+        for name in (
+            "active_profile",
+            "target_url",
+            "http_client",
+            "gate_pipeline",
+            "llm_provider",
+            "evidence_repo",
+            "mediator",
+        )
+    }
+
+    keys = (
+        "LLM_API_KEY",
+        "LLM_MODEL",
+        "TARGET_PROFILE_ID",
+        "TARGET_BASE_URL",
+        "AUDIT_RUN_LABEL",
+    )
+
+    original_environment = {
+        key: os.environ.get(key)
+        for key in keys
+    }
+
+    profile = original_runtime["active_profile"]
+
+    monkeypatch.setattr(
+        main,
+        "_selectable_profiles",
+        lambda: {profile.base_url: profile},
+    )
+
+    replacements = []
+
+    def fail_replace(source, destination):
+        replacements.append((source, destination))
+        raise OSError("Internal filesystem error")
+
+    with TestClient(main.app) as client:
+        with monkeypatch.context() as guarded:
+            guarded.setattr(os, "replace", fail_replace)
+
+            response = client.post(
+                "/api/v1/gui/config",
+                json={
+                    "provider_mode": "mock",
+                    "model": "replacement-model",
+                    "target_base_url": profile.base_url,
+                    "api_key": "synthetic-private-key",
+                    "session_label": "replacement-session",
+                    "new_session": False,
+                },
+                headers=sg_operator_headers,
+            )
+
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"] == (
+            "Configuration could not be persisted"
+        )
+
+        assert "synthetic-private-key" not in response.text
+        assert "Internal filesystem error" not in response.text
+
+        assert len(replacements) == 1
+        assert path.read_bytes() == original_file
+        assert list(tmp_path.iterdir()) == [path]
+
+        for name, original in original_runtime.items():
+            assert getattr(main, name) is original, name
+
+        for key, value in original_environment.items():
+            assert os.environ.get(key) == value, key
+
+        assert main.mediator._managed_execution is not None
+        assert main.http_client._execution_boundary is not None
+
+        # Persistence failure must release the runtime lock.
+        response = client.get("/api/v1/gui/status")
+        assert response.status_code == 200, response.text

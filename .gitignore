@@ -13,3 +13,6 @@ audit_logs/
 
 # Python package build metadata
 /*.egg-info/
+
+# Temporary atomic configuration writes
+.env.*.tmp

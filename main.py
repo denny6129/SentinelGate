@@ -231,23 +231,109 @@ if RUNTIME_MODE == "demo":
     )
 
 
-def _save_env_key(key: str, value: str, env_file: str = ".env") -> None:
-    # Write a key to .env without touching the rest of the file
+def _save_env_batch(
+    values: Dict[str, str],
+    env_file: str = ".env",
+) -> None:
+    """Replace related settings together without truncating the old file."""
+    import io
+    import tempfile
+    from dotenv.parser import parse_stream
+
+    allowed = {
+        "LLM_API_KEY",
+        "LLM_MODEL",
+        "TARGET_PROFILE_ID",
+        "TARGET_BASE_URL",
+        "AUDIT_RUN_LABEL",
+    }
+
+    if not values or not set(values).issubset(allowed):
+        raise ValueError("Invalid configuration keys")
+
+    for value in values.values():
+        if (
+            not isinstance(value, str)
+            or "${" in value
+            or len(value) > 4096
+            or any(
+                ord(char) < 32 or ord(char) == 127
+                for char in value
+            )
+        ):
+            raise ValueError("Invalid configuration value")
+
+        value.encode("utf-8", errors="strict")
+
     path = ROOT_DIR / env_file
-    lines: List[str] = []
-    if path.exists():
-        lines = path.read_text(encoding="utf-8").splitlines()
-    updated = False
-    new_lines: List[str] = []
-    for line in lines:
-        if line.strip().startswith(f"{key}="):
-            new_lines.append(f"{key}={value}")
-            updated = True
-        else:
-            new_lines.append(line)
-    if not updated:
-        new_lines.append(f"{key}={value}")
-    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+    if path.is_symlink() or (
+        path.exists() and not path.is_file()
+    ):
+        raise OSError("Configuration path is not a regular file")
+
+    previous = (
+        path.read_bytes().decode("utf-8-sig")
+        if path.exists() else ""
+    )
+
+    mappings = list(parse_stream(io.StringIO(previous)))
+
+    if any(mapping.error for mapping in mappings):
+        raise ValueError("Existing configuration file is invalid")
+
+    # Retain comments and unrelated settings, including multiline values.
+    content = "".join(
+        mapping.original.string
+        for mapping in mappings
+        if mapping.key not in values
+    )
+
+    if content and not content.endswith("\n"):
+        content += "\n"
+
+    for key, value in values.items():
+        escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+        content += f"{key}='{escaped}'\n"
+
+    # Check the serialized representation before touching the old file.
+    parsed = list(parse_stream(io.StringIO(content)))
+
+    if any(mapping.error for mapping in parsed):
+        raise ValueError("Generated configuration is invalid")
+
+    for key, value in values.items():
+        recovered = [
+            mapping.value
+            for mapping in parsed
+            if mapping.key == key
+        ]
+
+        if recovered != [value]:
+            raise ValueError("Configuration value did not round trip")
+
+    temp_path = None
+
+    try:
+        # Same directory keeps the replacement on the same filesystem.
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=".env.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            temp_path = pathlib.Path(stream.name)
+            stream.write(content.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        os.replace(temp_path, path)
+        temp_path = None
+
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 
@@ -741,21 +827,33 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
             status_code=400, detail=str(exc)
         ) from exc
 
-    if api_key:
-        os.environ["LLM_API_KEY"] = api_key
-        _save_env_key("LLM_API_KEY", api_key)
+    settings = {
+        "LLM_MODEL": model,
+        "TARGET_PROFILE_ID": chosen_profile.target_id,
+        "TARGET_BASE_URL": new_target,
+    }
 
-    os.environ["LLM_MODEL"] = model
-    _save_env_key("LLM_MODEL", model)
+    if api_key:
+        settings["LLM_API_KEY"] = api_key
 
     if session_label:
-        os.environ["AUDIT_RUN_LABEL"] = session_label
+        settings["AUDIT_RUN_LABEL"] = session_label
 
-    os.environ["TARGET_PROFILE_ID"] = chosen_profile.target_id
-    os.environ["TARGET_BASE_URL"] = new_target
+    try:
+        _save_env_batch(settings)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid persistent configuration",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Configuration could not be persisted",
+        ) from exc
 
-    _save_env_key("TARGET_PROFILE_ID", chosen_profile.target_id)
-    _save_env_key("TARGET_BASE_URL", new_target)
+    # Runtime publication happens only after persistence succeeds.
+    os.environ.update(settings)
 
     # The gate, executor, adapter and mediator must use one profile.
     active_profile = chosen_profile
