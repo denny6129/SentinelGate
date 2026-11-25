@@ -781,13 +781,14 @@ def test_console_displays_custom_authorized_profile(monkeypatch):
     assert origin in main._selectable_profiles()
 
 
-def test_console_rejects_unregistered_target_without_changes():
+def test_console_rejects_unregistered_target_without_changes(sg_operator_headers):
     from fastapi.testclient import TestClient
 
     original = main.active_profile
 
     response = TestClient(main.app).post(
         "/api/v1/gui/config",
+        headers=sg_operator_headers,
         json={
             "target_base_url": "https://unregistered.example.test",
             "provider_mode": "mock",
@@ -809,7 +810,7 @@ def test_console_html_exposes_target_policy():
     assert "/api/v1/target-policy" in response.text
 
 
-def test_console_rebinds_http_transport_on_profile_change(monkeypatch):
+def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operator_headers):
     import os
     from fastapi.testclient import TestClient
 
@@ -846,6 +847,7 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch):
 
     response = TestClient(main.app).post(
         "/api/v1/gui/config",
+        headers=sg_operator_headers,
         json={
             "target_base_url": new_profile.base_url,
             "provider_mode": "mock",
@@ -979,7 +981,7 @@ def test_manual_ui_preserves_gate_execution_boundary():
 
 # Universal diagnostics: simulation is not execution evidence.
 
-def test_verify_offline_never_reaches_network(monkeypatch):
+def test_verify_offline_never_reaches_network(monkeypatch, sg_operator_headers):
     from fastapi.testclient import TestClient
 
     def forbidden(*args, **kwargs):
@@ -1001,6 +1003,7 @@ def test_verify_offline_never_reaches_network(monkeypatch):
 
     response = TestClient(main.app).post(
         "/api/v1/gui/verify",
+        headers=sg_operator_headers,
         json={"test_live_llm": False},
     )
 
@@ -1627,3 +1630,100 @@ def test_sg_container_build_excludes_private_artifacts():
     assert not any(
         pattern.startswith("!") for pattern in patterns
     )
+
+@pytest.fixture
+def sg_operator_headers(monkeypatch):
+    token = "a" * 64
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", token)
+    return {"X-SG-Operator-Token": token}
+
+
+
+
+def test_sg_operator_control_plane(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    routes = (
+        "/api/v1/autonomous-turn",
+        "/api/v1/gui/config",
+        "/api/v1/gui/verify",
+        "/api/v1/gui/docker",
+        "/api/v1/gui/run-turns",
+        "/api/v1/gui/pytest",
+    )
+
+    # Start the ASGI event loop before restricting sockets.
+    with TestClient(main.app) as client, monkeypatch.context() as guarded:
+
+        token = "a" * 64
+        wrong = "b" * 64
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("Unauthenticated external operation")
+
+        import subprocess
+        import socket
+
+        guarded.setattr(subprocess, "run", forbidden)
+        guarded.setattr(socket.socket, "connect", forbidden)
+        guarded.setattr(socket, "getaddrinfo", forbidden)
+
+        guarded.delenv(
+            "SENTINELGATE_OPERATOR_TOKEN",
+            raising=False,
+        )
+
+        for route in routes:
+            response = client.post(route, json={})
+            assert response.status_code == 503, route
+
+        guarded.setenv(
+            "SENTINELGATE_OPERATOR_TOKEN", token
+        )
+
+        for route in routes:
+            for headers in (
+                {},
+                {"X-SG-Operator-Token": wrong},
+                {"X-SG-Operator-Token": "invalid"},
+            ):
+                response = client.post(
+                    route, json={}, headers=headers
+                )
+
+                assert response.status_code == 403, route
+                assert token not in response.text
+
+        duplicate = client.post(
+            "/api/v1/gui/verify",
+            json={},
+            headers=[
+                ("X-SG-Operator-Token", token),
+                ("X-SG-Operator-Token", token),
+            ],
+        )
+
+        assert duplicate.status_code == 403
+
+        accepted = client.post(
+            "/api/v1/gui/verify",
+            json={"test_live_llm": False},
+            headers={"X-SG-Operator-Token": token},
+        )
+
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["target_probe_requests"] == 0
+        assert accepted.json()["live_llm_invocations"] == 0
+
+        # A credential must not be delivered in public HTML or status JSON.
+        html = client.get("/")
+
+        assert html.status_code == 200
+        assert token not in html.text
+        assert "operatorTokenInput" in html.text
+
+        assert token not in client.get(
+            "/api/v1/gui/status"
+        ).text
+
+        assert client.get("/health").status_code == 200

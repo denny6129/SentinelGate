@@ -434,7 +434,36 @@ def evaluate_and_execute(
 
 
 
-@app.post("/api/v1/autonomous-turn")
+def _require_operator(request: ASGIRequest):
+    """Administrative operations require a credential outside the proposal contract."""
+    import hmac
+    import re
+
+    expected = os.environ.get("SENTINELGATE_OPERATOR_TOKEN", "")
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", expected):
+        raise HTTPException(
+            status_code=503,
+            detail="Operator access not configured",
+        )
+
+    values = request.headers.getlist("x-sg-operator-token")
+
+    if (
+        len(values) != 1
+        or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", values[0])
+        or not hmac.compare_digest(values[0], expected)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operator authorization required",
+        )
+
+
+@app.post(
+    "/api/v1/autonomous-turn",
+    dependencies=[Depends(_require_operator)],
+)
 def autonomous_turn() -> Dict[str, Any]:
     try:
         return mediator.run_autonomous_turn()
@@ -581,7 +610,10 @@ def get_gui_status() -> Dict[str, Any]:
     }
 
 
-@app.post("/api/v1/gui/config")
+@app.post(
+    "/api/v1/gui/config",
+    dependencies=[Depends(_require_operator)],
+)
 def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     global target_url, active_profile, llm_provider
     global evidence_repo, gate_pipeline, http_client, mediator
@@ -707,7 +739,10 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 
 
-@app.post("/api/v1/gui/verify")
+@app.post(
+    "/api/v1/gui/verify",
+    dependencies=[Depends(_require_operator)],
+)
 def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     """Run target-independent diagnostics with explicit provenance.
 
@@ -1015,7 +1050,10 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
 
 
 
-@app.post("/api/v1/gui/docker")
+@app.post(
+    "/api/v1/gui/docker",
+    dependencies=[Depends(_require_operator)],
+)
 def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     action = str(payload.get("action", "status")).strip().lower()
     container = active_profile.docker_container or "target-app"
@@ -1041,7 +1079,10 @@ def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@app.post("/api/v1/gui/run-turns")
+@app.post(
+    "/api/v1/gui/run-turns",
+    dependencies=[Depends(_require_operator)],
+)
 def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     """Track one batch independently of the Mediator contract."""
 
@@ -1168,7 +1209,10 @@ def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 
 
-@app.post("/api/v1/gui/pytest")
+@app.post(
+    "/api/v1/gui/pytest",
+    dependencies=[Depends(_require_operator)],
+)
 def run_pytest_from_gui() -> Dict[str, Any]:
     proc = subprocess.run([sys.executable, "-m", "pytest", "-v"], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=90)
     return {"passed": proc.returncode == 0, "returncode": proc.returncode, "output": ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()}
@@ -1732,6 +1776,23 @@ _GUI_HTML = """<!DOCTYPE html>
       <button class="secondary" onclick="toggleAllHelp()" data-i18n="btnGuide">Show Field Guide</button>
       <button class="secondary" onclick="openSelectedTarget()" data-i18n="btnOpenTarget">Open Target App</button>
       <button class="danger" onclick="clearAllPageOutputs()" data-i18n="btnResetAll">Reset All Panels</button>
+    </div>
+  </div>
+
+  <div style="margin:12px;padding:12px;border:1px solid var(--border);border-radius:8px;">
+    <label for="operatorTokenInput">
+      Operator access / Accesso operatore
+    </label>
+    <input type="password" id="operatorTokenInput"
+           autocomplete="off" spellcheck="false"
+           placeholder="Enter your operator token" />
+    <button class="secondary"
+            onclick="document.getElementById('operatorTokenInput').value = ''">
+      Clear / Cancella
+    </button>
+    <div style="font-size:12px;margin-top:5px;">
+      Required for configuration and runtime controls.
+      Richiesto per configurazione e controlli.
     </div>
   </div>
 
@@ -2627,6 +2688,35 @@ _GUI_HTML = """<!DOCTYPE html>
       await refreshTargetPolicy();
     }
 
+    async function operatorFetch(path, options = {}) {
+      const destination = new URL(path, window.location.origin);
+
+      if (destination.origin !== window.location.origin) {
+        throw new Error('Invalid administrative destination');
+      }
+
+      const token = document.getElementById('operatorTokenInput').value.trim();
+
+      if (!token) {
+        throw new Error(
+          currentLang === 'it'
+            ? 'Inserisci il token operatore.'
+            : 'Enter the operator token first.'
+        );
+      }
+
+      const headers = new Headers(options.headers || {});
+      headers.set('X-SG-Operator-Token', token);
+
+      return fetch(destination.href, {
+        ...options,
+        headers,
+        redirect: 'error',
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+    }
+
     async function saveConfig(newSession) {
       const payload = {
         provider_mode: document.getElementById('providerMode').value,
@@ -2636,7 +2726,7 @@ _GUI_HTML = """<!DOCTYPE html>
         session_label: document.getElementById('sessionLabel').value.trim(),
         new_session: newSession
       };
-      const res = await fetch('/api/v1/gui/config', {
+      const res = await operatorFetch('/api/v1/gui/config', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload)
       });
@@ -2656,7 +2746,7 @@ _GUI_HTML = """<!DOCTYPE html>
       const signal = startRequestController('verify', 'cancelVerifyBtn');
       box.innerHTML = '<div style="font-size:13.5px;color:var(--muted);">Running diagnostic checks...</div>';
       try {
-        const res = await fetch('/api/v1/gui/verify', {
+        const res = await operatorFetch('/api/v1/gui/verify', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({test_live_llm: testLiveLlm}),
           signal
@@ -2710,7 +2800,7 @@ _GUI_HTML = """<!DOCTYPE html>
       pre.style.display = 'block';
       pre.innerText = `Running Docker action '${action}'...`;
       try {
-        const res = await fetch('/api/v1/gui/docker', {
+        const res = await operatorFetch('/api/v1/gui/docker', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({action}),
           signal
@@ -2735,8 +2825,11 @@ _GUI_HTML = """<!DOCTYPE html>
       pre.style.display = 'block';
       pre.innerText = 'Running pytest suite...';
       try {
-        const res = await fetch('/api/v1/gui/pytest', {method: 'POST', signal});
+        const res = await operatorFetch('/api/v1/gui/pytest', {method: 'POST', signal});
         const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || 'Administrative request rejected');
+        }
         pre.innerText = data.output;
       } catch (err) {
         pre.innerText = err.name === 'AbortError' ? 'Pytest execution cancelled.' : `Error: ${err.message}`;
@@ -2787,7 +2880,7 @@ _GUI_HTML = """<!DOCTYPE html>
       const signal = startRequestController('turns', 'cancelTurnsBtn');
       out.innerHTML = `<div style="color:var(--muted);font-size:14px;">Executing ${turns} autonomous turn(s)...</div>`;
       try {
-        const res = await fetch('/api/v1/gui/run-turns', {
+        const res = await operatorFetch('/api/v1/gui/run-turns', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({turns}),
           signal

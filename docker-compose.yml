@@ -14,6 +14,7 @@ services:
       - TARGET_BASE_URL=http://target-app:3000
       - AUDIT_LOG_DIR=/app/audit_logs
       - SG_AUDIT_INTEGRITY_KEY=${SG_AUDIT_INTEGRITY_KEY:-}
+      - SENTINELGATE_OPERATOR_TOKEN=${SENTINELGATE_OPERATOR_TOKEN:-}
     volumes:
       - ./audit_logs:/app/audit_logs
     cap_drop:
