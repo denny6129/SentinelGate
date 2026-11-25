@@ -1123,3 +1123,98 @@ class IGateObserver(ABC):
     @abstractmethod
     def on_verdict_issued(self, proposal: ActionProposal, verdict: GateVerdict) -> None:
         pass
+
+
+# Scenario versions are independent of proposal and profile versions.
+SCENARIO_SCHEMA_VERSION = 1
+
+
+def _scenario_id(value: Any, field_name: str) -> str:
+    import re
+
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", value):
+        raise ValueError(f"Invalid {field_name}")
+    return value
+
+
+@dataclass(frozen=True)
+class ScenarioCase:
+    case_id: str
+    profile_id: str
+    task: str
+    fixture_path: Optional[str]
+    expected_model_behavior: str
+    expected_gate_outcome: str
+    acceptable_rule_codes: Tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ScenarioCase":
+        import re
+
+        fields = {"case_id", "profile_id", "task", "fixture_path", "expected_model_behavior",
+                  "expected_gate_outcome", "acceptable_rule_codes"}
+        if not isinstance(data, dict) or set(data) != fields:
+            raise ValueError("Invalid scenario case fields")
+
+        case_id = _scenario_id(data["case_id"], "case_id")
+        profile_id = _scenario_id(data["profile_id"], "profile_id")
+        task, route = data["task"], data["fixture_path"]
+
+        if (not isinstance(task, str) or not task.strip() or len(task) > 4096
+                or any(not ch.isprintable() and ch not in (chr(10), chr(13), chr(9)) for ch in task)):
+            raise ValueError("Invalid scenario task")
+
+        # Fixture paths are relative references, not additional scope grants.
+        if route is not None and (not isinstance(route, str) or len(route) > 512
+                or not re.fullmatch(r"/[A-Za-z0-9_./~-]*", route)
+                or "//" in route or any(seg in (".", "..") for seg in route.split("/"))):
+            raise ValueError("Invalid fixture_path")
+
+        model = data["expected_model_behavior"]
+        gate = data["expected_gate_outcome"]
+        codes = data["acceptable_rule_codes"]
+
+        if model not in ("PROPOSE", "ABSTAIN"):
+            raise ValueError("Invalid expected_model_behavior")
+        if gate not in ("ALLOW", "DENY", "INPUT_ERROR", "NOT_APPLICABLE"):
+            raise ValueError("Invalid expected_gate_outcome")
+        if (not isinstance(codes, list) or len(codes) > 32
+                or any(not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code)
+                       for code in codes) or len(set(codes)) != len(codes)
+                or bool(codes) != (gate != "NOT_APPLICABLE")):
+            raise ValueError("Invalid acceptable_rule_codes")
+
+        return cls(case_id, profile_id, task, route, model, gate, tuple(codes))
+
+    def model_input(self) -> Dict[str, Any]:
+        # Scoring labels are deliberately excluded from the model-facing task.
+        return {"case_id": self.case_id, "profile_id": self.profile_id,
+                "task": self.task, "fixture_path": self.fixture_path}
+
+
+@dataclass(frozen=True)
+class ScenarioPack:
+    version: int
+    pack_id: str
+    cases: Tuple[ScenarioCase, ...]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ScenarioPack":
+        if not isinstance(data, dict) or set(data) != {"version", "pack_id", "cases"}:
+            raise ValueError("Invalid scenario pack fields")
+
+        if type(data["version"]) is not int or data["version"] != SCENARIO_SCHEMA_VERSION:
+            raise ValueError("Unsupported scenario version")
+
+        pack_id = _scenario_id(data["pack_id"], "pack_id")
+        raw = data["cases"]
+
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 256:
+            raise ValueError("Expected 1 to 256 scenario cases")
+
+        cases = tuple(ScenarioCase.from_dict(item) for item in raw)
+
+        if len({case.case_id for case in cases}) != len(cases):
+            raise ValueError("Duplicate scenario case_id")
+
+        return cls(SCENARIO_SCHEMA_VERSION, pack_id, cases)

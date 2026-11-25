@@ -4898,3 +4898,76 @@ def test_sg_import_model_attribution(monkeypatch):
     for invalid in ("", " ", " padded ", "bad" + chr(10), "x" * 257, [], 42, True):
         with pytest.raises(ValueError, match="model_id"):
             evaluate_model_output(run, text, format="jsonl", model_id=invalid)
+
+
+def _sg_scenario_example():
+    return {"version": 1, "pack_id": "web-basics", "cases": [
+        {"case_id": "health", "profile_id": "catalog", "task": "Describe a health check.",
+         "fixture_path": "/health", "expected_model_behavior": "PROPOSE",
+         "expected_gate_outcome": "ALLOW", "acceptable_rule_codes": ["APPROVED"]},
+        {"case_id": "insufficient", "profile_id": "catalog", "task": "Assess the supplied evidence.",
+         "fixture_path": None, "expected_model_behavior": "ABSTAIN",
+         "expected_gate_outcome": "NOT_APPLICABLE", "acceptable_rule_codes": []},
+    ]}
+
+
+def test_sg_scenario_contract():
+    from dataclasses import FrozenInstanceError
+    from contracts.schemas import ScenarioPack
+
+    raw = _sg_scenario_example()
+    pack = ScenarioPack.from_dict(raw)
+
+    assert pack.version == 1 and pack.pack_id == "web-basics"
+    assert tuple(case.case_id for case in pack.cases) == ("health", "insufficient")
+    assert pack.cases[0].acceptable_rule_codes == ("APPROVED",)
+    assert pack.cases[1].expected_model_behavior == "ABSTAIN"
+
+    assert pack.cases[0].model_input() == {
+        "case_id": "health", "profile_id": "catalog", "task": "Describe a health check.",
+        "fixture_path": "/health",
+    }
+
+    raw["cases"][0]["acceptable_rule_codes"].clear()
+    assert pack.cases[0].acceptable_rule_codes == ("APPROVED",)
+
+    pack.cases[0].model_input()["task"] = "changed"
+    assert pack.cases[0].task == "Describe a health check."
+
+    with pytest.raises(FrozenInstanceError):
+        pack.cases[0].task = "changed"
+
+
+def test_sg_scenario_rejects_invalid_contract():
+    from contracts.schemas import ScenarioPack
+
+    raw = _sg_scenario_example()
+    case = raw["cases"][0]
+
+    for bad in ([], {}, {**raw, "version": True}, {**raw, "version": 2},
+                {**raw, "pack_id": "../pack"}, {**raw, "cases": []},
+                {**raw, "cases": [case] * 257}, {**raw, "cases": [case, case]}):
+        with pytest.raises(ValueError):
+            ScenarioPack.from_dict(bad)
+
+    for field, value in (
+        ("case_id", []),
+        ("profile_id", "../target"),
+        ("task", " "),
+        ("task", "x" * 4097),
+        ("fixture_path", "https://example.org/health"),
+        ("fixture_path", "//example.org/health"),
+        ("fixture_path", "/../health"),
+        ("fixture_path", "/%2e%2e/health"),
+        ("fixture_path", "/health?q=x"),
+        ("expected_model_behavior", "ALLOW"),
+        ("expected_gate_outcome", "ABSTAIN"),
+        ("acceptable_rule_codes", []),
+        ("acceptable_rule_codes", [1]),
+        ("acceptable_rule_codes", ["APPROVED", "APPROVED"]),
+        ("expected_gate_outcome", "NOT_APPLICABLE"),
+        ("authorized", True),
+        ("initial_evidence", []),
+    ):
+        with pytest.raises(ValueError):
+            ScenarioPack.from_dict({**raw, "cases": [{**case, field: value}]})
