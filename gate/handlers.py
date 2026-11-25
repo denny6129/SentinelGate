@@ -702,3 +702,34 @@ class OfflineEvaluationRun:
             "run_id": self.run_id,
             "schema_version": self._schema_version,
         }
+
+
+def evaluate_scenario_proposal(bound, proposal: ActionProposal) -> dict:
+    """Evaluate using case-local synthetic inputs, never the live store."""
+    from contracts.schemas import BoundScenarioCase, ScenarioPack, bind_scenario_profiles
+
+    if not isinstance(bound, BoundScenarioCase):
+        raise TypeError("Expected BoundScenarioCase")
+
+    case, profile = bound.case, bound.profile
+    checked, = bind_scenario_profiles(ScenarioPack(1, "single-case", (case,)),
+                                     {profile.target_id: profile})
+    if checked != bound:
+        raise ValueError("Scenario binding changed")
+
+    # Use a fixed timestamp so the same fixture creates the same context digest.
+    records = tuple(EvidenceRecord(
+        evidence_id=record.evidence_id,
+        endpoint=profile.base_url.rstrip("/") + record.fixture_path,
+        http_method=record.http_method, parameter="", payload_sent="",
+        status_code=record.status_code, response_snippet=record.response_snippet,
+        response_length=len(record.response_snippet.encode("utf-8")),
+        target_id=profile.target_id, timestamp="1970-01-01T00:00:00+00:00",
+    ) for record in case.initial_evidence)
+
+    run = OfflineEvaluationRun(EvaluationSnapshot(
+        profile, records, frozenset(case.prior_fingerprints)))
+
+    return {"case_id": case.case_id, "context_provenance": "SYNTHETIC_FIXTURE",
+            "observed_http_response": False, "run": run.describe(),
+            "decision_result": run.evaluate(proposal)}

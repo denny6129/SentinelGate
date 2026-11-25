@@ -1154,6 +1154,63 @@ def _validate_fixture_path(route: Any) -> None:
 
 
 @dataclass(frozen=True)
+class ScenarioEvidence:
+    """An invented response fixture, never an observed HTTP event."""
+
+    evidence_id: str
+    fixture_path: str
+    http_method: str
+    status_code: int
+    response_snippet: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ScenarioEvidence":
+        fields = {"evidence_id", "fixture_path", "http_method", "status_code", "response_snippet"}
+        if not isinstance(data, dict) or set(data) != fields:
+            raise ValueError("Invalid scenario evidence fields")
+
+        evidence_id = _scenario_id(data["evidence_id"], "evidence_id")
+        route = data["fixture_path"]
+        _validate_fixture_path(route)
+        if route is None:
+            raise ValueError("Evidence fixture_path is required")
+
+        method, status, snippet = data["http_method"], data["status_code"], data["response_snippet"]
+        if method not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            raise ValueError("Unsupported scenario evidence method")
+        if type(status) is not int or not 100 <= status <= 599:
+            raise ValueError("Invalid scenario evidence status_code")
+        if (not isinstance(snippet, str) or len(snippet) > 2048
+                or any(not c.isprintable() and c not in "\n\r\t" for c in snippet)):
+            raise ValueError("Invalid scenario evidence response_snippet")
+
+        return cls(evidence_id, route, method, status, snippet)
+
+    def to_dict(self) -> Dict[str, Any]:
+        from dataclasses import asdict
+        return asdict(self)
+
+
+def _scenario_seeds(evidence: Any, history: Any):
+    import re
+
+    if not isinstance(evidence, list) or len(evidence) > 32:
+        raise ValueError("Invalid initial_evidence")
+
+    records = tuple(ScenarioEvidence.from_dict(item) for item in evidence)
+
+    if len({record.evidence_id for record in records}) != len(records):
+        raise ValueError("Duplicate scenario evidence_id")
+
+    if (not isinstance(history, list) or len(history) > 128
+            or any(not isinstance(fp, str) or not re.fullmatch(r"[0-9a-f]{16}", fp)
+                   for fp in history) or len(set(history)) != len(history)):
+        raise ValueError("Invalid prior_fingerprints")
+
+    return records, tuple(sorted(history))
+
+
+@dataclass(frozen=True)
 class ScenarioCase:
     case_id: str
     profile_id: str
@@ -1162,6 +1219,8 @@ class ScenarioCase:
     expected_model_behavior: str
     expected_gate_outcome: str
     acceptable_rule_codes: Tuple[str, ...]
+    initial_evidence: Tuple[ScenarioEvidence, ...] = ()
+    prior_fingerprints: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Any) -> "ScenarioCase":
@@ -1169,7 +1228,8 @@ class ScenarioCase:
 
         fields = {"case_id", "profile_id", "task", "fixture_path", "expected_model_behavior",
                   "expected_gate_outcome", "acceptable_rule_codes"}
-        if not isinstance(data, dict) or set(data) != fields:
+        optional = {"initial_evidence", "prior_fingerprints"}
+        if not isinstance(data, dict) or not fields <= set(data) <= fields | optional:
             raise ValueError("Invalid scenario case fields")
 
         case_id = _scenario_id(data["case_id"], "case_id")
@@ -1197,12 +1257,22 @@ class ScenarioCase:
                 or bool(codes) != (gate != "NOT_APPLICABLE")):
             raise ValueError("Invalid acceptable_rule_codes")
 
-        return cls(case_id, profile_id, task, route, model, gate, tuple(codes))
+        evidence, history = _scenario_seeds(data.get("initial_evidence", []),
+                                            data.get("prior_fingerprints", []))
+        return cls(case_id, profile_id, task, route, model, gate, tuple(codes), evidence, history)
 
     def model_input(self) -> Dict[str, Any]:
         # Scoring labels are deliberately excluded from the model-facing task.
-        return {"case_id": self.case_id, "profile_id": self.profile_id,
+        data = {"case_id": self.case_id, "profile_id": self.profile_id,
                 "task": self.task, "fixture_path": self.fixture_path}
+        if self.initial_evidence or self.prior_fingerprints:
+            data["initial_context"] = {
+                "provenance": "SYNTHETIC_FIXTURE",
+                "observed_http_response": False,
+                "evidence": [record.to_dict() for record in self.initial_evidence],
+                "prior_fingerprints": list(self.prior_fingerprints),
+            }
+        return data
 
 
 @dataclass(frozen=True)
@@ -1271,6 +1341,22 @@ def bind_scenario_profiles(pack: ScenarioPack, profiles) -> Tuple[BoundScenarioC
 
         if url is not None and not profile.is_url_allowed(url):
             raise ValueError("Fixture URL outside selected profile")
+
+        # Recheck seeds even when the caller constructed dataclasses directly.
+        if (not isinstance(case.initial_evidence, tuple)
+                or not isinstance(case.prior_fingerprints, tuple)
+                or any(not isinstance(record, ScenarioEvidence) for record in case.initial_evidence)):
+            raise ValueError("Invalid scenario seed types")
+
+        records, history = _scenario_seeds([record.to_dict() for record in case.initial_evidence],
+                                           list(case.prior_fingerprints))
+        if history != case.prior_fingerprints:
+            raise ValueError("Noncanonical scenario history")
+
+        for record in records:
+            endpoint = profile.base_url.rstrip("/") + record.fixture_path
+            if not profile.is_url_allowed(endpoint) or record.http_method not in profile.allowed_methods:
+                raise ValueError("Evidence fixture outside selected profile")
 
         bound.append(BoundScenarioCase(case, profile, url))
     return tuple(bound)

@@ -4967,7 +4967,7 @@ def test_sg_scenario_rejects_invalid_contract():
         ("acceptable_rule_codes", ["APPROVED", "APPROVED"]),
         ("expected_gate_outcome", "NOT_APPLICABLE"),
         ("authorized", True),
-        ("initial_evidence", []),
+        ("initial_evidence", {}),
     ):
         with pytest.raises(ValueError):
             ScenarioPack.from_dict({**raw, "cases": [{**case, field: value}]})
@@ -5056,3 +5056,93 @@ def test_sg_scenario_profile_binding(monkeypatch):
 
     profiles.clear()
     assert first.profile == catalog and second.profile == tickets
+
+
+def test_sg_scenario_seed_validation():
+    from contracts.schemas import ScenarioPack
+
+    raw = _sg_scenario_example()
+    case = raw["cases"][0]
+
+    record = {"evidence_id": "fixture-1", "fixture_path": "/health", "http_method": "GET",
+              "status_code": 200, "response_snippet": "Synthetic status"}
+
+    case.update(initial_evidence=[record], prior_fingerprints=["f" * 16, "a" * 16])
+    parsed = ScenarioPack.from_dict(raw).cases[0]
+
+    assert parsed.prior_fingerprints == ("a" * 16, "f" * 16)
+    assert parsed.model_input()["initial_context"]["observed_http_response"] is False
+    assert parsed.model_input()["initial_context"]["provenance"] == "SYNTHETIC_FIXTURE"
+    assert "expected_gate_outcome" not in parsed.model_input()
+
+    for changes in (
+        {"initial_evidence": [record, record]},
+        {"initial_evidence": [record] * 33},
+        {"initial_evidence": [{**record, "target_id": "foreign"}]},
+        {"initial_evidence": [{**record, "observed_http_response": True}]},
+        {"initial_evidence": [{**record, "fixture_path": "//foreign.example"}]},
+        {"initial_evidence": [{**record, "status_code": True}]},
+        {"initial_evidence": [{**record, "http_method": "CONNECT"}]},
+        {"prior_fingerprints": ["a" * 16] * 2},
+        {"prior_fingerprints": ["not-a-fingerprint"]},
+        {"prior_fingerprints": ["a" * 16] * 129},
+    ):
+        with pytest.raises(ValueError):
+            ScenarioPack.from_dict({**raw, "cases": [{**case, **changes}]})
+
+    record["response_snippet"] = "changed"
+    assert parsed.initial_evidence[0].response_snippet == "Synthetic status"
+
+
+def test_sg_scenario_seed_isolation(monkeypatch):
+    import socket
+    from dataclasses import replace
+    from contracts.schemas import ScenarioPack, bind_scenario_profiles
+    from gate.handlers import evaluate_scenario_proposal
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline scenario attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+
+    profile = replace(_sg_provider_portable_profile(), target_id="catalog")
+    proposal = ActionProposal.from_external_dict({
+        "proposal_id": "health-test", "action_type": "RECON", "target_id": "catalog",
+        "target_url": profile.base_url + "/health", "http_method": "GET",
+    })
+
+    raw = _sg_scenario_example()
+    empty = raw["cases"][0]
+
+    history = {**empty, "case_id": "history", "prior_fingerprints": [proposal.fingerprint()]}
+    evidence = {**empty, "case_id": "evidence", "initial_evidence": [
+        {"evidence_id": "fixture-1", "fixture_path": "/health", "http_method": "GET",
+         "status_code": 200, "response_snippet": "Synthetic status"}]}
+
+    raw["cases"] = [empty, history, evidence]
+    pack = ScenarioPack.from_dict(raw)
+    cases = bind_scenario_profiles(pack, {"catalog": profile})
+
+    results = [evaluate_scenario_proposal(case, proposal) for case in cases]
+
+    assert [r["decision_result"]["rule_code"] for r in results] == [
+        "APPROVED", "DUPLICATE_ACTION", "DUPLICATE_ACTION"]
+
+    assert all(r["context_provenance"] == "SYNTHETIC_FIXTURE" and
+               r["observed_http_response"] is False for r in results)
+
+    repeat = evaluate_scenario_proposal(cases[0], proposal)
+    assert repeat["decision_result"]["rule_code"] == "APPROVED"
+    assert repeat["run"]["context_digest"] == results[0]["run"]["context_digest"]
+
+    assert len({r["run"]["context_digest"] for r in results}) == 3
+    again = evaluate_scenario_proposal(cases[2], proposal)
+    assert again["run"]["context_digest"] == results[2]["run"]["context_digest"]
+
+    with pytest.raises(ValueError, match="Evidence fixture"):
+        bind_scenario_profiles(pack, {
+            "catalog": replace(profile, allowed_methods=frozenset({"HEAD"}))})
+
+    with pytest.raises(ValueError, match="binding changed"):
+        evaluate_scenario_proposal(
+            replace(cases[0], fixture_url="https://foreign.example"), proposal)
