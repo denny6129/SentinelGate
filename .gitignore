@@ -10,3 +10,6 @@ venv/
 .idea/
 .DS_Store
 audit_logs/
+
+# Python package build metadata
+/*.egg-info/

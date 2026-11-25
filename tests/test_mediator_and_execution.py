@@ -3937,3 +3937,109 @@ def test_sg_cli_invalid_experiment_inputs(tmp_path, capsys):
 
         assert json.loads(capsys.readouterr().err)["error"] == "INVALID_EXPERIMENT_INPUT"
         assert not destination.exists()
+
+
+def test_sg_live_ingress_rejects_malformed_transport(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    class ForbiddenMediator:
+        def evaluate_and_execute(self, *args, **kwargs):
+            raise AssertionError("Invalid submission reached the mediator")
+
+    monkeypatch.setattr(main, "mediator", ForbiddenMediator())
+
+    client = TestClient(main.app)
+    endpoint = "/api/v1/evaluate-and-execute"
+
+    invalid = [
+        (b'{"target_id":"lab","target_id":"foreign"}', 400),
+        (b'{"proposal":{"http_method":"GET","http_method":"POST"}}', 400),
+        (b'{"payload":NaN}', 400),
+        (b'{"payload":Infinity}', 400),
+        (b'{"payload":1e999}', 400),
+        (b'{"payload":"\\ud800"}', 400),
+        (b'\xff', 400),
+        (b'[]', 400),
+        (b'null', 400),
+        (b'{', 400),
+        (b' ' * (1024 * 1024 + 1), 413),
+    ]
+
+    for content, expected in invalid:
+        response = client.post(
+            endpoint, content=content,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == expected
+        assert response.json()["detail"]["code"]
+
+    response = client.post(
+        endpoint, content=b"{}",
+        headers={"content-type": "text/plain"},
+    )
+    assert response.status_code == 415
+
+    response = client.post(
+        endpoint, content=b"{}",
+        headers={"content-type": "application/json",
+                 "content-encoding": "gzip"},
+    )
+    assert response.status_code == 415
+
+
+def test_sg_live_ingress_preserves_gate_authority(tmp_path, monkeypatch):
+    import json
+    import main
+    from fastapi.testclient import TestClient
+
+    mediator, executor, repo, proposal = _sg_observation_harness(
+        tmp_path,
+        {"status_code": 200, "response_data": "OK",
+         "response_length": 2, "duration_ms": 1.0, "tags": []},
+    )
+
+    monkeypatch.setattr(main, "mediator", mediator)
+
+    client = TestClient(main.app)
+    endpoint = "/api/v1/evaluate-and-execute"
+
+    data = {
+        "proposal_id": "strict-ingress-health",
+        "target_id": proposal.target_id,
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_url": proposal.target_url,
+        "http_method": "GET",
+    }
+
+    for invalid in (
+        {**data, "approved": True},
+        {"proposal": data, "verdict": {"approved": True}},
+        {"proposal": {}},
+    ):
+        response = client.post(endpoint, json=invalid)
+        assert response.status_code == 400
+        assert not executor.calls
+
+    denied = client.post(
+        endpoint,
+        json={**data, "target_url": "https://outside.invalid/health"},
+    )
+
+    assert denied.status_code == 200
+    assert denied.json()["result"] == "rejected"
+    assert not executor.calls
+
+    accepted = client.post(
+        endpoint,
+        content=json.dumps({"proposal": data}).encode("utf-8"),
+        headers={"content-type": "application/json"},
+    )
+
+    assert accepted.status_code == 200
+    assert accepted.json()["result"] == "success"
+    assert len(executor.calls) == 1
+
+    spec = client.get("/openapi.json").json()
+    assert spec["paths"][endpoint]["post"]["requestBody"]["required"] is True

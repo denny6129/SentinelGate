@@ -288,6 +288,67 @@ def _detect_docker_status(target_online: bool = False) -> Dict[str, str]:
         return {"state": "unavailable", "detail": str(exc)}
 
 
+from fastapi import Depends, Request as ASGIRequest
+
+
+async def _read_live_proposal_body(request: ASGIRequest) -> Dict[str, Any]:
+    """Validate the raw request before the framework loses JSON key information."""
+
+    def reject(code, status=400):
+        raise HTTPException(
+            status_code=status,
+            detail={"code": code, "field": "body"},
+        )
+
+    media_type = request.headers.get(
+        "content-type", ""
+    ).split(";", 1)[0].strip().lower()
+
+    if media_type != "application/json":
+        reject("JSON_REQUIRED", 415)
+
+    if request.headers.get("content-encoding", "identity").lower() != "identity":
+        reject("UNSUPPORTED_CONTENT_ENCODING", 415)
+
+    # Bound the request while reading it, not after buffering an unlimited body.
+    raw = bytearray()
+
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 1024 * 1024:
+            reject("PROPOSAL_TOO_LARGE", 413)
+        raw.extend(chunk)
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("Nonfinite JSON number")
+
+    try:
+        data = json.loads(
+            raw.decode("utf-8-sig"),
+            object_pairs_hook=unique,
+            parse_constant=invalid_constant,
+        )
+
+        # Reject overflowed floats and invalid Unicode that can otherwise
+        # survive Python's JSON decoder.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+    except (ValueError, RecursionError, OverflowError):
+        reject("INVALID_JSON")
+
+    if not isinstance(data, dict):
+        reject("INVALID_PROPOSAL")
+
+    return data
+
+
 def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
     # New external requests must never use the historical permissive reader.
     return ActionProposal.from_external_dict(data)
@@ -387,9 +448,21 @@ def evaluate_readonly(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     )
 
 
-@app.post("/api/v1/evaluate-and-execute")
+@app.post(
+    "/api/v1/evaluate-and-execute",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object"}
+                }
+            },
+        }
+    },
+)
 def evaluate_and_execute(
-    body: Dict[str, Any] = Body(...)
+    body: Dict[str, Any] = Depends(_read_live_proposal_body)
 ) -> Dict[str, Any]:
     # Validate the complete envelope before interpreting or executing it.
     # This also rejects forged gate decisions outside a proposal wrapper.
