@@ -4505,3 +4505,131 @@ def test_sg_managed_executor_retains_scope(profile):
             )
 
     assert not session.calls
+
+
+def _sg_bound_mediator(tmp_path, profile):
+    session = RecordingSession()
+    client = HTTPClient(profile=profile, session=session)
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+
+    mediator = PipelineMediator(
+        client, repo, AuditObserver(),
+        profile=profile,
+        managed_execution=True,
+    )
+
+    return mediator, client, session, repo
+
+
+def _sg_bound_proposal(profile, **changes):
+    fields = dict(
+        proposal_id="bound-health",
+        action_type="RECON",
+        vuln_id="none",
+        target_id=profile.target_id,
+        target_url=profile.base_url + "/health",
+        http_method="GET",
+    )
+    fields.update(changes)
+    return ActionProposal(**fields)
+
+
+def test_sg_bound_mediator_dispatch(tmp_path, profile):
+    from execution.authorization import ExecutionAuthorizationError
+
+    mediator, client, session, repo = _sg_bound_mediator(
+        tmp_path, profile
+    )
+
+    with pytest.raises(ExecutionAuthorizationError):
+        client.send_request(
+            endpoint=profile.base_url + "/health"
+        )
+
+    denied = mediator.evaluate_and_execute(
+        _sg_bound_proposal(
+            profile,
+            target_url="https://outside.invalid/health",
+        )
+    )
+
+    assert denied["result"] == "rejected"
+    assert not session.calls
+    assert not repo.get_evidence_records()
+
+    result = mediator.evaluate_and_execute(
+        _sg_bound_proposal(profile)
+    )
+
+    assert result["result"] == "success", result
+    assert len(session.calls) == 1
+    assert len(repo.get_evidence_records()) == 1
+
+    repeated = mediator.evaluate_and_execute(
+        _sg_bound_proposal(profile)
+    )
+
+    assert repeated["result"] == "rejected"
+    assert len(session.calls) == 1
+
+
+def test_sg_bound_mediator_drift(tmp_path, profile, monkeypatch):
+    mediator, client, session, repo = _sg_bound_mediator(
+        tmp_path, profile
+    )
+
+    proposal = _sg_bound_proposal(profile)
+    original = mediator.audit_observer.notify
+
+    def mutate(event, data):
+        original(event, data)
+
+        if event == "PROPOSAL_RECEIVED":
+            object.__setattr__(
+                proposal, "target_url",
+                profile.base_url + "/changed",
+            )
+
+    monkeypatch.setattr(
+        mediator.audit_observer, "notify", mutate
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "execution_failed", result
+    assert not session.calls
+    assert not repo.get_evidence_records()
+
+    # Policy drift also invalidates the active managed context.
+    mediator.gate_pipeline.config.allowed_methods.add("POST")
+
+    with pytest.raises(ValueError):
+        mediator.evaluate_and_execute(
+            _sg_bound_proposal(profile)
+        )
+
+    assert not session.calls
+
+
+def test_sg_bound_mediator_request_preparation(
+    tmp_path, profile, monkeypatch
+):
+    mediator, client, session, repo = _sg_bound_mediator(
+        tmp_path, profile
+    )
+
+    monkeypatch.setattr(
+        mediator,
+        "_prepare_execution_target",
+        lambda proposal: (
+            profile.base_url + "/different", {}
+        ),
+    )
+
+    result = mediator.evaluate_and_execute(
+        _sg_bound_proposal(profile)
+    )
+
+    assert result["result"] == "execution_failed", result
+    assert not session.calls
+    assert not repo.get_evidence_records()

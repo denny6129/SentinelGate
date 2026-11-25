@@ -19,6 +19,7 @@ from contracts.schemas import (
 from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
+from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
 from gate.handlers import VerificationGatePipeline, GatePolicyConfig
 from reasoning.llm_adapter import ILLMProvider
 
@@ -64,6 +65,8 @@ class PipelineMediator:
         gate_pipeline: Optional[VerificationGatePipeline] = None,
         llm_provider: Optional[ILLMProvider] = None,
         profile: Optional[TargetProfile] = None,
+        *,
+        managed_execution: bool = False,
     ) -> None:
         self.profile = profile or getattr(execution_client, "profile", None) or resolve_profile()
         if not self.profile.authorized or not self.profile.is_url_allowed(execution_client.target_base_url):
@@ -91,6 +94,45 @@ class PipelineMediator:
         self.llm_provider = llm_provider
         # Failed proposals stay available for the next prompt, so the LLM can change course instead of looping.
         self.rejection_history: List[GateVerdict] = []
+        self._managed_execution = None
+        if managed_execution:
+            self._configure_managed_execution()
+
+    def _configure_managed_execution(self):
+        executor, gate, profile = (
+            self.execution_client, self.gate_pipeline, self.profile
+        )
+        base = profile.base_url.rstrip("/")
+
+        if (
+            type(executor) is not HTTPClient
+            or executor.profile != profile
+            or executor.target_base_url != base
+        ):
+            raise ExecutionAuthorizationError(
+                "Managed executor policy mismatch"
+            )
+
+        binding = gate.bind_execution_policy(profile)
+        authority = ExecutionAuthority()
+
+        def current_context():
+            if (
+                self.execution_client is not executor
+                or self.gate_pipeline is not gate
+                or self.profile is not profile
+                or executor.profile != profile
+                or executor.target_base_url != base
+            ):
+                raise ExecutionAuthorizationError(
+                    "Managed execution context changed"
+                )
+            return binding()
+
+        executor.require_execution_authorization(
+            authority, current_context
+        )
+        self._managed_execution = (authority, current_context)
 
     @staticmethod
     def _prepare_execution_target(proposal: ActionProposal) -> tuple[str, Dict[str, Any]]:
@@ -124,7 +166,19 @@ class PipelineMediator:
             raise ValueError("Pre-approved gate verdicts are not accepted.")
         # Scope evidence to the active target before it reaches the gate. A citation from another target is not valid here.
         same_target_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
-        verdict = self.gate_pipeline.evaluate_proposal(proposal, same_target_records)
+        managed = self._managed_execution
+
+        if managed is None:
+            verdict = self.gate_pipeline.evaluate_proposal(
+                proposal, same_target_records
+            )
+        else:
+            authority, binding = managed
+            verdict, proposal_digest, context_digest = (
+                self.gate_pipeline.evaluate_for_execution(
+                    proposal, same_target_records, binding
+                )
+            )
         # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
         self.audit_observer.notify(
             "PROPOSAL_RECEIVED",
@@ -178,12 +232,52 @@ class PipelineMediator:
         try:
             exec_endpoint, request_payload = self._prepare_execution_target(proposal)
 
+            request = {
+                "endpoint": exec_endpoint,
+                "method": proposal.method,
+                "payload": request_payload,
+                "parameter": proposal.parameter,
+                "param_location": proposal.param_location.value,
+            }
+
+            dispatch = {}
+
+            if managed is not None:
+                # Recheck after audit observers and request preparation.
+                if (
+                    proposal.integrity_digest() != proposal_digest
+                    or binding() != context_digest
+                ):
+                    raise ExecutionAuthorizationError(
+                        "Approved proposal or policy changed"
+                    )
+
+                # Managed execution must not silently rewrite a destination
+                # after the gate has evaluated it.
+                if (
+                    exec_endpoint != proposal.target_url
+                    or self.execution_client.resolve_url(exec_endpoint)
+                    != exec_endpoint
+                ):
+                    raise ExecutionAuthorizationError(
+                        "Managed request must use the approved URL"
+                    )
+
+                dispatch = {
+                    "authorization": authority.issue(
+                        verdict,
+                        target_id=self.profile.target_id,
+                        proposal_id=proposal.proposal_id,
+                        context_digest=context_digest,
+                        request=request,
+                    ),
+                    "proposal_id": proposal.proposal_id,
+                }
+            else:
+                request["param_location"] = proposal.param_location
+
             exec_result = self.execution_client.send_request(
-                endpoint=exec_endpoint,
-                method=proposal.method,
-                payload=request_payload,
-                parameter=proposal.parameter,
-                param_location=proposal.param_location,
+                **request, **dispatch
             )
 
         except (
