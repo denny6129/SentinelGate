@@ -919,6 +919,105 @@ def _classify_provider_exception(exc: Exception) -> ProviderFailure:
     return ProviderFailure(code)
 
 
+def _strict_provider_proposal(
+    raw_content: str, profile: TargetProfile
+) -> ActionProposal:
+    """Decode one untrusted provider action without repairing its request."""
+    from urllib.parse import urlsplit
+    from contracts.schemas import normalize_external_proposal, _EXTERNAL_ALIASES
+
+    if not isinstance(raw_content, str):
+        raise ValueError("Invalid provider response type")
+
+    # Invalid Unicode must be classified before parsing the JSON.
+    try:
+        size = len(raw_content.encode("utf-8"))
+    except UnicodeError:
+        raise json.JSONDecodeError("Invalid provider JSON", "", 0) from None
+
+    if size > 32768:
+        raise ValueError("Invalid provider response size")
+
+    text = raw_content.strip()
+
+    # A complete JSON fence is formatting only. Never extract a proposal
+    # from arbitrary prose, multiple objects or trailing instructions.
+    fence = re.fullmatch(
+        r"```(?:json)?[ \t]*\r?\n([\s\S]+?)\r?\n```",
+        text,
+    )
+
+    if fence:
+        text = fence.group(1)
+
+    try:
+        data = _load_model_json(text)
+
+        # Catch overflowed numbers and malformed Unicode as well.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+    except (ValueError, RecursionError, OverflowError):
+        raise json.JSONDecodeError("Invalid provider JSON", "", 0) from None
+
+    if not isinstance(data, dict):
+        raise ValueError("Expected one proposal object")
+
+    allowed = {
+        alias
+        for aliases in _EXTERNAL_ALIASES.values()
+        for alias in aliases
+    }
+
+    allowed.update(("schema_version", "raw_payload"))
+
+    wrappers = [
+        key for key in ("proposal", "action")
+        if isinstance(data.get(key), dict)
+    ]
+
+    if wrappers:
+        outer_fields = {
+            wrappers[0], "target_id", "action_type",
+            "reasoning_note", "schema_version",
+        }
+
+        if len(wrappers) != 1 or set(data) - outer_fields:
+            raise ValueError("Unexpected proposal envelope fields")
+
+        body = data[wrappers[0]]
+    else:
+        body = data
+
+    if set(body) - allowed:
+        raise ValueError("Unexpected proposal fields")
+
+    # Keep alias conflict checks and field validation centralized.
+    normalized = normalize_external_proposal(data)
+
+    method = normalized.get("http_method")
+
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError("Explicit HTTP method required")
+
+    url = normalized.get("target_url")
+    parts = urlsplit(url)
+
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("Absolute HTTP(S) target URL required")
+
+    # The operator owns the active context. Never infer it from the URL.
+    if "target_id" not in normalized:
+        normalized["target_id"] = profile.target_id
+
+    elif (not isinstance(normalized["target_id"], str)
+            or not normalized["target_id"].strip()):
+        raise ValueError("Invalid target_id")
+
+    # Parsing is not authorization. Even a well-formed foreign target
+    # must receive an independent gate verdict.
+    return ActionProposal.from_external_dict(normalized)
+
+
 class OpenAICompatibleAdapter(ILLMProvider):
     # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
@@ -1052,7 +1151,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 if strict:
                     proposal = ActionProposal.from_external_dict(_load_model_json(content))
                 else:
-                    proposal = JSONProposalParser.parse(content, profile=self.profile)
+                    proposal = _strict_provider_proposal(content, profile=self.profile)
             except json.JSONDecodeError:
                 raise ProviderOutputError("INVALID_JSON") from None
             except (ValueError, RecursionError):

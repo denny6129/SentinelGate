@@ -4043,3 +4043,80 @@ def test_sg_live_ingress_preserves_gate_authority(tmp_path, monkeypatch):
 
     spec = client.get("/openapi.json").json()
     assert spec["paths"][endpoint]["post"]["requestBody"]["required"] is True
+
+
+def test_sg_live_provider_mandatory_gate(tmp_path, monkeypatch):
+    import json
+    import socket
+
+    from tests.test_gate_and_reasoning import _sg_simulated_compatible_adapter
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected real network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+
+    mediator, executor, repository, proposal = _sg_observation_harness(
+        tmp_path,
+        {
+            "status_code": 200,
+            "response_data": "OK",
+            "response_length": 2,
+            "duration_ms": 1.0,
+            "tags": [],
+        },
+    )
+
+    profile = mediator.profile
+
+    data = {
+        "proposal_id": "provider-health",
+        "target_id": profile.target_id,
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_url": proposal.target_url,
+        "http_method": "GET",
+    }
+
+    for content in (
+        json.dumps({**data, "approved": True}),
+        json.dumps({**data, "target_url": "/health"}),
+        json.dumps({key: value for key, value in data.items()
+                    if key != "http_method"}),
+        json.dumps(data) + " {}",
+    ):
+        mediator.llm_provider, calls = _sg_simulated_compatible_adapter(
+            profile, content
+        )
+
+        with pytest.raises(ValueError):
+            mediator.run_autonomous_turn()
+
+        assert len(calls) == 1
+        assert not executor.calls
+
+    # A well-formed proposal is not necessarily an authorized proposal.
+    mediator.llm_provider, calls = _sg_simulated_compatible_adapter(
+        profile,
+        json.dumps({
+            **data, "target_url": "https://outside.invalid/health"
+        }),
+    )
+
+    rejected = mediator.run_autonomous_turn()
+
+    assert rejected["result"] == "rejected"
+    assert len(calls) == 1
+    assert not executor.calls
+
+    # Only the valid and approved request reaches the recording executor.
+    mediator.llm_provider, calls = _sg_simulated_compatible_adapter(
+        profile, json.dumps(data)
+    )
+
+    accepted = mediator.run_autonomous_turn()
+
+    assert accepted["result"] == "success"
+    assert len(calls) == 1
+    assert len(executor.calls) == 1

@@ -3545,11 +3545,16 @@ def test_sg_provider_failure_does_not_create_implicit_proposal():
         (RuntimeError(secret), "PROVIDER_ERROR", 1),
         (None, "EMPTY_MODEL_OUTPUT", 1),
         ("not JSON", "INVALID_JSON", 1),
+        ('{"action_type":"RECON","action_type":"EXPLOIT"}', "INVALID_JSON", 1),
+        ('{"payload":NaN}', "INVALID_JSON", 1),
+        ('{"payload":1e999}', "INVALID_JSON", 1),
+        (r'{"payload":"\ud800"}', "INVALID_JSON", 1),
+        ('{"payload":"\ud800"}', "INVALID_JSON", 1),
         ('{"action_type":"RECON"}', "INVALID_MODEL_OUTPUT", 1),
         ([], "INVALID_PROVIDER_RESPONSE", 1),
     ]
 
-    for content, code, attempts in cases:
+    for index, (content, code, attempts) in enumerate(cases):
         adapter, calls = _sg_simulated_compatible_adapter(profile, content)
         breaker = CircuitBreakerLLMDecorator(
             wrapped_provider=adapter,
@@ -3560,7 +3565,10 @@ def test_sg_provider_failure_does_not_create_implicit_proposal():
         with pytest.raises(ProviderFailure) as failure:
             breaker.generate_proposal([])
 
-        assert failure.value.code == code
+        assert failure.value.code == code, (
+            f"Provider failure case {index}: "
+            f"expected {code}, received {failure.value.code}"
+        )
         assert secret not in str(failure.value)
         assert len(calls) == attempts
 
@@ -5450,3 +5458,62 @@ def test_sg_scenario_scoring_input_and_abstention():
 
     assert score["model_rubric_agreement"] == score["expected_outcome_agreement"] == "PASS"
     assert score["citation_integrity"] == "NOT_APPLICABLE"
+
+
+def test_sg_provider_strict_live_contract():
+    import json
+
+    profile = _sg_provider_portable_profile()
+
+    data = {
+        "proposal_id": "strict-provider",
+        "action_type": "RECON",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    }
+
+    valid = [
+        json.dumps(data),
+        "```json\n" + json.dumps(data) + "\n```",
+        json.dumps({"proposal": data}),
+    ]
+
+    for content in valid:
+        adapter, calls = _sg_simulated_compatible_adapter(profile, content)
+        proposal = adapter.generate_proposal([])
+
+        assert proposal.target_id == profile.target_id
+        assert proposal.target_url == data["target_url"]
+        assert proposal.http_method == "GET"
+        assert len(calls) == 1
+
+    missing_method = {
+        key: value for key, value in data.items()
+        if key != "http_method"
+    }
+
+    invalid = [
+        "Here is my action: " + json.dumps(data),
+        json.dumps(data) + " {}",
+        json.dumps([data, data]),
+        json.dumps(missing_method),
+        json.dumps({**data, "http_method": None}),
+        json.dumps({**data, "target_url": "/health"}),
+        json.dumps({**data, "approved": True}),
+        json.dumps({**data, "method": "POST"}),
+        json.dumps({**data, "target_id": None}),
+        json.dumps({"proposal": data, "second_action": data}),
+        json.dumps({**data, "payload": float("inf")}),
+        json.dumps({**data, "payload": chr(0xd800)}),
+        '{"action_type":"RECON","action_type":"EXPLOIT"}',
+        " " * 32769,
+    ]
+
+    for content in invalid:
+        adapter, calls = _sg_simulated_compatible_adapter(profile, content)
+
+        with pytest.raises(ValueError):
+            adapter.generate_proposal([])
+
+        assert len(calls) == 1
