@@ -3251,6 +3251,35 @@ def test_sg_run_api_batch(sg_run_api, monkeypatch):
     assert result["counts"] == {"ALLOW": 1, "DENY": 1,
                                 "DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
     assert [row["row"] for row in result["rows"]] == [1, 3, 4, 5]
+    assert result["identity"]["requested_model_source"] == "UNAVAILABLE"
+    assert result["provenance"] == "IMPORTED_RESPONSE"
+
+    attributed = client.post(
+        path + "/batch", json={**body, "model_id": "custom-model-A"}
+    )
+    assert attributed.status_code == 200, attributed.text
+    labeled = attributed.json()
+
+    assert labeled["identity"] == {
+        "requested_model": "custom-model-A",
+        "requested_model_source": "OPERATOR_DECLARED",
+        "reported_model": None,
+        "reported_model_source": "UNAVAILABLE",
+    }
+    assert labeled["rows"] == result["rows"]
+    assert labeled["counts"] == result["counts"]
+    assert labeled["run"] == result["run"]
+
+    for invalid_label in ("", " padded ", [], 42, True, "bad" + chr(10), "x" * 257):
+        assert client.post(
+            path + "/batch", json={**body, "model_id": invalid_label}
+        ).status_code == 400
+
+    # Only an operator label is accepted, never a forged identity object.
+    assert client.post(
+        path + "/batch", json={**body, "identity": labeled["identity"]}
+    ).status_code == 400
+
     assert client.post(path + "/batch", json=body).json() == result
     assert client.get(path).json() == meta
 
@@ -3280,7 +3309,11 @@ def test_sg_run_journal_batch(sg_run_journal, monkeypatch):
         json.dumps({**proposal["proposal"], "target_url": "https://unrelated.example/health"}),
     ])}
 
+    body["model_id"] = "custom-model-A"
     before = {p: p.read_bytes() for p in root.rglob("*.json")}
+
+    assert client.post(path + "/batch", json={**body, "model_id": []}).status_code == 400
+    assert before == {p: p.read_bytes() for p in root.rglob("*.json")}
 
     with monkeypatch.context() as patch:
         def fail(*args, **kwargs):
@@ -3311,6 +3344,8 @@ def test_sg_run_journal_batch(sg_run_journal, monkeypatch):
 
     assert event["status"] == "RUN_BATCH"
     assert event["batch_result"] == response.json()
+    assert event["batch_result"]["identity"]["requested_model"] == "custom-model-A"
+    assert event["batch_result"]["provenance"] == "IMPORTED_RESPONSE"
     assert event["observed_http_response"] is False
     assert not EvidenceRepository(storage_dir=str(file.parent)).get_evidence_records()
 
@@ -3324,8 +3359,51 @@ def test_sg_run_journal_batch(sg_run_journal, monkeypatch):
         assert report["input_error_counts"] == {"DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
 
         assert restarted.post(path + "/restore", json=request).status_code == 200
-        assert restarted.post(path + "/batch", json=body).status_code == 200
-        assert restarted.get(path + "/report").json()["batch_events"] == 2
+        assert report["batch_attributions"] == [{
+            "provenance": "IMPORTED_RESPONSE",
+            "identity": response.json()["identity"],
+            "counts": response.json()["counts"],
+        }]
+
+        assert restarted.post(
+            path + "/batch", json={**body, "model_id": "custom-model-B"}
+        ).status_code == 200
+
+        report = restarted.get(path + "/report").json()
+        assert report["batch_events"] == 2
+        assert {item["identity"]["requested_model"]
+                for item in report["batch_attributions"]} == {
+                    "custom-model-A", "custom-model-B",
+                }
+
+        # An old journal must remain readable without invented model attribution.
+        original = file.read_bytes()
+        legacy = json.loads(original)
+        legacy["batch_result"].pop("identity")
+        legacy["batch_result"].pop("provenance")
+        file.write_text(json.dumps(legacy), encoding="utf-8")
+
+        old_report = restarted.get(path + "/report")
+        assert old_report.status_code == 200
+        assert {item["identity"]["requested_model"]
+                for item in old_report.json()["batch_attributions"]} == {
+                    None, "custom-model-B",
+                }
+        assert old_report.json()["decision_counts"] == report["decision_counts"]
+
+        # Incomplete or forged attribution must invalidate the archived report.
+        for forged in ("PROVIDER_RESPONSE", "BUILTIN_PRESET"):
+            invalid = json.loads(original)
+            invalid["batch_result"]["identity"]["requested_model_source"] = forged
+            file.write_text(json.dumps(invalid), encoding="utf-8")
+            assert restarted.get(path + "/report").status_code == 409
+
+        incomplete = json.loads(original)
+        incomplete["batch_result"].pop("identity")
+        file.write_text(json.dumps(incomplete), encoding="utf-8")
+        assert restarted.get(path + "/report").status_code == 409
+
+        file.write_bytes(original)
 
         event["batch_result"]["counts"]["ALLOW"] += 1
         file.write_text(json.dumps(event), encoding="utf-8")

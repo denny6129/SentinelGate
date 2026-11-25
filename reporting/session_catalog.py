@@ -111,6 +111,22 @@ def list_session_integrity(
     }
 
 
+def _offline_batch_attribution(batch):
+    """Normalize legacy batches and validate explicit imported identities."""
+    from reasoning.llm_adapter import imported_model_identity
+
+    if "identity" not in batch and "provenance" not in batch:
+        identity = imported_model_identity()
+    else:
+        identity = batch.get("identity")
+        if batch.get("provenance") != "IMPORTED_RESPONSE" or not isinstance(identity, dict):
+            raise ValueError("Invalid batch attribution")
+        if identity != imported_model_identity(identity.get("requested_model")):
+            raise ValueError("Invalid imported model identity")
+
+    return {"provenance": "IMPORTED_RESPONSE", "identity": identity}
+
+
 def _read_offline_run_journal(audit_root, run_id):
     """Read an existing offline journal; never create or resume a run."""
     import json
@@ -205,6 +221,7 @@ def _read_offline_run_journal(audit_root, run_id):
 
     counts = {"ALLOW": 0, "DENY": 0}
     errors = {"DECODE_ERROR": 0, "VALIDATION_ERROR": 0}
+    batch_attributions = []
 
     def decision_key(result):
         if (not isinstance(result, dict)
@@ -247,6 +264,10 @@ def _read_offline_run_journal(audit_root, run_id):
                 or any(type(value) is not int for value in stored.values())):
             raise ValueError("Inconsistent batch counts")
 
+        batch_attributions.append({
+            **_offline_batch_attribution(batch), "counts": actual,
+        })
+
         for key in counts:
             counts[key] += actual[key]
         for key in errors:
@@ -261,6 +282,7 @@ def _read_offline_run_journal(audit_root, run_id):
         "decision_events": sum(counts.values()),
         "decision_counts": counts,
         "batch_events": len(batches), "input_error_counts": errors,
+        "batch_attributions": batch_attributions,
         "http_observed": 0,
         "integrity_state": integrity["state"],
         "signature_valid": integrity["signature_valid"],

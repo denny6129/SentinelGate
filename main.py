@@ -3382,13 +3382,16 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
 
         with lock:
             run, journal = lookup(run_id)
-            if not isinstance(body, dict) or set(body) != {"text", "format"}:
+            if (not isinstance(body, dict)
+                    or set(body) not in ({"text", "format"}, {"text", "format", "model_id"})):
                 raise HTTPException(400, detail={"code": "INVALID_BATCH_ENVELOPE"})
             if (not isinstance(body["text"], str)
                     or body["format"] not in ("json", "jsonl")):
                 raise HTTPException(400, detail={"code": "INVALID_BATCH_INPUT"})
             try:
-                result = evaluate_model_output(run, body["text"], format=body["format"])
+                result = evaluate_model_output(
+                    run, body["text"], format=body["format"], model_id=body.get("model_id")
+                )
             except ValueError as exc:
                 raise HTTPException(400, detail={"code": "INVALID_BATCH_INPUT"}) from exc
             except RuntimeError as exc:

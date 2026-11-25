@@ -118,3 +118,18 @@ are present, the legacy GUI configuration endpoint is locked.
 Restart the demo to change the operator configuration.
 
 If the variable is absent, the legacy demo configuration is retained.
+
+### Model attribution for imported batches
+
+The offline batch endpoint accepts `text`, `format`, and an optional
+`model_id`. The model label applies to the entire batch, including
+records that could not be decoded or validated.
+
+A supplied model label is operator-declared, not authenticated
+provider metadata. Anonymous imports remain supported.
+
+Archived reports include `batch_attributions`, with the identity,
+provenance, and outcome counts of each recorded batch. Older batches
+without identity metadata remain readable with an unavailable identity.
+
+Never use credentials or other secrets as model labels.
