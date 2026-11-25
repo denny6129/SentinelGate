@@ -134,7 +134,31 @@ def _preview_profiles():
     return {**TARGET_PROFILES, active_profile.target_id: active_profile}
 
 
+# Demo operations sharing runtime state use one process-local lock.
+_runtime_operation_lock = threading.RLock()
+
+
+def _serialize_runtime(handler):
+    from functools import wraps
+
+    @wraps(handler)
+    def guarded(*args, **kwargs):
+        if not _runtime_operation_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="Runtime busy; retry after the current operation finishes",
+            )
+
+        try:
+            return handler(*args, **kwargs)
+        finally:
+            _runtime_operation_lock.release()
+
+    return guarded
+
+
 @app.get("/api/v1/evaluation-contexts")
+@_serialize_runtime
 def list_evaluation_contexts():
     source = (
         "file" if _FILE_PREVIEW_PROFILES is not None
@@ -297,6 +321,7 @@ def _parse_proposal(data: Dict[str, Any]) -> ActionProposal:
 
 
 @app.post("/api/v1/evaluate")
+@_serialize_runtime
 def evaluate_readonly(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     """Return a gate decision without executing or writing evidence."""
     from contracts.schemas import ProposalInputError
@@ -401,6 +426,7 @@ def evaluate_readonly(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         }
     },
 )
+@_serialize_runtime
 def evaluate_and_execute(
     body: Dict[str, Any] = Depends(_read_live_proposal_body)
 ) -> Dict[str, Any]:
@@ -464,6 +490,7 @@ def _require_operator(request: ASGIRequest):
     "/api/v1/autonomous-turn",
     dependencies=[Depends(_require_operator)],
 )
+@_serialize_runtime
 def autonomous_turn() -> Dict[str, Any]:
     try:
         return mediator.run_autonomous_turn()
@@ -474,6 +501,7 @@ def autonomous_turn() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/evidences")
+@_serialize_runtime
 def get_evidences() -> Dict[str, Any]:
     return {
         "evidences": evidence_repo.get_all_evidences(),
@@ -527,11 +555,13 @@ def _profile_view(profile: Any) -> Dict[str, Any]:
 
 
 @app.get("/api/v1/target-policy")
+@_serialize_runtime
 def get_active_target_policy() -> Dict[str, Any]:
     return _profile_view(active_profile)
 
 
 @app.get("/api/v1/targets")
+@_serialize_runtime
 def get_targets() -> Dict[str, Any]:
     return {
         "active_target_id": active_profile.target_id,
@@ -547,6 +577,7 @@ def get_targets() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/plugins")
+@_serialize_runtime
 def get_plugins() -> Dict[str, Any]:
     plugins = []
     for plugin_id, strategy in StrategyRegistry.list_all().items():
@@ -577,6 +608,7 @@ def serve_gui_dashboard() -> str:
 
 
 @app.get("/api/v1/gui/status")
+@_serialize_runtime
 def get_gui_status() -> Dict[str, Any]:
     wrapped = getattr(llm_provider, "_wrapped", llm_provider)
     adapter_name = type(wrapped).__name__
@@ -614,6 +646,7 @@ def get_gui_status() -> Dict[str, Any]:
     "/api/v1/gui/config",
     dependencies=[Depends(_require_operator)],
 )
+@_serialize_runtime
 def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     global target_url, active_profile, llm_provider
     global evidence_repo, gate_pipeline, http_client, mediator
@@ -743,6 +776,7 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     "/api/v1/gui/verify",
     dependencies=[Depends(_require_operator)],
 )
+@_serialize_runtime
 def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     """Run target-independent diagnostics with explicit provenance.
 
@@ -1054,6 +1088,7 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     "/api/v1/gui/docker",
     dependencies=[Depends(_require_operator)],
 )
+@_serialize_runtime
 def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     action = str(payload.get("action", "status")).strip().lower()
     container = active_profile.docker_container or "target-app"
@@ -1083,6 +1118,7 @@ def control_docker(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     "/api/v1/gui/run-turns",
     dependencies=[Depends(_require_operator)],
 )
+@_serialize_runtime
 def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     """Track one batch independently of the Mediator contract."""
 
@@ -1213,12 +1249,14 @@ def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     "/api/v1/gui/pytest",
     dependencies=[Depends(_require_operator)],
 )
+@_serialize_runtime
 def run_pytest_from_gui() -> Dict[str, Any]:
     proc = subprocess.run([sys.executable, "-m", "pytest", "-v"], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=90)
     return {"passed": proc.returncode == 0, "returncode": proc.returncode, "output": ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()}
 
 
 @app.get("/api/v1/gui/audit-folders")
+@_serialize_runtime
 def list_audit_folders() -> Dict[str, Any]:
     base = ROOT_DIR / "audit_logs"
     if not base.exists():
@@ -1231,6 +1269,7 @@ def list_audit_folders() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/gui/audit-file")
+@_serialize_runtime
 def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     base = (ROOT_DIR / "audit_logs").resolve()
     target = (base / folder / filename).resolve()
@@ -1240,6 +1279,7 @@ def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
 
 
 @app.get("/api/v1/gui/campaign-runs")
+@_serialize_runtime
 def get_campaign_runs() -> Dict[str, Any]:
     """Read-only per-campaign reports; no outbound calls."""
     return build_campaign_run_reports(
@@ -1249,6 +1289,7 @@ def get_campaign_runs() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/gui/campaign-metrics")
+@_serialize_runtime
 def get_campaign_metrics() -> Dict[str, Any]:
     """Read-only session metrics; no target or LLM request."""
     return build_campaign_metrics(
@@ -1258,6 +1299,7 @@ def get_campaign_metrics() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/gui/audit-session-integrity")
+@_serialize_runtime
 def get_saved_audit_session_integrity(
     session: str = None,
 ) -> Dict[str, Any]:
@@ -1283,6 +1325,7 @@ def get_saved_audit_session_integrity(
 
 
 @app.get("/api/v1/gui/audit-integrity")
+@_serialize_runtime
 def get_audit_integrity() -> Dict[str, Any]:
     """Read-only verification of the active session's signed snapshot."""
     return verify_audit_directory(
@@ -1291,6 +1334,7 @@ def get_audit_integrity() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/gui/audit-report")
+@_serialize_runtime
 def get_active_audit_report() -> Dict[str, Any]:
     """Read-only summary of the current audit repository session."""
 
@@ -1301,6 +1345,7 @@ def get_active_audit_report() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/gui/observer-events")
+@_serialize_runtime
 def get_observer_events() -> Dict[str, Any]:
     return {"events": _to_serializable(audit_observer.events), "verdicts": _to_serializable(audit_observer.verdicts)}
 

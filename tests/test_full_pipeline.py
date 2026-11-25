@@ -1727,3 +1727,181 @@ def test_sg_operator_control_plane(monkeypatch):
         ).text
 
         assert client.get("/health").status_code == 200
+
+
+def test_sg_runtime_serializes_assessments(
+    monkeypatch, sg_operator_headers
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from fastapi.testclient import TestClient
+
+    entered = Event()
+    release = Event()
+    calls = []
+
+    original_profile = main.active_profile
+    original_mediator = main.mediator
+
+    def hold_assessment(*args, **kwargs):
+        calls.append("assessment")
+        entered.set()
+
+        if not release.wait(timeout=10):
+            raise RuntimeError("Test did not release assessment")
+
+        assert main.active_profile is original_profile
+        assert main.mediator is original_mediator
+
+        # Nested calls in the same thread must remain possible.
+        state = main.get_gui_status()
+        assert state["target_id"] == original_profile.target_id
+
+        return {"result": "test_completed"}
+
+    monkeypatch.setattr(
+        main.mediator,
+        "run_autonomous_turn",
+        hold_assessment,
+    )
+
+    with TestClient(main.app) as client:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(main.autonomous_turn)
+
+            try:
+                assert entered.wait(timeout=5)
+
+                response = client.post(
+                    "/api/v1/gui/config",
+                    json={
+                        "provider_mode": "mock",
+                        "target_base_url": original_profile.base_url,
+                    },
+                    headers=sg_operator_headers,
+                )
+
+                assert response.status_code == 409, response.text
+                assert "Runtime busy" in response.text
+
+                response = client.post(
+                    "/api/v1/autonomous-turn",
+                    headers=sg_operator_headers,
+                )
+
+                assert response.status_code == 409
+
+                response = client.post(
+                    "/api/v1/evaluate-and-execute",
+                    json={},
+                )
+
+                assert response.status_code == 409
+
+                response = client.get("/api/v1/gui/status")
+
+                assert response.status_code == 409
+
+                assert calls == ["assessment"]
+                assert main.active_profile is original_profile
+                assert main.mediator is original_mediator
+
+                # Liveness is independent of an active assessment.
+                assert client.get("/health").status_code == 200
+
+            finally:
+                release.set()
+
+            assert running.result(timeout=5) == {
+                "result": "test_completed"
+            }
+
+        response = client.get("/api/v1/gui/status")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["target_id"] == original_profile.target_id
+
+
+def test_sg_runtime_failed_configuration_preserves_pipeline(
+    monkeypatch, sg_operator_headers
+):
+    import os
+    from fastapi.testclient import TestClient
+
+    names = (
+        "active_profile",
+        "target_url",
+        "http_client",
+        "gate_pipeline",
+        "llm_provider",
+        "evidence_repo",
+        "mediator",
+    )
+
+    original = {
+        name: getattr(main, name)
+        for name in names
+    }
+
+    environment_keys = (
+        "TARGET_PROFILE_ID",
+        "TARGET_BASE_URL",
+        "LLM_MODEL",
+        "LLM_API_KEY",
+        "AUDIT_RUN_LABEL",
+    )
+
+    original_environment = {
+        key: os.environ.get(key)
+        for key in environment_keys
+    }
+
+    def fail_constructor(*args, **kwargs):
+        raise ValueError("Simulated runtime construction failure")
+
+    def forbid_persistence(*args, **kwargs):
+        pytest.fail("Failed runtime preparation reached persistence")
+
+    monkeypatch.setattr(
+        main, "PipelineMediator", fail_constructor
+    )
+
+    monkeypatch.setattr(
+        main, "_save_env_key", forbid_persistence
+    )
+
+    monkeypatch.setattr(
+        main,
+        "_selectable_profiles",
+        lambda: {
+            original["active_profile"].base_url:
+            original["active_profile"]
+        },
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/v1/gui/config",
+            json={
+                "provider_mode": "mock",
+                "target_base_url": original["active_profile"].base_url,
+            },
+            headers=sg_operator_headers,
+        )
+
+        assert response.status_code == 400, response.text
+        assert "Simulated runtime construction failure" in response.text
+
+        for name, value in original.items():
+            assert getattr(main, name) is value, name
+
+        for key, value in original_environment.items():
+            assert os.environ.get(key) == value, key
+
+        # Failure must release the runtime lock.
+        response = client.get("/api/v1/gui/status")
+
+        assert response.status_code == 200, response.text
+
+        assert main.mediator._managed_execution is not None
+        assert main.http_client._execution_boundary is not None
