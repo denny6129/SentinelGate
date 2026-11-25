@@ -4328,3 +4328,180 @@ def test_sg_execution_authorization_single_consumer():
     # Even simultaneous consumers cannot reuse the same approval.
     assert results.count(request) == 1
     assert results.count(None) == 7
+
+
+def _sg_managed_executor(profile):
+    from contracts.schemas import GateVerdict
+    from execution.authorization import ExecutionAuthority
+
+    session = RecordingSession()
+    client = HTTPClient(profile=profile, session=session)
+
+    authority = ExecutionAuthority()
+    context = ["a" * 64]
+
+    client.require_execution_authorization(
+        authority, lambda: context[0]
+    )
+
+    request = {
+        "endpoint": profile.base_url + "/health",
+        "method": "GET",
+        "payload": {},
+        "parameter": "",
+        "param_location": "query",
+    }
+
+    def grant():
+        return authority.issue(
+            GateVerdict(
+                approved=True,
+                proposal_id="p-managed",
+            ),
+            target_id=profile.target_id,
+            proposal_id="p-managed",
+            context_digest=context[0],
+            request=request,
+        )
+
+    return client, session, authority, context, request, grant
+
+
+def test_sg_managed_executor_requires_authorization(profile):
+    from execution.authorization import (
+        ExecutionAuthority,
+        ExecutionAuthorizationError,
+    )
+
+    client, session, authority, context, request, grant = (
+        _sg_managed_executor(profile)
+    )
+
+    with pytest.raises(ExecutionAuthorizationError):
+        client.send_request(**request)
+
+    with pytest.raises(ExecutionAuthorizationError):
+        client.send_request(
+            **request,
+            authorization="x" * 43,
+            proposal_id="p-managed",
+        )
+
+    with pytest.raises(ExecutionAuthorizationError):
+        client.require_execution_authorization(
+            ExecutionAuthority(),
+            lambda: context[0],
+        )
+
+    assert not session.calls
+
+    token = grant()
+
+    result = client.send_request(
+        **request,
+        authorization=token,
+        proposal_id="p-managed",
+    )
+
+    assert result["status_code"] == 200
+    assert len(session.calls) == 1
+    assert session.calls[0][1] == request["endpoint"]
+
+    # A successful dispatch must consume its authorization.
+    with pytest.raises(ExecutionAuthorizationError):
+        client.send_request(
+            **request,
+            authorization=token,
+            proposal_id="p-managed",
+        )
+
+    assert len(session.calls) == 1
+
+
+def test_sg_managed_executor_rejects_modified_requests(profile):
+    from execution.authorization import ExecutionAuthorizationError
+
+    client, session, authority, context, request, grant = (
+        _sg_managed_executor(profile)
+    )
+
+    changes = [
+        ("endpoint", profile.base_url + "/other"),
+        ("method", "HEAD"),
+        ("payload", {"x": "changed"}),
+        ("parameter", "x"),
+        ("param_location", "header"),
+    ]
+
+    for key, value in changes:
+        token = grant()
+
+        with pytest.raises(ExecutionAuthorizationError):
+            client.send_request(
+                **{**request, key: value},
+                authorization=token,
+                proposal_id="p-managed",
+            )
+
+        # A failed attempt cannot be retried with the same approval.
+        with pytest.raises(ExecutionAuthorizationError):
+            client.send_request(
+                **request,
+                authorization=token,
+                proposal_id="p-managed",
+            )
+
+    token = grant()
+
+    # Model inputs cannot override the trusted current policy context.
+    context[0] = "b" * 64
+
+    with pytest.raises(ExecutionAuthorizationError):
+        client.send_request(
+            **request,
+            authorization=token,
+            proposal_id="p-managed",
+        )
+
+    assert not session.calls
+
+
+def test_sg_managed_executor_retains_scope(profile):
+    from contracts.schemas import GateVerdict
+
+    client, session, authority, context, request, grant = (
+        _sg_managed_executor(profile)
+    )
+
+    invalid_requests = (
+        {
+            **request,
+            "endpoint": "https://outside.invalid/health",
+        },
+        {
+            **request,
+            "method": "POST",
+        },
+    )
+
+    for changed in invalid_requests:
+        token = authority.issue(
+            GateVerdict(
+                approved=True,
+                proposal_id="p-managed",
+            ),
+            target_id=profile.target_id,
+            proposal_id="p-managed",
+            context_digest=context[0],
+            request=changed,
+        )
+
+        # Even an internal grant cannot expand transport scope.
+        with pytest.raises(ValueError):
+            client.send_request(
+                **changed,
+                authorization=token,
+                proposal_id="p-managed",
+            )
+
+    assert not session.calls

@@ -18,6 +18,9 @@ from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConn
 from urllib3.util.connection import create_connection as _u3_create_connection
 
 from contracts.schemas import FindingTag, ParamLocation, TargetProfile, resolve_profile
+from execution.authorization import (
+    ExecutionAuthority, ExecutionAuthorizationError,
+)
 
 
 class TagExtractor(ABC):
@@ -437,6 +440,21 @@ class HTTPClient:
 
         self._session.headers.update({"User-Agent": "SentinelGate-Executor/1.0"})
         self._extractor_registry = _default_registry()
+        self._execution_boundary = None
+
+    def require_execution_authorization(self, authority, context_digest):
+        """Activate managed execution once, during trusted initialization."""
+        if self._execution_boundary is not None:
+            raise ExecutionAuthorizationError(
+                "Execution authority already configured"
+            )
+
+        if not isinstance(authority, ExecutionAuthority) or not callable(context_digest):
+            raise ExecutionAuthorizationError(
+                "Invalid execution authority configuration"
+            )
+
+        self._execution_boundary = (authority, context_digest)
 
     def resolve_url(self, endpoint: str) -> str:
         """Resolve URLs only within an explicitly authorized target origin."""
@@ -525,7 +543,48 @@ class HTTPClient:
         payload: Union[Dict[str, Any], str, None] = None,
         parameter: str = "",
         param_location: Any = ParamLocation.QUERY,
+        *,
+        authorization: Optional[str] = None,
+        proposal_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        boundary = self._execution_boundary
+
+        if boundary is not None:
+            authority, current_digest = boundary
+
+            request = {
+                "endpoint": endpoint,
+                "method": method,
+                "payload": payload,
+                "parameter": parameter,
+                "param_location": (
+                    param_location.value
+                    if isinstance(param_location, ParamLocation)
+                    else param_location
+                ),
+            }
+
+            # Consume before URL processing, DNS or any transport call.
+            snapshot = authority.consume(
+                authorization,
+                target_id=self.profile.target_id,
+                proposal_id=proposal_id,
+                context_digest=current_digest(),
+                request=request,
+            )
+
+            # Execute the detached approved snapshot, not mutable input.
+            endpoint = snapshot["endpoint"]
+            method = snapshot["method"]
+            payload = snapshot["payload"]
+            parameter = snapshot["parameter"]
+            param_location = snapshot["param_location"]
+
+        elif authorization is not None or proposal_id is not None:
+            raise ExecutionAuthorizationError(
+                "Execution authority not configured"
+            )
+
         url = self.resolve_url(endpoint)
         upper_method = str(method).strip().upper()
 
