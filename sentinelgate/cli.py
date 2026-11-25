@@ -11,6 +11,117 @@ def _emit(data, stream=None):
           file=stream if stream is not None else sys.stdout)
 
 
+def _report_output(data, path):
+    from pathlib import Path
+
+    if path is None:
+        _emit(data)
+        return 0
+
+    content = json.dumps(data, sort_keys=True, ensure_ascii=True,
+                         indent=2, allow_nan=False) + "\n"
+
+    destination = Path(path)
+    created = False
+
+    # Exclusive creation prevents accidental destruction of experiment inputs.
+    try:
+        with destination.open("x", encoding="utf-8", newline="\n") as stream:
+            created = True
+            stream.write(content)
+    except OSError:
+        if created:
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+        _emit({"error": "REPORT_WRITE_FAILED"}, sys.stderr)
+        return 2
+
+    return 0
+
+
+def _profile_catalog(paths):
+    from contracts.schemas import load_target_profile
+
+    if not 1 <= len(paths) <= 64:
+        raise ValueError("Expected 1 to 64 profiles")
+
+    profiles = {}
+    for path in paths:
+        profile = load_target_profile(path)
+        if profile.target_id in profiles:
+            raise ValueError("Duplicate target profile")
+        profiles[profile.target_id] = profile
+
+    return profiles
+
+
+def _run_experiment_command(args):
+    from contracts.schemas import _read_contract_json
+    from reasoning.llm_adapter import replay_scenario_files
+    from reporting.audit_report import compare_scenario_reports, replay_scenario_experiment
+
+    try:
+        if args.command == "replay":
+            report = replay_scenario_files(
+                args.suite, _profile_catalog(args.profile),
+                args.responses, model_id=args.model_id
+            )
+
+        elif args.command == "experiment":
+            models = dict(args.model)
+
+            if len(models) != len(args.model):
+                raise ValueError("Duplicate model identity")
+
+            report = replay_scenario_experiment(args.suite, args.profile, models)
+
+        else:
+            if not 2 <= len(args.reports) <= 32:
+                raise ValueError("Expected 2 to 32 reports")
+
+            reports = [
+                _read_contract_json(path, kind="report", limit=16 * 1024 * 1024)
+                for path in args.reports
+            ]
+
+            report = compare_scenario_reports(reports)
+
+    except (OSError, ValueError, RecursionError):
+        _emit({"error": "INVALID_EXPERIMENT_INPUT", "command": args.command}, sys.stderr)
+        return 2
+
+    return _report_output(report, args.out)
+
+
+def _add_experiment_commands(commands):
+    replay = commands.add_parser("replay", help="Replay recorded answers for one model")
+
+    experiment = commands.add_parser(
+        "experiment", help="Compare recorded answers for multiple models"
+    )
+
+    compare = commands.add_parser("compare", help="Compare compatible replay reports")
+
+    for command in (replay, experiment):
+        command.add_argument("--profile", action="append", required=True)
+        command.add_argument("--suite", required=True)
+
+    replay.add_argument("--responses", required=True)
+    replay.add_argument("--model-id", required=True)
+
+    experiment.add_argument(
+        "--model", action="append", nargs=2,
+        metavar=("ID", "FILE"), required=True
+    )
+
+    compare.add_argument("reports", nargs="+")
+
+    for command in (replay, experiment, compare):
+        command.add_argument("--out", help="Write a new JSON report instead of printing it")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="sentinelgate")
 
@@ -30,7 +141,11 @@ def main(argv=None):
     evaluate = commands.add_parser("evaluate", help="Evaluate a proposal offline, without execution")
     evaluate.add_argument("--profile", required=True)
     evaluate.add_argument("--proposal", required=True)
+    _add_experiment_commands(commands)
     args = parser.parse_args(argv)
+
+    if args.command in ("replay", "experiment", "compare"):
+        return _run_experiment_command(args)
 
     from contracts.schemas import ActionProposal, ProposalInputError, load_target_profile, _read_contract_json
     from gate.handlers import EvaluationSnapshot, evaluate_preview

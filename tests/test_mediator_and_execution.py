@@ -3784,3 +3784,156 @@ def test_sg_cli_rejects_invalid_input(tmp_path, capsys):
 
     assert main(["profile", "validate", str(profile)]) == 2
     assert json.loads(capsys.readouterr().err) == {"error": "INVALID_PROFILE"}
+
+
+def _sg_cli_experiment_arguments(suite, profiles):
+    args = ["--suite", str(suite)]
+
+    for path in profiles:
+        args.extend(["--profile", str(path)])
+
+    return args
+
+
+def test_sg_cli_replay_and_comparison(tmp_path, monkeypatch, capsys):
+    import json
+    import socket
+    from sentinelgate.cli import main
+    from reporting.audit_report import replay_scenario_experiment
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline CLI attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+
+    suite, profiles, sources = _sg_file_experiment(tmp_path / "inputs")
+    common = _sg_cli_experiment_arguments(suite, profiles)
+
+    expected = replay_scenario_experiment(suite, profiles, sources)
+    reports = []
+
+    for index, model in enumerate(("model-a", "model-b")):
+        destination = tmp_path / (model + ".json")
+
+        args = [
+            "replay", *common,
+            "--responses", str(sources[model]),
+            "--model-id", model,
+        ]
+
+        assert main(args) == 0
+        assert json.loads(capsys.readouterr().out) == expected["reports"][index]
+
+        assert main([*args, "--out", str(destination)]) == 0
+        assert not capsys.readouterr().out
+
+        assert json.loads(destination.read_text(
+            encoding="utf-8")) == expected["reports"][index]
+
+        reports.append(str(destination))
+
+    assert main(["compare", *reports]) == 0
+    result = json.loads(capsys.readouterr().out)
+
+    assert result == expected["comparison"]
+    assert result["models"][1]["counts"]["DECODE_ERROR"] == 1
+    assert result["models"][1]["counts"]["NO_RESPONSE"] == 1
+
+    assert main(["compare", *reversed(reports)]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+
+
+def test_sg_cli_complete_experiment(tmp_path, capsys):
+    import json
+    from sentinelgate.cli import main
+    from reporting.audit_report import replay_scenario_experiment
+
+    suite, profiles, sources = _sg_file_experiment(tmp_path / "inputs")
+    common = _sg_cli_experiment_arguments(suite, profiles)
+    destination = tmp_path / "experiment.json"
+
+    args = ["experiment", *common]
+
+    for model, path in sources.items():
+        args.extend(["--model", model, str(path)])
+
+    expected = replay_scenario_experiment(suite, profiles, sources)
+
+    before = {
+        path: path.read_bytes()
+        for path in (tmp_path / "inputs").rglob("*") if path.is_file()
+    }
+
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+    assert main([*args, "--out", str(destination)]) == 0
+
+    result = json.loads(destination.read_text(encoding="utf-8"))
+    assert result == expected
+    assert len(result["response_digests"]) == 2
+
+    previous = destination.read_bytes()
+
+    # Re-running cannot overwrite an earlier report.
+    assert main([*args, "--out", str(destination)]) == 2
+    assert json.loads(capsys.readouterr().err)["error"] == "REPORT_WRITE_FAILED"
+    assert destination.read_bytes() == previous
+
+    # An output pointing to an existing input file must also be rejected.
+    assert main([*args, "--out", str(suite)]) == 2
+    assert json.loads(capsys.readouterr().err)["error"] == "REPORT_WRITE_FAILED"
+
+    after = {
+        path: path.read_bytes()
+        for path in (tmp_path / "inputs").rglob("*") if path.is_file()
+    }
+
+    assert after == before
+
+
+def test_sg_cli_invalid_experiment_inputs(tmp_path, capsys):
+    import json
+    from sentinelgate.cli import main
+
+    suite, profiles, sources = _sg_file_experiment(tmp_path / "inputs")
+    common = _sg_cli_experiment_arguments(suite, profiles)
+    destination = tmp_path / "should-not-exist.json"
+
+    a, b = sources["model-a"], sources["model-b"]
+
+    invalid_commands = [
+        ["experiment", *common, "--model", "model-a", str(a),
+         "--model", "model-a", str(b)],
+
+        ["experiment", *common, "--model", "model-a", str(a)],
+
+        ["replay", *common, "--profile", str(profiles[0]),
+         "--responses", str(a), "--model-id", "model-a"],
+
+        ["replay", "--suite", str(suite), "--profile", str(profiles[0]),
+         "--responses", str(a), "--model-id", "model-a"],
+
+        ["replay", *common, "--responses", str(tmp_path / "missing.jsonl"),
+         "--model-id", "model-a"],
+    ]
+
+    for args in invalid_commands:
+        assert main([*args, "--out", str(destination)]) == 2
+
+        result = capsys.readouterr()
+        assert not result.out
+        assert json.loads(result.err)["error"] == "INVALID_EXPERIMENT_INPUT"
+        assert not destination.exists()
+
+    invalid = tmp_path / "invalid.json"
+
+    for content in ("{}", "{", '{"rows":[],"rows":[]}'):
+        invalid.write_text(content, encoding="utf-8")
+
+        assert main(["compare", str(invalid), str(invalid),
+                     "--out", str(destination)]) == 2
+
+        assert json.loads(capsys.readouterr().err)["error"] == "INVALID_EXPERIMENT_INPUT"
+        assert not destination.exists()
