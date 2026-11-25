@@ -4708,3 +4708,60 @@ def test_sg_provider_explicit_factory(monkeypatch):
 
     assert calls[-1]["base_url"] == "https://api.groq.com/openai/v1"
     assert "api_key" not in config and "selected-test-key" not in repr(config)
+
+
+def test_sg_provider_response_attribution():
+    import json
+    from reasoning.llm_adapter import ProviderFailure
+
+    profile = _sg_provider_portable_profile()
+    content = json.dumps({"proposal_id": "identity-test", "action_type": "RECON",
+                          "target_url": profile.base_url + "/health", "http_method": "GET"})
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, content, model="requested-alias"
+    )
+
+    adapter.api_key = "test-secret-key"
+    create = adapter.client.chat.completions.create
+    responses = iter(["returned-model-v2", None, "test-secret-key", [], "x" * 257])
+
+    def attributed_response(**kwargs):
+        response = create(**kwargs)
+        response.model = next(responses)
+        return response
+
+    adapter.client.chat.completions.create = attributed_response
+
+    proposal, first = adapter.generate_attributed_proposal([])
+    assert proposal.target_id == profile.target_id
+    assert first == {
+        "requested_model": "requested-alias",
+        "requested_model_source": "OPERATOR_DECLARED",
+        "reported_model": "returned-model-v2",
+        "reported_model_source": "PROVIDER_RESPONSE",
+    }
+
+    for _ in range(4):
+        next_proposal, identity = adapter.generate_attributed_proposal([])
+        assert next_proposal.to_dict() == proposal.to_dict()
+        assert identity["reported_model"] is None
+        assert identity["reported_model_source"] == "UNAVAILABLE"
+        assert identity["requested_model"] == "requested-alias"
+        assert "test-secret-key" not in json.dumps(identity)
+
+    assert first["reported_model"] == "returned-model-v2"
+    assert len(calls) == 5
+
+    def fail(**kwargs):
+        raise TimeoutError("simulated timeout")
+
+    adapter.client.chat.completions.create = fail
+
+    with pytest.raises(ProviderFailure) as error:
+        adapter.generate_attributed_proposal([])
+
+    assert error.value.code == "PROVIDER_TIMEOUT"
+
+    adapter.client.chat.completions.create = create
+    assert adapter.generate_proposal([]).to_dict() == proposal.to_dict()

@@ -703,6 +703,15 @@ class OpenAICompatibleAdapter(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
+        proposal, _ = self.generate_attributed_proposal(context_evidence, rejection_history)
+        return proposal
+
+    def generate_attributed_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+    ) -> Tuple[ActionProposal, Dict[str, Any]]:
+        """Return per-response identity metadata without retaining mutable call state."""
         # Give the model enough recent context to propose one next step. Rejections are feedback, not evidence.
         system_prompt = ReasoningPromptBuilder.build_system_prompt(self.profile)
         rejection_strings = [v.reason or "" for v in (rejection_history or [])]
@@ -729,6 +738,24 @@ class OpenAICompatibleAdapter(ILLMProvider):
         except Exception as exc:
             raise _classify_provider_exception(exc) from None
 
+        reported = getattr(response, "model", None)
+        key = getattr(self, "api_key", None)
+        if (not isinstance(reported, str) or not reported.strip()
+                or len(reported) > 256 or not reported.isprintable()
+                or (key and key in reported)):
+            reported = None
+
+        requested = self.model
+        if key and key in requested:
+            requested = None
+
+        identity = {
+            "requested_model": requested,
+            "requested_model_source": "OPERATOR_DECLARED" if requested else "UNAVAILABLE",
+            "reported_model": reported,
+            "reported_model_source": "PROVIDER_RESPONSE" if reported else "UNAVAILABLE",
+        }
+
         try:
             content = response.choices[0].message.content
         except (AttributeError, IndexError, TypeError):
@@ -740,11 +767,13 @@ class OpenAICompatibleAdapter(ILLMProvider):
             raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
 
         try:
-            return JSONProposalParser.parse(content, profile=self.profile)
+            proposal = JSONProposalParser.parse(content, profile=self.profile)
         except json.JSONDecodeError:
             raise ProviderOutputError("INVALID_JSON") from None
         except (ValueError, RecursionError):
             raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
+
+        return proposal, identity
 
 
 class GroqLLMAdapter(OpenAICompatibleAdapter):
