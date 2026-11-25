@@ -950,7 +950,7 @@ def test_verify_offline_never_reaches_network(monkeypatch):
     monkeypatch.setattr(
         main.http_client, "send_request", forbidden
     )
-    monkeypatch.setattr(main, "urlopen", forbidden)
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
     monkeypatch.setattr(main, "get_gui_status", forbidden)
     monkeypatch.setattr(
         main.llm_provider, "generate_proposal", forbidden
@@ -1507,3 +1507,30 @@ def test_sg_second_real_http_redirect_is_not_followed(
     assert response["status_code"] == 302, response
     assert "error" not in response
     assert server.seen_paths == ["/redirect"]
+
+
+def test_sg_console_status_is_passive(monkeypatch):
+    import socket
+    import subprocess
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Status attempted an external operation")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr(main.http_client, "send_request", forbidden)
+    monkeypatch.setattr(main.llm_provider, "generate_proposal", forbidden)
+
+    result = main.get_gui_status()
+
+    assert result["target_online"] is None
+    assert result["target_http_code"] is None
+    assert result["docker_status"] == "not_checked"
+    assert result["target_id"] == main.active_profile.target_id
+    assert result["target_base_url"] == main.http_client.target_base_url
+
+    # Unknown connectivity is neither a successful probe nor a failure.
+    assert "NOT CHECKED" in main._GUI_HTML
+    assert "NON VERIFICATO" in main._GUI_HTML

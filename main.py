@@ -9,7 +9,6 @@ import webbrowser
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Any, Dict, List
-from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException
@@ -237,55 +236,6 @@ def _rebind_mediator() -> None:
         llm_provider=llm_provider,
         profile=active_profile,
     )
-
-
-def _resolve_host_probe_url(url: str) -> str:
-    # When running outside Docker on a host OS, map the Docker service hostname to localhost
-    if "target-app" in url and not pathlib.Path("/.dockerenv").exists():
-        return "http://localhost:3000"
-    return url
-
-
-def _detect_docker_status(target_online: bool = False) -> Dict[str, str]:
-    # Read the container name and port from the active profile
-    container_name = active_profile.docker_container or "target-app"
-    port_str = f"{list(active_profile.allowed_ports)[0]}" if active_profile.allowed_ports else "3000"
-
-    try:
-        proc_ps = subprocess.run(
-            ["docker", "ps", "--format", "{{.Names}}|{{.Image}}|{{.Ports}}|{{.Status}}"],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        if proc_ps.returncode == 0 and proc_ps.stdout:
-            for raw_line in proc_ps.stdout.strip().splitlines():
-                lower = raw_line.lower()
-                if container_name.lower() in lower or port_str in lower:
-                    parts = raw_line.split("|")
-                    cname = parts[0] if parts else container_name
-                    cstatus = parts[3] if len(parts) > 3 else "Up"
-                    return {"state": "running", "detail": f"{cname} ({cstatus})"}
-
-        proc_comp = subprocess.run(
-            ["docker", "compose", "ps", container_name],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        comp_out = (proc_comp.stdout or "").lower()
-        if "up" in comp_out or "running" in comp_out:
-            return {"state": "running", "detail": f"docker compose {container_name} is Up"}
-
-        if target_online:
-            return {"state": "running", "detail": "Target port active and responding"}
-        return {"state": "stopped", "detail": f"No running container for {container_name}"}
-    except Exception as exc:
-        if target_online:
-            return {"state": "running", "detail": "Port responding (Docker CLI skipped)"}
-        return {"state": "unavailable", "detail": str(exc)}
 
 
 from fastapi import Depends, Request as ASGIRequest
@@ -615,19 +565,6 @@ def get_gui_status() -> Dict[str, Any]:
     breaker_state = getattr(llm_provider, "state", "CLOSED")
 
     current_target = getattr(http_client, "target_base_url", target_url)
-    target_online = False
-    target_http_code = None
-    probe_url = _resolve_host_probe_url(current_target)
-
-    try:
-        req = Request(probe_url, method="GET")
-        with urlopen(req, timeout=1.5) as resp:
-            target_http_code = resp.status
-            target_online = resp.status < 500
-    except Exception:
-        target_online = False
-
-    docker_info = _detect_docker_status(target_online=target_online)
     active_dir = getattr(evidence_repo, "storage_dir", "audit_logs")
     records = evidence_repo.get_evidence_records()
 
@@ -640,10 +577,10 @@ def get_gui_status() -> Dict[str, Any]:
         "provider_config_locked": _PROVIDER_CONFIG_TEXT is not None,
         "target_base_url": current_target,
         "target_id": active_profile.target_id,
-        "target_online": target_online,
-        "target_http_code": target_http_code,
-        "docker_status": docker_info["state"],
-        "docker_detail": docker_info["detail"],
+        "target_online": None,
+        "target_http_code": None,
+        "docker_status": "not_checked",
+        "docker_detail": "Use the explicit diagnostics controls.",
         "active_log_dir": active_dir,
         "session_label": os.getenv("AUDIT_RUN_LABEL", "autonomous-campaign"),
         "evidence_count": len(records),
@@ -2706,13 +2643,14 @@ _GUI_HTML = """<!DOCTYPE html>
         `${folderLabel}: ${s.active_log_dir}  |  ${evLabel}: ${s.evidence_count} (${(s.evidence_ids || []).join(', ') || 'none'})  |  ${eventsLabel}: ${s.observer_event_count}`;
 
       const bTarget = document.getElementById('badgeTarget');
-      bTarget.innerHTML = `<span class="dot"></span>Target: ${s.target_base_url} (${s.target_online ? 'ONLINE' : 'OFFLINE'})`;
-      bTarget.className = 'badge ' + (s.target_online ? 'ok' : 'err');
+      const unchecked = currentLang === 'it' ? 'NON VERIFICATO' : 'NOT CHECKED';
+      bTarget.innerHTML = `<span class="dot"></span>Target: ${escapeHtml(s.target_base_url)} (${unchecked})`;
+      bTarget.className = 'badge';
 
       const bDocker = document.getElementById('badgeDocker');
-      bDocker.innerHTML = `<span class="dot"></span>Docker: ${s.docker_status.toUpperCase()}`;
-      bDocker.title = `Docker detail: ${s.docker_detail || s.docker_status}`;
-      bDocker.className = 'badge ' + (s.docker_status === 'running' ? 'ok' : 'err');
+      bDocker.innerHTML = `<span class="dot"></span>Docker: ${unchecked}`;
+      bDocker.title = currentLang === 'it' ? 'Usa i controlli di diagnostica.' : s.docker_detail;
+      bDocker.className = 'badge';
 
       const bLLM = document.getElementById('badgeLLM');
       bLLM.innerHTML = `<span class="dot"></span>${s.adapter} [${s.model}] (${s.breaker_state})`;
