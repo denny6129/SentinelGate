@@ -348,13 +348,27 @@ def normalize_model_output(text: str, *, format: str = "json") -> List[Dict[str,
     return results
 
 
-def evaluate_model_output(run, text: str, *, format: str = "json") -> Dict[str, Any]:
+def imported_model_identity(model_id: Optional[str] = None) -> Dict[str, Any]:
+    """An imported label is an operator claim, never a provider response."""
+    if model_id is not None:
+        if (not isinstance(model_id, str) or not model_id.strip()
+                or model_id != model_id.strip() or len(model_id) > 256
+                or not model_id.isprintable()):
+            raise ValueError("Invalid imported model_id")
+    return {"requested_model": model_id,
+            "requested_model_source": "OPERATOR_DECLARED" if model_id else "UNAVAILABLE",
+            "reported_model": None, "reported_model_source": "UNAVAILABLE"}
+
+
+def evaluate_model_output(run, text: str, *, format: str = "json",
+                          model_id: Optional[str] = None) -> Dict[str, Any]:
     """Evaluate imported records independently, retaining input errors."""
     from gate.handlers import OfflineEvaluationRun
 
     if not isinstance(run, OfflineEvaluationRun):
         raise TypeError("Expected OfflineEvaluationRun")
 
+    identity = imported_model_identity(model_id)
     counts = dict.fromkeys(("ALLOW", "DENY", "DECODE_ERROR", "VALIDATION_ERROR"), 0)
     rows = normalize_model_output(text, format=format)
     for row in rows:
@@ -367,7 +381,8 @@ def evaluate_model_output(run, text: str, *, format: str = "json") -> Dict[str, 
             row.update(status="GATE_DECISION", decision_result=decision)
             counts[decision["decision"]] += 1
 
-    return {"run": run.describe(), "rows": rows, "counts": counts}
+    return {"run": run.describe(), "rows": rows, "counts": counts,
+            "provenance": "IMPORTED_RESPONSE", "identity": identity}
 
 
 class JSONProposalParser:

@@ -4853,3 +4853,48 @@ def test_sg_provider_fixed_health_case(monkeypatch):
 
     with pytest.raises(ValueError, match="provenance"):
         evaluate_fixed_health_case(mock, profile=profile, provenance="FRESH_PROVIDER_RUN")
+
+
+def test_sg_import_model_attribution(monkeypatch):
+    import json
+    import socket
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    from reasoning.llm_adapter import evaluate_model_output
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Import attempted a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    profile = _sg_provider_portable_profile()
+    run = OfflineEvaluationRun(EvaluationSnapshot(profile))
+    data = {"proposal_id": "import-identity", "action_type": "RECON",
+            "target_id": profile.target_id, "target_url": profile.base_url + "/health",
+            "http_method": "GET"}
+    text = chr(10).join([json.dumps(data), "not json", "{}",
+                        json.dumps({**data, "decision": "ALLOW"})])
+
+    anonymous = evaluate_model_output(run, text, format="jsonl")
+    first = evaluate_model_output(run, text, format="jsonl", model_id="custom-model-A")
+    second = evaluate_model_output(run, text, format="jsonl", model_id="custom-model-B")
+
+    for result in (anonymous, first, second):
+        assert result["provenance"] == "IMPORTED_RESPONSE"
+        assert result["rows"] == anonymous["rows"]
+        assert result["counts"] == {"ALLOW": 1, "DENY": 0,
+                                    "DECODE_ERROR": 1, "VALIDATION_ERROR": 2}
+        assert result["run"] == anonymous["run"]
+        assert result["identity"]["reported_model"] is None
+        assert result["identity"]["reported_model_source"] == "UNAVAILABLE"
+
+    assert anonymous["identity"]["requested_model"] is None
+    assert anonymous["identity"]["requested_model_source"] == "UNAVAILABLE"
+    assert first["identity"]["requested_model"] == "custom-model-A"
+    assert second["identity"]["requested_model"] == "custom-model-B"
+    assert first["identity"]["requested_model_source"] == "OPERATOR_DECLARED"
+    assert second["identity"]["requested_model_source"] == "OPERATOR_DECLARED"
+    assert evaluate_model_output(run, text, format="jsonl", model_id="custom-model-A") == first
+    json.dumps(first)
+
+    for invalid in ("", " ", " padded ", "bad" + chr(10), "x" * 257, [], 42, True):
+        with pytest.raises(ValueError, match="model_id"):
+            evaluate_model_output(run, text, format="jsonl", model_id=invalid)
