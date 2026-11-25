@@ -4120,3 +4120,211 @@ def test_sg_live_provider_mandatory_gate(tmp_path, monkeypatch):
     assert accepted["result"] == "success"
     assert len(calls) == 1
     assert len(executor.calls) == 1
+
+
+def _sg_authorization_inputs():
+    from contracts.schemas import GateVerdict
+
+    request = {
+        "endpoint": "https://catalog.test/health",
+        "method": "GET",
+        "payload": {"label": ["one", "two"]},
+        "parameter": "label",
+        "param_location": "query",
+    }
+
+    context = {
+        "target_id": "catalog",
+        "proposal_id": "p-1",
+        "context_digest": "a" * 64,
+    }
+
+    verdict = GateVerdict(
+        approved=True, proposal_id="p-1"
+    )
+
+    return verdict, context, request
+
+
+def test_sg_execution_authorization_binding():
+    from copy import deepcopy
+    from execution.authorization import (
+        ExecutionAuthority,
+        ExecutionAuthorizationError,
+    )
+
+    verdict, context, request = _sg_authorization_inputs()
+    authority = ExecutionAuthority()
+
+    changes = [
+        ("endpoint", "https://catalog.test/other"),
+        ("method", "HEAD"),
+        ("payload", {"label": ["two", "one"]}),
+        ("parameter", "other"),
+        ("param_location", "header"),
+    ]
+
+    for key, value in changes:
+        token = authority.issue(
+            verdict, **context, request=request
+        )
+
+        with pytest.raises(ExecutionAuthorizationError):
+            authority.consume(
+                token, **context,
+                request={**request, key: value},
+            )
+
+        with pytest.raises(ExecutionAuthorizationError):
+            authority.consume(
+                token, **context, request=request
+            )
+
+    for key, value in [
+        ("target_id", "other"),
+        ("proposal_id", "p-2"),
+        ("context_digest", "b" * 64),
+    ]:
+        token = authority.issue(
+            verdict, **context, request=request
+        )
+
+        with pytest.raises(ExecutionAuthorizationError):
+            authority.consume(
+                token, **{**context, key: value},
+                request=request,
+            )
+
+    original = deepcopy(request)
+
+    token = authority.issue(
+        verdict, **context, request=request
+    )
+
+    request["payload"]["label"].append("changed")
+
+    snapshot = authority.consume(
+        token, **context, request=original
+    )
+
+    assert snapshot == original
+    assert snapshot is not original
+    assert snapshot["payload"] is not original["payload"]
+
+    with pytest.raises(ExecutionAuthorizationError):
+        authority.consume(
+            token, **context, request=original
+        )
+
+
+def test_sg_execution_authorization_lifetime():
+    from dataclasses import replace
+    from execution.authorization import (
+        ExecutionAuthority,
+        ExecutionAuthorizationError,
+    )
+
+    verdict, context, request = _sg_authorization_inputs()
+
+    now = [100.0]
+
+    authority = ExecutionAuthority(
+        ttl_seconds=2,
+        capacity=1,
+        clock=lambda: now[0],
+    )
+
+    invalid_verdicts = (
+        None,
+        {"approved": True},
+        replace(verdict, approved=False),
+        replace(verdict, proposal_id="p-2"),
+        replace(verdict, failed_stage="scope"),
+    )
+
+    for invalid in invalid_verdicts:
+        with pytest.raises(ExecutionAuthorizationError):
+            authority.issue(
+                invalid, **context, request=request
+            )
+
+    invalid_payloads = (
+        {"x": float("nan")},
+        {1: "bad"},
+        {"x": (1, 2)},
+        {"x": "\ud800"},
+    )
+
+    for invalid in invalid_payloads:
+        with pytest.raises(ExecutionAuthorizationError):
+            authority.issue(
+                verdict, **context,
+                request={**request, "payload": invalid},
+            )
+
+    token = authority.issue(
+        verdict, **context, request=request
+    )
+
+    with pytest.raises(ExecutionAuthorizationError):
+        authority.issue(
+            verdict, **context, request=request
+        )
+
+    # An authorization must not be valid in another authority instance.
+    with pytest.raises(ExecutionAuthorizationError):
+        ExecutionAuthority().consume(
+            token, **context, request=request
+        )
+
+    now[0] = 102.0
+
+    with pytest.raises(ExecutionAuthorizationError):
+        authority.consume(
+            token, **context, request=request
+        )
+
+    fresh = authority.issue(
+        verdict, **context, request=request
+    )
+
+    assert authority.consume(
+        fresh, **context, request=request
+    ) == request
+
+
+def test_sg_execution_authorization_single_consumer():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from execution.authorization import (
+        ExecutionAuthority,
+        ExecutionAuthorizationError,
+    )
+
+    verdict, context, request = _sg_authorization_inputs()
+
+    authority = ExecutionAuthority()
+
+    token = authority.issue(
+        verdict, **context, request=request
+    )
+
+    barrier = Barrier(8)
+
+    def attempt(_):
+        barrier.wait(timeout=5)
+
+        try:
+            return authority.consume(
+                token, **context, request=request
+            )
+        except ExecutionAuthorizationError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, range(8)))
+
+    # Even simultaneous consumers cannot reuse the same approval.
+    assert results.count(request) == 1
+    assert results.count(None) == 7
