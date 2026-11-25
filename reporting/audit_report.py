@@ -809,3 +809,51 @@ def compare_scenario_reports(reports) -> Dict[str, Any]:
         "models": sorted(models, key=lambda item: item["identity"]["requested_model"]),
         "observed_http_response": False,
     })
+
+
+def replay_scenario_experiment(pack_path, profile_paths, model_responses) -> Dict[str, Any]:
+    """Load one experiment and replay each model against the same offline contexts."""
+    from collections.abc import Mapping
+    from contracts.schemas import load_scenario_pack, load_target_profile, bind_scenario_profiles
+    from reasoning.llm_adapter import (
+        imported_model_identity, load_scenario_responses, replay_scenario_pack,
+    )
+
+    if not isinstance(profile_paths, (list, tuple)) or not 1 <= len(profile_paths) <= 64:
+        raise ValueError("Expected 1 to 64 profile paths")
+
+    if not isinstance(model_responses, Mapping) or not 2 <= len(model_responses) <= 32:
+        raise ValueError("Expected 2 to 32 model response files")
+
+    sources = dict(model_responses)
+    for model in sources:
+        if imported_model_identity(model)["requested_model"] is None:
+            raise ValueError("Explicit model identity required")
+
+    pack = load_scenario_pack(pack_path)
+    profiles = {}
+
+    for path in profile_paths:
+        profile = load_target_profile(path)
+        if profile.target_id in profiles:
+            raise ValueError("Duplicate experiment profile: " + profile.target_id)
+        profiles[profile.target_id] = profile
+
+    # Resolve every case before reading any model answer. No demo fallback.
+    bind_scenario_profiles(pack, profiles)
+
+    reports = []
+    response_digests = {}
+
+    for model, path in sorted(sources.items()):
+        responses = load_scenario_responses(path)
+
+        # Keep fingerprints independent of file names and JSONL ordering.
+        canonical = json.dumps(responses, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False)
+
+        response_digests[model] = sha256(canonical.encode("utf-8")).hexdigest()
+        reports.append(replay_scenario_pack(pack, profiles, responses, model_id=model))
+
+    return {"experiment_version": 1, "response_digests": response_digests,
+            "reports": reports, "comparison": compare_scenario_reports(reports)}
