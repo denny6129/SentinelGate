@@ -441,5 +441,18 @@ The observation and result contracts remain unchanged. Raw header
 values are not included in findings. All four checks are offline
 and independent of active verification strategies.
 
-Transport-specific and cookie checks require additional trusted
-observation metadata and are not inferred from the current contract.
+The executor also captures `response_header_metadata`, a bounded
+summary of selected parsed response headers. Repeated occurrences
+remain distinguishable, while arbitrary header values, cookies and
+raw CSP policies are excluded from this metadata.
+
+`complete_for_selected_headers` refers to the available parsed
+header collection, not an independently authenticated wire capture.
+Unavailable or malformed collections produce incomplete metadata.
+
+These summaries are not raw HTTP headers and do not independently
+establish vulnerability findings. Passive findings integration
+remains separate from HTTP execution authorization.
+
+Transport-specific and cookie checks require additional observation
+metadata and are not inferred from the current contract.

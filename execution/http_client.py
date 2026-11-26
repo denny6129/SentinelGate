@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse, urlsplit, urljoin
 
 import requests
+from urllib3 import HTTPHeaderDict
 import ipaddress
 import os
 import socket
@@ -393,6 +394,104 @@ class _ScopedHTTPAdapter(requests.adapters.HTTPAdapter):
 
         return super().send(request, **kwargs)
 
+# Only retain metadata needed by the passive security-header checks.
+_PASSIVE_HEADER_TOKENS = {
+    "content-type": frozenset({"text/html"}),
+    "content-security-policy": frozenset(),
+    "x-frame-options": frozenset({"deny", "sameorigin"}),
+    "x-content-type-options": frozenset({"nosniff"}),
+    "referrer-policy": frozenset({
+        "no-referrer", "no-referrer-when-downgrade", "origin",
+        "origin-when-cross-origin", "same-origin", "strict-origin",
+        "strict-origin-when-cross-origin", "unsafe-url",
+    }),
+}
+
+_MEDIA_TYPE = re.compile(
+    r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+)
+
+
+def _capture_passive_headers(response):
+    """Capture bounded summaries, never arbitrary response header values."""
+    unavailable = {
+        "version": 1,
+        "complete_for_selected_headers": False,
+        "fields": {},
+    }
+
+    if not isinstance(response, requests.Response):
+        return unavailable
+
+    raw_headers = getattr(getattr(response, "raw", None), "headers", None)
+    if not isinstance(raw_headers, HTTPHeaderDict):
+        return unavailable
+
+    fields = {}
+    count = size = 0
+
+    for name, allowed in _PASSIVE_HEADER_TOKENS.items():
+        entries = []
+
+        # The raw parsed collection retains repeated header occurrences.
+        for value in raw_headers.getlist(name):
+            count += 1
+
+            if (
+                count > 128
+                or type(value) is not str
+                or len(value) > 8192
+                or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in value)
+            ):
+                return unavailable
+
+            try:
+                size += len(name) + len(value.encode("utf-8"))
+            except UnicodeError:
+                return unavailable
+
+            if size > 65536:
+                return unavailable
+
+            token = None
+
+            if not value.strip(" \t"):
+                shape = "empty"
+            elif "," in value:
+                shape = "comma_separated"
+            else:
+                shape = "single"
+                candidate = value.strip(" \t")
+
+                if name == "content-type":
+                    candidate = candidate.split(";", 1)[0].strip(" \t")
+
+                    if _MEDIA_TYPE.fullmatch(candidate):
+                        token = (
+                            "text/html" if candidate.lower() == "text/html"
+                            else "other_media_type"
+                        )
+                    else:
+                        token = "invalid_media_type"
+
+                elif name != "content-security-policy":
+                    if name != "referrer-policy" and candidate.isascii():
+                        candidate = candidate.lower()
+
+                    if candidate in allowed:
+                        token = candidate
+
+            entries.append({"shape": shape, "token": token})
+
+        fields[name] = entries
+
+    return {
+        "version": 1,
+        "complete_for_selected_headers": True,
+        "fields": fields,
+    }
+
+
 class HTTPClient:
     """Send profile-scoped requests with a second policy check at dispatch time."""
 
@@ -708,6 +807,7 @@ class HTTPClient:
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
                 "tags": [tag.value for tag in tags],
+                "response_header_metadata": _capture_passive_headers(response),
             }
 
         # Network failures do not become empirical vulnerability evidence.

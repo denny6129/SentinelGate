@@ -4976,3 +4976,150 @@ def test_sg_approved_payload_preserves_exact_mapping(
     assert list(options["params"]) == list(approved)
     assert type(options["params"]["count"]) is int
     assert options["allow_redirects"] is False
+
+
+def _sg_response_with_raw_headers(pairs):
+    from types import SimpleNamespace
+    import requests
+    from urllib3 import HTTPHeaderDict
+
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"healthy local response"
+
+    headers = HTTPHeaderDict()
+
+    for name, value in pairs:
+        headers.add(name, value)
+
+    response.raw = SimpleNamespace(headers=headers)
+    return response
+
+
+def test_sg_header_capture_preserves_safe_metadata():
+    import json
+    from execution.http_client import _capture_passive_headers
+
+    response = _sg_response_with_raw_headers([
+        ("Content-Type", "Text/HTML; charset=utf-8"),
+        ("X-Frame-Options", "DENY"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+        ("Content-Security-Policy", "script-src 'nonce-private-marker'"),
+        ("Set-Cookie", "private-marker"),
+        ("Authorization", "private-marker"),
+        ("X-Private", "private-marker"),
+    ])
+
+    result = _capture_passive_headers(response)
+    fields = result["fields"]
+
+    assert result["complete_for_selected_headers"] is True
+    assert fields["content-type"] == [
+        {"shape": "single", "token": "text/html"}
+    ]
+    assert [entry["token"] for entry in fields["x-frame-options"]] == [
+        "deny", "sameorigin"
+    ]
+    assert fields["content-security-policy"] == [
+        {"shape": "single", "token": None}
+    ]
+    assert fields["referrer-policy"] == []
+    assert "private-marker" not in json.dumps(result)
+    assert "set-cookie" not in fields
+    assert "authorization" not in fields
+
+    response = _sg_response_with_raw_headers([
+        ("Content-Type", "application/json"),
+        ("Content-Security-Policy", " "),
+        ("X-Frame-Options", "DENY,SAMEORIGIN"),
+        ("X-Content-Type-Options", "\u00a0nosniff"),
+        ("Referrer-Policy", "unsafe-url"),
+    ])
+
+    fields = _capture_passive_headers(response)["fields"]
+
+    assert fields["content-type"][0]["token"] == "other_media_type"
+    assert fields["content-security-policy"][0]["shape"] == "empty"
+    assert fields["x-frame-options"][0]["shape"] == "comma_separated"
+    assert fields["x-content-type-options"][0]["token"] is None
+    assert fields["referrer-policy"][0]["token"] == "unsafe-url"
+
+
+def test_sg_header_capture_incomplete_metadata():
+    from types import SimpleNamespace
+    import requests
+    from execution.http_client import _capture_passive_headers
+
+    responses = [
+        SimpleNamespace(headers={}),
+        requests.Response(),
+        _sg_response_with_raw_headers([
+            ("Content-Type", "x" * 8193)
+        ]),
+        _sg_response_with_raw_headers([
+            ("Content-Type", "a\nb")
+        ]),
+        _sg_response_with_raw_headers([
+            ("Content-Type", "\ud800")
+        ]),
+        _sg_response_with_raw_headers([
+            ("Content-Type", "x")
+        ] * 129),
+        _sg_response_with_raw_headers([
+            ("Content-Type", "x" * 8192)
+        ] * 9),
+    ]
+
+    for response in responses:
+        assert _capture_passive_headers(response) == {
+            "version": 1,
+            "complete_for_selected_headers": False,
+            "fields": {},
+        }
+
+
+def test_sg_header_capture_executor_result(client, monkeypatch):
+    import requests
+
+    executor, session = client
+
+    # Existing lightweight fake responses cannot establish completeness.
+    result = executor.send_request("/health", method="GET")
+
+    assert result["response_header_metadata"]["complete_for_selected_headers"] is False
+
+    response = _sg_response_with_raw_headers([
+        ("Content-Type", "text/html"),
+        ("X-Content-Type-Options", "nosniff"),
+    ])
+
+    def recorded_response(url, **kwargs):
+        session.calls.append(("GET", url, kwargs))
+        return response
+
+    monkeypatch.setattr(session, "get", recorded_response)
+
+    result = executor.send_request("/health", method="GET")
+
+    assert result["status_code"] == 200
+    assert result["response_data"] == "healthy local response"
+
+    metadata = result["response_header_metadata"]
+
+    assert metadata["complete_for_selected_headers"] is True
+    assert metadata["fields"]["x-content-type-options"] == [
+        {"shape": "single", "token": "nosniff"}
+    ]
+
+    assert len(session.calls) == 2
+    assert session.calls[-1][2]["allow_redirects"] is False
+
+    def unavailable(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("synthetic failure")
+
+    monkeypatch.setattr(session, "get", unavailable)
+
+    failed = executor.send_request("/health", method="GET")
+
+    assert failed.get("error")
+    assert "response_header_metadata" not in failed
