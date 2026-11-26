@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 from types import MappingProxyType
 
-PASSIVE_VERSION = 1
+PASSIVE_VERSION = 2
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
@@ -14,6 +14,7 @@ class ResponseObservation:
     evidence_id: str
     status_code: int
     headers: tuple[tuple[str, str], ...]
+    headers_complete: bool = False
 
     def __post_init__(self):
         for identifier in (self.target_id, self.evidence_id):
@@ -24,6 +25,9 @@ class ResponseObservation:
             raise ValueError("Invalid observation status")
         if type(self.headers) is not tuple or len(self.headers) > 128:
             raise ValueError("Invalid observation headers")
+
+        if type(self.headers_complete) is not bool:
+            raise ValueError("Invalid header completeness")
 
         total = 0
         normalized = []
@@ -71,35 +75,44 @@ def _html_applicability(observation):
     if not 200 <= observation.status_code < 300:
         return "not_applicable", "NOT_SUCCESSFUL_RESPONSE"
 
+    if observation.status_code in (204, 205):
+        return "not_applicable", "NO_RESPONSE_CONTENT"
+    if observation.status_code == 206:
+        return "inconclusive", "PARTIAL_RESPONSE"
+    if not observation.headers_complete:
+        return "inconclusive", "HEADERS_INCOMPLETE"
+
     types = observation.values("content-type")
-    if len(types) != 1 or not types[0].strip():
+    if len(types) != 1 or "," in types[0]:
         return "inconclusive", "CONTENT_TYPE_UNCLEAR"
-    if types[0].split(";", 1)[0].strip().lower() != "text/html":
+    media = types[0].split(";", 1)[0].strip(" \t")
+    major, _, minor = media.partition("/")
+    if not (_HEADER_NAME.fullmatch(major) and _HEADER_NAME.fullmatch(minor)):
+        return "inconclusive", "CONTENT_TYPE_UNCLEAR"
+    if media.lower() != "text/html":
         return "not_applicable", "NOT_HTML_RESPONSE"
 
     return None
 
 
-def _nosniff(observation):
-    excluded = _html_applicability(observation)
-    if excluded is not None:
-        return excluded
-
-    values = observation.values("x-content-type-options")
+def _protection_header(observation, name, allowed, prefix, invalid_reason):
+    values = observation.values(name)
     if not values:
-        return "observed", "NOSNIFF_HEADER_MISSING"
+        return "observed", prefix + "_MISSING"
     if len(values) != 1 or "," in values[0]:
-        return "inconclusive", "NOSNIFF_HEADER_AMBIGUOUS"
-    if values[0].strip().lower() != "nosniff":
-        return "observed", "NOSNIFF_HEADER_UNEXPECTED"
-    return "not_observed", "NOSNIFF_HEADER_PRESENT"
+        return "inconclusive", prefix + "_AMBIGUOUS"
+    value = values[0].strip(" \t")
+    if not value.isascii() or value.lower() not in allowed:
+        return "observed", invalid_reason
+    return "not_observed", prefix + "_PRESENT"
+
+
+def _nosniff(observation):
+    return _protection_header(observation, "x-content-type-options",
+                              {"nosniff"}, "NOSNIFF_HEADER", "NOSNIFF_HEADER_UNEXPECTED")
 
 
 def _csp(observation):
-    excluded = _html_applicability(observation)
-    if excluded is not None:
-        return excluded
-
     values = observation.values("content-security-policy")
     if not values:
         return "observed", "CSP_HEADER_MISSING"
@@ -112,37 +125,23 @@ def _csp(observation):
 
 
 def _frame_protection(observation):
-    excluded = _html_applicability(observation)
-    if excluded is not None:
-        return excluded
-
     # An enforced CSP may supersede X-Frame-Options. Do not infer
     # effective framing rules without a full CSP evaluator.
     if observation.values("content-security-policy"):
         return "inconclusive", "FRAME_CSP_REQUIRES_ANALYSIS"
 
-    values = observation.values("x-frame-options")
-    if not values:
-        return "observed", "FRAME_HEADER_MISSING"
-    if len(values) != 1 or "," in values[0]:
-        return "inconclusive", "FRAME_HEADER_AMBIGUOUS"
-    if values[0].strip().upper() in {"DENY", "SAMEORIGIN"}:
-        return "not_observed", "FRAME_HEADER_PRESENT"
-    return "observed", "FRAME_HEADER_UNSUPPORTED"
+    return _protection_header(observation, "x-frame-options",
+                              {"deny", "sameorigin"}, "FRAME_HEADER", "FRAME_HEADER_UNSUPPORTED")
 
 
 def _referrer_policy(observation):
-    excluded = _html_applicability(observation)
-    if excluded is not None:
-        return excluded
-
     values = observation.values("referrer-policy")
     if not values:
         return "inconclusive", "REFERRER_POLICY_UNSPECIFIED"
     if len(values) != 1 or "," in values[0]:
         return "inconclusive", "REFERRER_POLICY_AMBIGUOUS"
 
-    policy = values[0].strip()
+    policy = values[0].strip(" \t")
     if policy == "unsafe-url":
         return "observed", "REFERRER_UNSAFE_URL"
     if policy in {
@@ -184,6 +183,6 @@ def evaluate_passive_check(check_id, observation):
     if type(observation) is not ResponseObservation:
         raise ValueError("Invalid response observation")
     descriptor, evaluate = _CHECKS[check_id]
-    outcome, reason = evaluate(observation)
+    outcome, reason = _html_applicability(observation) or evaluate(observation)
     return PassiveResult(check_id, descriptor.weakness_id, observation.target_id,
                          observation.evidence_id, outcome, reason)

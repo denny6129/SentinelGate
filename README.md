@@ -437,9 +437,14 @@ observed, not that all referrer disclosure risks are eliminated.
 Duplicate or ambiguous header values receive conservative outcomes.
 Checks share the existing HTML applicability rules.
 
-The observation and result contracts remain unchanged. Raw header
-values are not included in findings. All four checks are offline
-and independent of active verification strategies.
+Passive policy version 2 requires `headers_complete=True`.
+Incomplete header observations produce inconclusive results.
+No-content responses are excluded, and partial or malformed
+responses are treated conservatively.
+
+HTML applicability and protection-token validation are shared
+between the checks. Raw header values remain excluded from
+findings. Passive checks do not grant execution permissions.
 
 The executor also captures `response_header_metadata`, a bounded
 summary of selected parsed response headers. Repeated occurrences

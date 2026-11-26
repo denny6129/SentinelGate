@@ -6713,6 +6713,7 @@ def test_sg_passive_framework_header_outcomes():
         (200, html, "observed", "NOSNIFF_HEADER_MISSING"),
         (200, html + (("X-Content-Type-Options", " NoSniff "),), "not_observed", "NOSNIFF_HEADER_PRESENT"),
         (200, html + (("X-Content-Type-Options", "invalid"),), "observed", "NOSNIFF_HEADER_UNEXPECTED"),
+        (200, html + (("X-Content-Type-Options", "\u00a0nosniff"),), "observed", "NOSNIFF_HEADER_UNEXPECTED"),
         (200, html + (("X-Content-Type-Options", "nosniff"),) * 2, "inconclusive", "NOSNIFF_HEADER_AMBIGUOUS"),
         (200, html + (("X-Content-Type-Options", "nosniff, invalid"),), "inconclusive", "NOSNIFF_HEADER_AMBIGUOUS"),
         (200, (), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
@@ -6721,7 +6722,7 @@ def test_sg_passive_framework_header_outcomes():
         (404, html, "not_applicable", "NOT_SUCCESSFUL_RESPONSE"),
     ]
     for status, headers, outcome, reason in cases:
-        observation = ResponseObservation("lab", "ev-1", status, headers)
+        observation = ResponseObservation("lab", "ev-1", status, headers, headers_complete=True)
         result = evaluate_passive_check("html_nosniff", observation)
         assert (result.outcome, result.reason) == (outcome, reason)
         assert result.target_id == "lab" and result.evidence_id == "ev-1"
@@ -6739,6 +6740,10 @@ def test_sg_passive_framework_rejects_invalid_observations():
                     (("X-Test", "x" * 8192),) * 9):
         with pytest.raises(ValueError):
             ResponseObservation("lab", "ev-1", 200, headers)
+
+    for invalid in (None, 0, 1, "true", []):
+        with pytest.raises(ValueError, match="Invalid header completeness"):
+            ResponseObservation("lab", "ev-1", 200, (), headers_complete=invalid)
 
     for status in (True, "200", 99, 600):
         with pytest.raises(ValueError):
@@ -6772,7 +6777,7 @@ def test_sg_passive_framework_is_detached_and_read_only(monkeypatch):
 
     observation = ResponseObservation("lab", "ev-2", 200, (
         ("Content-Type", "text/html"), ("Set-Cookie", "synthetic-secret"),
-    ))
+    ), headers_complete=True)
 
     result = evaluate_passive_check("html_nosniff", observation)
 
@@ -6815,7 +6820,7 @@ def test_sg_passive_expansion_csp_header():
          "inconclusive", "CSP_HEADER_AMBIGUOUS"),
     ]
     for headers, outcome, reason in cases:
-        result = evaluate_passive_check("html_csp", ResponseObservation("lab", "ev", 200, html + headers))
+        result = evaluate_passive_check("html_csp", ResponseObservation("lab", "ev", 200, html + headers, headers_complete=True))
         assert (result.outcome, result.reason) == (outcome, reason)
         assert result.weakness_id == "security_misconfiguration"
 
@@ -6828,6 +6833,7 @@ def test_sg_passive_expansion_frame_protection():
         ((), "observed", "FRAME_HEADER_MISSING"),
         ((("X-Frame-Options", " deny "),), "not_observed", "FRAME_HEADER_PRESENT"),
         ((("X-Frame-Options", "SAMEORIGIN"),), "not_observed", "FRAME_HEADER_PRESENT"),
+        ((("X-Frame-Options", "\u017fAMEORIGIN"),), "observed", "FRAME_HEADER_UNSUPPORTED"),
         ((("X-Frame-Options", "ALLOW-FROM"),), "observed", "FRAME_HEADER_UNSUPPORTED"),
         ((("X-Frame-Options", "DENY, SAMEORIGIN"),), "inconclusive", "FRAME_HEADER_AMBIGUOUS"),
         ((("X-Frame-Options", "DENY"),) * 2, "inconclusive", "FRAME_HEADER_AMBIGUOUS"),
@@ -6839,7 +6845,7 @@ def test_sg_passive_expansion_frame_protection():
          "observed", "FRAME_HEADER_MISSING"),
     ]
     for headers, outcome, reason in cases:
-        result = evaluate_passive_check("html_frame_protection", ResponseObservation("lab", "ev", 200, html + headers))
+        result = evaluate_passive_check("html_frame_protection", ResponseObservation("lab", "ev", 200, html + headers, headers_complete=True))
         assert (result.outcome, result.reason) == (outcome, reason)
         assert result.weakness_id == "clickjacking"
 
@@ -6864,25 +6870,40 @@ def test_sg_passive_expansion_referrer_and_applicability(monkeypatch):
         ((("Referrer-Policy", "strict-origin-when-cross-origin"),),
          "not_observed", "REFERRER_UNSAFE_URL_NOT_DECLARED"),
         ((("Referrer-Policy", "unknown"),), "inconclusive", "REFERRER_POLICY_UNRECOGNIZED"),
+        ((("Referrer-Policy", "\u00a0no-referrer"),), "inconclusive", "REFERRER_POLICY_UNRECOGNIZED"),
         ((("Referrer-Policy", "no-referrer, unsafe-url"),), "inconclusive", "REFERRER_POLICY_AMBIGUOUS"),
         ((("Referrer-Policy", "no-referrer"),) * 2, "inconclusive", "REFERRER_POLICY_AMBIGUOUS"),
     ]
     for headers, outcome, reason in cases:
-        result = evaluate_passive_check("html_referrer_policy", ResponseObservation("lab", "ev", 200, html + headers))
+        result = evaluate_passive_check("html_referrer_policy", ResponseObservation("lab", "ev", 200, html + headers, headers_complete=True))
         assert (result.outcome, result.reason) == (outcome, reason)
         assert result.weakness_id == "information_disclosure"
 
     for check in list_passive_checks():
-        for status, headers, expected in (
-            (404, html, "not_applicable"),
-            (200, (("Content-Type", "application/json"),), "not_applicable"),
-            (200, (), "inconclusive"),
-            (200, html * 2, "inconclusive"),
+        for status, headers, outcome, reason in (
+            (404, html, "not_applicable", "NOT_SUCCESSFUL_RESPONSE"),
+            (204, html, "not_applicable", "NO_RESPONSE_CONTENT"),
+            (205, html, "not_applicable", "NO_RESPONSE_CONTENT"),
+            (206, html, "inconclusive", "PARTIAL_RESPONSE"),
+            (200, (("Content-Type", "application/json"),), "not_applicable", "NOT_HTML_RESPONSE"),
+            (200, (), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+            (200, html * 2, "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+            (200, (("Content-Type", "text/html, application/json"),), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+            (200, (("Content-Type", "text /html"),), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+            (200, (("Content-Type", "invalid"),), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+            (200, (("Content-Type", "text/html/extra"),), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
         ):
-            result = evaluate_passive_check(check.check_id, ResponseObservation("lab", "ev", status, headers))
-            assert result.outcome == expected
+            result = evaluate_passive_check(check.check_id, ResponseObservation("lab", "ev", status, headers, headers_complete=True))
+            assert (result.outcome, result.reason) == (outcome, reason)
 
-        observation = ResponseObservation("lab", "ev", 200, html + (("X-Private", "synthetic-secret"),))
+        for headers in ((), html, html + (("X-Frame-Options", "DENY"),)):
+            for observation in (ResponseObservation("lab", "ev", 200, headers),
+                                ResponseObservation("lab", "ev", 200, headers, headers_complete=False)):
+                result = evaluate_passive_check(check.check_id, observation)
+                assert (result.outcome, result.reason) == ("inconclusive", "HEADERS_INCOMPLETE")
+                assert result.version == 2
+
+        observation = ResponseObservation("lab", "ev", 200, html + (("X-Private", "synthetic-secret"),), headers_complete=True)
         result = evaluate_passive_check(check.check_id, observation)
         assert result == evaluate_passive_check(check.check_id, observation)
         assert "synthetic-secret" not in str(asdict(result))
