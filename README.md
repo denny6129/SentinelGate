@@ -258,3 +258,39 @@ The portability regressions use simulated responses from different
 model identifiers. They do not establish compatibility with every
 provider-specific SDK or prove that a remote provider performs no
 independent server-side actions.
+
+### Generalized weakness taxonomy
+
+The descriptive taxonomy in `gate/taxonomy.py` recognizes 31 weakness
+categories across seven families. It is independent of the legacy
+vulnerability enumeration and the verification strategy registry.
+
+The `classify_weakness()` function accepts a raw weakness label and
+returns an immutable canonical identifier, family, classification
+status and taxonomy version.
+
+For example:
+
+```python
+from gate.taxonomy import classify_weakness
+
+classification = classify_weakness("Server-side request forgery")
+
+assert classification.identifier == "ssrf"
+assert classification.status == "known"
+```
+
+Recognized categories can be classified without having an executable
+verification strategy. Unknown but syntactically valid labels retain
+their normalized identifier rather than becoming `none`.
+
+Labels are limited to 128 characters and a conservative ASCII
+identifier alphabet. Invalid labels are rejected explicitly.
+
+Taxonomy recognition is not evidence of a vulnerability and never
+grants execution permission. Existing gate policy and strategy
+registration remain the independent execution boundary.
+
+This increment introduces the descriptive catalog without modifying
+legacy proposal normalization. CWE mapping and integration with
+the canonical proposal contract are subsequent changes.

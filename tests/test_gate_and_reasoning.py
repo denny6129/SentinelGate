@@ -6201,3 +6201,107 @@ def test_sg_provider_text_segments_reject_unsupported_content():
         _proposal_only_content(action_response)
 
     assert len(calls) == 2 * len(cases) - 1
+
+
+def test_sg_taxonomy_known_labels_and_distinct_weaknesses():
+    from gate.taxonomy import classify_weakness
+
+    cases = {
+        "SQL injection": ("sqli", "injection"),
+        "NoSQL injection": ("nosql_injection", "injection"),
+        "Cross-site scripting": ("xss", "browser"),
+        "BOLA": ("idor", "access_control"),
+        "Directory traversal": ("path_traversal", "file_handling"),
+        "LFI": ("local_file_inclusion", "file_handling"),
+        "RFI": ("remote_file_inclusion", "file_handling"),
+        "Server-side request forgery": ("ssrf", "server_side"),
+        "CSRF": ("csrf", "browser"),
+        "XML external entity": ("xxe", "injection"),
+        "Session fixation": ("session_fixation", "access_control"),
+        "Race condition": ("race_condition", "application_logic"),
+        "Information disclosure": (
+            "information_disclosure", "configuration_and_data"
+        ),
+    }
+
+    for label, expected in cases.items():
+        result = classify_weakness(label)
+
+        assert (result.identifier, result.family) == expected
+        assert result.status == "known"
+        assert classify_weakness(result.identifier) == result
+        assert classify_weakness(label.upper()) == result
+
+
+def test_sg_taxonomy_unknown_and_invalid_labels():
+    from dataclasses import FrozenInstanceError
+    from gate.taxonomy import classify_weakness
+
+    for label in (
+        "Custom weakness",
+        "CWE-9999-unknown",
+        "future category 123",
+    ):
+        result = classify_weakness(label)
+
+        assert result.status == "unknown"
+        assert result.family is None
+        assert result.identifier != "none"
+        assert classify_weakness(result.identifier) == result
+
+    assert classify_weakness("NONE").status == "not_specified"
+
+    for label in (
+        None, True, 123, {}, [], "", "  ",
+        "x\ny", "x\x00", "x/y", "x" * 129,
+    ):
+        with pytest.raises(ValueError, match="Invalid weakness label"):
+            classify_weakness(label)
+
+    result = classify_weakness("SSRF")
+
+    with pytest.raises(FrozenInstanceError):
+        result.identifier = "sqli"
+
+
+def test_sg_taxonomy_does_not_register_or_authorize_strategies(profile):
+    from gate.taxonomy import classify_weakness
+    from gate.strategies import StrategyRegistry
+
+    before = StrategyRegistry.list_all()
+
+    record = EvidenceRecord(
+        evidence_id="ev-taxonomy",
+        target_id=profile.target_id,
+        endpoint="/search",
+        http_method="GET",
+        parameter="q",
+        payload_sent="benign-marker",
+        status_code=200,
+        response_snippet="ok",
+    )
+
+    for label in (
+        "SSRF",
+        "CSRF",
+        "XXE",
+        "Unrestricted file upload",
+        "future weakness",
+    ):
+        result = classify_weakness(label)
+
+        assert not StrategyRegistry.has_strategy(result.identifier)
+
+        proposal = make_proposal(
+            action_type="EXPLOIT",
+            vuln_id=result.identifier,
+            cited_evidence_ids=[record.evidence_id],
+            payload="probe",
+        )
+
+        verdict = evaluate(profile, proposal, [record])
+
+        assert not verdict.approved
+        assert verdict.failed_stage == "VulnerabilityStrategyFilter"
+
+    assert StrategyRegistry.list_all() == before
