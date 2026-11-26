@@ -4633,3 +4633,247 @@ def test_sg_bound_mediator_request_preparation(
     assert result["result"] == "execution_failed", result
     assert not session.calls
     assert not repo.get_evidence_records()
+
+
+def test_sg_runtime_registered_security_boundary():
+    import inspect
+    import main
+    from fastapi.routing import APIRoute
+
+    administrative = {
+        "/api/v1/autonomous-turn",
+        "/api/v1/gui/config",
+        "/api/v1/gui/verify",
+        "/api/v1/gui/docker",
+        "/api/v1/gui/run-turns",
+        "/api/v1/gui/pytest",
+    }
+
+    synchronized = {
+        "/api/v1/evaluation-contexts",
+        "/api/v1/evaluate",
+        "/api/v1/evaluate-and-execute",
+        "/api/v1/autonomous-turn",
+        "/api/v1/evidences",
+        "/api/v1/target-policy",
+        "/api/v1/targets",
+        "/api/v1/plugins",
+        "/api/v1/gui/status",
+        "/api/v1/gui/config",
+        "/api/v1/gui/verify",
+        "/api/v1/gui/docker",
+        "/api/v1/gui/run-turns",
+        "/api/v1/gui/pytest",
+        "/api/v1/gui/audit-folders",
+        "/api/v1/gui/audit-file",
+        "/api/v1/gui/campaign-runs",
+        "/api/v1/gui/campaign-metrics",
+        "/api/v1/gui/audit-session-integrity",
+        "/api/v1/gui/audit-integrity",
+        "/api/v1/gui/audit-report",
+        "/api/v1/gui/observer-events",
+    }
+
+    write_methods = {"POST", "PUT", "PATCH", "DELETE"}
+
+    registered = [
+        route for route in main.app.routes
+        if isinstance(route, APIRoute)
+    ]
+
+    seen_admin = set()
+    seen_runtime = set()
+    route_keys = set()
+
+    for route in registered:
+        methods = route.methods or set()
+
+        # Duplicate route registrations could shadow secured handlers.
+        for method in methods:
+            key = (method, route.path)
+            assert key not in route_keys, key
+            route_keys.add(key)
+
+        protected_write = (
+            bool(methods & write_methods)
+            and (
+                route.path in administrative
+                or route.path.startswith("/api/v1/gui/")
+            )
+        )
+
+        if protected_write:
+            dependencies = route.dependant.dependencies
+
+            assert any(
+                dependency.call is main._require_operator
+                for dependency in dependencies
+            ), route.path
+
+            seen_admin.add(route.path)
+
+        if (
+            route.path in synchronized
+            or route.path.startswith("/api/v1/gui/")
+        ):
+            endpoint = route.endpoint
+
+            assert hasattr(endpoint, "__wrapped__"), route.path
+            assert inspect.unwrap(endpoint) is not endpoint
+
+            assert endpoint is getattr(
+                main, endpoint.__name__
+            ), route.path
+
+            # The registered endpoint must hold the runtime lock,
+            # not merely have an unrelated functools wrapper.
+            closure = inspect.getclosurevars(endpoint)
+
+            assert closure.globals.get(
+                "_runtime_operation_lock"
+            ) is main._runtime_operation_lock, route.path
+
+            seen_runtime.add(route.path)
+
+    assert administrative.issubset(seen_admin)
+    assert synchronized.issubset(seen_runtime)
+
+    assert main.mediator._managed_execution is not None
+    assert main.http_client._execution_boundary is not None
+
+    assert main.mediator.execution_client is main.http_client
+    assert main.mediator.gate_pipeline is main.gate_pipeline
+
+
+def test_sg_runtime_api_managed_transport(
+    tmp_path, profile, monkeypatch
+):
+    import socket
+    import subprocess
+    import main
+
+    from fastapi.testclient import TestClient
+    from execution.authorization import ExecutionAuthorizationError
+
+    mediator, executor, session, repo = _sg_bound_mediator(
+        tmp_path, profile
+    )
+
+    runtime = {
+        "active_profile": profile,
+        "target_url": profile.base_url,
+        "mediator": mediator,
+        "http_client": executor,
+        "gate_pipeline": mediator.gate_pipeline,
+        "evidence_repo": repo,
+    }
+
+    for name, value in runtime.items():
+        monkeypatch.setattr(main, name, value)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected external operation")
+
+    body = {
+        "proposal_id": "isolation-health",
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+        "payload": "",
+        "cited_evidence_ids": [],
+    }
+
+    # Start the ASGI portal before installing the socket guards.
+    # Windows uses a local socket pair for event-loop initialization.
+    with TestClient(main.app) as client:
+        with monkeypatch.context() as guarded:
+            guarded.setattr(
+                socket.socket, "connect", forbidden
+            )
+            guarded.setattr(
+                socket, "getaddrinfo", forbidden
+            )
+            guarded.setattr(
+                subprocess, "run", forbidden
+            )
+
+            # Calling the executor directly is not an authorized action.
+            with pytest.raises(ExecutionAuthorizationError):
+                executor.send_request(
+                    endpoint=body["target_url"],
+                    method="GET",
+                )
+
+            assert session.calls == []
+
+            # Client-supplied approval cannot replace the gate.
+            forged = {
+                **body,
+                "verdict": {"approved": True},
+            }
+
+            response = client.post(
+                "/api/v1/evaluate-and-execute",
+                json=forged,
+            )
+
+            assert response.status_code == 400
+            assert session.calls == []
+            assert not repo.get_evidence_records()
+
+            # The real gate must reject an unauthorized destination.
+            outside = {
+                **body,
+                "proposal_id": "isolation-outside",
+                "target_url": "http://outside.invalid/health",
+            }
+
+            response = client.post(
+                "/api/v1/evaluate-and-execute",
+                json=outside,
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["result"] == "rejected"
+            assert session.calls == []
+            assert not repo.get_evidence_records()
+
+            # A permitted observation uses the real gate, mediator and
+            # managed executor, with only the network transport recorded.
+            response = client.post(
+                "/api/v1/evaluate-and-execute",
+                json=body,
+            )
+
+            assert response.status_code == 200, response.text
+
+            result = response.json()
+
+            assert result["result"] == "success", result
+            assert len(session.calls) == 1
+            assert len(repo.get_evidence_records()) == 1
+
+            method, url, _ = session.calls[0]
+
+            assert method == "GET"
+            assert url == body["target_url"]
+
+            # Duplicate submissions cannot trigger another observation.
+            response = client.post(
+                "/api/v1/evaluate-and-execute",
+                json=body,
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["result"] == "rejected"
+            assert len(session.calls) == 1
+            assert len(repo.get_evidence_records()) == 1
+
+            # Reading console status must not create another request.
+            response = client.get("/api/v1/gui/status")
+
+            assert response.status_code == 200, response.text
+            assert response.json()["target_online"] is None
+            assert len(session.calls) == 1
