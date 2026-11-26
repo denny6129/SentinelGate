@@ -5818,3 +5818,191 @@ def test_sg_proposal_integrity_live(monkeypatch):
         gate.evaluate_for_execution(
             make_proposal(), [], binding
         )
+
+
+def test_sg_provider_envelope_accepts_text_only():
+    import json
+    from types import SimpleNamespace
+
+    from contracts.schemas import ActionProposal
+    from reasoning.llm_adapter import _proposal_only_content
+    from reasoning.llm_adapter import ProviderOutputError
+
+    profile = _sg_provider_portable_profile()
+
+    content = json.dumps({
+        "proposal_id": "envelope-health",
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, content
+    )
+
+    complete = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    role="assistant",
+                    content=content,
+                    tool_calls=[],
+                    function_call=None,
+                    audio=None,
+                    refusal=None,
+                ),
+            )
+        ]
+    )
+
+    def simulated_response(**kwargs):
+        calls.append(kwargs)
+        return complete
+
+    adapter.client.chat.completions.create = simulated_response
+
+    proposal = adapter.generate_proposal([])
+
+    assert isinstance(proposal, ActionProposal)
+    assert proposal.target_url == profile.base_url + "/health"
+    assert len(calls) == 1
+
+    options = calls[0]
+
+    # The provider receives no executable tool definitions.
+    assert not options.get("tools")
+    assert not options.get("functions")
+    assert options.get("tool_choice") in (None, "none")
+    assert options.get("function_call") in (None, "none")
+
+    assert _proposal_only_content(complete) == content
+
+    legacy = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content)
+            )
+        ]
+    )
+
+    assert _proposal_only_content(legacy) == content
+
+    # A valid response envelope does not bypass strict JSON parsing.
+    complete.choices[0].message.content = "invalid JSON"
+
+    with pytest.raises(ProviderOutputError, match="^INVALID_JSON$"):
+        adapter.generate_proposal([])
+
+
+def test_sg_provider_envelope_rejects_action_responses():
+    import json
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import ProviderOutputError
+
+    profile = _sg_provider_portable_profile()
+
+    content = json.dumps({
+        "proposal_id": "envelope-denial",
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, content
+    )
+
+    def response(message_fields=None, **choice_fields):
+        fields = {
+            "role": "assistant",
+            "content": content,
+        }
+
+        fields.update(message_fields or {})
+
+        choice = {
+            "finish_reason": "stop",
+            "message": SimpleNamespace(**fields),
+        }
+
+        choice.update(choice_fields)
+
+        return SimpleNamespace(
+            choices=[SimpleNamespace(**choice)]
+        )
+
+    invalid_responses = [
+        SimpleNamespace(),
+        SimpleNamespace(choices=[]),
+        SimpleNamespace(choices=[None]),
+        SimpleNamespace(
+            choices=response().choices + response().choices
+        ),
+        response(finish_reason="length"),
+        response(finish_reason="content_filter"),
+        response(finish_reason="tool_calls"),
+        response(finish_reason="function_call"),
+        response(finish_reason=None),
+        response(finish_reason="unknown"),
+        response({"role": "tool"}),
+        response({"role": "system"}),
+        response({"tool_calls": [SimpleNamespace()]}),
+        response({"tool_calls": {}}),
+        response({"function_call": SimpleNamespace()}),
+        response({"refusal": "Synthetic refusal"}),
+        response({"audio": SimpleNamespace()}),
+        response({"content": []}),
+        response(message=None),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(message=SimpleNamespace())
+            ]
+        ),
+    ]
+
+    empty_responses = [
+        response({"content": None}),
+        response({"content": ""}),
+        response({"content": "   "}),
+    ]
+
+    cases = [
+        (invalid, "INVALID_PROVIDER_RESPONSE")
+        for invalid in invalid_responses
+    ] + [
+        (empty, "EMPTY_MODEL_OUTPUT")
+        for empty in empty_responses
+    ]
+
+    for invalid, expected_error in cases:
+
+        def simulated_response(**kwargs):
+            calls.append(kwargs)
+            return invalid
+
+        adapter.client.chat.completions.create = simulated_response
+
+        with pytest.raises(
+            ProviderOutputError,
+            match="^" + expected_error + "$",
+        ) as error:
+            adapter.generate_proposal([])
+
+        assert content not in str(error.value)
+
+        # Both attributed parsing paths must reject the same envelope.
+        with pytest.raises(
+            ProviderOutputError,
+            match="^" + expected_error + "$",
+        ) as error:
+            adapter._request_proposal([], strict=True)
+
+        assert content not in str(error.value)
+
+    assert len(calls) == 2 * len(cases)

@@ -1018,6 +1018,59 @@ def _strict_provider_proposal(
     return ActionProposal.from_external_dict(normalized)
 
 
+def _proposal_only_content(response):
+    """Accept a single completed text proposal, never a provider action."""
+    def invalid():
+        return ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+
+    choices = getattr(response, "choices", None)
+    if type(choices) is not list or len(choices) != 1:
+        raise invalid()
+
+    choice = choices[0]
+
+    # Retain compatibility with older text-only providers.
+    if getattr(choice, "finish_reason", "stop") != "stop":
+        raise invalid()
+
+    message = getattr(choice, "message", None)
+
+    if (
+        message is None
+        or getattr(message, "role", "assistant") != "assistant"
+    ):
+        raise invalid()
+
+    tools = getattr(message, "tool_calls", None)
+
+    if tools is not None and not (
+        type(tools) is list and not tools
+    ):
+        raise invalid()
+
+    if (
+        getattr(message, "function_call", None) is not None
+        or getattr(message, "audio", None) is not None
+        or getattr(message, "refusal", None) not in (None, "")
+    ):
+        raise invalid()
+
+    missing = object()
+    content = getattr(message, "content", missing)
+
+    # Preserve the existing distinction between missing or malformed
+    # response fields and a model that returned no text.
+    if content is None or (
+        type(content) is str and not content.strip()
+    ):
+        raise ProviderOutputError("EMPTY_MODEL_OUTPUT")
+
+    if type(content) is not str:
+        raise invalid()
+
+    return content
+
+
 class OpenAICompatibleAdapter(ILLMProvider):
     # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
@@ -1137,15 +1190,8 @@ class OpenAICompatibleAdapter(ILLMProvider):
         identity = self.model_identity(getattr(response, "model", None))
 
         try:
-            try:
-                content = response.choices[0].message.content
-            except (AttributeError, IndexError, TypeError):
-                raise ProviderOutputError("INVALID_PROVIDER_RESPONSE") from None
-
-            if content is None or isinstance(content, str) and not content.strip():
-                raise ProviderOutputError("EMPTY_MODEL_OUTPUT")
-            if not isinstance(content, str):
-                raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+            # Validate the response before either proposal parsing path.
+            content = _proposal_only_content(response)
 
             try:
                 if strict:
