@@ -817,6 +817,64 @@ def test_unregistered_exploit_fails_closed_even_with_real_evidence(profile):
     assert not verdict.approved
     assert verdict.failed_stage == "VulnerabilityStrategyFilter"
 
+    from gate.handlers import EvaluationSnapshot, evaluate_preview
+    from gate.strategies import StrategyRegistry, verify_generic_exploit
+
+    # Recognized categories and unknown categories must remain
+    # fail-closed when there is no corresponding verification strategy.
+    for category in ("csrf", "cwe-9999-unknown"):
+        candidate = make_proposal(
+            action_type="EXPLOIT",
+            vuln_id=category,
+            cited_evidence_ids=[record.evidence_id],
+            payload="probe",
+        )
+
+        assert not StrategyRegistry.has_strategy(candidate.vuln_id)
+
+        decision = evaluate(profile, candidate, [record])
+
+        assert not decision.approved
+        assert decision.failed_stage == "VulnerabilityStrategyFilter"
+
+        assert verify_generic_exploit(candidate, [record]) == (
+            False, decision.reason
+        )
+        assert verify_generic_exploit(candidate, []) == (
+            False, decision.reason
+        )
+
+        assert decision.filter_traces[-1].detail == decision.reason
+
+        for phrase in (
+            "fail-closed",
+            "matching evidence record alone",
+            "Passive findings",
+            "Operator review",
+        ):
+            assert phrase in decision.reason
+
+        snapshot = EvaluationSnapshot(
+            profile=profile,
+            evidence_records=(record,),
+        )
+
+        preview = evaluate_preview(candidate, snapshot)
+
+        assert preview["approved"] is False
+        assert preview["decision"] == "DENY"
+        assert preview["rule_code"] == "STRATEGY_REJECTED"
+        assert preview["failed_stage"] == "VulnerabilityStrategyFilter"
+        assert preview["explanation"] == decision.reason
+        assert evaluate_preview(candidate, snapshot) == preview
+
+        # Earlier evidence rejection must still take precedence.
+        missing = evaluate(profile, candidate, [])
+
+        assert not missing.approved
+        assert missing.failed_stage == "EvidenceCitationIntegrityFilter"
+
+
 
 def test_exploit_cannot_reuse_evidence_from_other_target(profile):
     record = EvidenceRecord(

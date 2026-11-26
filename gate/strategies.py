@@ -227,8 +227,12 @@ def verify_generic_exploit(
     VerificationStrategy to add a new exploit class.
     """
     return False, (
-        f"No registered verification strategy for '{proposal.vuln_id}'. "
-        "A matching evidence record alone is insufficient to authorize an exploit."
+        f"No verification strategy registered for category '{proposal.vuln_id}'. "
+        "Exploit denied (fail-closed). "
+        "A recognized weakness label or a matching evidence record alone "
+        "is insufficient to authorize an exploit. "
+        "Passive findings are descriptive, not execution permission. "
+        "Operator review of the missing verification capability is required."
     )
 
 

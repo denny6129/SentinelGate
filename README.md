@@ -488,6 +488,7 @@ become specialist evidence tags or execution permissions.
 
 These results describe supplied or stored metadata, not independently
 authenticated HTTP responses or confirmed exploitable vulnerabilities.
+Recognized weakness labels without a registered verification strategy remain denied for active testing. Citations and passive findings do not replace specialist verification requirements.
 
 Transport-specific and cookie checks require additional observation
 metadata and are not inferred from the current contract.

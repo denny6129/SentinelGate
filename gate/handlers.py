@@ -17,7 +17,11 @@ from contracts.schemas import (
     TargetProfile,
     VulnClass,
 )
-from gate.strategies import StrategyRegistry, VerificationStrategy
+from gate.strategies import (
+    StrategyRegistry,
+    VerificationStrategy,
+    verify_generic_exploit,
+)
 
 
 @dataclass
@@ -415,10 +419,7 @@ class VulnerabilityStrategyFilter(GateFilterHandler):
             return strategy.verify_prerequisites(prop, cited_records)
 
         # Unknown exploit categories fail closed until a strategy is registered.
-        return False, (
-            f"No verification strategy registered for category '{prop.vuln_id}'. "
-            "Exploit denied (fail-closed); add a strategy with evidence and payload checks."
-        )
+        return verify_generic_exploit(prop, [])
 
 
 class VerificationGatePipeline:
