@@ -6703,3 +6703,92 @@ def test_sg_capabilities_custom_registration_and_snapshot_integrity():
     assert empty["authorization_required"] is True
 
     assert StrategyRegistry.list_all() == before
+
+
+def test_sg_passive_framework_header_outcomes():
+    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+
+    html = (("Content-Type", "text/html; charset=UTF-8"),)
+    cases = [
+        (200, html, "observed", "NOSNIFF_HEADER_MISSING"),
+        (200, html + (("X-Content-Type-Options", " NoSniff "),), "not_observed", "NOSNIFF_HEADER_PRESENT"),
+        (200, html + (("X-Content-Type-Options", "invalid"),), "observed", "NOSNIFF_HEADER_UNEXPECTED"),
+        (200, html + (("X-Content-Type-Options", "nosniff"),) * 2, "inconclusive", "NOSNIFF_HEADER_AMBIGUOUS"),
+        (200, html + (("X-Content-Type-Options", "nosniff, invalid"),), "inconclusive", "NOSNIFF_HEADER_AMBIGUOUS"),
+        (200, (), "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+        (200, html * 2, "inconclusive", "CONTENT_TYPE_UNCLEAR"),
+        (200, (("Content-Type", "application/json"),), "not_applicable", "NOT_HTML_RESPONSE"),
+        (404, html, "not_applicable", "NOT_SUCCESSFUL_RESPONSE"),
+    ]
+    for status, headers, outcome, reason in cases:
+        observation = ResponseObservation("lab", "ev-1", status, headers)
+        result = evaluate_passive_check("html_nosniff", observation)
+        assert (result.outcome, result.reason) == (outcome, reason)
+        assert result.target_id == "lab" and result.evidence_id == "ev-1"
+        assert result.weakness_id == "security_misconfiguration"
+        assert result == evaluate_passive_check("html_nosniff", observation)
+
+
+def test_sg_passive_framework_rejects_invalid_observations():
+    import pytest
+    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+
+    for headers in ([], (("Bad Name", "value"),), (("X-Test", "a\nb"),),
+                    (("X-Test", "\ud800"),), (("X-Test", 1),),
+                    (("X-Test", "a" * 8193),), (("X-Test", "x"),) * 129,
+                    (("X-Test", "x" * 8192),) * 9):
+        with pytest.raises(ValueError):
+            ResponseObservation("lab", "ev-1", 200, headers)
+
+    for status in (True, "200", 99, 600):
+        with pytest.raises(ValueError):
+            ResponseObservation("lab", "ev-1", status, ())
+
+    with pytest.raises(ValueError):
+        ResponseObservation("", "ev-1", 200, ())
+
+    observation = ResponseObservation("lab", "ev-1", 200, ())
+
+    with pytest.raises(ValueError, match="Unknown passive check"):
+        evaluate_passive_check("unregistered", observation)
+
+    with pytest.raises(ValueError, match="Invalid response observation"):
+        evaluate_passive_check("html_nosniff", {})
+
+
+def test_sg_passive_framework_is_detached_and_read_only(monkeypatch):
+    import socket
+    import subprocess
+    from dataclasses import FrozenInstanceError, asdict
+    import pytest
+    from gate.passive_verification import (ResponseObservation, evaluate_passive_check, list_passive_checks)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline check attempted external operation")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+
+    observation = ResponseObservation("lab", "ev-2", 200, (
+        ("Content-Type", "text/html"), ("Set-Cookie", "synthetic-secret"),
+    ))
+
+    result = evaluate_passive_check("html_nosniff", observation)
+
+    assert "synthetic-secret" not in str(asdict(result))
+    assert not hasattr(result, "approved")
+    assert not hasattr(result, "authorization")
+
+    with pytest.raises(FrozenInstanceError):
+        result.outcome = "approved"
+
+    with pytest.raises(FrozenInstanceError):
+        observation.status_code = 500
+
+    checks = list_passive_checks()
+
+    assert [check.check_id for check in checks] == ["html_nosniff"]
+
+    with pytest.raises(FrozenInstanceError):
+        checks[0].weakness_id = "sqli"

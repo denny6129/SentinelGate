@@ -379,3 +379,34 @@ evidence, policy and execution authorization checks remain mandatory.
 Capability discovery performs no target requests and consumes no
 LLM API credits. It is descriptive, read-only metadata for reports,
 integrations and the graphical application.
+
+### Offline passive verification
+
+The passive verification framework in `gate/passive_verification.py`
+evaluates supplied HTTP response metadata without sending requests,
+calling a model, invoking subprocesses or creating execution grants.
+
+Response observations contain a target identifier, evidence identifier,
+HTTP status and immutable header pairs. Header names are normalized
+case-insensitively while duplicate header values remain distinguishable.
+
+The initial `html_nosniff` check examines the X-Content-Type-Options
+header on successful HTML responses.
+
+Results distinguish four outcomes:
+
+- `observed`: the checked configuration concern is present.
+- `not_observed`: the checked concern was not observed.
+- `inconclusive`: metadata is missing or ambiguous.
+- `not_applicable`: the observation is outside the check's applicability.
+
+Results contain stable reason codes and observation identifiers rather
+than copying raw response header values.
+
+This framework evaluates supplied observations, not independently
+authenticated evidence. A missing header is not proof of an exploitable
+vulnerability. A negative result is not proof that a target is secure.
+
+The module does not register active strategies, modify the proposal
+contract or grant execution permission. Integration with trusted evidence
+capture, capability discovery and reporting is a subsequent increment.
