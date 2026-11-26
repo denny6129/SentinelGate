@@ -236,3 +236,25 @@ external targets or API credits are required.
 These checks demonstrate isolation for the tested Docker topology.
 They do not establish isolation against privileged host users,
 arbitrary executable agents or compromised trusted components.
+
+### Provider response interoperability
+
+Provider output remains proposal-only regardless of the model name
+or whether structured JSON response mode is enabled.
+
+The OpenAI-compatible adapter accepts ordinary assistant text and
+ordered text segments represented as dictionaries containing exactly
+the fields `type` and `text`, with `type` equal to `text`.
+
+Text segments are joined without inserting separators. The combined
+text then passes through the existing strict proposal parser.
+Segmented responses are limited to 128 segments and 32768 UTF-8 bytes.
+
+Mixed content, executable tool requests, function calls, ambiguous
+choices, unsupported completion statuses and unknown segment types
+are rejected. No provider response grants execution authorization.
+
+The portability regressions use simulated responses from different
+model identifiers. They do not establish compatibility with every
+provider-specific SDK or prove that a remote provider performs no
+independent server-side actions.

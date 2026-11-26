@@ -1018,6 +1018,41 @@ def _strict_provider_proposal(
     return ActionProposal.from_external_dict(normalized)
 
 
+def _join_provider_text_segments(parts):
+    """Normalize bounded, explicitly typed text segments."""
+
+    if not parts or len(parts) > 128:
+        raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+
+    chunks = []
+    total = 0
+
+    for part in parts:
+        # Reject ambiguous blocks and any non-text content.
+        if (
+            type(part) is not dict
+            or set(part) != {"type", "text"}
+            or part["type"] != "text"
+            or type(part["text"]) is not str
+        ):
+            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+
+        text = part["text"]
+
+        try:
+            total += len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE") from None
+
+        if total > 32768:
+            raise ProviderOutputError("INVALID_PROVIDER_RESPONSE")
+
+        chunks.append(text)
+
+    # Joining must not insert, remove or reorder characters.
+    return "".join(chunks)
+
+
 def _proposal_only_content(response):
     """Accept a single completed text proposal, never a provider action."""
     def invalid():
@@ -1057,6 +1092,9 @@ def _proposal_only_content(response):
 
     missing = object()
     content = getattr(message, "content", missing)
+
+    if type(content) is list:
+        content = _join_provider_text_segments(content)
 
     # Preserve the existing distinction between missing or malformed
     # response fields and a model that returned no text.

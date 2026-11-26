@@ -6006,3 +6006,198 @@ def test_sg_provider_envelope_rejects_action_responses():
         assert content not in str(error.value)
 
     assert len(calls) == 2 * len(cases)
+
+
+def test_sg_provider_text_segments_equivalent_proposals():
+    import json
+    from types import SimpleNamespace
+
+    profile = _sg_provider_portable_profile()
+
+    content = json.dumps({
+        "proposal_id": "portable-text",
+        "target_id": profile.target_id,
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    # Different model names and response formats must not change
+    # the normalized proposal contract.
+    cases = [
+        ("local/custom-instruct", False, content),
+        ("remote/custom-instruct", True, [
+            {"type": "text", "text": content[:19]},
+            {"type": "text", "text": content[19:57]},
+            {"type": "text", "text": content[57:]},
+        ]),
+        ("another/custom-model", False, [
+            {"type": "text", "text": "```json\n"},
+            {"type": "text", "text": content},
+            {"type": "text", "text": "\n```"},
+        ]),
+    ]
+
+    proposals = []
+
+    for model, json_mode, output in cases:
+        adapter, calls = _sg_simulated_compatible_adapter(
+            profile, content, model=model
+        )
+
+        adapter.json_mode = json_mode
+
+        def simulated_response(**kwargs):
+            calls.append(kwargs)
+
+            return SimpleNamespace(
+                model=model,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            role="assistant",
+                            content=output,
+                            tool_calls=[],
+                        ),
+                    )
+                ],
+            )
+
+        adapter.client.chat.completions.create = simulated_response
+
+        proposal = adapter.generate_proposal([])
+
+        assert proposal.target_id == profile.target_id
+        assert proposal.target_url == profile.base_url + "/health"
+
+        assert len(calls) == 1
+        assert calls[0]["model"] == model
+        assert ("response_format" in calls[0]) is json_mode
+        assert not calls[0].get("tools")
+        assert not calls[0].get("functions")
+
+        proposals.append(proposal)
+
+    reference = proposals[0].to_dict()
+
+    for proposal in proposals[1:]:
+        assert proposal.to_dict() == reference
+
+
+def test_sg_provider_text_segments_reject_unsupported_content():
+    import json
+    from types import SimpleNamespace
+
+    from reasoning.llm_adapter import ProviderOutputError
+    from reasoning.llm_adapter import _proposal_only_content
+
+    profile = _sg_provider_portable_profile()
+
+    content = json.dumps({
+        "proposal_id": "segment-denial",
+        "target_id": profile.target_id,
+        "action_type": "RECON",
+        "vuln_class": "NONE",
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+    })
+
+    adapter, calls = _sg_simulated_compatible_adapter(
+        profile, content
+    )
+
+    text = {"type": "text", "text": content}
+
+    invalid_outputs = [
+        [],
+        [content],
+        [{"type": "text"}],
+        [{"text": content}],
+        [{"type": "text", "text": 123}],
+        [{"type": "text", "text": None}],
+        [{"type": "text", "text": content, "extra": True}],
+        [{"type": "unknown", "text": content}],
+        [text, {"type": "image_url", "image_url": {}}],
+        [text, {"type": "audio", "audio": {}}],
+        [text, {"type": "tool_call", "text": "marker"}],
+        [text, {"type": "function_call", "text": "marker"}],
+        [{"type": "text", "text": "\ud800"}],
+        [{"type": "text", "text": "x" * 32769}],
+        [{"type": "text", "text": ""}] * 129,
+    ]
+
+    cases = [
+        (output, "INVALID_PROVIDER_RESPONSE")
+        for output in invalid_outputs
+    ]
+
+    cases.extend([
+        (
+            [{"type": "text", "text": ""}],
+            "EMPTY_MODEL_OUTPUT",
+        ),
+        (
+            [{"type": "text", "text": "   "}],
+            "EMPTY_MODEL_OUTPUT",
+        ),
+        (
+            [
+                {"type": "text", "text": content},
+                {"type": "text", "text": content},
+            ],
+            "INVALID_JSON",
+        ),
+    ])
+
+    for output, expected in cases:
+
+        def simulated_response(**kwargs):
+            calls.append(kwargs)
+
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            role="assistant",
+                            content=output,
+                        ),
+                    )
+                ]
+            )
+
+        adapter.client.chat.completions.create = simulated_response
+
+        with pytest.raises(ProviderOutputError, match="^" + expected + "$"):
+            adapter.generate_proposal([])
+
+        if expected != "INVALID_JSON":
+            with pytest.raises(
+                ProviderOutputError,
+                match="^" + expected + "$",
+            ):
+                adapter._request_proposal([], strict=True)
+
+    # Segment normalization cannot bypass outer envelope restrictions.
+    action_response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    role="assistant",
+                    content=[text],
+                    tool_calls=[SimpleNamespace()],
+                ),
+            )
+        ]
+    )
+
+    with pytest.raises(
+        ProviderOutputError,
+        match="^INVALID_PROVIDER_RESPONSE$",
+    ):
+        _proposal_only_content(action_response)
+
+    assert len(calls) == 2 * len(cases) - 1
