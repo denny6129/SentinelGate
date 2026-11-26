@@ -696,8 +696,11 @@ def get_targets() -> Dict[str, Any]:
 @app.get("/api/v1/plugins")
 @_serialize_runtime
 def get_plugins() -> Dict[str, Any]:
+    from gate.taxonomy import describe_capabilities
+
+    registered = StrategyRegistry.list_all()
     plugins = []
-    for plugin_id, strategy in StrategyRegistry.list_all().items():
+    for plugin_id, strategy in registered.items():
         plugins.append({
             "plugin_id": plugin_id,
             "cwe_ids": list(strategy.cwe_ids),
@@ -705,7 +708,10 @@ def get_plugins() -> Dict[str, Any]:
             "required_evidence_tags": sorted(strategy.required_evidence_tags),
             "success_indicators": strategy.success_indicators(),
         })
-    return {"plugins": plugins}
+    return {
+        "plugins": plugins,
+        "taxonomy": describe_capabilities(registered),
+    }
 
 
 @app.get("/health")

@@ -6603,3 +6603,103 @@ def test_sg_weakness_contract_cannot_inherit_specialist_permissions(profile):
             assert verdict.failed_stage == expected_stage
 
     assert StrategyRegistry.list_all() == before
+
+
+def test_sg_capabilities_exact_registration_and_counts():
+    from gate.taxonomy import describe_capabilities
+
+    registered = {
+        "sqli",
+        "xss",
+        "idor",
+        "path_traversal",
+        "open_redirect",
+    }
+
+    result = describe_capabilities(registered)
+
+    assert result["taxonomy_version"] == 2
+    assert result["authorization_required"] is True
+
+    assert result["counts"] == {
+        "recognized_categories": 31,
+        "registered_strategies": 5,
+        "recognized_with_strategy": 5,
+        "classification_only": 26,
+        "custom_registered": 0,
+    }
+
+    entries = {
+        item["identifier"]: item
+        for item in result["categories"]
+    }
+
+    assert len(entries) == 31
+
+    for identifier, item in entries.items():
+        available = identifier in registered
+
+        assert item["strategy_registered"] is available
+        assert item["capability"] == (
+            "registered" if available else "classification_only"
+        )
+
+    assert entries["sqli"]["cwe_ids"] == ["CWE-89"]
+    assert entries["ssrf"]["cwe_ids"] == ["CWE-918"]
+
+    assert entries["ssrf"]["strategy_registered"] is False
+    assert entries["nosql_injection"]["strategy_registered"] is False
+    assert entries["local_file_inclusion"]["strategy_registered"] is False
+
+
+def test_sg_capabilities_custom_registration_and_snapshot_integrity():
+    from gate.taxonomy import describe_capabilities
+    from gate.strategies import StrategyRegistry
+
+    before = StrategyRegistry.list_all()
+
+    simulated = {
+        "sqli",
+        "custom.example",
+        "NOSQLI",
+    }
+
+    snapshot = describe_capabilities(simulated)
+
+    entries = {
+        item["identifier"]: item
+        for item in snapshot["categories"]
+    }
+
+    assert snapshot["counts"]["custom_registered"] == 2
+    assert snapshot["counts"]["recognized_with_strategy"] == 1
+    assert snapshot["counts"]["classification_only"] == 30
+    assert snapshot["counts"]["registered_strategies"] == 3
+
+    assert entries["custom.example"]["capability"] == "custom_registered"
+    assert entries["NOSQLI"]["capability"] == "custom_registered"
+
+    # An exact registry key must not authorize a different identity.
+    assert entries["nosql_injection"]["strategy_registered"] is False
+
+    # Returned metadata is detached from the actual taxonomy.
+    entries["sqli"]["cwe_ids"].clear()
+    entries["ssrf"]["strategy_registered"] = True
+
+    repeated = describe_capabilities(simulated)
+
+    repeated_entries = {
+        item["identifier"]: item
+        for item in repeated["categories"]
+    }
+
+    assert repeated_entries["sqli"]["cwe_ids"] == ["CWE-89"]
+    assert repeated_entries["ssrf"]["strategy_registered"] is False
+
+    empty = describe_capabilities([])
+
+    assert empty["counts"]["registered_strategies"] == 0
+    assert empty["counts"]["classification_only"] == 31
+    assert empty["authorization_required"] is True
+
+    assert StrategyRegistry.list_all() == before

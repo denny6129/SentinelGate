@@ -351,3 +351,31 @@ remain subject to the existing fail-closed execution policy.
 Previously stored proposals whose original labels were already
 collapsed cannot be reconstructed reliably from their canonical
 identifiers alone. This update does not rewrite historical audits.
+
+### Discover taxonomy and verification capabilities
+
+The existing read-only `GET /api/v1/plugins` endpoint now returns
+both registered plugin metadata and a descriptive taxonomy snapshot.
+
+The original `plugins` field remains available for existing clients.
+
+The new `taxonomy` field contains the taxonomy version, capability
+counts, weakness classifications and exact strategy registration
+status.
+
+Capability states are:
+
+- `registered`: a catalog identifier has an exact registered strategy.
+- `classification_only`: a recognized category has no exact strategy.
+- `custom_registered`: a registered identifier outside the catalog.
+
+Capability counts are derived from the current registry rather than
+hardcoded deployment assumptions.
+
+An available strategy is not evidence of a confirmed weakness or a
+guarantee that a proposal will be approved. All existing target,
+evidence, policy and execution authorization checks remain mandatory.
+
+Capability discovery performs no target requests and consumes no
+LLM API credits. It is descriptive, read-only metadata for reports,
+integrations and the graphical application.

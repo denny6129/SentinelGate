@@ -2493,3 +2493,65 @@ else:
         "-c", peer_probe,
         core_ip, target_ip,
     ) == "PEER_ISOLATED"
+
+
+def test_sg_capabilities_discovery_api_is_passive(monkeypatch):
+    import socket
+    from fastapi.testclient import TestClient
+    from gate.strategies import StrategyRegistry
+
+    registered = StrategyRegistry.list_all()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Capability discovery attempted network access")
+
+    # Start TestClient before blocking socket connections on Windows.
+    with TestClient(main.app) as client:
+        with monkeypatch.context() as guarded:
+            guarded.setattr(socket.socket, "connect", forbidden)
+            guarded.setattr(socket, "getaddrinfo", forbidden)
+
+            response = client.get("/api/v1/plugins")
+
+            assert response.status_code == 200, response.text
+
+            body = response.json()
+            taxonomy = body["taxonomy"]
+
+            assert taxonomy["authorization_required"] is True
+            assert taxonomy["taxonomy_version"] == 2
+
+            plugin_ids = {
+                item["plugin_id"]
+                for item in body["plugins"]
+            }
+
+            assert plugin_ids == set(registered)
+
+            entries = {
+                item["identifier"]: item
+                for item in taxonomy["categories"]
+            }
+
+            reported_ids = {
+                identifier
+                for identifier, item in entries.items()
+                if item["strategy_registered"]
+            }
+
+            assert reported_ids == plugin_ids
+            assert taxonomy["counts"]["registered_strategies"] == len(plugin_ids)
+            assert taxonomy["counts"]["recognized_categories"] == 31
+
+            for plugin in body["plugins"]:
+                assert "cwe_ids" in plugin
+                assert "allowed_locations" in plugin
+                assert "required_evidence_tags" in plugin
+                assert "success_indicators" in plugin
+
+            repeated = client.get("/api/v1/plugins")
+
+            assert repeated.status_code == 200
+            assert repeated.json() == body
+
+    assert StrategyRegistry.list_all() == registered

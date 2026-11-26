@@ -218,3 +218,57 @@ def classify_weakness(label: str) -> WeaknessClassification:
         key,
         WeaknessClassification(key, None, "unknown"),
     )
+
+
+def describe_capabilities(registered_ids):
+    """Describe exact strategy registrations without authorizing actions."""
+
+    registered = frozenset(registered_ids)
+
+    known = {
+        item.identifier: item
+        for item in _CATALOG.values()
+    }
+
+    categories = []
+
+    for identifier, item in sorted(known.items()):
+        available = identifier in registered
+
+        categories.append({
+            "identifier": identifier,
+            "family": item.family,
+            "cwe_ids": list(item.cwe_ids),
+            "cwe_mapping": item.cwe_mapping,
+            "strategy_registered": available,
+            "capability": (
+                "registered" if available else "classification_only"
+            ),
+        })
+
+    # Keep custom registrations separate. Alias normalization must
+    # not make an unrelated catalog entry appear supported.
+    for identifier in sorted(registered - known.keys()):
+        categories.append({
+            "identifier": identifier,
+            "family": None,
+            "cwe_ids": [],
+            "cwe_mapping": "unmapped",
+            "strategy_registered": True,
+            "capability": "custom_registered",
+        })
+
+    known_registered = len(registered & known.keys())
+
+    return {
+        "taxonomy_version": TAXONOMY_VERSION,
+        "counts": {
+            "recognized_categories": len(known),
+            "registered_strategies": len(registered),
+            "recognized_with_strategy": known_registered,
+            "classification_only": len(known) - known_registered,
+            "custom_registered": len(registered - known.keys()),
+        },
+        "categories": categories,
+        "authorization_required": True,
+    }
