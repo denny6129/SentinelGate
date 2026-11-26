@@ -2328,3 +2328,168 @@ def test_sg_explicit_provider_persistence(
     assert isinstance(
         recreated._wrapped, DeterministicMockLLMProvider
     )
+
+
+def test_sg_live_docker_network_isolation():
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    if os.environ.get("SG_VERIFY_DOCKER_ISOLATION") != "1":
+        pytest.skip(
+            "Set SG_VERIFY_DOCKER_ISOLATION=1 to inspect running lab"
+        )
+
+    root = Path(__file__).resolve().parents[1]
+
+    def docker(*args):
+        result = subprocess.run(
+            ["docker", *args],
+            cwd=root,
+            capture_output=True,
+            timeout=60,
+        )
+
+        # Do not print raw inspect output, which can contain credentials.
+        assert result.returncode == 0, (
+            f"Docker command failed: {args[0]}"
+        )
+
+        # Docker emits UTF-8 independently of the Windows code page.
+        return result.stdout.decode("utf-8", errors="strict").strip()
+
+    def container(service):
+        ids = docker(
+            "compose", "ps", "-q", service
+        ).splitlines()
+
+        assert len(ids) == 1, f"{service} is not running"
+
+        info, = json.loads(docker("inspect", ids[0]))
+        assert info["State"]["Running"]
+
+        # The test does not need container environment variables.
+        info.pop("Config", None)
+
+        return info
+
+    core = container("sentinelgate-core")
+    target = container("target-app")
+
+    networks = {}
+
+    for name in core["NetworkSettings"]["Networks"]:
+        info, = json.loads(
+            docker("network", "inspect", name)
+        )
+
+        logical = info["Labels"]["com.docker.compose.network"]
+
+        assert logical not in networks
+        networks[logical] = info
+
+    assert set(networks) == {
+        "assessment-net", "provider-net"
+    }
+
+    assessment = networks["assessment-net"]
+    provider = networks["provider-net"]
+
+    assert assessment["Internal"] is True
+    assert provider["Internal"] is False
+
+    assert set(
+        target["NetworkSettings"]["Networks"]
+    ) == {assessment["Name"]}
+
+    # No unrelated container may share the private target network.
+    assert set(assessment["Containers"]) == {
+        core["Id"], target["Id"]
+    }
+
+    assert target["Id"] not in provider["Containers"]
+
+    assert not target["HostConfig"].get("PortBindings")
+
+    assert not any(
+        (target["NetworkSettings"].get("Ports") or {}).values()
+    )
+
+    assert core["NetworkSettings"]["Ports"]["8000/tcp"] == [
+        {"HostIp": "127.0.0.1", "HostPort": "8000"}
+    ]
+
+    for info in (core, target):
+        host = info["HostConfig"]
+
+        assert not host["Privileged"]
+        assert "ALL" in host["CapDrop"]
+        assert not host.get("CapAdd")
+        assert not host.get("Devices")
+
+        security = [
+            value.replace("=", ":")
+            for value in host["SecurityOpt"]
+        ]
+
+        assert "no-new-privileges:true" in security
+
+        assert not any(
+            "docker.sock" in str(mount).lower()
+            for mount in info["Mounts"]
+        )
+
+    target_ip = target["NetworkSettings"]["Networks"][
+        assessment["Name"]
+    ]["IPAddress"]
+
+    core_ip = core["NetworkSettings"]["Networks"][
+        provider["Name"]
+    ]["IPAddress"]
+
+    assert target_ip and core_ip
+
+    # Positive control: the trusted core can reach the lab service.
+    # Only TCP connectivity is tested; no HTTP request is transmitted.
+    core_probe = """import socket, sys
+assert socket.gethostbyname("target-app") == sys.argv[1]
+with socket.create_connection((sys.argv[1], 3000), timeout=5):
+    pass
+print("CORE_TCP_OK")
+"""
+
+    assert docker(
+        "exec", core["Id"],
+        "python", "-c", core_probe, target_ip,
+    ) == "CORE_TCP_OK"
+
+    # A temporary peer on the provider network must not reach the
+    # target, even when the target's private address is known.
+    peer_probe = """import socket, sys
+with socket.create_connection((sys.argv[1], 8000), timeout=5):
+    pass
+try:
+    with socket.create_connection((sys.argv[2], 3000), timeout=3):
+        pass
+except OSError:
+    print("PEER_ISOLATED")
+else:
+    raise SystemExit("Unexpected target TCP connectivity")
+"""
+
+    # Reuse the installed core image: no image download, credentials,
+    # host mounts or elevated capabilities are required.
+    assert docker(
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network", provider["Name"],
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true",
+        "--read-only",
+        "--entrypoint", "python",
+        core["Image"],
+        "-c", peer_probe,
+        core_ip, target_ip,
+    ) == "PEER_ISOLATED"

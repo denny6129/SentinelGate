@@ -207,3 +207,32 @@ Docker Compose forwards `LLM_PROVIDER_MODE` when explicitly configured.
 Configuration saved only inside a container is not guaranteed to
 survive container recreation. For reproducible deployments, maintain
 the desired mode and credentials in trusted host-side configuration.
+
+### Verify the running network boundary
+
+The ordinary regression suite validates the Compose configuration
+without requiring an active lab deployment.
+
+To verify the actual running Docker network, start the trusted lab
+and explicitly enable the isolation regression:
+
+```powershell
+$env:SG_VERIFY_DOCKER_ISOLATION = "1"
+py -m pytest tests/test_full_pipeline.py -q -k sg_live_docker_network_isolation
+Remove-Item Env:SG_VERIFY_DOCKER_ISOLATION
+```
+
+The test checks the running containers, their network membership,
+host port publication, Linux capabilities and privilege restrictions.
+
+A TCP-only positive control verifies that the trusted core can
+reach the lab target. A temporary container attached exclusively
+to the provider network must be unable to reach the target.
+
+The temporary container uses an existing local image and is removed
+automatically. No provider credentials, HTTP assessment requests,
+external targets or API credits are required.
+
+These checks demonstrate isolation for the tested Docker topology.
+They do not establish isolation against privileged host users,
+arbitrary executable agents or compromised trusted components.
