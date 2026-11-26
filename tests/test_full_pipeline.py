@@ -2457,3 +2457,28 @@ def test_sg_operator_session_cli_uses_existing_implementation(monkeypatch, capsy
         assert calls[-1] == args
 
     assert len(calls) == 3
+
+
+def test_sg_operator_gui_status_uses_text_rendering():
+    import main
+
+    html = main.serve_gui_dashboard()
+
+    assert isinstance(html, str)
+    assert "badge.replaceChildren(dot, document.createTextNode(text))" in html
+
+    # Provider selection is explicit and independent of adapter class names.
+    assert "document.getElementById('providerMode').value = s.provider_mode;" in html
+
+    for badge in ("bTarget", "bDocker", "bLLM"):
+        assert f"setStatusBadge({badge}," in html
+        assert f"{badge}.innerHTML =" not in html
+
+    assert "setStatusBadge(bTarget, `Target: ${s.target_base_url} (${unchecked})`);" in html
+    assert "setStatusBadge(bDocker, `Docker: ${unchecked}`);" in html
+    assert "setStatusBadge(bLLM, `${s.adapter} [${s.model}] (${s.breaker_state})`);" in html
+
+    assert "provides 200K free tokens/day" not in html
+    assert "provides 500K free tokens/day" not in html
+    assert "offre 200K token/giorno gratuiti" not in html
+    assert "offre 500K token/giorno" not in html

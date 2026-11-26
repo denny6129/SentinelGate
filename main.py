@@ -2008,7 +2008,7 @@ _GUI_HTML = """<!DOCTYPE html>
 
         <div class="label-row">
           <span data-i18n="lblModelPreset">Model Preset</span>
-          <span class="info-icon" tabindex="0" data-i18n-tip="tipModelPreset" data-tip="Select a preconfigured Groq model. openai/gpt-oss-120b provides 200K free tokens/day with prompt caching; llama-3.1-8b-instant provides 500K free tokens/day.">?</span>
+          <span class="info-icon" tabindex="0" data-i18n-tip="tipModelPreset" data-tip="Select a model preset or enter its exact identifier. Availability and usage limits depend on the provider.">?</span>
         </div>
         <select id="modelSelect" onchange="syncCustomModelInput()"></select>
 
@@ -2383,7 +2383,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipBadgeLLM: 'Shows the active LLM Reasoning Adapter, selected model ID, and Circuit Breaker status (CLOSED = normal operation).',
         tipSec1: 'Configure the LLM reasoning adapter, model identifier, API key, target sandbox URL, and session subfolder label.',
         tipProviderMode: 'Live LLM API calls Groq/OpenAI over HTTPS. Offline Mock Provider generates target-dependent proposals without API tokens; vulnerability coverage depends on the selected profile.',
-        tipModelPreset: 'Select a preconfigured Groq model. openai/gpt-oss-120b provides 200K free tokens/day with prompt caching; llama-3.1-8b-instant provides 500K free tokens/day.',
+        tipModelPreset: 'Select a model preset or enter its exact identifier. Availability and usage limits depend on the provider.',
         tipCustomModel: 'Exact model string passed to chat.completions.create() and persisted to LLM_MODEL in .env.',
         tipApiKey: 'Groq (gsk_...) or OpenAI API key. Leave blank to retain the existing key stored in your local .env file.',
         tipTargetUrl: 'The active profile restricts the permitted origins, HTTP methods, and destination IPs.',
@@ -2477,7 +2477,7 @@ _GUI_HTML = """<!DOCTYPE html>
         tipBadgeLLM: "Mostra l'adattatore LLM attivo, il modello selezionato e lo stato del Circuit Breaker (CLOSED = operativo).",
         tipSec1: "Configura l'adattatore LLM, il modello, la chiave API, l'URL target locale e l'etichetta della sottocartella in audit_logs/.",
         tipProviderMode: 'API LLM Live chiama Groq/OpenAI via HTTPS. Il Provider Mock Offline genera proposte in base al profilo attivo senza consumare token; la copertura dipende dal target.',
-        tipModelPreset: 'Seleziona un modello Groq preconfigurato. openai/gpt-oss-120b offre 200K token/giorno gratuiti; llama-3.1-8b-instant offre 500K token/giorno.',
+        tipModelPreset: 'Seleziona un modello preconfigurato o inserisci il suo identificatore. Disponibilita e limiti di utilizzo dipendono dal provider.',
         tipCustomModel: 'Identificativo esatto del modello inviato a chat.completions.create() e salvato in LLM_MODEL nel file .env.',
         tipApiKey: 'Chiave API Groq (gsk_...) o OpenAI. Lascia vuoto per conservare la chiave gia salvata nel file .env locale.',
         tipTargetUrl: 'Il profilo attivo limita origini, metodi HTTP e indirizzi IP di destinazione.',
@@ -2810,6 +2810,12 @@ _GUI_HTML = """<!DOCTYPE html>
       }
     }
 
+    function setStatusBadge(badge, text) {
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      badge.replaceChildren(dot, document.createTextNode(text));
+    }
+
     async function refreshStatus() {
       const res = await fetch('/api/v1/gui/status');
       const s = await res.json();
@@ -2824,16 +2830,16 @@ _GUI_HTML = """<!DOCTYPE html>
 
       const bTarget = document.getElementById('badgeTarget');
       const unchecked = currentLang === 'it' ? 'NON VERIFICATO' : 'NOT CHECKED';
-      bTarget.innerHTML = `<span class="dot"></span>Target: ${escapeHtml(s.target_base_url)} (${unchecked})`;
+      setStatusBadge(bTarget, `Target: ${s.target_base_url} (${unchecked})`);
       bTarget.className = 'badge';
 
       const bDocker = document.getElementById('badgeDocker');
-      bDocker.innerHTML = `<span class="dot"></span>Docker: ${unchecked}`;
+      setStatusBadge(bDocker, `Docker: ${unchecked}`);
       bDocker.title = currentLang === 'it' ? 'Usa i controlli di diagnostica.' : s.docker_detail;
       bDocker.className = 'badge';
 
       const bLLM = document.getElementById('badgeLLM');
-      bLLM.innerHTML = `<span class="dot"></span>${s.adapter} [${s.model}] (${s.breaker_state})`;
+      setStatusBadge(bLLM, `${s.adapter} [${s.model}] (${s.breaker_state})`);
       bLLM.className = 'badge ' + (s.breaker_state === 'CLOSED' ? 'ok' : 'err');
 
       const modelSel = document.getElementById('modelSelect');
