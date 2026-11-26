@@ -4655,11 +4655,19 @@ def test_sg_provider_requires_explicit_settings(monkeypatch):
     })
     assert calls[-1]["base_url"] == local.base_url
 
-    # The named legacy preset still resolves its environment settings.
+    # Groq accepts its designated endpoint, not arbitrary URL overrides.
+    previous_calls = len(calls)
+
+    with pytest.raises(ValueError, match="Groq requires"):
+        GroqLLMAdapter(profile=settings["profile"])
+
+    assert len(calls) == previous_calls
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
     legacy = GroqLLMAdapter(profile=settings["profile"])
     assert legacy.model == "legacy-model"
     assert calls[-1]["api_key"] == "legacy-test-key"
-    assert calls[-1]["base_url"] == "https://legacy.example/v1"
+    assert calls[-1]["base_url"] == "https://api.groq.com/openai/v1"
 
 
 def test_sg_provider_explicit_factory(monkeypatch):
@@ -4707,8 +4715,10 @@ def test_sg_provider_explicit_factory(monkeypatch):
     provider = build_configured_provider(config, profile=profile)
     assert provider.model == "novel-model" and provider.json_mode is False
     assert provider.max_output_tokens == 384
-    assert calls[-1] == {"base_url": config["base_url"],
+    assert {key: value for key, value in calls[-1].items() if key != "http_client"} == {"base_url": config["base_url"],
                          "api_key": "selected-test-key", "timeout": 15.0}
+    assert calls[-1]["http_client"].follow_redirects is False
+    assert calls[-1]["http_client"].trust_env is False
 
     groq = {key: value for key, value in config.items() if key != "base_url"}
     groq["kind"] = "groq"
@@ -6914,3 +6924,102 @@ def test_sg_passive_expansion_referrer_and_applicability(monkeypatch):
         assert result == evaluate_passive_check(check.check_id, observation)
         assert "synthetic-secret" not in str(asdict(result))
         assert not hasattr(result, "authorization")
+
+
+def test_sg_provider_endpoint_and_transport_boundary(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import GroqLLMAdapter, OpenAICompatibleAdapter
+
+    profile = _sg_provider_portable_profile()
+    calls = []
+
+    def sdk(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=sdk))
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.test:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.test:8080")
+
+    for url in (
+        profile.base_url,
+        "http://api.groq.com/openai/v1",
+        "https://api.groq.com.example.test/openai/v1",
+        "https://api.groq.com/openai/v1?x=1",
+    ):
+        monkeypatch.setenv("LLM_BASE_URL", url)
+        with pytest.raises(ValueError, match="Groq requires"):
+            GroqLLMAdapter(api_key="synthetic", model="synthetic-model", profile=profile)
+
+    for url in (
+        profile.base_url.replace("http://", "https://", 1),
+        "http://model-service.test:11434/v1",
+        "https://example.test/v1?x=1",
+        "https://user:secret@example.test/v1",
+    ):
+        with pytest.raises(ValueError):
+            OpenAICompatibleAdapter(base_url=url, api_key="synthetic", model="synthetic-model", profile=profile)
+
+    with pytest.raises(ValueError, match="separate hostnames"):
+        OpenAICompatibleAdapter(
+            base_url=profile.base_url.replace("http://", "https://", 1),
+            api_key="synthetic",
+            model="synthetic-model",
+            profile=profile,
+        )
+
+    assert not calls
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1/")
+    GroqLLMAdapter(api_key="synthetic", model="synthetic-model", profile=profile)
+
+    transport = calls[-1]["http_client"]
+    try:
+        assert calls[-1]["base_url"] == "https://api.groq.com/openai/v1"
+        assert transport.follow_redirects is False
+        assert transport.trust_env is False
+    finally:
+        transport.close()
+
+    monkeypatch.delenv("LLM_BASE_URL")
+    monkeypatch.setenv("OPENAI_BASE_URL", profile.base_url)
+
+    with pytest.raises(ValueError, match="Groq requires"):
+        GroqLLMAdapter(api_key="synthetic", model="synthetic-model", profile=profile)
+
+    assert len(calls) == 1
+
+    # Explicitly configured compatible providers can still use a separate host.
+    OpenAICompatibleAdapter(
+        base_url="https://model-service.test:11434/v1",
+        api_key="synthetic",
+        model="synthetic-model",
+        profile=profile,
+    )
+
+    transport = calls[-1]["http_client"]
+    try:
+        assert calls[-1]["base_url"] == "https://model-service.test:11434/v1"
+        assert transport.follow_redirects is False
+        assert transport.trust_env is False
+    finally:
+        transport.close()
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("synthetic constructor error")
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=fail))
+
+    with pytest.raises(RuntimeError, match="synthetic constructor error"):
+        OpenAICompatibleAdapter(
+            base_url="https://provider.test/v1",
+            api_key="synthetic",
+            model="synthetic-model",
+            profile=profile,
+        )
+
+    assert calls[-1]["http_client"].is_closed

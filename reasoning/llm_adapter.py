@@ -1109,6 +1109,30 @@ def _proposal_only_content(response):
     return content
 
 
+_GROQ_API_BASE = "https://api.groq.com/openai/v1"
+
+
+def _groq_base_url(value):
+    if type(value) is not str or value not in {_GROQ_API_BASE, _GROQ_API_BASE + "/"}:
+        raise ValueError("Groq requires its designated HTTPS API endpoint.")
+    return _GROQ_API_BASE
+
+
+def _validate_provider_endpoint(value, profile):
+    # Provider configuration is trusted operator input, not target authorization.
+    if (type(value) is not str or not value.isascii()
+            or "?" in value or "#" in value or not TargetProfile._origin(value)):
+        raise ValueError("Invalid provider base URL.")
+
+    host = urlparse(value).hostname
+    target_host = urlparse(profile.base_url).hostname or ""
+
+    if profile.is_host_allowed(host) or host.rstrip(".") == target_host.rstrip("."):
+        raise ValueError("Provider and assessment target must use separate hostnames.")
+
+    return value
+
+
 class OpenAICompatibleAdapter(ILLMProvider):
     # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
@@ -1163,11 +1187,19 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 "Install requirements.txt or use a custom ILLMProvider."
             ) from exc
 
-        self.client = OpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key,
-            timeout=self.timeout_seconds,
-        )
+        self.base_url = _validate_provider_endpoint(self.base_url, self.profile)
+        import httpx
+        transport = httpx.Client(follow_redirects=False, trust_env=False)
+        try:
+            self.client = OpenAI(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout=self.timeout_seconds,
+                http_client=transport,
+            )
+        except BaseException:
+            transport.close()
+            raise
 
     def generate_proposal(
         self,
@@ -1282,7 +1314,7 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
             )
 
         super().__init__(
-            base_url=os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1"),
+            base_url=_groq_base_url(os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")),
             api_key=resolved_key,
             model=model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b"),
             timeout_seconds=timeout_seconds,

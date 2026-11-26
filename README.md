@@ -489,3 +489,16 @@ Saved audit sessions can also be managed through
 `list`, `verify` and `seal` commands.
 Sealing still requires `--confirm-seal`.
 The original session CLI remains compatible.
+
+### Provider transport restrictions
+
+Groq mode requires `https://api.groq.com/openai/v1`.
+Custom OpenAI-compatible providers must be configured by trusted
+operators and must use a hostname separate from the assessment target.
+
+The SDK transport does not follow redirects or inherit environment
+proxy configuration. These restrictions supplement, rather than
+replace, network isolation and assessment execution authorization.
+
+Custom providers require an independently trusted network destination.
+Separate hostnames alone do not establish network isolation.
