@@ -451,8 +451,19 @@ header collection, not an independently authenticated wire capture.
 Unavailable or malformed collections produce incomplete metadata.
 
 These summaries are not raw HTTP headers and do not independently
-establish vulnerability findings. Passive findings integration
-remains separate from HTTP execution authorization.
+establish vulnerability findings.
+
+Validated summaries are retained in typed evidence records and
+restored through the existing HTTP-provenance-aware repository.
+Missing metadata remains absent, while explicitly incomplete
+summaries retain their incomplete status.
+
+Malformed or unknown metadata versions are discarded from typed
+records and new executor audit events. Older evidence records
+remain compatible. Historical audit files are not rewritten.
+
+Passive findings integration remains separate from HTTP execution
+authorization.
 
 Transport-specific and cookie checks require additional observation
 metadata and are not inferred from the current contract.

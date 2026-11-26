@@ -9,7 +9,12 @@ import re
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
-from contracts.schemas import EvidenceRecord, FindingTag, DEFAULT_TARGET_ID
+from contracts.schemas import (
+    EvidenceRecord,
+    FindingTag,
+    DEFAULT_TARGET_ID,
+    normalize_response_header_metadata,
+)
 
 
 def _to_serializable(obj: Any) -> Any:
@@ -359,6 +364,7 @@ class EvidenceRepository:
             ),
             status_code=code,
             response_snippet=str(body)[:500],
+            response_header_metadata=execution.get("response_header_metadata"),
             tags=tags,
             response_length=response_length,
             target_id=target_id,
@@ -440,6 +446,15 @@ class EvidenceRepository:
                 serialized["timestamp"] = (
                     datetime.now(timezone.utc).isoformat()
                 )
+
+            execution = serialized.get("execution_result")
+
+            if isinstance(execution, dict) and "response_header_metadata" in execution:
+                metadata = normalize_response_header_metadata(
+                    execution.pop("response_header_metadata")
+                )
+                if metadata is not None:
+                    execution["response_header_metadata"] = metadata
 
             candidate = self._dict_to_evidence_record(
                 serialized

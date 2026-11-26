@@ -7,6 +7,7 @@ from urllib.parse import urlparse, urlsplit, urljoin
 
 import requests
 from urllib3 import HTTPHeaderDict
+from contracts.schemas import PASSIVE_HEADER_TOKENS as _PASSIVE_HEADER_TOKENS
 import ipaddress
 import os
 import socket
@@ -395,18 +396,6 @@ class _ScopedHTTPAdapter(requests.adapters.HTTPAdapter):
         return super().send(request, **kwargs)
 
 # Only retain metadata needed by the passive security-header checks.
-_PASSIVE_HEADER_TOKENS = {
-    "content-type": frozenset({"text/html"}),
-    "content-security-policy": frozenset(),
-    "x-frame-options": frozenset({"deny", "sameorigin"}),
-    "x-content-type-options": frozenset({"nosniff"}),
-    "referrer-policy": frozenset({
-        "no-referrer", "no-referrer-when-downgrade", "origin",
-        "origin-when-cross-origin", "same-origin", "strict-origin",
-        "strict-origin-when-cross-origin", "unsafe-url",
-    }),
-}
-
 _MEDIA_TYPE = re.compile(
     r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 )

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import requests
 
 from contracts.schemas import (
+    normalize_response_header_metadata,
     ActionProposal,
     EvidenceRecord,
     FindingTag,
@@ -374,6 +375,15 @@ class PipelineMediator:
                 "verdict": _to_serializable(verdict),
             }
 
+        # Keep only validated metadata in results and the audit trail.
+        exec_result = dict(exec_result)
+        header_metadata = normalize_response_header_metadata(
+            exec_result.pop("response_header_metadata", None)
+        )
+
+        if header_metadata is not None:
+            exec_result["response_header_metadata"] = header_metadata
+
         detected_tags: List[FindingTag] = []
         for raw_tag in exec_result.get("tags", []):
             try:
@@ -397,6 +407,7 @@ class PipelineMediator:
             payload_sent=proposal.payload,
             status_code=int(exec_result.get("status_code", 200)),
             response_snippet=resp_text[:500],
+            response_header_metadata=header_metadata,
             tags=detected_tags,
             response_length=resp_len,
             target_id=self.profile.target_id,

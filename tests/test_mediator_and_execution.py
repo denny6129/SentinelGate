@@ -5123,3 +5123,165 @@ def test_sg_header_capture_executor_result(client, monkeypatch):
 
     assert failed.get("error")
     assert "response_header_metadata" not in failed
+
+
+def test_sg_header_evidence_roundtrip(tmp_path):
+    from execution.http_client import _capture_passive_headers
+
+    response = _sg_response_with_raw_headers([
+        ("Content-Type", "text/html"),
+        ("X-Frame-Options", "DENY"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+        ("Content-Security-Policy", "script-src 'nonce-private-marker'"),
+    ])
+
+    metadata = _capture_passive_headers(response)
+
+    reply = {
+        "status_code": 200,
+        "response_data": "healthy local response",
+        "response_length": 22,
+        "tags": [],
+        "response_header_metadata": metadata,
+    }
+
+    mediator, executor, repo, proposal = _sg_observation_harness(
+        tmp_path, reply
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "success"
+    assert len(executor.calls) == 1
+
+    record = repo.get_evidence_records()[0]
+
+    assert record.response_header_metadata == metadata
+    assert record.response_header_metadata is not metadata
+    assert record.tags == []
+
+    audit = repo.get_all_evidences()[0]
+
+    assert audit["execution_result"]["response_header_metadata"] == metadata
+    assert "private-marker" not in str(audit)
+
+    restored = EvidenceRepository(storage_dir=str(tmp_path))
+    records = restored.get_evidence_records()
+
+    assert len(records) == 1
+    assert records[0].target_id == record.target_id
+    assert records[0].evidence_id == record.evidence_id
+    assert records[0].response_header_metadata == metadata
+
+    # Caller-owned summaries cannot mutate the stored record.
+    metadata["fields"]["x-frame-options"].clear()
+
+    assert len(record.response_header_metadata["fields"]["x-frame-options"]) == 2
+    assert len(records[0].response_header_metadata["fields"]["x-frame-options"]) == 2
+
+
+def test_sg_header_evidence_rejects_invalid_metadata(tmp_path):
+    from copy import deepcopy
+    from contracts.schemas import normalize_response_header_metadata
+    from execution.http_client import _capture_passive_headers
+
+    good = _capture_passive_headers(
+        _sg_response_with_raw_headers([("Content-Type", "text/html")])
+    )
+
+    incomplete = {
+        "version": 1,
+        "complete_for_selected_headers": False,
+        "fields": {},
+    }
+
+    invalid = [
+        {},
+        {**good, "version": True},
+        {**good, "version": 2},
+        {**good, "fields": {}},
+        {**good, "complete_for_selected_headers": False},
+    ]
+
+    for name, entry in (
+        ("content-security-policy", {"shape": "single", "token": "private-marker"}),
+        ("content-type", {"shape": "single", "token": None}),
+        ("x-frame-options", {"shape": "empty", "token": "deny"}),
+        ("referrer-policy", {"shape": "single", "token": []}),
+        ("x-content-type-options", {"shape": "unknown", "token": None}),
+    ):
+        bad = deepcopy(good)
+        bad["fields"][name] = [entry]
+        invalid.append(bad)
+
+    excessive = deepcopy(good)
+    excessive["fields"]["content-type"] *= 129
+    invalid.append(excessive)
+
+    for item in invalid:
+        assert normalize_response_header_metadata(item) is None
+
+    assert normalize_response_header_metadata(incomplete) == incomplete
+
+    for index, supplied in enumerate([None, incomplete, *invalid]):
+        reply = {
+            "status_code": 200,
+            "response_data": "ok",
+            "response_length": 2,
+            "tags": [],
+        }
+
+        if supplied is not None:
+            reply["response_header_metadata"] = supplied
+
+        directory = tmp_path / str(index)
+
+        mediator, executor, repo, proposal = _sg_observation_harness(
+            directory, reply
+        )
+
+        result = mediator.evaluate_and_execute(proposal)
+
+        assert result["result"] == "success"
+
+        expected = incomplete if supplied is incomplete else None
+
+        record = repo.get_evidence_records()[0]
+        assert record.response_header_metadata == expected
+
+        audit = repo.get_all_evidences()[0]
+        execution = audit["execution_result"]
+
+        assert execution.get("response_header_metadata") == expected
+
+        if expected is None:
+            assert "response_header_metadata" not in execution
+            assert "response_header_metadata" not in result["execution"]
+
+        restored = EvidenceRepository(storage_dir=str(directory))
+
+        assert restored.get_evidence_records()[0].response_header_metadata == expected
+
+        # Malformed historical metadata cannot become a typed observation.
+        tampered = deepcopy(audit)
+        tampered["execution_result"]["response_header_metadata"] = invalid[-1]
+
+        recovered = EvidenceRepository._dict_to_evidence_record(tampered)
+
+        assert recovered is not None
+        assert recovered.response_header_metadata is None
+
+    failure = {
+        "status_code": 500,
+        "error": "synthetic transport failure",
+        "response_header_metadata": good,
+    }
+
+    mediator, executor, repo, proposal = _sg_observation_harness(
+        tmp_path / "failed", failure
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "execution_failed"
+    assert repo.get_evidence_records() == []

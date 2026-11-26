@@ -898,6 +898,91 @@ class PluginDecision:
     plugin_id: str = ""
 
 
+PASSIVE_HEADER_TOKENS = {
+    "content-type": frozenset({"text/html"}),
+    "content-security-policy": frozenset(),
+    "x-frame-options": frozenset({"deny", "sameorigin"}),
+    "x-content-type-options": frozenset({"nosniff"}),
+    "referrer-policy": frozenset({
+        "no-referrer", "no-referrer-when-downgrade", "origin",
+        "origin-when-cross-origin", "same-origin", "strict-origin",
+        "strict-origin-when-cross-origin", "unsafe-url",
+    }),
+}
+
+
+def normalize_response_header_metadata(value):
+    """Validate and detach a redacted v1 summary; unknown formats are absent."""
+    if (type(value) is not dict
+            or set(value) != {"version", "complete_for_selected_headers", "fields"}
+            or type(value["version"]) is not int or value["version"] != 1
+            or type(value["complete_for_selected_headers"]) is not bool
+            or type(value["fields"]) is not dict):
+        return None
+
+    complete = value["complete_for_selected_headers"]
+    fields = value["fields"]
+
+    if not complete:
+        if fields:
+            return None
+        return {
+            "version": 1,
+            "complete_for_selected_headers": False,
+            "fields": {},
+        }
+
+    if set(fields) != set(PASSIVE_HEADER_TOKENS):
+        return None
+
+    cleaned = {}
+    count = 0
+    for name, allowed in PASSIVE_HEADER_TOKENS.items():
+        entries = fields[name]
+
+        if type(entries) is not list:
+            return None
+
+        count += len(entries)
+        if count > 128:
+            return None
+
+        if name == "content-type":
+            allowed = allowed | {"other_media_type", "invalid_media_type"}
+
+        copied = []
+        for entry in entries:
+            if type(entry) is not dict or set(entry) != {"shape", "token"}:
+                return None
+
+            shape, token = entry["shape"], entry["token"]
+
+            if type(shape) is not str or shape not in {
+                "single", "empty", "comma_separated"
+            }:
+                return None
+
+            if token is not None and (
+                type(token) is not str
+                or token not in allowed
+                or shape != "single"
+            ):
+                return None
+
+            if name == "content-type" and shape == "single" and token is None:
+                return None
+
+            copied.append({"shape": shape, "token": token})
+
+        cleaned[name] = copied
+
+    return {
+        "version": 1,
+        "complete_for_selected_headers": True,
+        "fields": cleaned,
+    }
+
+
 @dataclass(frozen=True)
 class EvidenceRecord:
     # Keep the reusable facts from one HTTP response, not the entire page.
@@ -917,6 +1002,15 @@ class EvidenceRecord:
     param_location: str = ""
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     schema_version: int = SCHEMA_VERSION
+    response_header_metadata: Optional[Dict[str, Any]] = field(
+        default=None, repr=False
+    )
+
+    def __post_init__(self):
+        metadata = normalize_response_header_metadata(
+            self.response_header_metadata
+        )
+        object.__setattr__(self, "response_header_metadata", metadata)
 
     def all_tags(self) -> List[str]:
         # Strategies can consume built-in and extension tags through one small interface.
