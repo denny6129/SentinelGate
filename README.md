@@ -410,3 +410,36 @@ vulnerability. A negative result is not proof that a target is secure.
 The module does not register active strategies, modify the proposal
 contract or grant execution permission. Integration with trusted evidence
 capture, capability discovery and reporting is a subsequent increment.
+
+### Passive security-header coverage
+
+The offline verification catalog contains four checks for successful
+HTML response observations:
+
+| Check identifier | Examined property |
+| --- | --- |
+| html_nosniff | X-Content-Type-Options configuration |
+| html_csp | Presence of a nonempty enforced CSP header |
+| html_frame_protection | X-Frame-Options when enforced CSP is absent |
+| html_referrer_policy | Explicit unsafe-url referrer policy |
+
+A present CSP header does not establish that its policy is effective.
+Report-only CSP is not treated as an enforced policy.
+
+Framing checks return an inconclusive result when an enforced CSP
+header is present because the effective frame-ancestors policy
+requires additional analysis.
+
+A missing Referrer-Policy header is inconclusive. A recognized policy
+other than unsafe-url means only that this specific concern was not
+observed, not that all referrer disclosure risks are eliminated.
+
+Duplicate or ambiguous header values receive conservative outcomes.
+Checks share the existing HTML applicability rules.
+
+The observation and result contracts remain unchanged. Raw header
+values are not included in findings. All four checks are offline
+and independent of active verification strategies.
+
+Transport-specific and cookie checks require additional trusted
+observation metadata and are not inferred from the current contract.

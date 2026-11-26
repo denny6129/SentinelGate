@@ -67,7 +67,7 @@ class PassiveResult:
     version: int = PASSIVE_VERSION
 
 
-def _nosniff(observation):
+def _html_applicability(observation):
     if not 200 <= observation.status_code < 300:
         return "not_applicable", "NOT_SUCCESSFUL_RESPONSE"
 
@@ -76,6 +76,14 @@ def _nosniff(observation):
         return "inconclusive", "CONTENT_TYPE_UNCLEAR"
     if types[0].split(";", 1)[0].strip().lower() != "text/html":
         return "not_applicable", "NOT_HTML_RESPONSE"
+
+    return None
+
+
+def _nosniff(observation):
+    excluded = _html_applicability(observation)
+    if excluded is not None:
+        return excluded
 
     values = observation.values("x-content-type-options")
     if not values:
@@ -87,7 +95,78 @@ def _nosniff(observation):
     return "not_observed", "NOSNIFF_HEADER_PRESENT"
 
 
+def _csp(observation):
+    excluded = _html_applicability(observation)
+    if excluded is not None:
+        return excluded
+
+    values = observation.values("content-security-policy")
+    if not values:
+        return "observed", "CSP_HEADER_MISSING"
+    if len(values) != 1 or "," in values[0]:
+        return "inconclusive", "CSP_HEADER_AMBIGUOUS"
+    if not values[0].strip():
+        return "observed", "CSP_HEADER_EMPTY"
+    # This is a presence check, not a CSP directive validator.
+    return "not_observed", "CSP_HEADER_PRESENT"
+
+
+def _frame_protection(observation):
+    excluded = _html_applicability(observation)
+    if excluded is not None:
+        return excluded
+
+    # An enforced CSP may supersede X-Frame-Options. Do not infer
+    # effective framing rules without a full CSP evaluator.
+    if observation.values("content-security-policy"):
+        return "inconclusive", "FRAME_CSP_REQUIRES_ANALYSIS"
+
+    values = observation.values("x-frame-options")
+    if not values:
+        return "observed", "FRAME_HEADER_MISSING"
+    if len(values) != 1 or "," in values[0]:
+        return "inconclusive", "FRAME_HEADER_AMBIGUOUS"
+    if values[0].strip().upper() in {"DENY", "SAMEORIGIN"}:
+        return "not_observed", "FRAME_HEADER_PRESENT"
+    return "observed", "FRAME_HEADER_UNSUPPORTED"
+
+
+def _referrer_policy(observation):
+    excluded = _html_applicability(observation)
+    if excluded is not None:
+        return excluded
+
+    values = observation.values("referrer-policy")
+    if not values:
+        return "inconclusive", "REFERRER_POLICY_UNSPECIFIED"
+    if len(values) != 1 or "," in values[0]:
+        return "inconclusive", "REFERRER_POLICY_AMBIGUOUS"
+
+    policy = values[0].strip()
+    if policy == "unsafe-url":
+        return "observed", "REFERRER_UNSAFE_URL"
+    if policy in {
+        "no-referrer", "no-referrer-when-downgrade", "origin",
+        "origin-when-cross-origin", "same-origin", "strict-origin",
+        "strict-origin-when-cross-origin",
+    }:
+        return "not_observed", "REFERRER_UNSAFE_URL_NOT_DECLARED"
+    return "inconclusive", "REFERRER_POLICY_UNRECOGNIZED"
+
+
 _CHECKS = MappingProxyType({
+    "html_csp": (
+        PassiveCheck("html_csp", "security_misconfiguration", "HTML CSP header presence"),
+        _csp,
+    ),
+    "html_frame_protection": (
+        PassiveCheck("html_frame_protection", "clickjacking", "HTML framing header protection"),
+        _frame_protection,
+    ),
+    "html_referrer_policy": (
+        PassiveCheck("html_referrer_policy", "information_disclosure", "HTML explicit unsafe-url policy"),
+        _referrer_policy,
+    ),
     "html_nosniff": (
         PassiveCheck("html_nosniff", "security_misconfiguration", "HTML nosniff header"),
         _nosniff,

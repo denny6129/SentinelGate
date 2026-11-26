@@ -6788,7 +6788,102 @@ def test_sg_passive_framework_is_detached_and_read_only(monkeypatch):
 
     checks = list_passive_checks()
 
-    assert [check.check_id for check in checks] == ["html_nosniff"]
+    assert [check.check_id for check in checks] == [
+        "html_csp", "html_frame_protection", "html_nosniff",
+        "html_referrer_policy",
+    ]
 
     with pytest.raises(FrozenInstanceError):
         checks[0].weakness_id = "sqli"
+
+
+def test_sg_passive_expansion_csp_header():
+    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+
+    html = (("Content-Type", "text/html"),)
+    cases = [
+        ((), "observed", "CSP_HEADER_MISSING"),
+        ((("Content-Security-Policy-Report-Only", "default-src 'self'"),),
+         "observed", "CSP_HEADER_MISSING"),
+        ((("Content-Security-Policy", " "),), "observed", "CSP_HEADER_EMPTY"),
+        ((("Content-Security-Policy", "default-src 'self'"),),
+         "not_observed", "CSP_HEADER_PRESENT"),
+        ((("Content-Security-Policy", "default-src *"),),
+         "not_observed", "CSP_HEADER_PRESENT"),
+        ((("Content-Security-Policy", "a, b"),), "inconclusive", "CSP_HEADER_AMBIGUOUS"),
+        ((("Content-Security-Policy", "default-src 'self'"),) * 2,
+         "inconclusive", "CSP_HEADER_AMBIGUOUS"),
+    ]
+    for headers, outcome, reason in cases:
+        result = evaluate_passive_check("html_csp", ResponseObservation("lab", "ev", 200, html + headers))
+        assert (result.outcome, result.reason) == (outcome, reason)
+        assert result.weakness_id == "security_misconfiguration"
+
+
+def test_sg_passive_expansion_frame_protection():
+    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+
+    html = (("Content-Type", "text/html"),)
+    cases = [
+        ((), "observed", "FRAME_HEADER_MISSING"),
+        ((("X-Frame-Options", " deny "),), "not_observed", "FRAME_HEADER_PRESENT"),
+        ((("X-Frame-Options", "SAMEORIGIN"),), "not_observed", "FRAME_HEADER_PRESENT"),
+        ((("X-Frame-Options", "ALLOW-FROM"),), "observed", "FRAME_HEADER_UNSUPPORTED"),
+        ((("X-Frame-Options", "DENY, SAMEORIGIN"),), "inconclusive", "FRAME_HEADER_AMBIGUOUS"),
+        ((("X-Frame-Options", "DENY"),) * 2, "inconclusive", "FRAME_HEADER_AMBIGUOUS"),
+        ((("Content-Security-Policy", "frame-ancestors 'none'"),),
+         "inconclusive", "FRAME_CSP_REQUIRES_ANALYSIS"),
+        ((("Content-Security-Policy", "frame-ancestors *"), ("X-Frame-Options", "DENY")),
+         "inconclusive", "FRAME_CSP_REQUIRES_ANALYSIS"),
+        ((("Content-Security-Policy-Report-Only", "frame-ancestors 'none'"),),
+         "observed", "FRAME_HEADER_MISSING"),
+    ]
+    for headers, outcome, reason in cases:
+        result = evaluate_passive_check("html_frame_protection", ResponseObservation("lab", "ev", 200, html + headers))
+        assert (result.outcome, result.reason) == (outcome, reason)
+        assert result.weakness_id == "clickjacking"
+
+
+def test_sg_passive_expansion_referrer_and_applicability(monkeypatch):
+    import socket
+    import subprocess
+    from dataclasses import asdict
+    from gate.passive_verification import ResponseObservation, evaluate_passive_check, list_passive_checks
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline verification attempted external access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+
+    html = (("Content-Type", "text/html"),)
+    cases = [
+        ((), "inconclusive", "REFERRER_POLICY_UNSPECIFIED"),
+        ((("Referrer-Policy", "unsafe-url"),), "observed", "REFERRER_UNSAFE_URL"),
+        ((("Referrer-Policy", "strict-origin-when-cross-origin"),),
+         "not_observed", "REFERRER_UNSAFE_URL_NOT_DECLARED"),
+        ((("Referrer-Policy", "unknown"),), "inconclusive", "REFERRER_POLICY_UNRECOGNIZED"),
+        ((("Referrer-Policy", "no-referrer, unsafe-url"),), "inconclusive", "REFERRER_POLICY_AMBIGUOUS"),
+        ((("Referrer-Policy", "no-referrer"),) * 2, "inconclusive", "REFERRER_POLICY_AMBIGUOUS"),
+    ]
+    for headers, outcome, reason in cases:
+        result = evaluate_passive_check("html_referrer_policy", ResponseObservation("lab", "ev", 200, html + headers))
+        assert (result.outcome, result.reason) == (outcome, reason)
+        assert result.weakness_id == "information_disclosure"
+
+    for check in list_passive_checks():
+        for status, headers, expected in (
+            (404, html, "not_applicable"),
+            (200, (("Content-Type", "application/json"),), "not_applicable"),
+            (200, (), "inconclusive"),
+            (200, html * 2, "inconclusive"),
+        ):
+            result = evaluate_passive_check(check.check_id, ResponseObservation("lab", "ev", status, headers))
+            assert result.outcome == expected
+
+        observation = ResponseObservation("lab", "ev", 200, html + (("X-Private", "synthetic-secret"),))
+        result = evaluate_passive_check(check.check_id, observation)
+        assert result == evaluate_passive_check(check.check_id, observation)
+        assert "synthetic-secret" not in str(asdict(result))
+        assert not hasattr(result, "authorization")
