@@ -2482,3 +2482,31 @@ def test_sg_operator_gui_status_uses_text_rendering():
     assert "provides 500K free tokens/day" not in html
     assert "offre 200K token/giorno gratuiti" not in html
     assert "offre 500K token/giorno" not in html
+
+    # Passive findings reuse the existing read-only evidence inspector.
+    assert 'onclick="inspectPassiveFindings()"' in html
+    assert "function formatPassiveFindings(data)" in html
+
+    passive_view = html.split(
+        "function formatPassiveFindings(data)", 1
+    )[1].split(
+        "async function inspectMemoryEvidences()", 1
+    )[0]
+
+    assert "fetch('/api/v1/evidences', {cache: 'no-store'})" in passive_view
+    assert "data.passive_findings" in passive_view
+    assert "Array.isArray(data.passive_findings)" in passive_view
+    assert "viewer.textContent = report" in passive_view
+    assert ".innerHTML" not in passive_view
+    assert "method: 'POST'" not in passive_view
+
+    for marker in (
+        "observed", "not_observed", "inconclusive", "not_applicable",
+        "row.check_id", "row.weakness_id", "row.reason",
+        "row.evidence_id", "row.target_id", "row.version",
+        "No passive findings available",
+        "Could not load passive findings",
+        "not proof of exploitability or execution approval",
+        "const limit = 200",
+    ):
+        assert marker in passive_view

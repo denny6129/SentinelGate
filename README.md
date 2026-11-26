@@ -469,6 +469,14 @@ Malformed or unknown metadata versions are discarded from typed
 records and new executor audit events. Older evidence records
 remain compatible. Historical audit files are not rewritten.
 
+The existing dashboard provides a read-only **Passive Findings**
+view within the Audit Logs & Evidence Store Inspector. It summarizes
+the four outcome categories and lists check identifiers, reasons,
+target identifiers, evidence references and passive policy versions.
+The view is loaded on demand and displays at most 200 checks, with
+complete counts and the existing evidence inspector available for
+the full response.
+
 The existing `GET /api/v1/evidences` endpoint includes derived
 `passive_findings`. The findings are calculated from stored metadata
 using the same interpretation rules as offline observations.

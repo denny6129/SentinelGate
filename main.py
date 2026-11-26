@@ -2335,6 +2335,7 @@ _GUI_HTML = """<!DOCTYPE html>
           <button class="secondary" onclick="inspectCampaignMetrics()">Campaign Metrics</button>
           <button class="secondary" onclick="inspectCampaignRuns()">Campaign Runs</button>
           <button class="secondary" onclick="inspectMemoryEvidences()" data-i18n="btnTabEvidences">Active Session Evidences</button>
+          <button class="secondary" onclick="inspectPassiveFindings()">Passive Findings</button>
           <button class="secondary" onclick="inspectObserverEvents()" data-i18n="btnTabObserver">Observer Telemetry</button>
           <button class="secondary" onclick="inspectHealthJson()" data-i18n="btnTabHealth">Health Status JSON</button>
         </div>
@@ -3346,6 +3347,81 @@ _GUI_HTML = """<!DOCTYPE html>
 
       document.getElementById('jsonInspector').innerText =
         JSON.stringify(report, null, 2);
+    }
+
+    function formatPassiveFindings(data) {
+      if (!data || !Array.isArray(data.passive_findings)) {
+        throw new Error('Passive findings are unavailable');
+      }
+
+      const rows = data.passive_findings;
+      const counts = {
+        observed: 0, not_observed: 0,
+        inconclusive: 0, not_applicable: 0
+      };
+      const fields = ['check_id', 'weakness_id', 'target_id', 'evidence_id', 'reason'];
+
+      for (const row of rows) {
+        if (!row || typeof row.outcome !== 'string'
+            || !Object.prototype.hasOwnProperty.call(counts, row.outcome)
+            || !fields.every(key => typeof row[key] === 'string' && row[key].length > 0)
+            || !Number.isInteger(row.version) || row.version < 1) {
+          throw new Error('Invalid passive findings response');
+        }
+        counts[row.outcome] += 1;
+      }
+
+      const lines = [
+        'Snapshot: active session at request time',
+        'Passive indicators only; not proof of exploitability or execution approval.',
+        '',
+        `Checks: ${rows.length} | Observed: ${counts.observed} | Not observed: ${counts.not_observed}`,
+        `Inconclusive: ${counts.inconclusive} | Not applicable: ${counts.not_applicable}`,
+        ''
+      ];
+
+      if (!rows.length) {
+        lines.push('No passive findings available in this session.');
+      }
+
+      // Bound the rendered report without changing the total check counts.
+      const limit = 200;
+
+      for (const row of rows.slice(0, limit)) {
+        lines.push(
+          `${row.outcome.toUpperCase()} | ${row.check_id} | ${row.weakness_id}`,
+          `  Reason: ${row.reason}`,
+          `  Target: ${row.target_id} | Evidence: ${row.evidence_id} | Policy v${row.version}`,
+          ''
+        );
+      }
+
+      if (rows.length > limit) {
+        lines.push(`Showing first ${limit} of ${rows.length} checks. Use Active Session Evidences for the complete response.`);
+      }
+
+      return lines.join(String.fromCharCode(10));
+    }
+
+    async function inspectPassiveFindings() {
+      const title = document.getElementById('viewerTitle');
+      const viewer = document.getElementById('jsonInspector');
+
+      title.textContent = 'Passive Findings (read-only)';
+      viewer.textContent = 'Loading passive findings...';
+
+      try {
+        const res = await fetch('/api/v1/evidences', {cache: 'no-store'});
+        if (!res.ok) throw new Error('Evidence request failed');
+
+        const report = formatPassiveFindings(await res.json());
+
+        title.textContent = 'Passive Findings (read-only)';
+        viewer.textContent = report;
+      } catch (err) {
+        title.textContent = 'Passive Findings (read-only)';
+        viewer.textContent = 'Could not load passive findings. Refresh this view or check application status.';
+      }
     }
 
     async function inspectMemoryEvidences() {
