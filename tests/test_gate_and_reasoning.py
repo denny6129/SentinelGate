@@ -6734,7 +6734,7 @@ def test_sg_passive_framework_rejects_invalid_observations():
     import pytest
     from gate.passive_verification import ResponseObservation, evaluate_passive_check
 
-    for headers in ([], (("Bad Name", "value"),), (("X-Test", "a\nb"),),
+    for headers in ((("X-Test", "\x00"),), (("X-Test", "\x7f"),), [], (("Bad Name", "value"),), (("X-Test", "a\nb"),),
                     (("X-Test", "\ud800"),), (("X-Test", 1),),
                     (("X-Test", "a" * 8193),), (("X-Test", "x"),) * 129,
                     (("X-Test", "x" * 8192),) * 9):
@@ -6781,7 +6781,13 @@ def test_sg_passive_framework_is_detached_and_read_only(monkeypatch):
 
     result = evaluate_passive_check("html_nosniff", observation)
 
+    from contracts.schemas import PASSIVE_HEADER_TOKENS
+
+    assert "synthetic-secret" not in repr(observation)
     assert "synthetic-secret" not in str(asdict(result))
+
+    with pytest.raises(TypeError):
+        PASSIVE_HEADER_TOKENS["x-private"] = frozenset({"synthetic-secret"})
     assert not hasattr(result, "approved")
     assert not hasattr(result, "authorization")
 

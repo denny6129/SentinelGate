@@ -11,6 +11,7 @@ import re
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -899,7 +900,7 @@ class PluginDecision:
     plugin_id: str = ""
 
 
-PASSIVE_HEADER_TOKENS = {
+PASSIVE_HEADER_TOKENS = MappingProxyType({
     "content-type": frozenset({"text/html"}),
     "content-security-policy": frozenset(),
     "x-frame-options": frozenset({"deny", "sameorigin"}),
@@ -909,12 +910,31 @@ PASSIVE_HEADER_TOKENS = {
         "origin-when-cross-origin", "same-origin", "strict-origin",
         "strict-origin-when-cross-origin", "unsafe-url",
     }),
-}
+})
 
 
 _PASSIVE_MEDIA_TYPE = re.compile(
     r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 )
+
+
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+PASSIVE_HEADER_MAX_COUNT = 128
+PASSIVE_HEADER_MAX_BYTES = 65536
+
+
+def passive_header_size(name, value):
+    """Validate one raw header and return its UTF-8 byte contribution."""
+    if (type(name) is not str or len(name) > 128
+            or not _HEADER_NAME.fullmatch(name)
+            or type(value) is not str or len(value) > 8192
+            or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in value)):
+        raise ValueError("Invalid observation header")
+    try:
+        return len(name) + len(value.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("Invalid observation header") from None
 
 
 def summarize_passive_header(name, value):
@@ -977,7 +997,7 @@ def normalize_response_header_metadata(value):
             return None
 
         count += len(entries)
-        if count > 128:
+        if count > PASSIVE_HEADER_MAX_COUNT:
             return None
 
         if name == "content-type":

@@ -9,7 +9,8 @@ import requests
 from urllib3 import HTTPHeaderDict
 from contracts.schemas import (
     PASSIVE_HEADER_TOKENS as _PASSIVE_HEADER_TOKENS,
-    summarize_passive_header,
+    summarize_passive_header, passive_header_size,
+    PASSIVE_HEADER_MAX_COUNT, PASSIVE_HEADER_MAX_BYTES,
 )
 import ipaddress
 import os
@@ -426,21 +427,13 @@ def _capture_passive_headers(response):
         # The raw parsed collection retains repeated header occurrences.
         for value in raw_headers.getlist(name):
             count += 1
-
-            if (
-                count > 128
-                or type(value) is not str
-                or len(value) > 8192
-                or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in value)
-            ):
+            if count > PASSIVE_HEADER_MAX_COUNT:
                 return unavailable
-
             try:
-                size += len(name) + len(value.encode("utf-8"))
-            except UnicodeError:
+                size += passive_header_size(name, value)
+            except ValueError:
                 return unavailable
-
-            if size > 65536:
+            if size > PASSIVE_HEADER_MAX_BYTES:
                 return unavailable
 
             entries.append(summarize_passive_header(name, value))

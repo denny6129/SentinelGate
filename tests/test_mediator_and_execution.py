@@ -5051,6 +5051,8 @@ def test_sg_header_capture_incomplete_metadata():
     from execution.http_client import _capture_passive_headers
 
     responses = [
+        _sg_response_with_raw_headers([("Content-Type", "\x00")]),
+        _sg_response_with_raw_headers([("Content-Type", "\x7f")]),
         SimpleNamespace(headers={}),
         requests.Response(),
         _sg_response_with_raw_headers([

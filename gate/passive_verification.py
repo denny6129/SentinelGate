@@ -1,16 +1,15 @@
 """Offline checks of supplied response metadata; no execution authority."""
 
-from dataclasses import dataclass
-import re
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from contracts.schemas import (
-    EvidenceRecord, PASSIVE_HEADER_TOKENS,
+    EvidenceRecord, PASSIVE_HEADER_TOKENS, PASSIVE_HEADER_MAX_COUNT,
+    PASSIVE_HEADER_MAX_BYTES, passive_header_size,
     normalize_response_header_metadata, summarize_passive_header,
 )
 
 PASSIVE_VERSION = 3
-_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 @dataclass(frozen=True)
@@ -18,7 +17,7 @@ class ResponseObservation:
     target_id: str
     evidence_id: str
     status_code: int
-    headers: tuple[tuple[str, str], ...]
+    headers: tuple[tuple[str, str], ...] = field(repr=False)
     headers_complete: bool = False
 
     def __post_init__(self):
@@ -28,7 +27,7 @@ class ResponseObservation:
                 raise ValueError("Invalid observation identifier")
         if type(self.status_code) is not int or not 100 <= self.status_code <= 599:
             raise ValueError("Invalid observation status")
-        if type(self.headers) is not tuple or len(self.headers) > 128:
+        if type(self.headers) is not tuple or len(self.headers) > PASSIVE_HEADER_MAX_COUNT:
             raise ValueError("Invalid observation headers")
 
         if type(self.headers_complete) is not bool:
@@ -40,16 +39,8 @@ class ResponseObservation:
             if type(pair) is not tuple or len(pair) != 2:
                 raise ValueError("Invalid observation header")
             name, value = pair
-            if (type(name) is not str or len(name) > 128
-                    or not _HEADER_NAME.fullmatch(name)
-                    or type(value) is not str or len(value) > 8192
-                    or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in value)):
-                raise ValueError("Invalid observation header")
-            try:
-                total += len(name.encode("ascii")) + len(value.encode("utf-8"))
-            except UnicodeError:
-                raise ValueError("Invalid observation header") from None
-            if total > 65536:
+            total += passive_header_size(name, value)
+            if total > PASSIVE_HEADER_MAX_BYTES:
                 raise ValueError("Observation headers exceed limit")
             normalized.append((name.lower(), value))
         object.__setattr__(self, "headers", tuple(normalized))

@@ -435,7 +435,9 @@ other than unsafe-url means only that this specific concern was not
 observed, not that all referrer disclosure risks are eliminated.
 
 Duplicate or ambiguous header values receive conservative outcomes.
-Checks share the existing HTML applicability rules.
+Checks share HTML applicability rules and raw-header validation
+with the executor. The selected-header allowlist is read-only.
+Raw observations omit header values from their default representation.
 
 Passive policy version 3 requires `headers_complete=True`.
 Incomplete header observations produce inconclusive results.
