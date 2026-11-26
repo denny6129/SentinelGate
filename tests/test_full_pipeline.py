@@ -2215,6 +2215,8 @@ def test_sg_live_docker_network_isolation():
 
         info, = json.loads(docker("inspect", ids[0]))
         assert info["State"]["Running"]
+        # Startup must complete before isolation is assessed.
+        assert info["State"].get("Health", {}).get("Status") == "healthy"
 
         # The test does not need container environment variables.
         info.pop("Config", None)

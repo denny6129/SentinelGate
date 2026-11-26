@@ -2,6 +2,12 @@
 services:
   # Main application: Web UI, Groq, gate, mediator and HTTP executor.
   sentinelgate-core:
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client,json,sys;c=http.client.HTTPConnection('127.0.0.1',8000,timeout=3);c.request('GET','/health');r=c.getresponse();ok=r.status==200 and json.loads(r.read()).get('status')=='healthy';c.close();sys.exit(0 if ok else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
     build: .
     container_name: sentinelgate-core
     ports:
@@ -28,10 +34,17 @@ services:
       - assessment-net
       - provider-net
     depends_on:
-      - target-app
+      target-app:
+        condition: service_healthy
 
   # Local lab target; intentionally has no published host port.
   target-app:
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "const s=require('net').connect(3000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));s.setTimeout(3000,()=>{s.destroy();process.exit(1)});"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
     image: bkimminich/juice-shop:latest
     container_name: target-app
     cap_drop:

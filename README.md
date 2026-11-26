@@ -5,6 +5,46 @@ SentinelGate decouples LLM offensive reasoning from target execution by introduc
 
 ---
 
+## Local lab startup and readiness
+
+For the bundled authorized demonstration lab, install Docker Desktop
+with Docker Compose support and start the Docker engine. From the
+repository root, run:
+
+```powershell
+docker compose up -d --build --wait --wait-timeout 420
+```
+
+Docker waits for the target listener before starting SentinelGate,
+and then waits for the existing application health endpoint.
+A successful command indicates that both configured health checks
+have passed.
+
+Open the local dashboard at `http://127.0.0.1:8000`.
+
+```powershell
+docker compose ps
+```
+
+The core and target should both report healthy status.
+The target remains on the private assessment network and does
+not require a published host port.
+
+A clean default provider configuration can use deterministic mock
+mode without a paid model or external model request. Existing
+explicit operator provider settings are retained.
+
+To stop the demonstration without requesting volume deletion:
+
+```powershell
+docker compose down
+```
+
+Health checks are operational readiness indicators, not security
+assessments. A healthy target listener is not proof that a target
+is fully initialized for every application operation. The normal
+gate and authorization requirements remain mandatory.
+
 ## Architecture & Module Layout
 
 The system is engineered with strict decoupling between the pre-execution control plane and the execution runtime:
