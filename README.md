@@ -166,3 +166,44 @@ access Docker networks. Provider-side tools, application control
 endpoints and network egress require additional enforcement.
 
 Only assess explicitly authorized targets.
+
+## Explicit reasoning provider selection
+
+The demonstration runtime supports explicit JSON provider configuration through
+`SENTINELGATE_PROVIDER_CONFIG`. When supplied, this configuration takes
+precedence over legacy provider mode settings. Invalid explicit configuration
+is rejected rather than silently falling back to another provider.
+
+The graphical configuration interface cannot override an active explicit
+JSON provider configuration.
+
+Without explicit JSON configuration, the demonstration runtime uses
+the `LLM_PROVIDER_MODE` setting.
+
+- `mock`: deterministic offline reasoning (default).
+- `groq`: explicitly selected live Groq/OpenAI-compatible inference.
+
+An API key by itself does not enable live inference. Unknown provider
+modes and live mode without credentials fail closed.
+
+The graphical configuration interface saves the selected provider mode
+together with its model and target settings using atomic configuration
+file replacement.
+
+For a native demonstration session in PowerShell:
+
+```powershell
+$env:SENTINELGATE_MODE = "demo"
+$env:LLM_PROVIDER_MODE = "mock"
+py main.py
+```
+
+To enable live inference, explicitly select `groq` and supply the
+appropriate provider credentials through private configuration.
+
+Existing process environment variables take precedence over `.env`.
+Docker Compose forwards `LLM_PROVIDER_MODE` when explicitly configured.
+
+Configuration saved only inside a container is not guaranteed to
+survive container recreation. For reproducible deployments, maintain
+the desired mode and credentials in trusted host-side configuration.

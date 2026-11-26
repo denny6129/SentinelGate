@@ -839,7 +839,7 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operat
 
     for key in (
         "TARGET_PROFILE_ID", "TARGET_BASE_URL",
-        "LLM_MODEL", "AUDIT_RUN_LABEL",
+        "LLM_MODEL", "AUDIT_RUN_LABEL", "LLM_PROVIDER_MODE",
     ):
         monkeypatch.setenv(key, os.environ.get(key, ""))
 
@@ -861,6 +861,7 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operat
     assert main.mediator.execution_client is main.http_client
     assert main.mediator.profile is new_profile
     assert main.mediator._managed_execution is not None
+    assert os.environ["LLM_PROVIDER_MODE"] == "mock"
     assert main.http_client._execution_boundary is not None
 
     from execution.authorization import ExecutionAuthorizationError
@@ -1925,6 +1926,7 @@ def test_sg_atomic_configuration_file(tmp_path, monkeypatch):
     )
 
     values = {
+        "LLM_PROVIDER_MODE": "mock",
         "LLM_MODEL": "model with 'quote' and \\ slash",
         "LLM_API_KEY": "synthetic#key=value",
         "TARGET_PROFILE_ID": "test-profile",
@@ -2088,3 +2090,241 @@ def test_sg_atomic_configuration_failure_preserves_runtime(
         # Persistence failure must release the runtime lock.
         response = client.get("/api/v1/gui/status")
         assert response.status_code == 200, response.text
+
+
+def test_sg_explicit_provider_factory(monkeypatch):
+    from reasoning.llm_adapter import DeterministicMockLLMProvider
+
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", None)
+
+    calls = []
+    simulated_live_provider = object()
+
+    def simulated_live(**kwargs):
+        calls.append(kwargs)
+        return simulated_live_provider
+
+    monkeypatch.setattr(
+        main, "_instantiate_groq_adapter", simulated_live
+    )
+
+    monkeypatch.delenv("LLM_PROVIDER_MODE", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-test-key")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_MODEL", "synthetic-model")
+
+    profile = main.active_profile
+
+    # A credential must not silently enable live inference.
+    provider = main._build_llm_provider(profile)
+
+    assert isinstance(
+        provider._wrapped, DeterministicMockLLMProvider
+    )
+    assert not calls
+
+    monkeypatch.setenv("LLM_PROVIDER_MODE", "mock")
+
+    provider = main._build_llm_provider(profile)
+
+    assert isinstance(
+        provider._wrapped, DeterministicMockLLMProvider
+    )
+    assert not calls
+
+    # Explicit live configuration uses the selected adapter.
+    monkeypatch.setenv("LLM_PROVIDER_MODE", "groq")
+
+    provider = main._build_llm_provider(profile)
+
+    assert provider._wrapped is simulated_live_provider
+    assert calls == [{
+        "api_key": "synthetic-test-key",
+        "model": "synthetic-model",
+        "profile": profile,
+    }]
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="Missing LLM_API_KEY"):
+        main._build_llm_provider(profile)
+
+    for invalid in ("", "unknown", "automatic"):
+        monkeypatch.setenv("LLM_PROVIDER_MODE", invalid)
+
+        with pytest.raises(ValueError, match="Unsupported"):
+            main._build_llm_provider(profile)
+
+    assert len(calls) == 1
+
+    # An explicit trusted factory argument can select offline mode.
+    provider = main._build_llm_provider(
+        profile, mode="mock"
+    )
+
+    assert isinstance(
+        provider._wrapped, DeterministicMockLLMProvider
+    )
+    assert len(calls) == 1
+
+    # Explicit JSON takes priority over legacy mode settings.
+    monkeypatch.setattr(
+        main, "_PROVIDER_CONFIG_TEXT", '{"kind":"mock"}'
+    )
+
+    monkeypatch.setenv(
+        "LLM_PROVIDER_MODE", "invalid-legacy-mode"
+    )
+
+    provider = main._build_llm_provider(profile)
+
+    assert isinstance(
+        provider._wrapped, DeterministicMockLLMProvider
+    )
+
+    # An explicit configuration cannot be bypassed by a mode argument.
+    provider = main._build_llm_provider(
+        profile, mode="groq"
+    )
+
+    assert isinstance(
+        provider._wrapped, DeterministicMockLLMProvider
+    )
+
+    assert len(calls) == 1
+
+    for invalid in (
+        "",
+        "not json",
+        '{"kind":"mock","kind":"mock"}',
+        "[]",
+        " " * 16385,
+    ):
+        monkeypatch.setattr(
+            main, "_PROVIDER_CONFIG_TEXT", invalid
+        )
+
+        with pytest.raises(ValueError):
+            main._build_llm_provider(
+                profile, mode="mock"
+            )
+
+    assert len(calls) == 1
+
+
+def test_sg_explicit_provider_persistence(
+    tmp_path, monkeypatch, sg_operator_headers
+):
+    from dotenv import dotenv_values
+    from fastapi.testclient import TestClient
+    from reasoning.llm_adapter import DeterministicMockLLMProvider
+
+    import os
+
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", None)
+    monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+
+    for name in (
+        "active_profile",
+        "target_url",
+        "http_client",
+        "gate_pipeline",
+        "llm_provider",
+        "evidence_repo",
+        "mediator",
+    ):
+        monkeypatch.setattr(main, name, getattr(main, name))
+
+    for key in (
+        "LLM_PROVIDER_MODE",
+        "LLM_MODEL",
+        "LLM_API_KEY",
+        "OPENAI_API_KEY",
+        "TARGET_PROFILE_ID",
+        "TARGET_BASE_URL",
+        "AUDIT_RUN_LABEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    profile = main.active_profile
+
+    monkeypatch.setattr(
+        main,
+        "_selectable_profiles",
+        lambda: {profile.base_url: profile},
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Mock configuration attempted live initialization")
+
+    monkeypatch.setattr(
+        main, "_instantiate_groq_adapter", forbidden
+    )
+
+    monkeypatch.setenv(
+        "LLM_API_KEY", "synthetic-existing-key"
+    )
+
+    path = tmp_path / ".env"
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/v1/gui/config",
+            json={
+                "provider_mode": "mock",
+                "target_base_url": profile.base_url,
+                "model": "synthetic-model",
+                "api_key": "synthetic-saved-key",
+                "new_session": False,
+            },
+            headers=sg_operator_headers,
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["provider_mode"] == "mock"
+
+        assert isinstance(
+            main.llm_provider._wrapped,
+            DeterministicMockLLMProvider,
+        )
+
+        assert main.mediator._managed_execution is not None
+
+        saved = dotenv_values(path, interpolate=False)
+
+        assert saved["LLM_PROVIDER_MODE"] == "mock"
+        assert saved["LLM_API_KEY"] == "synthetic-saved-key"
+
+        previous_file = path.read_bytes()
+
+        response = client.post(
+            "/api/v1/gui/config",
+            json={
+                "provider_mode": "automatic",
+                "target_base_url": profile.base_url,
+            },
+            headers=sg_operator_headers,
+        )
+
+        assert response.status_code == 400
+        assert path.read_bytes() == previous_file
+        assert os.environ["LLM_PROVIDER_MODE"] == "mock"
+
+        # The persistent writer independently rejects unknown modes.
+        with pytest.raises(ValueError):
+            main._save_env_batch({
+                "LLM_PROVIDER_MODE": "automatic"
+            })
+
+        assert path.read_bytes() == previous_file
+
+    # Simulate loading the persisted settings into a fresh process.
+    for key, value in saved.items():
+        if value is not None:
+            monkeypatch.setenv(key, value)
+
+    recreated = main._build_llm_provider(profile)
+
+    assert isinstance(
+        recreated._wrapped, DeterministicMockLLMProvider
+    )

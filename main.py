@@ -180,9 +180,10 @@ def _instantiate_groq_adapter(api_key: str, model: str, profile: Any) -> ILLMPro
     return GroqLLMAdapter(api_key=api_key, model=model, profile=profile)
 
 
-def _build_llm_provider(profile=None) -> ILLMProvider:
-    # Build the LLM provider, passing the active profile so the prompt
-    # builder knows the correct target surface.
+def _build_llm_provider(
+    profile=None, *, mode=None, api_key=None, model=None
+) -> ILLMProvider:
+    # Explicit JSON configuration takes precedence.
     p = profile or active_profile
     if _PROVIDER_CONFIG_TEXT is not None:
         try:
@@ -194,15 +195,38 @@ def _build_llm_provider(profile=None) -> ILLMProvider:
         base_adapter = build_configured_provider(config, profile=p)
         return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
 
-    api_key = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
-    model = (os.getenv("LLM_MODEL") or "openai/gpt-oss-120b").strip()
+    p = profile if profile is not None else active_profile
 
-    if api_key:
-        base_adapter: ILLMProvider = _instantiate_groq_adapter(
-            api_key=api_key, model=model, profile=p
-        )
-    else:
+    selected = (
+        os.getenv("LLM_PROVIDER_MODE", "mock")
+        if mode is None else mode
+    )
+
+    if selected not in {"mock", "groq"}:
+        raise ValueError("Unsupported reasoning provider mode")
+
+    # Credentials alone must never activate a live provider.
+    if selected == "mock":
         base_adapter = DeterministicMockLLMProvider(profile=p)
+    else:
+        key = (
+            (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+            if api_key is None else api_key.strip()
+        )
+
+        if not key:
+            raise ValueError(
+                "Missing LLM_API_KEY. Enter a key or switch to Mock."
+            )
+
+        name = (
+            (os.getenv("LLM_MODEL") or "openai/gpt-oss-120b").strip()
+            if model is None else model
+        )
+
+        base_adapter = _instantiate_groq_adapter(
+            api_key=key, model=name, profile=p
+        )
 
     return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
 
@@ -243,6 +267,7 @@ def _save_env_batch(
     allowed = {
         "LLM_API_KEY",
         "LLM_MODEL",
+        "LLM_PROVIDER_MODE",
         "TARGET_PROFILE_ID",
         "TARGET_BASE_URL",
         "AUDIT_RUN_LABEL",
@@ -250,6 +275,12 @@ def _save_env_batch(
 
     if not values or not set(values).issubset(allowed):
         raise ValueError("Invalid configuration keys")
+
+    if (
+        "LLM_PROVIDER_MODE" in values
+        and values["LLM_PROVIDER_MODE"] not in ("mock", "groq")
+    ):
+        raise ValueError("Invalid reasoning provider mode")
 
     for value in values.values():
         if (
@@ -707,6 +738,7 @@ def get_gui_status() -> Dict[str, Any]:
 
     return {
         "adapter": adapter_name,
+        "provider_mode": os.getenv("LLM_PROVIDER_MODE", "mock"),
         "model": model_name,
         "breaker_state": breaker_state,
         "has_api_key": (bool(getattr(wrapped, "api_key", None)) if _PROVIDER_CONFIG_TEXT is not None
@@ -741,7 +773,10 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         raise HTTPException(409, detail="Provider configuration is operator-managed")
 
     provider_mode = str(
-        payload.get("provider_mode", "groq")
+        payload.get(
+            "provider_mode",
+            os.getenv("LLM_PROVIDER_MODE", "mock"),
+        )
     ).strip().lower()
     model = str(
         payload.get("model", "openai/gpt-oss-120b")
@@ -792,19 +827,11 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
             observers=[audit_observer],
         )
 
-        if provider_mode == "mock":
-            base_provider: ILLMProvider = (
-                DeterministicMockLLMProvider(profile=chosen_profile)
-            )
-        else:
-            base_provider = _instantiate_groq_adapter(
-                api_key=resolved_key,
-                model=model,
-                profile=chosen_profile,
-            )
-
-        next_provider = CircuitBreakerLLMDecorator(
-            wrapped_provider=base_provider
+        next_provider = _build_llm_provider(
+            profile=chosen_profile,
+            mode=provider_mode,
+            api_key=resolved_key,
+            model=model,
         )
 
         next_repo = (
@@ -829,6 +856,7 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
     settings = {
         "LLM_MODEL": model,
+        "LLM_PROVIDER_MODE": provider_mode,
         "TARGET_PROFILE_ID": chosen_profile.target_id,
         "TARGET_BASE_URL": new_target,
     }
@@ -1962,7 +1990,7 @@ _GUI_HTML = """<!DOCTYPE html>
         </div>
         <select id="providerMode">
           <option value="groq" data-i18n="optLiveLlm">Live LLM API (Groq / OpenAI-Compatible)</option>
-          <option value="mock" data-i18n="optMockLlm">Offline Deterministic Mock Provider</option>
+          <option value="mock" selected data-i18n="optMockLlm">Offline Deterministic Mock Provider</option>
         </select>
 
         <div class="label-row">
@@ -2807,7 +2835,7 @@ _GUI_HTML = """<!DOCTYPE html>
         modelSel.value = s.model;
       }
       document.getElementById('customModelInput').value = s.model;
-      document.getElementById('providerMode').value = s.adapter.includes('Mock') ? 'mock' : 'groq';
+      document.getElementById('providerMode').value = s.provider_mode;
 
       const targetSel = document.getElementById('targetSelect');
       const permitted = s.allowed_targets || [];
