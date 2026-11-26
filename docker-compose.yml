@@ -7,6 +7,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      - SG_TRUSTED_PROVIDER_URLS=${SG_TRUSTED_PROVIDER_URLS:-[]}
+      - SENTINELGATE_PROVIDER_CONFIG
       - SENTINELGATE_MODE=demo
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_PROVIDER_MODE

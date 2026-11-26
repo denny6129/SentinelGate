@@ -180,6 +180,66 @@ def _instantiate_groq_adapter(api_key: str, model: str, profile: Any) -> ILLMPro
     return GroqLLMAdapter(api_key=api_key, model=model, profile=profile)
 
 
+def _validate_runtime_provider_destination(config):
+    """Apply the independent operator endpoint policy before SDK creation."""
+    import json
+    from urllib.parse import urlsplit
+
+    policy = os.environ.get("SG_TRUSTED_PROVIDER_URLS")
+
+    # Standalone use remains compatible unless the operator enables the policy.
+    # Mock mode does not communicate with a provider endpoint.
+    if policy is None or (type(config) is dict and config.get("kind") == "mock"):
+        return config
+
+    def valid_url(value):
+        if (type(value) is not str or not 1 <= len(value) <= 2048
+                or not value.isascii()
+                or any(ord(c) <= 32 or ord(c) == 127 for c in value)
+                or any(c in value for c in "?#\\")):
+            return False
+
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+
+            return (
+                bool(parsed.hostname)
+                and parsed.username is None
+                and parsed.password is None
+                and (port is None or 1 <= port <= 65535)
+                and (
+                    parsed.scheme == "https"
+                    or (
+                        parsed.scheme == "http"
+                        and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                    )
+                )
+            )
+        except ValueError:
+            return False
+
+    if len(policy) > 16384:
+        raise ValueError("Invalid trusted provider endpoint policy")
+
+    try:
+        allowed = json.loads(policy)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid trusted provider endpoint policy") from None
+
+    if (type(allowed) is not list or len(allowed) > 32
+            or not all(valid_url(url) for url in allowed)
+            or len(set(allowed)) != len(allowed)):
+        raise ValueError("Invalid trusted provider endpoint policy")
+
+    if (type(config) is not dict
+            or not valid_url(config.get("base_url"))
+            or config["base_url"] not in allowed):
+        raise ValueError("Provider endpoint is not explicitly trusted")
+
+    return config
+
+
 def _build_llm_provider(
     profile=None, *, mode=None, api_key=None, model=None
 ) -> ILLMProvider:
@@ -192,7 +252,7 @@ def _build_llm_provider(
             config = _load_model_json(_PROVIDER_CONFIG_TEXT)
         except (ValueError, RecursionError):
             raise ValueError("Invalid SENTINELGATE_PROVIDER_CONFIG") from None
-        base_adapter = build_configured_provider(config, profile=p)
+        base_adapter = build_configured_provider(_validate_runtime_provider_destination(config), profile=p)
         return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
 
     p = profile if profile is not None else active_profile

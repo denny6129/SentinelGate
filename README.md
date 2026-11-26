@@ -502,3 +502,32 @@ replace, network isolation and assessment execution authorization.
 
 Custom providers require an independently trusted network destination.
 Separate hostnames alone do not establish network isolation.
+
+### Trusted provider destinations
+
+The Docker deployment sets `SG_TRUSTED_PROVIDER_URLS` to `[]` by
+default. Custom providers configured through the operator-managed
+`SENTINELGATE_PROVIDER_CONFIG` require an exact endpoint match in
+this independent JSON allowlist.
+
+For example, an operator can set the following environment value
+before starting the deployment:
+
+```text
+SG_TRUSTED_PROVIDER_URLS=["https://provider.example.test/v1"]
+```
+
+The example hostname is illustrative. Replace it with the exact
+trusted provider endpoint. Credentials remain separate from this
+allowlist.
+
+The named Groq preset retains its designated endpoint restriction.
+Mock mode does not need a provider endpoint. Standalone Python
+operation retains its existing operator-managed configuration
+unless the trusted endpoint policy is explicitly enabled.
+
+This is a destination configuration policy, not a network firewall.
+DNS aliases, shared IP addresses and provider-side network access
+require independent deployment controls. The application must not
+be described as fully network-isolated on the basis of this
+allowlist alone.

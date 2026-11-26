@@ -5377,3 +5377,92 @@ def test_sg_header_evidence_rejects_invalid_metadata(tmp_path):
 
     assert result["result"] == "execution_failed"
     assert repo.get_evidence_records() == []
+
+
+def test_sg_trusted_provider_destination_policy(monkeypatch):
+    import json
+    import pytest
+    import main
+
+    endpoint = "https://provider.example.test/v1"
+
+    config = {
+        "kind": "openai-compatible",
+        "base_url": endpoint,
+        "model": "synthetic-model",
+        "credential_env": "SG_SYNTHETIC_PROVIDER_KEY",
+    }
+
+    validate = main._validate_runtime_provider_destination
+
+    # Existing standalone operator-managed configuration remains compatible.
+    monkeypatch.delenv("SG_TRUSTED_PROVIDER_URLS", raising=False)
+    assert validate(config) is config
+
+    invalid_policies = (
+        "",
+        "{}",
+        "null",
+        "[null]",
+        "[" * 1000,
+        json.dumps([endpoint, endpoint]),
+        json.dumps(["http://remote.example.test/v1"]),
+        json.dumps(["https://user:secret@provider.example.test/v1"]),
+        json.dumps(["https://provider.example.test:0/v1"]),
+        json.dumps(["https://provider.example.test/v1?key=x"]),
+        json.dumps(["https://provider.example.test/v1#fragment"]),
+    )
+
+    for policy in invalid_policies:
+        monkeypatch.setenv("SG_TRUSTED_PROVIDER_URLS", policy)
+
+        with pytest.raises(ValueError, match="Invalid trusted provider"):
+            validate(config)
+
+    monkeypatch.setenv("SG_TRUSTED_PROVIDER_URLS", "[]")
+
+    with pytest.raises(ValueError, match="not explicitly trusted"):
+        validate(config)
+
+    mock_config = {"kind": "mock"}
+    assert validate(mock_config) is mock_config
+
+    monkeypatch.setenv(
+        "SG_TRUSTED_PROVIDER_URLS", json.dumps([endpoint])
+    )
+
+    assert validate(config) is config
+
+    for url in (
+        endpoint + "/",
+        "https://other.example.test/v1",
+        "https://provider.example.test:8443/v1",
+    ):
+        with pytest.raises(ValueError, match="not explicitly trusted"):
+            validate({**config, "base_url": url})
+
+    # Verify the actual application factory cannot be reached on denial.
+    calls = []
+
+    def fake_factory(*args, **kwargs):
+        calls.append((args, kwargs))
+        return main.DeterministicMockLLMProvider(
+            profile=main.active_profile
+        )
+
+    monkeypatch.setattr(main, "build_configured_provider", fake_factory)
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", json.dumps(config))
+
+    monkeypatch.setenv("SG_TRUSTED_PROVIDER_URLS", "[]")
+
+    with pytest.raises(ValueError, match="not explicitly trusted"):
+        main._build_llm_provider(main.active_profile)
+
+    assert calls == []
+
+    monkeypatch.setenv(
+        "SG_TRUSTED_PROVIDER_URLS", json.dumps([endpoint])
+    )
+
+    main._build_llm_provider(main.active_profile)
+    assert len(calls) == 1
