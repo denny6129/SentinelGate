@@ -6305,3 +6305,113 @@ def test_sg_taxonomy_does_not_register_or_authorize_strategies(profile):
         assert verdict.failed_stage == "VulnerabilityStrategyFilter"
 
     assert StrategyRegistry.list_all() == before
+
+
+def test_sg_cwe_catalog_reference_consistency():
+    from gate.taxonomy import classify_weakness, _CATALOG
+
+    cases = {
+        "SQL injection": "CWE-89",
+        "XSS": "CWE-79",
+        "Path traversal": "CWE-22",
+        "CSRF": "CWE-352",
+        "SSRF": "CWE-918",
+        "Open redirect": "CWE-601",
+        "XXE": "CWE-611",
+        "Insecure deserialization": "CWE-502",
+    }
+
+    for label, reference in cases.items():
+        result = classify_weakness(label)
+
+        assert result.status == "known"
+        assert result.cwe_ids == (reference,)
+        assert result.cwe_mapping == "direct"
+        assert result.taxonomy_version == 2
+
+        assert classify_weakness(reference) == result
+        assert classify_weakness(reference.lower()) == result
+
+    entries = {
+        item.identifier: item for item in _CATALOG.values()
+    }
+
+    assert len(entries) == 31
+
+    for item in entries.values():
+        assert len(item.cwe_ids) == 1
+        assert item.cwe_mapping in ("direct", "related")
+        assert classify_weakness(item.identifier) == item
+
+    assert not classify_weakness("NONE").cwe_ids
+    assert not classify_weakness("future weakness").cwe_ids
+
+
+def test_sg_cwe_ambiguous_and_unmapped_references():
+    from gate.taxonomy import classify_weakness
+
+    cases = [
+        ("NoSQL injection", "CWE-943"),
+        ("LFI", "CWE-98"),
+        ("RFI", "CWE-98"),
+        ("IDOR", "CWE-639"),
+    ]
+
+    for label, reference in cases:
+        result = classify_weakness(label)
+
+        assert result.status == "known"
+        assert result.cwe_mapping == "related"
+        assert result.cwe_ids == (reference,)
+
+        unresolved = classify_weakness(reference)
+
+        assert unresolved.status == "unknown"
+        assert unresolved.cwe_mapping == "unmapped"
+        assert unresolved.cwe_ids == (reference,)
+        assert unresolved.identifier != result.identifier
+
+    assert (
+        classify_weakness("LFI").identifier
+        != classify_weakness("RFI").identifier
+    )
+
+    unknown = classify_weakness("CWE-999999")
+
+    assert unknown.identifier == "cwe_999999"
+    assert unknown.status == "unknown"
+    assert unknown.cwe_ids == ("CWE-999999",)
+    assert classify_weakness(unknown.identifier) == unknown
+
+
+def test_sg_cwe_identifier_validation_and_policy_independence():
+    from gate.taxonomy import classify_weakness, normalize_cwe_id
+    from gate.strategies import StrategyRegistry
+
+    before = StrategyRegistry.list_all()
+
+    for label in ("CWE-89", "cwe_89", "cwe 89", " CWE-89 "):
+        assert normalize_cwe_id(label) == "CWE-89"
+
+    for label in (
+        None, True, 89, {}, [], "", "89",
+        "CWE-0", "CWE-089", "CWE--89",
+        "CWE-89\n", "CWE-89\x00",
+        "CWE-89/22", "CWE-1234567890",
+    ):
+        with pytest.raises(ValueError, match="Invalid CWE identifier"):
+            normalize_cwe_id(label)
+
+    for label in (
+        "CWE-918",
+        "CWE-352",
+        "CWE-611",
+        "CWE-98",
+        "CWE-943",
+        "CWE-999999",
+    ):
+        result = classify_weakness(label)
+
+        assert not StrategyRegistry.has_strategy(result.identifier)
+
+    assert StrategyRegistry.list_all() == before

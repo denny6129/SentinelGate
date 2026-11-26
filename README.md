@@ -294,3 +294,34 @@ registration remain the independent execution boundary.
 This increment introduces the descriptive catalog without modifying
 legacy proposal normalization. CWE mapping and integration with
 the canonical proposal contract are subsequent changes.
+
+### Standard weakness references
+
+Taxonomy version 2 associates recognized weakness categories with
+curated Common Weakness Enumeration (CWE) references.
+
+The classification includes:
+
+- `cwe_ids`: immutable tuple of descriptive CWE identifiers.
+- `cwe_mapping`: `direct`, `related` or `unmapped`.
+
+Direct references permit reverse lookup when the catalog defines
+an unambiguous corresponding weakness. Related references are
+descriptive only and cannot automatically resolve to a strategy.
+
+For example, CWE-89 resolves to SQL injection, while CWE-98 does
+not automatically choose between local and remote file inclusion.
+
+Broad CWE categories and related references must not be treated as
+confirmed root causes. Unknown CWE identifiers are retained as
+unmapped metadata rather than silently converted into a known
+weakness.
+
+The reference catalog is curated for SentinelGate, not a complete
+copy of MITRE CWE. Reference existence and suitability for an
+individual confirmed finding are separate validation concerns.
+
+Reference source: https://cwe.mitre.org/
+
+This update does not modify the live proposal contract, register
+verification strategies or authorize additional HTTP operations.

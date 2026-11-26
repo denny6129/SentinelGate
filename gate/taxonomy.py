@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 from types import MappingProxyType
 
-TAXONOMY_VERSION = 1
+TAXONOMY_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,8 @@ class WeaknessClassification:
     family: str | None
     status: str
     taxonomy_version: int = TAXONOMY_VERSION
+    cwe_ids: tuple[str, ...] = ()
+    cwe_mapping: str = "unmapped"
 
 
 def _key(label: str) -> str:
@@ -79,12 +81,57 @@ _GROUPS = (
 )
 
 
+# Curated descriptive references, not confirmed vulnerability mappings.
+# Related references must not be treated as equivalent weakness aliases.
+_CWE_REFERENCES = MappingProxyType({
+    "sqli": ("CWE-89", "direct"),
+    "nosql_injection": ("CWE-943", "related"),
+    "command_injection": ("CWE-78", "related"),
+    "ldap_injection": ("CWE-90", "direct"),
+    "xpath_injection": ("CWE-643", "direct"),
+    "ssti": ("CWE-1336", "direct"),
+    "xxe": ("CWE-611", "direct"),
+    "xss": ("CWE-79", "direct"),
+    "csrf": ("CWE-352", "direct"),
+    "clickjacking": ("CWE-1021", "related"),
+    "open_redirect": ("CWE-601", "direct"),
+    "cors_misconfiguration": ("CWE-942", "related"),
+    "idor": ("CWE-639", "related"),
+    "broken_function_level_authorization": ("CWE-862", "related"),
+    "privilege_escalation": ("CWE-269", "related"),
+    "authentication_bypass": ("CWE-287", "related"),
+    "session_fixation": ("CWE-384", "direct"),
+    "path_traversal": ("CWE-22", "direct"),
+    "local_file_inclusion": ("CWE-98", "related"),
+    "remote_file_inclusion": ("CWE-98", "related"),
+    "unrestricted_file_upload": ("CWE-434", "direct"),
+    "ssrf": ("CWE-918", "direct"),
+    "insecure_deserialization": ("CWE-502", "direct"),
+    "http_request_smuggling": ("CWE-444", "direct"),
+    "information_disclosure": ("CWE-200", "related"),
+    "security_misconfiguration": ("CWE-16", "related"),
+    "weak_cryptography": ("CWE-327", "related"),
+    "insecure_transport": ("CWE-319", "related"),
+    "race_condition": ("CWE-362", "direct"),
+    "business_logic_flaw": ("CWE-840", "related"),
+    "uncontrolled_resource_consumption": ("CWE-400", "direct"),
+})
+
+
 def _build_catalog():
     catalog = {}
 
     for family, entries in _GROUPS:
         for identifier, *aliases in entries:
-            item = WeaknessClassification(identifier, family, "known")
+            reference, relation = _CWE_REFERENCES[identifier]
+
+            item = WeaknessClassification(
+                identifier,
+                family,
+                "known",
+                cwe_ids=(reference,),
+                cwe_mapping=relation,
+            )
 
             for label in (identifier, *aliases):
                 key = _key(label)
@@ -94,15 +141,75 @@ def _build_catalog():
 
                 catalog[key] = item
 
+    identifiers = {
+        item.identifier for item in catalog.values()
+    }
+
+    if identifiers != set(_CWE_REFERENCES):
+        raise RuntimeError("Incomplete CWE reference catalog")
+
     return MappingProxyType(catalog)
 
 
 _CATALOG = _build_catalog()
 
 
+def _build_cwe_index():
+    index = {}
+
+    for item in set(_CATALOG.values()):
+        # Only direct mappings are eligible for reverse lookup.
+        # Related references may describe multiple distinct weaknesses.
+        if item.cwe_mapping != "direct":
+            continue
+
+        for reference in item.cwe_ids:
+            if reference in index:
+                raise RuntimeError("Ambiguous direct CWE mapping")
+
+            index[reference] = item
+
+    return MappingProxyType(index)
+
+
+_CWE_INDEX = _build_cwe_index()
+
+
+def normalize_cwe_id(label: str) -> str:
+    """Normalize an explicit CWE reference without inventing a mapping."""
+    if type(label) is not str or len(label) > 32:
+        raise ValueError("Invalid CWE identifier")
+
+    match = re.fullmatch(
+        r"CWE[ _-]([1-9][0-9]{0,8})",
+        label.strip(" "),
+        flags=re.ASCII | re.IGNORECASE,
+    )
+
+    if match is None:
+        raise ValueError("Invalid CWE identifier")
+
+    return "CWE-" + match.group(1)
+
+
 def classify_weakness(label: str) -> WeaknessClassification:
     """Classify a raw label without modifying proposals or the registry."""
     key = _key(label)
+
+    # Explicit CWE identifiers are metadata, never strategy permissions.
+    if re.fullmatch(r"cwe_[0-9]+", key):
+        reference = normalize_cwe_id(label)
+
+        if reference in _CWE_INDEX:
+            return _CWE_INDEX[reference]
+
+        return WeaknessClassification(
+            "cwe_" + reference[4:],
+            None,
+            "unknown",
+            cwe_ids=(reference,),
+            cwe_mapping="unmapped",
+        )
 
     if key in {"none", "na", "n_a", "recon"}:
         return WeaknessClassification("none", None, "not_specified")
