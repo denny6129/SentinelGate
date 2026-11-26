@@ -1,5 +1,6 @@
 """Coordinate reasoning, gate approval, execution and audit evidence."""
 
+import json
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -263,6 +264,34 @@ class PipelineMediator:
                         "Managed request must use the approved URL"
                     )
 
+                # Independently derive the approved request parameters.
+                approved_payload = proposal.raw_payload
+                if proposal.param_location == ParamLocation.PATH:
+                    approved_payload = {}
+                elif not approved_payload:
+                    approved_payload = (
+                        {proposal.parameter: proposal.payload}
+                        if proposal.parameter and proposal.payload
+                        else {}
+                    )
+
+                # JSON preserves value types and mapping order for comparison.
+                def encode_payload(value):
+                    return json.dumps(
+                        value, ensure_ascii=False, allow_nan=False,
+                        separators=(",", ":"),
+                    )
+
+                if (
+                    type(request_payload) is not dict
+                    or encode_payload(request_payload)
+                    != encode_payload(approved_payload)
+                ):
+                    raise ExecutionAuthorizationError(
+                        "Prepared payload differs from approved proposal"
+                    )
+
+                request["payload"] = approved_payload
                 dispatch = {
                     "authorization": authority.issue(
                         verdict,

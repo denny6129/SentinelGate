@@ -4877,3 +4877,102 @@ def test_sg_runtime_api_managed_transport(
             assert response.status_code == 200, response.text
             assert response.json()["target_online"] is None
             assert len(session.calls) == 1
+
+
+def test_sg_approved_payload_rejects_unapproved_parameters(
+    tmp_path, profile, monkeypatch
+):
+    mediator, executor, session, repo = _sg_bound_mediator(tmp_path, profile)
+    proposal = _sg_bound_proposal(profile)
+
+    monkeypatch.setattr(
+        mediator, "_prepare_execution_target",
+        lambda action: (action.target_url, {"marker": "unapproved"}),
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "execution_failed", result
+    assert result["verdict"]["approved"] is True
+    assert "Prepared payload differs" in result["reason"]
+    assert not session.calls
+    assert not repo.get_evidence_records()
+    assert proposal.raw_payload == {}
+    assert proposal.payload == ""
+
+
+def test_sg_approved_payload_preserves_exact_mapping(
+    tmp_path, profile, monkeypatch
+):
+    from copy import deepcopy
+
+    approved = {"marker": "plain", "count": 1}
+
+    altered_payloads = [
+        {"marker": "changed", "count": 1},
+        {"marker": "plain", "count": True},
+        {"marker": "plain", "count": 1.0},
+        {"count": 1, "marker": "plain"},
+        {"marker": "plain"},
+        {"marker": "plain", "count": 1, "extra": "value"},
+        {},
+    ]
+
+    for index, altered in enumerate(altered_payloads):
+        folder = tmp_path / f"altered-{index}"
+        folder.mkdir()
+
+        mediator, executor, session, repo = _sg_bound_mediator(folder, profile)
+
+        proposal = _sg_bound_proposal(
+            profile,
+            proposal_id=f"payload-integrity-{index}",
+            parameter="marker",
+            payload=deepcopy(approved),
+        )
+
+        digest = proposal.integrity_digest()
+
+        with monkeypatch.context() as guarded:
+            guarded.setattr(
+                mediator, "_prepare_execution_target",
+                lambda action: (action.target_url, deepcopy(altered)),
+            )
+
+            result = mediator.evaluate_and_execute(proposal)
+
+        assert result["result"] == "execution_failed", result
+        assert result["verdict"]["approved"] is True
+        assert "Prepared payload differs" in result["reason"]
+        assert not session.calls
+        assert not repo.get_evidence_records()
+        assert proposal.integrity_digest() == digest
+        assert proposal.raw_payload == approved
+
+    # Positive control uses the genuine preparation and recording transport.
+    folder = tmp_path / "unchanged"
+    folder.mkdir()
+
+    mediator, executor, session, repo = _sg_bound_mediator(folder, profile)
+
+    proposal = _sg_bound_proposal(
+        profile,
+        proposal_id="payload-integrity-positive",
+        parameter="marker",
+        payload=deepcopy(approved),
+    )
+
+    result = mediator.evaluate_and_execute(proposal)
+
+    assert result["result"] == "success", result
+    assert len(session.calls) == 1
+    assert len(repo.get_evidence_records()) == 1
+
+    method, url, options = session.calls[0]
+
+    assert method == "GET"
+    assert url == proposal.target_url
+    assert options["params"] == approved
+    assert list(options["params"]) == list(approved)
+    assert type(options["params"]["count"]) is int
+    assert options["allow_redirects"] is False
