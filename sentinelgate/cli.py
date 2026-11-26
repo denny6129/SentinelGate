@@ -123,6 +123,13 @@ def _add_experiment_commands(commands):
 
 
 def main(argv=None):
+    # Session operations retain their existing parser and safeguards.
+    import sys
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["session"]:
+        from reporting.session_cli import main as session_main
+        return session_main(argv[1:])
+
     parser = argparse.ArgumentParser(prog="sentinelgate")
 
     try:
@@ -132,6 +139,7 @@ def main(argv=None):
 
     parser.add_argument("--version", action="version", version="%(prog)s " + release)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("session", help="Manage saved audit sessions")
 
     profile = commands.add_parser("profile", help="Inspect authorized target profiles")
     profile_commands = profile.add_subparsers(dest="operation", required=True)

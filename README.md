@@ -483,3 +483,9 @@ authenticated HTTP responses or confirmed exploitable vulnerabilities.
 
 Transport-specific and cookie checks require additional observation
 metadata and are not inferred from the current contract.
+
+Saved audit sessions can also be managed through
+`python -m sentinelgate.cli session` with the existing
+`list`, `verify` and `seal` commands.
+Sealing still requires `--confirm-seal`.
+The original session CLI remains compatible.

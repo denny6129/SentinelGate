@@ -2402,3 +2402,58 @@ def test_sg_capabilities_discovery_api_is_passive(monkeypatch):
             assert repeated.json() == body
 
     assert StrategyRegistry.list_all() == registered
+
+
+def test_sg_operator_session_cli_uses_existing_implementation(monkeypatch, capsys):
+    import pytest
+    from sentinelgate import cli
+    from reporting import session_cli
+
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(["--help"])
+
+    assert help_exit.value.code == 0
+    help_text = capsys.readouterr().out
+
+    for command in ("session", "evaluate", "profile", "compare", "experiment", "replay"):
+        assert command in help_text
+
+    with pytest.raises(SystemExit) as profile_help:
+        cli.main(["profile", "--help"])
+
+    assert profile_help.value.code == 0
+    assert "validate" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as session_help:
+        cli.main(["session", "--help"])
+
+    assert session_help.value.code == 0
+    help_text = capsys.readouterr().out
+
+    for command in ("list", "verify", "seal"):
+        assert command in help_text
+
+    # Missing confirmation must fail before touching the audit directory.
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["session", "seal", "example-session"])
+
+    assert refused.value.code == 2
+    assert "--confirm-seal" in capsys.readouterr().err
+
+    calls = []
+
+    def delegated(argv):
+        calls.append(argv)
+        return 7
+
+    monkeypatch.setattr(session_cli, "main", delegated)
+
+    for args in (
+        ["list"],
+        ["verify", "example-session"],
+        ["seal", "example-session", "--confirm-seal"],
+    ):
+        assert cli.main(["session", *args]) == 7
+        assert calls[-1] == args
+
+    assert len(calls) == 3
