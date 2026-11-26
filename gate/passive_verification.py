@@ -4,7 +4,12 @@ from dataclasses import dataclass
 import re
 from types import MappingProxyType
 
-PASSIVE_VERSION = 2
+from contracts.schemas import (
+    EvidenceRecord, PASSIVE_HEADER_TOKENS,
+    normalize_response_header_metadata, summarize_passive_header,
+)
+
+PASSIVE_VERSION = 3
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
@@ -71,84 +76,74 @@ class PassiveResult:
     version: int = PASSIVE_VERSION
 
 
-def _html_applicability(observation):
-    if not 200 <= observation.status_code < 300:
+def _html_applicability(status, fields):
+    if not 200 <= status < 300:
         return "not_applicable", "NOT_SUCCESSFUL_RESPONSE"
-
-    if observation.status_code in (204, 205):
+    if status in (204, 205):
         return "not_applicable", "NO_RESPONSE_CONTENT"
-    if observation.status_code == 206:
+    if status == 206:
         return "inconclusive", "PARTIAL_RESPONSE"
-    if not observation.headers_complete:
+    if fields is None:
         return "inconclusive", "HEADERS_INCOMPLETE"
 
-    types = observation.values("content-type")
-    if len(types) != 1 or "," in types[0]:
+    types = fields["content-type"]
+    if (len(types) != 1 or types[0]["shape"] != "single"
+            or types[0]["token"] not in {"text/html", "other_media_type"}):
         return "inconclusive", "CONTENT_TYPE_UNCLEAR"
-    media = types[0].split(";", 1)[0].strip(" \t")
-    major, _, minor = media.partition("/")
-    if not (_HEADER_NAME.fullmatch(major) and _HEADER_NAME.fullmatch(minor)):
-        return "inconclusive", "CONTENT_TYPE_UNCLEAR"
-    if media.lower() != "text/html":
+    if types[0]["token"] != "text/html":
         return "not_applicable", "NOT_HTML_RESPONSE"
-
     return None
 
 
-def _protection_header(observation, name, allowed, prefix, invalid_reason):
-    values = observation.values(name)
-    if not values:
+def _ambiguous(entries):
+    return len(entries) != 1 or entries[0]["shape"] == "comma_separated"
+
+
+def _protection_header(fields, name, prefix, invalid_reason):
+    entries = fields[name]
+    if not entries:
         return "observed", prefix + "_MISSING"
-    if len(values) != 1 or "," in values[0]:
+    if _ambiguous(entries):
         return "inconclusive", prefix + "_AMBIGUOUS"
-    value = values[0].strip(" \t")
-    if not value.isascii() or value.lower() not in allowed:
+    if entries[0]["token"] is None:
         return "observed", invalid_reason
     return "not_observed", prefix + "_PRESENT"
 
 
-def _nosniff(observation):
-    return _protection_header(observation, "x-content-type-options",
-                              {"nosniff"}, "NOSNIFF_HEADER", "NOSNIFF_HEADER_UNEXPECTED")
+def _nosniff(fields):
+    return _protection_header(fields, "x-content-type-options",
+                              "NOSNIFF_HEADER", "NOSNIFF_HEADER_UNEXPECTED")
 
 
-def _csp(observation):
-    values = observation.values("content-security-policy")
-    if not values:
+def _csp(fields):
+    entries = fields["content-security-policy"]
+    if not entries:
         return "observed", "CSP_HEADER_MISSING"
-    if len(values) != 1 or "," in values[0]:
+    if _ambiguous(entries):
         return "inconclusive", "CSP_HEADER_AMBIGUOUS"
-    if not values[0].strip():
+    if entries[0]["shape"] == "empty":
         return "observed", "CSP_HEADER_EMPTY"
-    # This is a presence check, not a CSP directive validator.
     return "not_observed", "CSP_HEADER_PRESENT"
 
 
-def _frame_protection(observation):
-    # An enforced CSP may supersede X-Frame-Options. Do not infer
-    # effective framing rules without a full CSP evaluator.
-    if observation.values("content-security-policy"):
+def _frame_protection(fields):
+    # Effective framing rules require CSP directive analysis.
+    if fields["content-security-policy"]:
         return "inconclusive", "FRAME_CSP_REQUIRES_ANALYSIS"
+    return _protection_header(fields, "x-frame-options",
+                              "FRAME_HEADER", "FRAME_HEADER_UNSUPPORTED")
 
-    return _protection_header(observation, "x-frame-options",
-                              {"deny", "sameorigin"}, "FRAME_HEADER", "FRAME_HEADER_UNSUPPORTED")
 
-
-def _referrer_policy(observation):
-    values = observation.values("referrer-policy")
-    if not values:
+def _referrer_policy(fields):
+    entries = fields["referrer-policy"]
+    if not entries:
         return "inconclusive", "REFERRER_POLICY_UNSPECIFIED"
-    if len(values) != 1 or "," in values[0]:
+    if _ambiguous(entries):
         return "inconclusive", "REFERRER_POLICY_AMBIGUOUS"
-
-    policy = values[0].strip(" \t")
-    if policy == "unsafe-url":
+    token = entries[0]["token"]
+    if token == "unsafe-url":
         return "observed", "REFERRER_UNSAFE_URL"
-    if policy in {
-        "no-referrer", "no-referrer-when-downgrade", "origin",
-        "origin-when-cross-origin", "same-origin", "strict-origin",
-        "strict-origin-when-cross-origin",
-    }:
+    if token is not None:
         return "not_observed", "REFERRER_UNSAFE_URL_NOT_DECLARED"
     return "inconclusive", "REFERRER_POLICY_UNRECOGNIZED"
 
@@ -182,7 +177,40 @@ def evaluate_passive_check(check_id, observation):
         raise ValueError("Unknown passive check")
     if type(observation) is not ResponseObservation:
         raise ValueError("Invalid response observation")
+    fields = None
+    if observation.headers_complete:
+        fields = {
+            name: [summarize_passive_header(name, value)
+                   for value in observation.values(name)]
+            for name in PASSIVE_HEADER_TOKENS
+        }
+    return _evaluate_summary(check_id, observation, fields)
+
+
+def _evaluate_summary(check_id, observation, fields, *, head=False):
     descriptor, evaluate = _CHECKS[check_id]
-    outcome, reason = _html_applicability(observation) or evaluate(observation)
+    excluded = (("not_applicable", "HEAD_RESPONSE") if head else
+                _html_applicability(observation.status_code, fields))
+    outcome, reason = excluded or evaluate(fields)
     return PassiveResult(check_id, descriptor.weakness_id, observation.target_id,
                          observation.evidence_id, outcome, reason)
+
+
+def evaluate_evidence_passively(record):
+    """Derive descriptive results from stored summaries, not execution grants."""
+    if type(record) is not EvidenceRecord:
+        raise ValueError("Invalid evidence record")
+    try:
+        # Validate identity and status without pretending raw headers were captured.
+        observation = ResponseObservation(record.target_id, record.evidence_id,
+                                          record.status_code, ())
+    except ValueError:
+        return ()
+
+    metadata = normalize_response_header_metadata(record.response_header_metadata)
+    fields = (metadata["fields"] if metadata and
+              metadata["complete_for_selected_headers"] else None)
+
+    return tuple(_evaluate_summary(check.check_id, observation, fields,
+                                   head=record.http_method == "HEAD")
+                 for check in list_passive_checks())

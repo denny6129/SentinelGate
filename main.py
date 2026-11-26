@@ -620,10 +620,17 @@ def autonomous_turn() -> Dict[str, Any]:
 @app.get("/api/v1/evidences")
 @_serialize_runtime
 def get_evidences() -> Dict[str, Any]:
+    from gate.passive_verification import evaluate_evidence_passively
+
+    records = evidence_repo.get_evidence_records()
+
     return {
         "evidences": evidence_repo.get_all_evidences(),
-        "evidence_records": [
-            _to_serializable(r) for r in evidence_repo.get_evidence_records()
+        "evidence_records": [_to_serializable(record) for record in records],
+        "passive_findings": [
+            _to_serializable(finding)
+            for record in records
+            for finding in evaluate_evidence_passively(record)
         ],
     }
 

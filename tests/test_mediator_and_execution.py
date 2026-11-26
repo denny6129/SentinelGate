@@ -5125,8 +5125,16 @@ def test_sg_header_capture_executor_result(client, monkeypatch):
     assert "response_header_metadata" not in failed
 
 
-def test_sg_header_evidence_roundtrip(tmp_path):
+def test_sg_header_evidence_roundtrip(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+    import socket
+    import main
+    from fastapi.testclient import TestClient
     from execution.http_client import _capture_passive_headers
+    from gate.passive_verification import (
+        ResponseObservation, evaluate_passive_check,
+        evaluate_evidence_passively, list_passive_checks,
+    )
 
     response = _sg_response_with_raw_headers([
         ("Content-Type", "text/html"),
@@ -5173,6 +5181,76 @@ def test_sg_header_evidence_roundtrip(tmp_path):
     assert records[0].evidence_id == record.evidence_id
     assert records[0].response_header_metadata == metadata
 
+    findings = evaluate_evidence_passively(record)
+    assert findings == evaluate_evidence_passively(records[0])
+    assert len(findings) == 4
+    assert {finding.check_id for finding in findings} == {
+        check.check_id for check in list_passive_checks()
+    }
+
+    reasons = {finding.reason for finding in findings}
+    assert reasons == {
+        "CSP_HEADER_PRESENT", "FRAME_CSP_REQUIRES_ANALYSIS",
+        "NOSNIFF_HEADER_MISSING", "REFERRER_POLICY_UNSPECIFIED",
+    }
+    assert "private-marker" not in repr(findings)
+
+    # Compare raw and redacted observations using the actual capture helper.
+    html = (("Content-Type", "text/html"),)
+
+    for headers in (
+        (), html,
+        html + (("X-Frame-Options", "DENY"),),
+        html + (("X-Frame-Options", "DENY"), ("X-Frame-Options", "SAMEORIGIN")),
+        html + (("Content-Security-Policy", "script-src 'nonce-private-marker'"),),
+        html + (("Content-Security-Policy", " "),),
+        html + (("Referrer-Policy", "unsafe-url"),),
+        html + (("X-Content-Type-Options", "\\u00a0nosniff"),),
+        (("Content-Type", "text/html, application/json"),),
+        (("Content-Type", "application/json"),),
+        (("Content-Type", "invalid"),),
+    ):
+        summary = _capture_passive_headers(_sg_response_with_raw_headers(headers))
+
+        for status in (200, 204, 206, 404):
+            sample = replace(record, status_code=status,
+                             response_header_metadata=summary)
+            observation = ResponseObservation(record.target_id, record.evidence_id,
+                                              status, headers, headers_complete=True)
+            assert evaluate_evidence_passively(sample) == tuple(
+                evaluate_passive_check(check.check_id, observation)
+                for check in list_passive_checks()
+            )
+
+    head = replace(record, http_method="HEAD")
+    assert {finding.reason for finding in evaluate_evidence_passively(head)} == {
+        "HEAD_RESPONSE"
+    }
+    assert all(finding.outcome == "not_applicable"
+               for finding in evaluate_evidence_passively(head))
+
+    # The existing endpoint derives findings from restored evidence without
+    # issuing network requests or contacting a reasoning provider.
+    monkeypatch.setattr(main, "evidence_repo", restored)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Passive evidence discovery attempted network access")
+
+    with TestClient(main.app) as client:
+        with monkeypatch.context() as guarded:
+            guarded.setattr(socket.socket, "connect", forbidden)
+            guarded.setattr(socket, "getaddrinfo", forbidden)
+            response = client.get("/api/v1/evidences")
+
+            assert response.status_code == 200
+            body = response.json()
+            assert body["passive_findings"] == [asdict(finding) for finding in findings]
+            assert len(body["evidence_records"]) == 1
+            assert len(body["evidences"]) == 1
+
+    assert len(executor.calls) == 1
+    assert record.tags == []
+
     # Caller-owned summaries cannot mutate the stored record.
     metadata["fields"]["x-frame-options"].clear()
 
@@ -5182,6 +5260,7 @@ def test_sg_header_evidence_roundtrip(tmp_path):
 
 def test_sg_header_evidence_rejects_invalid_metadata(tmp_path):
     from copy import deepcopy
+    from gate.passive_verification import evaluate_evidence_passively
     from contracts.schemas import normalize_response_header_metadata
     from execution.http_client import _capture_passive_headers
 
@@ -5248,6 +5327,13 @@ def test_sg_header_evidence_rejects_invalid_metadata(tmp_path):
 
         record = repo.get_evidence_records()[0]
         assert record.response_header_metadata == expected
+        findings = evaluate_evidence_passively(record)
+        assert len(findings) == 4
+        assert all(
+            finding.outcome == "inconclusive"
+            and finding.reason == "HEADERS_INCOMPLETE"
+            for finding in findings
+        )
 
         audit = repo.get_all_evidences()[0]
         execution = audit["execution_result"]
@@ -5270,6 +5356,10 @@ def test_sg_header_evidence_rejects_invalid_metadata(tmp_path):
 
         assert recovered is not None
         assert recovered.response_header_metadata is None
+        assert all(
+            finding.outcome == "inconclusive"
+            for finding in evaluate_evidence_passively(recovered)
+        )
 
     failure = {
         "status_code": 500,

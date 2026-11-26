@@ -437,7 +437,7 @@ observed, not that all referrer disclosure risks are eliminated.
 Duplicate or ambiguous header values receive conservative outcomes.
 Checks share the existing HTML applicability rules.
 
-Passive policy version 2 requires `headers_complete=True`.
+Passive policy version 3 requires `headers_complete=True`.
 Incomplete header observations produce inconclusive results.
 No-content responses are excluded, and partial or malformed
 responses are treated conservatively.
@@ -467,8 +467,17 @@ Malformed or unknown metadata versions are discarded from typed
 records and new executor audit events. Older evidence records
 remain compatible. Historical audit files are not rewritten.
 
-Passive findings integration remains separate from HTTP execution
-authorization.
+The existing `GET /api/v1/evidences` endpoint includes derived
+`passive_findings`. The findings are calculated from stored metadata
+using the same interpretation rules as offline observations.
+
+Historical records without complete selected headers produce
+inconclusive findings when otherwise applicable. HEAD responses
+are excluded. Findings are not persisted separately and do not
+become specialist evidence tags or execution permissions.
+
+These results describe supplied or stored metadata, not independently
+authenticated HTTP responses or confirmed exploitable vulnerabilities.
 
 Transport-specific and cookie checks require additional observation
 metadata and are not inferred from the current contract.

@@ -6901,7 +6901,7 @@ def test_sg_passive_expansion_referrer_and_applicability(monkeypatch):
                                 ResponseObservation("lab", "ev", 200, headers, headers_complete=False)):
                 result = evaluate_passive_check(check.check_id, observation)
                 assert (result.outcome, result.reason) == ("inconclusive", "HEADERS_INCOMPLETE")
-                assert result.version == 2
+                assert result.version == 3
 
         observation = ResponseObservation("lab", "ev", 200, html + (("X-Private", "synthetic-secret"),), headers_complete=True)
         result = evaluate_passive_check(check.check_id, observation)

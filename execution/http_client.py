@@ -7,7 +7,10 @@ from urllib.parse import urlparse, urlsplit, urljoin
 
 import requests
 from urllib3 import HTTPHeaderDict
-from contracts.schemas import PASSIVE_HEADER_TOKENS as _PASSIVE_HEADER_TOKENS
+from contracts.schemas import (
+    PASSIVE_HEADER_TOKENS as _PASSIVE_HEADER_TOKENS,
+    summarize_passive_header,
+)
 import ipaddress
 import os
 import socket
@@ -396,9 +399,7 @@ class _ScopedHTTPAdapter(requests.adapters.HTTPAdapter):
         return super().send(request, **kwargs)
 
 # Only retain metadata needed by the passive security-header checks.
-_MEDIA_TYPE = re.compile(
-    r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+"
-)
+
 
 
 def _capture_passive_headers(response):
@@ -419,7 +420,7 @@ def _capture_passive_headers(response):
     fields = {}
     count = size = 0
 
-    for name, allowed in _PASSIVE_HEADER_TOKENS.items():
+    for name in _PASSIVE_HEADER_TOKENS:
         entries = []
 
         # The raw parsed collection retains repeated header occurrences.
@@ -442,35 +443,7 @@ def _capture_passive_headers(response):
             if size > 65536:
                 return unavailable
 
-            token = None
-
-            if not value.strip(" \t"):
-                shape = "empty"
-            elif "," in value:
-                shape = "comma_separated"
-            else:
-                shape = "single"
-                candidate = value.strip(" \t")
-
-                if name == "content-type":
-                    candidate = candidate.split(";", 1)[0].strip(" \t")
-
-                    if _MEDIA_TYPE.fullmatch(candidate):
-                        token = (
-                            "text/html" if candidate.lower() == "text/html"
-                            else "other_media_type"
-                        )
-                    else:
-                        token = "invalid_media_type"
-
-                elif name != "content-security-policy":
-                    if name != "referrer-policy" and candidate.isascii():
-                        candidate = candidate.lower()
-
-                    if candidate in allowed:
-                        token = candidate
-
-            entries.append({"shape": shape, "token": token})
+            entries.append(summarize_passive_header(name, value))
 
         fields[name] = entries
 

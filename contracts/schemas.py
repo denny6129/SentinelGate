@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -909,6 +910,38 @@ PASSIVE_HEADER_TOKENS = {
         "strict-origin-when-cross-origin", "unsafe-url",
     }),
 }
+
+
+_PASSIVE_MEDIA_TYPE = re.compile(
+    r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+)
+
+
+def summarize_passive_header(name, value):
+    """Describe one validated selected header without retaining raw text."""
+    allowed = PASSIVE_HEADER_TOKENS[name]
+    candidate = value.strip(" \t")
+
+    if not candidate:
+        return {"shape": "empty", "token": None}
+    if "," in value:
+        return {"shape": "comma_separated", "token": None}
+
+    token = None
+
+    if name == "content-type":
+        candidate = candidate.split(";", 1)[0].strip(" \t")
+        if _PASSIVE_MEDIA_TYPE.fullmatch(candidate):
+            token = "text/html" if candidate.lower() == "text/html" else "other_media_type"
+        else:
+            token = "invalid_media_type"
+    elif name != "content-security-policy":
+        if name != "referrer-policy" and candidate.isascii():
+            candidate = candidate.lower()
+        if candidate in allowed:
+            token = candidate
+
+    return {"shape": "single", "token": token}
 
 
 def normalize_response_header_metadata(value):
