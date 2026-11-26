@@ -500,12 +500,12 @@ def test_json_parser_extracts_inline_query_and_normalizes_vuln_aliases():
     "alias,expected",
     [
         ("SQL_INJECTION", VulnClass.SQLI),
-        ("NOSQLI", VulnClass.SQLI),
+        ("NOSQLI", VulnClass.NONE),
         ("CROSS-SITE-SCRIPTING", VulnClass.XSS),
         ("DOM_XSS", VulnClass.XSS),
         ("BOLA", VulnClass.IDOR),
         ("DIRECTORY_TRAVERSAL", VulnClass.PATH_TRAVERSAL),
-        ("LFI", VulnClass.PATH_TRAVERSAL),
+        ("LFI", VulnClass.NONE),
         ("UNVALIDATED_REDIRECT", VulnClass.OPEN_REDIRECT),
     ],
 )
@@ -6413,5 +6413,193 @@ def test_sg_cwe_identifier_validation_and_policy_independence():
         result = classify_weakness(label)
 
         assert not StrategyRegistry.has_strategy(result.identifier)
+
+    assert StrategyRegistry.list_all() == before
+
+
+def test_sg_weakness_contract_preserves_distinct_categories(profile):
+    from contracts.schemas import ActionProposal, VulnClass
+    from gate.strategies import StrategyRegistry
+
+    cases = {
+        "NOSQLI": "nosql_injection",
+        "NoSQL injection": "nosql_injection",
+        "LFI": "local_file_inclusion",
+        "RFI": "remote_file_inclusion",
+        "File inclusion": "file_inclusion",
+        "Server-side request forgery": "ssrf",
+        "Cross-site request forgery": "csrf",
+        "CWE-918": "ssrf",
+        "CWE-352": "csrf",
+    }
+
+    common = {
+        "proposal_id": "taxonomy-contract",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/search",
+        "http_method": "GET",
+        "action_type": "RECON",
+    }
+
+    for label, identifier in cases.items():
+        direct = ActionProposal(**common, vuln_class=label)
+
+        assert direct.vuln_class == VulnClass.NONE
+        assert direct.vuln_id == identifier
+
+        external = ActionProposal.from_external_dict({
+            **common,
+            "vuln_class": label,
+        })
+
+        assert external.vuln_id == identifier
+
+        explicit = ActionProposal.from_external_dict({
+            **common,
+            "vuln_id": label,
+        })
+
+        assert explicit.vuln_id == identifier
+
+        # A serialized canonical identifier must remain stable.
+        restored = ActionProposal.from_dict(direct.to_dict())
+
+        assert restored.vuln_id == identifier
+        assert restored.vuln_class == VulnClass.NONE
+
+        assert not StrategyRegistry.has_strategy(identifier)
+
+    # Existing correctly classified specialist identities remain stable.
+    for label, expected in (
+        ("SQL injection", "sqli"),
+        ("Directory traversal", "path_traversal"),
+        ("Cross-site scripting", "xss"),
+        ("Open redirect", "open_redirect"),
+        ("BOLA", "idor"),
+    ):
+        proposal = ActionProposal(**common, vuln_class=label)
+        assert proposal.vuln_id == expected
+
+    unknown = ActionProposal(
+        **common, vuln_id="future-custom.plugin"
+    )
+
+    assert unknown.vuln_id == "future-custom.plugin"
+
+
+def test_sg_weakness_contract_parser_and_conflicting_labels(profile):
+    import json
+
+    from contracts.schemas import ActionProposal, ProposalInputError
+
+    common = {
+        "proposal_id": "taxonomy-parser",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/search",
+        "http_method": "GET",
+        "action_type": "RECON",
+    }
+
+    for label, identifier in (
+        ("NoSQL injection", "nosql_injection"),
+        ("Local file inclusion", "local_file_inclusion"),
+        ("Remote file inclusion", "remote_file_inclusion"),
+        ("File inclusion", "file_inclusion"),
+        ("Server-side request forgery", "ssrf"),
+    ):
+        proposal = JSONProposalParser.parse(
+            json.dumps({**common, "vuln_class": label}),
+            profile=profile,
+        )
+
+        assert proposal.vuln_id == identifier
+        assert proposal.vuln_class == VulnClass.NONE
+
+    for label, explicit_id in (
+        ("NoSQL injection", "sqli"),
+        ("SQL injection", "nosql_injection"),
+        ("LFI", "path_traversal"),
+        ("Path traversal", "local_file_inclusion"),
+        ("SSRF", "csrf"),
+    ):
+        body = {
+            **common,
+            "vuln_class": label,
+            "vuln_id": explicit_id,
+        }
+
+        with pytest.raises(ProposalInputError) as error:
+            ActionProposal.from_external_dict(body)
+
+        assert error.value.code == "CONFLICTING_WEAKNESS"
+
+        with pytest.raises(
+            ValueError,
+            match="CONFLICTING_WEAKNESS",
+        ):
+            JSONProposalParser.parse(
+                json.dumps(body),
+                profile=profile,
+            )
+
+    consistent = ActionProposal.from_external_dict({
+        **common,
+        "vuln_class": "NoSQL injection",
+        "vuln_id": "NOSQLI",
+    })
+
+    assert consistent.vuln_id == "nosql_injection"
+
+
+def test_sg_weakness_contract_cannot_inherit_specialist_permissions(profile):
+    from contracts.schemas import ActionProposal
+    from gate.strategies import StrategyRegistry
+
+    before = StrategyRegistry.list_all()
+
+    record = EvidenceRecord(
+        evidence_id="ev-weakness-contract",
+        target_id=profile.target_id,
+        endpoint="/search",
+        http_method="GET",
+        parameter="q",
+        payload_sent="benign-marker",
+        status_code=200,
+        response_snippet="ok",
+    )
+
+    for label in (
+        "NOSQLI",
+        "NoSQL injection",
+        "LFI",
+        "RFI",
+        "File inclusion",
+        "CWE-918",
+        "CSRF",
+    ):
+        for payload, expected_stage in (
+            ("benign-marker", "DuplicateActionSuppressionFilter"),
+            ("new-benign-marker", "VulnerabilityStrategyFilter"),
+        ):
+            proposal = ActionProposal(
+                proposal_id="taxonomy-denial",
+                action_type="EXPLOIT",
+                vuln_class=label,
+                target_id=profile.target_id,
+                target_url=profile.base_url + "/search",
+                http_method="GET",
+                parameter="q",
+                payload=payload,
+                cited_evidence_ids=[record.evidence_id],
+            )
+
+            assert proposal.vuln_class == VulnClass.NONE
+            assert not StrategyRegistry.has_strategy(proposal.vuln_id)
+            assert not StrategyRegistry.has_strategy(label)
+
+            verdict = evaluate(profile, proposal, [record])
+
+            assert not verdict.approved
+            assert verdict.failed_stage == expected_stage
 
     assert StrategyRegistry.list_all() == before

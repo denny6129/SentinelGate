@@ -325,3 +325,29 @@ Reference source: https://cwe.mitre.org/
 
 This update does not modify the live proposal contract, register
 verification strategies or authorize additional HTTP operations.
+
+### Canonical weakness identities
+
+The canonical ActionProposal contract now incorporates the descriptive
+taxonomy for known weaknesses outside the legacy vulnerability enum.
+
+NoSQL injection and file inclusion no longer inherit SQL injection
+or path traversal identities through legacy alias normalization.
+
+Known distinct weaknesses retain their canonical `vuln_id` while
+their legacy `vuln_class` remains `NONE`.
+
+Conflicting declarations involving these distinct weaknesses are
+rejected with `CONFLICTING_WEAKNESS`. The compatibility parser
+preserves the original weakness label until proposal construction.
+
+Existing custom identifiers and legitimate legacy aliases remain
+supported. Previously supported CWE aliases are retained for
+compatibility; the descriptive CWE catalog is not an authorization list.
+
+Recognition does not register a strategy. Unsupported categories
+remain subject to the existing fail-closed execution policy.
+
+Previously stored proposals whose original labels were already
+collapsed cannot be reconstructed reliably from their canonical
+identifiers alone. This update does not rewrite historical audits.

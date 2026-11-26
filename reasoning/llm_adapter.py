@@ -858,7 +858,7 @@ class JSONProposalParser:
                 or f"prop-{int(time.time() * 1000) % 100000}"
             ),
             action_type=action_type,
-            vuln_class=vuln_class,
+            vuln_class=vuln_raw,
             vuln_id=vuln_id,
             target_url=raw_url,
             http_method=str(

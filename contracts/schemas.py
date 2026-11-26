@@ -67,9 +67,6 @@ VULN_CLASS_ALIASES: Dict[str, str] = {
     "SQLI": "SQLI",
     "SQL_INJECTION": "SQLI",
     "SQL": "SQLI",
-    "NOSQLI": "SQLI",
-    "NOSQL": "SQLI",
-    "NOSQL_INJECTION": "SQLI",
     "CWE_89": "SQLI",
     "CWE89": "SQLI",
     "XSS": "XSS",
@@ -87,8 +84,6 @@ VULN_CLASS_ALIASES: Dict[str, str] = {
     "CWE639": "IDOR",
     "PATH_TRAVERSAL": "PATH_TRAVERSAL",
     "DIRECTORY_TRAVERSAL": "PATH_TRAVERSAL",
-    "LFI": "PATH_TRAVERSAL",
-    "FILE_INCLUSION": "PATH_TRAVERSAL",
     "TRAVERSAL": "PATH_TRAVERSAL",
     "CWE_22": "PATH_TRAVERSAL",
     "CWE22": "PATH_TRAVERSAL",
@@ -117,6 +112,49 @@ def normalize_vuln_class(raw: Any) -> VulnClass:
         return VulnClass(text)
     except ValueError:
         return VulnClass.NONE
+
+
+def _distinct_weakness_identifier(raw):
+    """Resolve newly classified weaknesses without granting permissions."""
+    from gate.taxonomy import classify_weakness
+
+    if isinstance(raw, VulnClass):
+        raw = raw.value
+
+    if type(raw) is not str:
+        return None
+
+    try:
+        classification = classify_weakness(raw)
+    except ValueError:
+        # Existing custom plugin identifiers retain their legacy handling.
+        return None
+
+    identifier = classification.identifier
+
+    # Generic file inclusion must not imply local inclusion,
+    # remote inclusion or path traversal.
+    if identifier == "file_inclusion":
+        return identifier
+
+    legacy = {item.value.lower() for item in VulnClass}
+
+    if classification.status == "known" and identifier not in legacy:
+        return identifier
+
+    return None
+
+
+def _unspecified_weakness(raw):
+    if raw is None:
+        return True
+
+    if isinstance(raw, VulnClass):
+        raw = raw.value
+
+    return type(raw) is str and raw.strip().lower() in {
+        "", "none", "na", "n_a", "n/a", "recon"
+    }
 
 
 class ProposalInputError(ValueError):
@@ -933,6 +971,29 @@ class ActionProposal:
             )
             if resolved_vuln_id in {"", "none", "n_a", "na", "recon"}:
                 resolved_vuln_id = "none"
+
+        # Classification is independent of the five legacy enum classes.
+        # Never replace a distinct weakness with an unrelated specialist.
+        class_identifier = _distinct_weakness_identifier(raw_vuln)
+        explicit_identifier = _distinct_weakness_identifier(vuln_id)
+
+        if class_identifier is not None or explicit_identifier is not None:
+            if class_identifier is not None and explicit_identifier is not None:
+                conflicting = class_identifier != explicit_identifier
+            elif class_identifier is not None:
+                conflicting = not _unspecified_weakness(vuln_id)
+            else:
+                conflicting = not _unspecified_weakness(raw_vuln)
+
+            if conflicting:
+                raise ProposalInputError(
+                    "CONFLICTING_WEAKNESS",
+                    "vuln_id",
+                    "Distinct weakness declarations disagree.",
+                )
+
+            resolved_vuln = VulnClass.NONE
+            resolved_vuln_id = class_identifier or explicit_identifier
 
         # Preserve the original mapping for JSON bodies and a canonical string for checks and fingerprinting.
         if isinstance(payload, dict):
