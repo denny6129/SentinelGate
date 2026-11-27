@@ -45,6 +45,18 @@ assessments. A healthy target listener is not proof that a target
 is fully initialized for every application operation. The normal
 gate and authorization requirements remain mandatory.
 
+### Reproducible Docker environment
+
+The bundled lab pins its Python base and Juice Shop images by digest.
+Docker installs the exact dependency versions in `requirements-docker.lock`,
+while `requirements.txt` retains portable host dependency declarations.
+The container build checks dependency compatibility with `pip check`.
+
+Refresh image digests and the Linux dependency lock deliberately, then
+rerun the standard and live regressions before publishing changes.
+Version pins improve reproducibility but do not establish that packages
+are free of known vulnerabilities or guarantee byte-identical builds.
+
 ## Architecture & Module Layout
 
 The system is engineered with strict decoupling between the pre-execution control plane and the execution runtime:

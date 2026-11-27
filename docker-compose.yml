@@ -45,7 +45,7 @@ services:
       timeout: 5s
       retries: 24
       start_period: 60s
-    image: bkimminich/juice-shop:latest
+    image: bkimminich/juice-shop@sha256:877fc77b12d72b42e486eb09b6b1711cc56514306d92006b284e7e7cf076a809
     container_name: target-app
     cap_drop:
       - ALL

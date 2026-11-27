@@ -534,6 +534,24 @@ def test_compose_local_only_network_configuration():
     core = services["sentinelgate-core"]
     target = services["target-app"]
 
+    import re
+    assert re.fullmatch(
+        r"(?:docker\.io/)?bkimminich/juice-shop@sha256:[0-9a-f]{64}",
+        target["image"],
+    )
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(
+        r"(?m)^FROM python:3\.11-slim@sha256:[0-9a-f]{64}$",
+        dockerfile,
+    )
+    assert "-r requirements-docker.lock" in dockerfile
+    lock = (root / "requirements-docker.lock").read_text(encoding="utf-8")
+    entries = [line for line in lock.splitlines()
+               if line.strip() and not line.startswith("#")]
+    assert entries
+    assert all(re.fullmatch(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+", line)
+               for line in entries)
+
     # Only SentinelGate's operator interface is published.
     assert len(core["ports"]) == 1
 
