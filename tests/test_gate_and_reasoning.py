@@ -5650,7 +5650,11 @@ def _sg_execution_policy_gate(profile):
 
 
 def test_sg_execution_policy_digest():
-    from dataclasses import replace
+    import hashlib
+    from dataclasses import asdict, replace
+    from contracts.schemas import SCHEMA_VERSION
+    from gate.handlers import _digest
+    from gate.strategies import StrategyRegistry
 
     profile = _sg_execution_policy_profile()
 
@@ -5665,6 +5669,32 @@ def test_sg_execution_policy_digest():
     assert len(first) == 64
     assert all(c in "0123456789abcdef" for c in first)
     assert first == second
+
+    # Keep version-1 live policy binding bytes compatible with prior releases.
+    gate = _sg_execution_policy_gate(profile)
+    filters = []
+    node = gate._head_filter
+    while node is not None:
+        cls = type(node)
+        filters.append(cls.__module__ + "." + cls.__qualname__)
+        node = node._successor
+    state = {
+        "binding_version": 1, "schema_version": SCHEMA_VERSION,
+        "profile": asdict(profile), "config": asdict(gate.config),
+        "filters": filters,
+        "strategies": {key: type(strategy).__module__ + "." + type(strategy).__qualname__
+                       for key, strategy in StrategyRegistry.list_all().items()},
+    }
+    raw = json.dumps(state, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=True, allow_nan=False, default=sorted)
+    assert first == hashlib.sha256(raw.encode("ascii")).hexdigest()
+    with pytest.raises(ValueError):
+        _digest({"invalid": float("nan")}, allow_nan=False)
+
+    # Offline digest behavior remains compatible with the existing format.
+    sample = {"unicode": "caf\u00e9", "values": {"z", "a"}}
+    legacy = json.dumps(sample, sort_keys=True, separators=(",", ":"), default=sorted)
+    assert _digest(sample) == hashlib.sha256(legacy.encode("utf-8")).hexdigest()
 
     # Transport policy is included, even when gate filters do not use
     # every field directly.

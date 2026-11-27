@@ -1,9 +1,12 @@
 """The five checks every proposed HTTP action must pass before execution."""
 
+import hashlib
+import json
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from typing import List, Optional, Set
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
+from typing import FrozenSet, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from contracts.schemas import (
@@ -13,6 +16,7 @@ from contracts.schemas import (
     FilterStepTrace,
     GateVerdict,
     IGateObserver,
+    SCHEMA_VERSION,
     ParamLocation,
     TargetProfile,
     VulnClass,
@@ -450,11 +454,6 @@ class VerificationGatePipeline:
 
     def bind_execution_policy(self, profile: TargetProfile):
         """Pin trusted live policy; reject drift instead of silently rebinding."""
-        import hashlib
-        import json
-        from dataclasses import asdict
-        from contracts.schemas import SCHEMA_VERSION
-
         if type(profile) is not TargetProfile or profile.authorized is not True:
             raise ValueError("Authorized target profile required")
 
@@ -483,11 +482,6 @@ class VerificationGatePipeline:
 
             return tuple(nodes)
 
-        def encode(value):
-            if isinstance(value, (set, frozenset)):
-                return sorted(value)
-            raise TypeError("Unsupported policy value")
-
         def digest():
             state = {
                 "binding_version": 1,
@@ -504,12 +498,7 @@ class VerificationGatePipeline:
                 },
             }
 
-            raw = json.dumps(
-                state, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=True, allow_nan=False, default=encode
-            )
-
-            return hashlib.sha256(raw.encode("ascii")).hexdigest()
+            return _digest(state, allow_nan=False)
 
         original_chain = chain()
         original_strategies = StrategyRegistry.list_all()
@@ -522,12 +511,7 @@ class VerificationGatePipeline:
             if any(a is not b for a, b in zip(chain(), original_chain)):
                 raise ValueError("Gate filter chain replaced")
 
-            current = StrategyRegistry.list_all()
-
-            if current.keys() != original_strategies.keys() or any(
-                current[key] is not strategy
-                for key, strategy in original_strategies.items()
-            ):
+            if not _registry_matches(original_strategies):
                 raise ValueError("Gate strategy registry changed")
 
             if digest() != original_digest:
@@ -604,13 +588,6 @@ class VerificationGatePipeline:
 
         return verdict
 
-from copy import deepcopy
-from dataclasses import dataclass, field
-import hashlib
-import json
-from typing import FrozenSet, Tuple
-
-from contracts.schemas import ActionProposal, EvidenceRecord, TargetProfile
 
 
 @dataclass(frozen=True)
@@ -627,17 +604,25 @@ class EvaluationSnapshot:
         object.__setattr__(self, "prior_fingerprints", frozenset(self.prior_fingerprints))
 
 
-def _canonical_json(data) -> str:
+def _registry_matches(expected) -> bool:
+    current = StrategyRegistry.list_all()
+    return current.keys() == expected.keys() and all(
+        current[key] is strategy for key, strategy in expected.items()
+    )
+
+
+def _canonical_json(data, *, allow_nan: bool = True) -> str:
     def encode(value):
         if isinstance(value, (set, frozenset)):
             return sorted(value)
         raise TypeError(f"Unsupported digest value: {type(value).__name__}")
 
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), default=encode)
+    return json.dumps(data, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=allow_nan, default=encode)
 
 
-def _digest(data) -> str:
-    return hashlib.sha256(_canonical_json(data).encode("utf-8")).hexdigest()
+def _digest(data, *, allow_nan: bool = True) -> str:
+    return hashlib.sha256(_canonical_json(data, allow_nan=allow_nan).encode("utf-8")).hexdigest()
 
 
 def _policy_digest(policy: GatePolicyConfig) -> str:
@@ -706,7 +691,6 @@ class OfflineEvaluationRun:
 
     def __init__(self, snapshot: EvaluationSnapshot, *, run_id: Optional[str] = None):
         from uuid import uuid4
-        from contracts.schemas import SCHEMA_VERSION
 
         if not isinstance(snapshot, EvaluationSnapshot):
             raise TypeError("Expected EvaluationSnapshot")
@@ -771,8 +755,6 @@ class OfflineEvaluationRun:
 
     def export_context(self) -> dict:
         """JSON-compatible copy of the pinned decision inputs."""
-        from dataclasses import asdict
-
         return json.loads(_canonical_json({
             "version": 1,
             "snapshot": asdict(self._snapshot),
@@ -798,12 +780,7 @@ class OfflineEvaluationRun:
         }
 
     def _check_registry(self):
-        current = StrategyRegistry.list_all()
-
-        if current.keys() != self._strategies.keys() or any(
-            current[key] is not value
-            for key, value in self._strategies.items()
-        ):
+        if not _registry_matches(self._strategies):
             raise RuntimeError(
                 "Strategy registry changed; create a new run"
             )
