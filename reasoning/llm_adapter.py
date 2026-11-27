@@ -1133,6 +1133,132 @@ def _validate_provider_endpoint(value, profile):
     return value
 
 
+def _build_provider_http_client(base_url, profile):
+    """Connect to validated provider IPs without changing HTTP Host or TLS SNI."""
+    import ipaddress
+    import socket
+    from contextlib import contextmanager
+
+    import httpcore
+    import httpx
+
+    origin = TargetProfile._origin(base_url)
+    endpoint = httpx.URL(base_url)
+    expected_port = endpoint.port if endpoint.port is not None else (443 if endpoint.scheme == "https" else 80)
+    local = endpoint.host in {"localhost", "127.0.0.1", "::1"}
+    ranges = tuple(ipaddress.ip_network(value, strict=False)
+                   for value in profile.allowed_ip_cidrs)
+    target_hosts = frozenset(profile.allowed_hosts) | {urlparse(profile.base_url).hostname}
+
+    def resolve(name, service):
+        try:
+            answers = socket.getaddrinfo(name, service, type=socket.SOCK_STREAM)
+            if not 1 <= len(answers) <= 64:
+                raise ValueError("Invalid DNS answer count")
+            addresses = []
+            for family, _, _, _, address in answers:
+                if family not in {socket.AF_INET, socket.AF_INET6}:
+                    raise ValueError("Invalid address family")
+                ip = ipaddress.ip_address(address[0])
+                if (family == socket.AF_INET6 and address[3]) or getattr(ip, "scope_id", None):
+                    raise ValueError("Scoped address")
+                addresses.append(ip)
+            return tuple(dict.fromkeys(addresses))
+        except (OSError, ValueError, TypeError, IndexError):
+            raise httpcore.ConnectError("Provider destination resolution failed") from None
+
+    def comparable(ip):
+        # Treat IPv4-mapped addresses as their IPv4 equivalents for comparisons.
+        return getattr(ip, "ipv4_mapped", None) or ip
+
+    class ProviderBackend(httpcore.SyncBackend):
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            if host != endpoint.host or port != expected_port or local_address is not None:
+                raise httpcore.ConnectError("Provider connection is outside the configured endpoint")
+            addresses = resolve(host, port)
+            # With explicit target ranges, every authorized target destination
+            # must fall within those ranges. Public-only profiles need DNS comparison.
+            target_ips = set()
+            if not ranges:
+                for name in sorted(target_hosts):
+                    target_ips.update(comparable(ip) for ip in resolve(name, None))
+            for ip in addresses:
+                mapped = getattr(ip, "ipv4_mapped", None)
+                forms = (ip, ipaddress.IPv6Address("::ffff:" + str(ip))) if ip.version == 4 else (ip,)
+                if (mapped is not None or ip.is_multicast or ip.is_unspecified
+                        or ip.is_link_local or (ip.is_reserved and not ip.is_loopback)
+                        or (local and not ip.is_loopback)
+                        or (not local and not ip.is_global)
+                        or comparable(ip) in target_ips
+                        or any(candidate in network for candidate in forms for network in ranges)):
+                    raise httpcore.ConnectError("Provider destination is not independent of the assessment scope")
+            # Validate the entire answer set before opening any connection.
+            # The numeric IP is used only by the socket; HTTP core retains the
+            # original origin for the Host header and certificate verification.
+            last_error = None
+            for ip in addresses:
+                try:
+                    return super().connect_tcp(str(ip), port, timeout=timeout, socket_options=socket_options)
+                except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                    last_error = exc
+            raise last_error
+
+        def connect_unix_socket(self, *args, **kwargs):
+            raise httpcore.ConnectError("Provider Unix sockets are not permitted")
+
+    @contextmanager
+    def translate_errors(request):
+        try:
+            yield
+        except httpcore.TimeoutException:
+            raise httpx.TimeoutException("Provider transport timed out", request=request) from None
+        except (httpcore.NetworkError, httpcore.ProtocolError, httpcore.UnsupportedProtocol):
+            raise httpx.ConnectError("Provider transport rejected or failed", request=request) from None
+
+    class ProviderStream(httpx.SyncByteStream):
+        def __init__(self, response, request):
+            self.response, self.request = response, request
+
+        def __iter__(self):
+            with translate_errors(self.request):
+                yield from self.response.iter_stream()
+
+        def close(self):
+            self.response.close()
+
+    class ProviderTransport(httpx.BaseTransport):
+        def __init__(self):
+            self.pool = httpcore.ConnectionPool(
+                ssl_context=httpx.create_ssl_context(trust_env=False),
+                network_backend=ProviderBackend(), max_connections=4,
+                max_keepalive_connections=0, retries=0,
+            )
+
+        def handle_request(self, request):
+            if (TargetProfile._origin(str(request.url)) != origin
+                    or request.headers.get_list("host") != [endpoint.netloc.decode("ascii")]):
+                raise httpx.ConnectError("Provider request is outside the configured origin", request=request)
+            # Never accept a caller-provided TLS server-name override.
+            extensions = dict(request.extensions)
+            extensions.pop("sni_hostname", None)
+            with translate_errors(request):
+                response = self.pool.handle_request(httpcore.Request(
+                    method=request.method,
+                    url=httpcore.URL(scheme=request.url.raw_scheme, host=request.url.raw_host,
+                                     port=request.url.port, target=request.url.raw_path),
+                    headers=request.headers.raw, content=request.stream, extensions=extensions,
+                ))
+            if 300 <= response.status < 400 and any(k.lower() == b"location" for k, _ in response.headers):
+                response.close()
+                raise httpx.ConnectError("Provider redirects are not permitted", request=request)
+            return httpx.Response(response.status, headers=response.headers,
+                                  stream=ProviderStream(response, request), extensions=response.extensions)
+
+        def close(self):
+            self.pool.close()
+
+    return httpx.Client(transport=ProviderTransport(), follow_redirects=False, trust_env=False)
+
 class OpenAICompatibleAdapter(ILLMProvider):
     # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
@@ -1188,8 +1314,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
             ) from exc
 
         self.base_url = _validate_provider_endpoint(self.base_url, self.profile)
-        import httpx
-        transport = httpx.Client(follow_redirects=False, trust_env=False)
+        transport = _build_provider_http_client(self.base_url, self.profile)
         try:
             self.client = OpenAI(
                 base_url=self.base_url,

@@ -545,12 +545,22 @@ Groq mode requires `https://api.groq.com/openai/v1`.
 Custom OpenAI-compatible providers must be configured by trusted
 operators and must use a hostname separate from the assessment target.
 
-The SDK transport does not follow redirects or inherit environment
-proxy configuration. These restrictions supplement, rather than
-replace, network isolation and assessment execution authorization.
+The SDK transport enforces the configured provider origin and Host header,
+rejects redirects and does not inherit environment proxies. It validates the
+complete provider DNS answer set before connecting to numeric IP addresses,
+while retaining the original TLS hostname and certificate verification.
+Provider destinations must be outside explicit assessment CIDRs; for a
+public-only target profile, current target DNS addresses must resolve and
+must not overlap. Idle provider connections are not reused.
 
-Custom providers require an independently trusted network destination.
-Separate hostnames alone do not establish network isolation.
+Remote providers require public HTTPS. Explicit loopback models are allowed
+only when their destination does not overlap the assessment scope. Private
+LAN providers are not supported by this transport policy. DNS failures,
+forbidden addresses and mixed authorized/unauthorized answers fail closed.
+
+These controls supplement network isolation; they are not a firewall and
+cannot establish what a remote provider does with data after receipt or
+prevent changes in target DNS after validation.
 
 ### Trusted provider destinations
 

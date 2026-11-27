@@ -7122,3 +7122,123 @@ def test_sg_explicit_port_scope_consistency(monkeypatch):
         malformed = replace(profile, allowed_origins=profile.allowed_origins | {origin})
         assert not malformed.is_url_allowed(profile.base_url)
         assert preview(profile.base_url, malformed)["rule_code"] == "SCOPE_REJECTED"
+
+
+def test_sg_provider_connection_destination_policy(monkeypatch):
+    import httpcore
+    import httpx
+    import ssl
+    from reasoning.llm_adapter import _build_provider_http_client
+
+    profile = _sg_provider_portable_profile()
+    public = replace(profile, allowed_ip_cidrs=frozenset())
+    endpoint = "https://provider.example/v1"
+    answers = {"provider.example": ["8.8.8.8"], "model-neutral.test": ["9.9.9.9"]}
+    connections, tls, written = [], [], []
+    response = [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"]
+
+    def resolve(host, port, **kwargs):
+        import ipaddress
+        if host not in answers:
+            raise socket.gaierror("synthetic DNS failure")
+        return [(socket.AF_INET6 if ipaddress.ip_address(ip).version == 6 else socket.AF_INET,
+                 socket.SOCK_STREAM, 6, "", (ip, port or 0, 0, 0) if ":" in ip else (ip, port or 0))
+                for ip in answers[host]]
+
+    class Stream(httpcore.NetworkStream):
+        def __init__(self):
+            self.pending = response[0]
+
+        def read(self, max_bytes, timeout=None):
+            chunk, self.pending = self.pending[:max_bytes], self.pending[max_bytes:]
+            return chunk
+
+        def write(self, buffer, timeout=None):
+            written.append(buffer)
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            assert ssl_context.check_hostname and ssl_context.verify_mode == ssl.CERT_REQUIRED
+            tls.append(server_hostname)
+            return self
+
+        def get_extra_info(self, info):
+            return None
+
+        def close(self):
+            pass
+
+    def connect(self, host, port, **kwargs):
+        connections.append((host, port))
+        return Stream()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Real network access is forbidden in this test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", connect)
+
+    with _build_provider_http_client(endpoint, profile) as client:
+        assert client.get(endpoint, extensions={"sni_hostname": "wrong.test"}).json() == {}
+        assert connections == [("8.8.8.8", 443)]
+        assert tls == ["provider.example"]
+        assert b"Host: provider.example" in b"".join(written)
+
+        # A mixed DNS answer is rejected before any connection.
+        for ips in (["8.8.8.8", "172.20.0.2"], ["127.0.0.1"], ["169.254.1.1"],
+                    ["224.0.0.1"], ["::ffff:8.8.8.8"], []):
+            answers["provider.example"] = ips
+            with pytest.raises(httpx.ConnectError):
+                client.get(endpoint)
+            assert len(connections) == 1
+
+        answers["provider.example"] = ["8.8.8.8"]
+        for url in ("https://other.example/v1", "https://provider.example:444/v1"):
+            with pytest.raises(httpx.ConnectError):
+                client.get(url)
+        with pytest.raises(httpx.ConnectError):
+            client.get(endpoint, headers={"Host": "model-neutral.test"})
+        assert len(connections) == 1
+
+        response[0] = b"HTTP/1.1 302 Found\r\nLocation: https://other.example/\r\nContent-Length: 0\r\n\r\n"
+        with pytest.raises(httpx.ConnectError):
+            client.get(endpoint, follow_redirects=True)
+        assert len(connections) == 2
+
+    response[0] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+    connections.clear()
+    with _build_provider_http_client(endpoint, public) as client:
+        answers["model-neutral.test"] = ["8.8.8.8"]
+        with pytest.raises(httpx.ConnectError):
+            client.get(endpoint)
+        answers["model-neutral.test"] = ["::ffff:8.8.8.8"]
+        with pytest.raises(httpx.ConnectError):
+            client.get(endpoint)
+        del answers["model-neutral.test"]
+        with pytest.raises(httpx.ConnectError):
+            client.get(endpoint)
+        assert not connections
+        answers["model-neutral.test"] = ["9.9.9.9"]
+        assert client.get(endpoint).json() == {}
+        assert connections == [("8.8.8.8", 443)]
+
+    # Explicit loopback models are allowed only for disjoint target scope.
+    answers["localhost"] = ["::1", "127.0.0.1"]
+    with _build_provider_http_client("http://localhost:11434/v1", public) as client:
+        assert client.get("http://localhost:11434/v1").json() == {}
+        assert connections[-1] == ("::1", 11434)
+        answers["localhost"] = ["8.8.8.8"]
+        with pytest.raises(httpx.ConnectError):
+            client.get("http://localhost:11434/v1")
+    answers["localhost"] = ["127.0.0.1"]
+    with _build_provider_http_client("http://localhost:11434/v1", profile) as client:
+        with pytest.raises(httpx.ConnectError):
+            client.get("http://localhost:11434/v1")
+
+    # A provider address within an explicitly allowed public target CIDR is denied.
+    scoped = replace(profile, allowed_ip_cidrs=frozenset({"8.8.8.0/24"}))
+    with _build_provider_http_client(endpoint, scoped) as client:
+        before = len(connections)
+        with pytest.raises(httpx.ConnectError):
+            client.get(endpoint)
+        assert len(connections) == before
