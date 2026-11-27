@@ -348,13 +348,20 @@ class EvidenceCitationIntegrityFilter(GateFilterHandler):
             return False, "EXPLOIT blocked: no supporting evidence_id cited."
 
         # A citation is useful only if it refers to a record that really exists in this session.
-        existing_records = {
-            rec.evidence_id: rec for rec in envelope.store_records
-        }
-        existing_ids = set(existing_records)
-        missing_ids = [
-            ev_id for ev_id in prop.cited_evidence_ids if ev_id not in existing_ids
-        ]
+        citations = prop.cited_evidence_ids
+        if len(set(citations)) != len(citations):
+            return False, "Duplicate evidence IDs are not permitted in a proposal."
+
+        cited_ids = set(citations)
+        existing_records = {}
+        for rec in envelope.store_records:
+            if rec.evidence_id not in cited_ids:
+                continue
+            if rec.evidence_id in existing_records:
+                return False, "Ambiguous evidence citation: multiple records share a cited evidence ID."
+            existing_records[rec.evidence_id] = rec
+
+        missing_ids = [ev_id for ev_id in citations if ev_id not in existing_records]
         if missing_ids:
             return False, f"Hallucinated evidence citation: {missing_ids} not found in Evidence Store."
 
@@ -368,10 +375,6 @@ class EvidenceCitationIntegrityFilter(GateFilterHandler):
                 f"Evidence citation belongs to another target profile: {foreign_records}. "
                 "Evidence cannot be reused across target scopes."
             )
-
-        # Repeating one citation does not make the evidence stronger; keep the record unambiguous.
-        if len(set(prop.cited_evidence_ids)) != len(prop.cited_evidence_ids):
-            return False, "Duplicate evidence IDs are not permitted in a proposal."
 
         return True, f"Cited evidence {prop.cited_evidence_ids} exists in store."
 
@@ -415,6 +418,13 @@ class VulnerabilityStrategyFilter(GateFilterHandler):
         return verify_generic_exploit(prop, [])
 
 
+_GATE_FILTER_TYPES = (
+    SyntacticSanityFilter, NetworkScopeBoundaryFilter,
+    DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter,
+    VulnerabilityStrategyFilter,
+)
+
+
 class VerificationGatePipeline:
     # The pipeline keeps stage ordering and duplicate tracking in one place.
     def __init__(
@@ -452,11 +462,7 @@ class VerificationGatePipeline:
         if type(config) is not GatePolicyConfig or config != GatePolicyConfig.from_profile(profile):
             raise ValueError("Gate policy does not match target profile")
 
-        expected_types = (
-            SyntacticSanityFilter, NetworkScopeBoundaryFilter,
-            DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter,
-            VulnerabilityStrategyFilter,
-        )
+        expected_types = _GATE_FILTER_TYPES
 
         def chain():
             node = self._head_filter
@@ -547,9 +553,20 @@ class VerificationGatePipeline:
         if proposal.integrity_digest() != before or policy_binding() != context:
             raise ValueError("Proposal or execution policy changed during validation")
 
+        if type(verdict) is not GateVerdict or type(verdict.approved) is not bool:
+            raise ValueError("Invalid gate verdict")
+
         if verdict.approved and (
             verdict.proposal_id != proposal.proposal_id
             or verdict.failed_stage is not None
+            or type(verdict.filter_traces) is not tuple
+            or len(verdict.filter_traces) != len(_GATE_FILTER_TYPES)
+            or any(
+                type(trace) is not FilterStepTrace
+                or trace.filter_name != stage.__name__
+                or trace.passed is not True
+                for trace, stage in zip(verdict.filter_traces, _GATE_FILTER_TYPES)
+            )
         ):
             raise ValueError("Inconsistent gate approval")
 

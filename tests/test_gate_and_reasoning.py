@@ -891,6 +891,32 @@ def test_exploit_cannot_reuse_evidence_from_other_target(profile):
     assert verdict.failed_stage == "EvidenceCitationIntegrityFilter"
 
 
+def test_sg_ambiguous_evidence_citation(profile):
+    from dataclasses import replace
+    from gate.handlers import EvaluationSnapshot, evaluate_preview
+
+    record = EvidenceRecord(
+        evidence_id="ambiguous", target_id=profile.target_id, endpoint="/search",
+        http_method="GET", parameter="q", payload_sent="earlier",
+        status_code=200, response_snippet="ok",
+    )
+    proposal = make_proposal(
+        action_type="EXPLOIT", vuln_id="csrf",
+        cited_evidence_ids=[record.evidence_id], payload="probe",
+    )
+    foreign = replace(record, target_id="other-lab")
+    for records in ((record, record), (record, foreign), (foreign, record)):
+        verdict = evaluate(profile, proposal, records)
+        assert not verdict.approved
+        assert verdict.failed_stage == "EvidenceCitationIntegrityFilter"
+        assert "Ambiguous evidence citation" in verdict.reason
+        preview = evaluate_preview(proposal, EvaluationSnapshot(profile, records))
+        assert preview["rule_code"] == "EVIDENCE_REJECTED"
+        assert preview["explanation"] == verdict.reason
+
+    assert evaluate(profile, proposal, [record]).failed_stage == "VulnerabilityStrategyFilter"
+
+
 def test_untrusted_json_without_action_type_is_not_silently_recon(profile):
     raw = json.dumps({"target_url": "/search", "http_method": "GET"})
     with pytest.raises(ValueError, match="action_type"):
@@ -5886,6 +5912,36 @@ def test_sg_proposal_integrity_live(monkeypatch):
         gate.evaluate_for_execution(
             make_proposal(), [], binding
         )
+
+
+def test_sg_execution_requires_complete_approval_trace(monkeypatch):
+    from dataclasses import replace
+
+    profile = _sg_execution_policy_profile()
+    proposal = ActionProposal(target_url=profile.base_url + "/health", target_id=profile.target_id)
+    gate = _sg_execution_policy_gate(profile)
+    verdict = gate.evaluate_proposal(proposal, [])
+    assert verdict.approved
+    traces = verdict.filter_traces
+    assert len(traces) == 5
+    binding = gate.bind_execution_policy(profile)
+
+    invalid = (
+        replace(verdict, filter_traces=()),
+        replace(verdict, filter_traces=traces[:-1]),
+        replace(verdict, filter_traces=traces[::-1]),
+        replace(verdict, filter_traces=traces + (traces[-1],)),
+        replace(verdict, filter_traces=(*traces[:-1], replace(traces[-1], passed=False))),
+        replace(verdict, filter_traces=(*traces[:-1], replace(traces[-1], passed=1))),
+        replace(verdict, approved=1),
+    )
+    for result in invalid:
+        monkeypatch.setattr(gate, "evaluate_proposal", lambda *args: result)
+        with pytest.raises(ValueError, match="Invalid gate verdict|Inconsistent gate approval"):
+            gate.evaluate_for_execution(proposal, [], binding)
+
+    monkeypatch.setattr(gate, "evaluate_proposal", lambda *args: verdict)
+    assert gate.evaluate_for_execution(proposal, [], binding)[0] == verdict
 
 
 def test_sg_provider_envelope_accepts_text_only():
