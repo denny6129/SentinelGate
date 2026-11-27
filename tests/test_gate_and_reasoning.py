@@ -2085,6 +2085,31 @@ def test_sg_integrity_link_fingerprint_changes_on_audit_change():
         != changed["linked_source_sha256"]
     )
 
+    import hashlib
+    import json
+    from reporting.audit_report import build_audit_report
+    from reporting.campaign_integrity import event_source_sha256
+
+    def legacy(events, **kwargs):
+        encoded = sorted(json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False, **kwargs) for item in events)
+        return hashlib.sha256("\n".join(encoded).encode("utf-8")).hexdigest()
+
+    events = [marker, {**original, "reason": "caf\u00e9"}]
+    assert build_audit_report(events, "lab")["source_sha256"] == legacy(events)
+    assert corroborate_campaign_turns(events, cid, "lab")["linked_source_sha256"] == legacy(events, default=str)
+    assert event_source_sha256(reversed(events)) == legacy(events)
+    assert event_source_sha256(events + [marker]) == legacy(events + [marker])
+    assert event_source_sha256(events + [marker]) != legacy(events)
+    assert event_source_sha256([]) == legacy([])
+
+    # Preserve the campaign's legacy fallback without weakening strict audit serialization.
+    from datetime import date
+    non_json = [{**marker, "timestamp": date(2026, 1, 1)}, original]
+    assert corroborate_campaign_turns(non_json, cid, "lab")["linked_source_sha256"] == legacy(non_json, default=str)
+    with pytest.raises(TypeError):
+        build_audit_report(non_json, "lab")
+
 
 def test_sg_integrity_endpoint_and_console_are_read_only(monkeypatch):
     import main

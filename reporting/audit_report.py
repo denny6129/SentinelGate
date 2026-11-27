@@ -3,7 +3,7 @@
 HTTP observations are not automatically confirmed vulnerabilities.
 Legacy records without explicit provenance remain unverified.
 """
-from reporting.campaign_integrity import corroborate_campaign_turns
+from reporting.campaign_integrity import corroborate_campaign_turns, event_source_sha256
 from reporting.campaign_outcomes import (
     classify_campaign_outcome,
     corroborate_reasoning_failure,
@@ -68,20 +68,7 @@ def build_audit_report(
 
     records = list(events)
 
-    # Canonical sorting makes the report independent of file order.
-    canonical = sorted(
-        json.dumps(
-            record,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        for record in records
-    )
-
-    fingerprint = sha256(
-        "\n".join(canonical).encode("utf-8")
-    ).hexdigest()
+    fingerprint = event_source_sha256(records)
 
     counts = {
         "gate_rejected": 0,

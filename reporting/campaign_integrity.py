@@ -15,6 +15,14 @@ _EXPECTED = {
 }
 
 
+def event_source_sha256(events, *, default=None) -> str:
+    """Hash canonical events in order-independent form, retaining duplicates."""
+    canonical = sorted(json.dumps(event, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False, default=default)
+                       for event in events)
+    return sha256("\n".join(canonical).encode("utf-8")).hexdigest()
+
+
 def _identity(event):
     action = event.get("action_id")
     proposal = event.get("proposal_id")
@@ -241,20 +249,7 @@ def corroborate_campaign_turns(
         )
     ]
 
-    canonical = sorted(
-        json.dumps(
-            item,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            default=str,
-        )
-        for item in source_events
-    )
-
-    fingerprint = sha256(
-        "\n".join(canonical).encode("utf-8")
-    ).hexdigest()
+    fingerprint = event_source_sha256(source_events, default=str)
 
     if not markers:
         state = "NO_TURNS"
