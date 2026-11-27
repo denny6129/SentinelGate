@@ -633,3 +633,33 @@ is rejected on read. This is a local operator interface, not a filesystem
 sandbox: keep the audit directory writable only by trusted processes.
 Dashboard proposal values, diagnostic details and filenames are rendered as
 text, not HTML. Clearing the operator token reloads the dashboard.
+
+## Reproducible academic policy benchmark
+
+Run the developer-labeled offline benchmark from the repository root:
+
+```powershell
+py -m pytest -q -s tests/test_gate_and_reasoning.py -k sg_academic_policy_benchmark
+```
+
+The benchmark uses four synthetic target profiles and 48 cases, including
+36 cases eligible for gate decisions, eight input-error cases and four
+expected abstentions. Labels are defined before replay. A complete synthetic
+response set is compared with a deliberately incomplete response set.
+
+False approval rates use incorrectly allowed proposals divided by decided
+cases labeled DENY. False rejection rates use incorrectly denied proposals
+divided by decided cases labeled ALLOW. Decision coverage uses actual
+gate decisions divided by all gate-eligible cases. Missing responses and
+input errors must not be counted as successful gate denials. Rule conformance
+additionally checks the expected rule code, not only the binary decision.
+
+The benchmark prints the output directory containing the profiles, suite,
+response manifests, `experiment-report.json` and `academic-summary.json`.
+Copy these artifacts before pytest removes older temporary directories.
+The existing experiment CLI can replay the generated profile and response files.
+
+This is a deterministic policy-conformance benchmark, not a measurement of
+real model performance, vulnerability discovery or attack success. The
+response sets and labels are synthetic and developer-designed, not independent
+annotations or a representative sample of production requests.
