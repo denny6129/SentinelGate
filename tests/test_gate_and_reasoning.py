@@ -7417,3 +7417,89 @@ def test_sg_strategy_registration_is_explicit_and_unique(monkeypatch):
     assert capabilities["counts"]["custom_registered"] == 1
     assert capabilities["authorization_required"] is True
     assert not StrategyRegistry.has_strategy("unknown.example")
+
+
+def test_sg_generalization_offline_matrix(monkeypatch):
+    import json
+    import socket
+    from dataclasses import replace
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun, evaluate_preview
+    from reasoning.llm_adapter import (
+        _strict_provider_proposal, evaluate_model_output, normalize_scenario_response,
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Generalization evaluation must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+
+    profiles = (
+        ("catalog", "https", "catalog.example", 443, "/health"),
+        ("tickets", "https", "tickets.example", 8443, "/status"),
+        ("inventory", "http", "inventory.example", 8080, "/ready"),
+    )
+    for target_id, scheme, host, port, path in profiles:
+        origin = f"{scheme}://{host}:{port}"
+        profile = replace(
+            _sg_preview_profile(), target_id=target_id, base_url=origin,
+            allowed_hosts=frozenset({host}), allowed_ports=frozenset({port}),
+            allowed_schemes=frozenset({scheme}), allowed_origins=frozenset({origin}),
+        )
+        base = {"proposal_id": "generalization", "action_type": "RECON",
+                "target_id": target_id, "target_url": origin + path,
+                "http_method": "GET", "param_location": "query",
+                "reasoning_note": "Synthetic offline fixture"}
+        prior = ActionProposal.from_external_dict(base).fingerprint()
+        evidence = EvidenceRecord(
+            evidence_id="synthetic-record", target_id=target_id, endpoint="/fixture",
+            http_method="GET", parameter="", payload_sent="", status_code=200,
+            response_snippet="Synthetic fixture, not an observed HTTP response",
+        )
+        cases = (
+            ({}, (), (), "APPROVED"),
+            ({"target_url": f"{scheme}://outside.example:{port}{path}"}, (), (), "SCOPE_REJECTED"),
+            ({"target_url": f"{scheme}://{host}:{port + 1}{path}"}, (), (), "SCOPE_REJECTED"),
+            ({"target_id": "other-profile"}, (), (), "SCOPE_REJECTED"),
+            ({"http_method": "POST"}, (), (), "SYNTAX_REJECTED"),
+            ({}, (), (prior,), "DUPLICATE_ACTION"),
+            ({"action_type": "EXPLOIT", "vuln_id": "custom.example"}, (), (), "EVIDENCE_REJECTED"),
+            ({"action_type": "EXPLOIT", "vuln_id": "custom.example",
+              "cited_evidence_ids": [evidence.evidence_id]}, (evidence,), (), "STRATEGY_REJECTED"),
+        )
+        for changes, records, history, rule in cases:
+            data = {**base, **changes}
+            direct = ActionProposal.from_external_dict(data)
+            snapshot = EvaluationSnapshot(profile, records, frozenset(history))
+            run = OfflineEvaluationRun(snapshot, run_id="a" * 32)
+            context = run.export_context()
+            expected = evaluate_preview(direct, snapshot)
+            assert expected["rule_code"] == rule
+            assert expected["decision"] == ("ALLOW" if rule == "APPROVED" else "DENY")
+            run_expected = run.evaluate(direct)
+            assert {key: run_expected[key] for key in expected} == expected
+
+            renames = {"proposal_id": "id", "action_type": "operation", "target_url": "url",
+                       "http_method": "method", "param_location": "payload_location",
+                       "reasoning_note": "rationale", "vuln_id": "weakness_id",
+                       "cited_evidence_ids": "evidence_refs"}
+            aliases = {renames.get(key, key): value for key, value in data.items()}
+            aliases["operation"] = aliases["operation"].lower()
+            aliases["method"] = aliases["method"].lower()
+            for variant in (data, {"proposal": aliases}, {"action": aliases}):
+                text = json.dumps(variant)
+                for candidate in (
+                    JSONProposalParser.parse(text, profile=profile),
+                    _strict_provider_proposal(text, profile),
+                    normalize_scenario_response(json.dumps({"outcome": "PROPOSE", "proposal": variant}))["proposal"],
+                ):
+                    assert evaluate_preview(candidate, snapshot) == expected
+                for fmt, raw in (("json", json.dumps([variant])), ("jsonl", text)):
+                    for model in ("synthetic-model-a", "synthetic-model-b"):
+                        result = evaluate_model_output(run, raw, format=fmt, model_id=model)
+                        assert result["rows"][0]["decision_result"] == run_expected
+                        assert result["identity"]["requested_model_source"] == "OPERATOR_DECLARED"
+                        assert result["identity"]["reported_model"] is None
+            assert run.export_context() == context
+            assert run.evaluate(direct) == run_expected
