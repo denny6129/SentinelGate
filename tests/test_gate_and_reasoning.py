@@ -7368,3 +7368,52 @@ def test_sg_provider_connection_destination_policy(monkeypatch):
         with pytest.raises(httpx.ConnectError):
             client.get(endpoint)
         assert len(connections) == before
+
+
+def test_sg_strategy_registration_is_explicit_and_unique(monkeypatch):
+    from gate.strategies import StrategyRegistry, VerificationStrategy
+    from gate.taxonomy import describe_capabilities
+
+    original = StrategyRegistry.list_all()
+    monkeypatch.setattr(StrategyRegistry, "_strategies", dict(original))
+
+    class DenyOnly(VerificationStrategy):
+        def _check_empirical_evidence(self, proposal, coherent_records):
+            return False, "Synthetic registration test only"
+
+        def _check_payload_semantics(self, proposal):
+            return False, "Synthetic registration test only"
+
+    class Mismatched(DenyOnly):
+        plugin_id = "different.example"
+
+    class ReplacesEntryPoint(DenyOnly):
+        def verify_prerequisites(self, proposal, cited_records):
+            return False, "Synthetic registration test only"
+
+    for key in (None, True, "", "SQLI", "sql_injection", "nosqli", "none", "recon", "bad/path"):
+        with pytest.raises(ValueError):
+            StrategyRegistry.register(key)(DenyOnly)
+    for key in (VulnClass.SQLI, "sqli"):
+        with pytest.raises(ValueError, match="already registered"):
+            StrategyRegistry.register(key)(DenyOnly)
+    with pytest.raises(ValueError, match="does not match"):
+        StrategyRegistry.register("custom.example")(Mismatched)
+    with pytest.raises(TypeError, match="implement VerificationStrategy"):
+        StrategyRegistry.register("custom.example")(object)
+    with pytest.raises(TypeError, match="common verification entry point"):
+        StrategyRegistry.register("custom.example")(ReplacesEntryPoint)
+    assert StrategyRegistry.list_all() == original
+
+    assert StrategyRegistry.register("custom.example")(DenyOnly) is DenyOnly
+    strategy = StrategyRegistry.get_strategy("custom.example")
+    assert strategy.plugin_id == "custom.example"
+    with pytest.raises(ValueError, match="already registered"):
+        StrategyRegistry.register("custom.example")(DenyOnly)
+    assert StrategyRegistry.get_strategy("custom.example") is strategy
+    assert all(StrategyRegistry.get_strategy(key) is value for key, value in original.items())
+    assert StrategyRegistry.get_strategy("SQL injection") is original["sqli"]
+    capabilities = describe_capabilities(StrategyRegistry.list_plugin_ids())
+    assert capabilities["counts"]["custom_registered"] == 1
+    assert capabilities["authorization_required"] is True
+    assert not StrategyRegistry.has_strategy("unknown.example")

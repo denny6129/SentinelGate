@@ -241,22 +241,38 @@ class StrategyRegistry:
     # Every registered identifier points to one validator.
     # Adding a new vulnerability class should not change the gate pipeline or its general safety policy.
     _strategies: Dict[str, VerificationStrategy] = {}
-    _by_vuln_class: Dict[VulnClass, str] = {}
 
     @classmethod
     def register(cls, key):
-        # Instantiate once at registration time; these validators are stateless.
+        """Register a trusted implementation under one canonical identifier."""
+        from gate.taxonomy import classify_weakness
+
+        plugin_id = key.value.lower() if isinstance(key, VulnClass) else key
+        if type(plugin_id) is not str or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,127}", plugin_id):
+            raise ValueError("Invalid strategy identifier")
+        normalized = normalize_vuln_class(plugin_id)
+        if (plugin_id in {"none", "na", "n_a", "recon"}
+                or (normalized != VulnClass.NONE and plugin_id != normalized.value.lower())):
+            raise ValueError("Strategy identifier must be canonical and non-reserved")
+        try:
+            classification = classify_weakness(plugin_id)
+        except ValueError:
+            classification = None  # Namespaced custom identifiers need not be taxonomy labels.
+        if classification is not None and classification.status == "known" and classification.identifier != plugin_id:
+            raise ValueError("Strategy identifier must be canonical")
+
         def decorator(strategy_cls: Type[VerificationStrategy]):
+            if not isinstance(strategy_cls, type) or not issubclass(strategy_cls, VerificationStrategy):
+                raise TypeError("Strategy must implement VerificationStrategy")
+            if strategy_cls.plugin_id not in {"", plugin_id}:
+                raise ValueError("Strategy identifier does not match registration key")
+            if strategy_cls.verify_prerequisites is not VerificationStrategy.verify_prerequisites:
+                raise TypeError("Strategy must retain the common verification entry point")
+            if plugin_id in cls._strategies:
+                raise ValueError("Strategy identifier already registered: " + plugin_id)
             instance = strategy_cls()
-            plugin_id = (
-                getattr(strategy_cls, "plugin_id", "")
-                or (key.value.lower() if isinstance(key, VulnClass) else str(key).strip().lower())
-            )
             instance.plugin_id = plugin_id
             cls._strategies[plugin_id] = instance
-            # Built-in classes retain their legacy enum mapping while plugins can use plain identifiers.
-            if isinstance(key, VulnClass):
-                cls._by_vuln_class[key] = plugin_id
             return strategy_cls
         return decorator
 
