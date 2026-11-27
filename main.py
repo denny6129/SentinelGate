@@ -1456,27 +1456,66 @@ def run_pytest_from_gui() -> Dict[str, Any]:
     return {"passed": proc.returncode == 0, "returncode": proc.returncode, "output": ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()}
 
 
+_AUDIT_BROWSER_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _audit_browser_entry(path, *, directory):
+    """Only direct, regular entries in the trusted local audit tree."""
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", path.name):
+        return False
+    try:
+        if path.name.endswith(".") or path.is_symlink() or path.resolve(strict=True) != path:
+            return False
+        if directory:
+            return path.is_dir()
+        return (path.suffix == ".json" and path.is_file()
+                and path.stat().st_nlink == 1
+                and path.stat().st_size <= _AUDIT_BROWSER_MAX_BYTES)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 @app.get("/api/v1/gui/audit-folders", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def list_audit_folders() -> Dict[str, Any]:
     base = ROOT_DIR / "audit_logs"
-    if not base.exists():
+    if not _audit_browser_entry(base, directory=True):
         return {"folders": []}
     folders = []
-    for d in sorted([p for p in base.iterdir() if p.is_dir()], reverse=True):
-        files = sorted([f.name for f in d.iterdir() if f.is_file() and f.suffix == ".json"])
-        folders.append({"name": d.name, "file_count": len(files), "files": files})
+    for folder in sorted(base.iterdir(), reverse=True):
+        if not _audit_browser_entry(folder, directory=True):
+            continue
+        files = sorted(entry.name for entry in folder.iterdir()
+                       if _audit_browser_entry(entry, directory=False))
+        folders.append({"name": folder.name, "file_count": len(files), "files": files})
     return {"folders": folders}
 
 
 @app.get("/api/v1/gui/audit-file", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
-    base = (ROOT_DIR / "audit_logs").resolve()
-    target = (base / folder / filename).resolve()
-    if not str(target).startswith(str(base)) or not target.exists():
-        raise HTTPException(status_code=404, detail="Not found")
-    return json.loads(target.read_text(encoding="utf-8"))
+    base = ROOT_DIR / "audit_logs"
+    try:
+        directory = base / folder
+        target = directory / filename
+        if (directory.name != folder or directory.parent != base
+                or target.name != filename or target.parent != directory
+                or not _audit_browser_entry(base, directory=True)
+                or not _audit_browser_entry(directory, directory=True)
+                or not _audit_browser_entry(target, directory=False)):
+            raise ValueError("Unsafe audit selection")
+        with target.open("rb") as stream:
+            content = stream.read(_AUDIT_BROWSER_MAX_BYTES + 1)
+        if len(content) > _AUDIT_BROWSER_MAX_BYTES:
+            raise ValueError("Audit record exceeds size limit")
+        result = json.loads(content.decode("utf-8"))
+        if not isinstance(result, dict):
+            raise ValueError("Invalid audit record")
+        return result
+    except (OSError, ValueError, RuntimeError):
+        raise HTTPException(status_code=404, detail="Audit record unavailable") from None
 
 
 @app.get("/api/v1/gui/campaign-runs", dependencies=[Depends(_require_operator)])
@@ -2033,7 +2072,7 @@ _GUI_HTML = """<!DOCTYPE html>
            autocomplete="off" spellcheck="false"
            placeholder="Enter your operator token" />
     <button class="secondary"
-            onclick="document.getElementById('operatorTokenInput').value = ''">
+            onclick="document.getElementById('operatorTokenInput').value = ''; window.location.reload()">
       Clear / Cancella
     </button>
     <div style="font-size:12px;margin-top:5px;">
@@ -2356,13 +2395,17 @@ _GUI_HTML = """<!DOCTYPE html>
   </div>
 
   <script>
-    function escapeHtml(val) {
-      return String(val === undefined || val === null ? '' : val)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
+    function makeElement(tag, text = '', className = '', style = '') {
+      const element = document.createElement(tag);
+      element.textContent = String(text ?? '');
+      if (className) element.className = className;
+      if (style) element.style.cssText = style;
+      return element;
+    }
+
+    function showPanelMessage(panel, text, error = false) {
+      panel.replaceChildren(makeElement('div', text, '',
+        `font-size:13.5px;color:${error ? 'var(--err-text)' : 'var(--muted)'};`));
     }
     let currentTargetUrl = '';
     let selectedTargetPolicy = null;
@@ -2644,7 +2687,7 @@ _GUI_HTML = """<!DOCTYPE html>
     function clearPanel(elementId, hideElement = false) {
       const el = document.getElementById(elementId);
       if (!el) return;
-      el.innerHTML = '';
+      el.replaceChildren();
       if (hideElement) el.style.display = 'none';
     }
 
@@ -2998,7 +3041,7 @@ _GUI_HTML = """<!DOCTYPE html>
     async function runVerification(testLiveLlm) {
       const box = document.getElementById('verifyResults');
       const signal = startRequestController('verify', 'cancelVerifyBtn');
-      box.innerHTML = '<div style="font-size:13.5px;color:var(--muted);">Running diagnostic checks...</div>';
+      showPanelMessage(box, 'Running diagnostic checks...');
       try {
         const res = await operatorFetch('/api/v1/gui/verify', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -3017,30 +3060,28 @@ _GUI_HTML = """<!DOCTYPE html>
           NOT_RUN: 'NOT RUN'
         };
 
-        box.innerHTML = data.checks.map(c => {
+        box.replaceChildren(...data.checks.map(c => {
           const outcome = c.outcome || (c.passed ? 'PASS' : 'FAIL');
-          const badgeClass = outcome === 'SKIP'
-            ? ''
-            : (c.passed ? 'ok' : 'err');
-
-          return `
-            <div class="check-item">
-              <div>
-                <strong>${escapeHtml(c.name)}</strong>
-                <div style="font-size:11px;margin-top:3px;color:var(--muted);">${escapeHtml(kindNames[c.kind] || c.kind || 'UNKNOWN')}</div>
-                <div style="color:var(--muted);margin-top:3px;">${escapeHtml(c.detail)}</div>
-              </div>
-              <span class="badge ${badgeClass}">${escapeHtml(outcome)}</span>
-            </div>`;
-        }).join('');
+          const badgeClass = outcome === 'SKIP' ? '' : (c.passed ? 'ok' : 'err');
+          const item = makeElement('div', '', 'check-item');
+          const details = makeElement('div');
+          details.append(
+            makeElement('strong', c.name),
+            makeElement('div', kindNames[c.kind] || c.kind || 'UNKNOWN', '',
+              'font-size:11px;margin-top:3px;color:var(--muted);'),
+            makeElement('div', c.detail, '', 'color:var(--muted);margin-top:3px;')
+          );
+          item.append(details, makeElement('span', outcome, 'badge ' + badgeClass));
+          return item;
+        }));
 
         // Offline diagnostics must not trigger a live status probe.
         if (testLiveLlm) await refreshStatus();
       } catch (err) {
         if (err.name === 'AbortError') {
-          box.innerHTML = '<div style="font-size:13.5px;color:var(--muted);">Verification cancelled.</div>';
+          showPanelMessage(box, 'Verification cancelled.');
         } else {
-          box.innerHTML = `<div style="font-size:13.5px;color:var(--err-text);">Error: ${escapeHtml(err.message)}</div>`;
+          showPanelMessage(box, 'Error: ' + err.message, true);
           throw err;
         }
       } finally {
@@ -3094,45 +3135,50 @@ _GUI_HTML = """<!DOCTYPE html>
 
     function renderTurnCards(results) {
       const container = document.getElementById('turnsOutput');
-      container.innerHTML = results.map((r, idx) => {
+      container.replaceChildren(...results.map((r, idx) => {
         const p = r.proposal || {};
         const v = r.verdict || {};
-        const traces = (v.filter_traces || []).map(t => {
-          const tip = FILTER_DESCRIPTIONS[t.filter_name] || t.detail || '';
-          return `<span class="filter-pill ${t.passed ? 'pass' : 'fail'}" title="${tip} -- ${t.detail}">${t.filter_name}: ${t.passed ? 'PASS' : 'FAIL'} (${t.duration_ms}ms)</span>`;
-        }).join('');
         const failedTransport = r.result === 'execution_failed';
-
+        const card = makeElement('div', '', 'turn-card');
+        const header = makeElement('div', '', '', 'display:flex;justify-content:space-between;align-items:center;');
+        header.append(
+          makeElement('strong', `Turn ${idx + 1}: ${p.proposal_id || 'proposal'} [${p.action_type || ''} / ${p.vuln_class || ''}]`, '', 'font-size:14.5px;'),
+          makeElement('span', failedTransport ? 'TRANSPORT FAILED' : (v.approved ? 'GATE APPROVED' : 'GATE REJECTED'),
+            'badge ' + (failedTransport ? 'err' : (v.approved ? 'ok' : 'err')))
+        );
+        const details = makeElement('div', '', '', 'font-size:13.5px;margin-top:8px;');
+        details.append(
+          makeElement('code', `${p.http_method || 'GET'} ${p.target_url || ''}`),
+          ' | param: ', makeElement('code', p.parameter || '-'),
+          ' | payload: ', makeElement('code', typeof p.payload === 'object' ? JSON.stringify(p.payload) : (p.payload || '-')),
+          ' | citations: ', makeElement('code', (p.cited_evidence_ids || []).join(', ') || 'none')
+        );
+        const traces = makeElement('div', '', '', 'margin-top:8px;');
+        for (const t of v.filter_traces || []) {
+          const pill = makeElement('span', `${t.filter_name}: ${t.passed ? 'PASS' : 'FAIL'} (${t.duration_ms}ms)`,
+            'filter-pill ' + (t.passed ? 'pass' : 'fail'));
+          pill.title = `${FILTER_DESCRIPTIONS[t.filter_name] || t.detail || ''} -- ${t.detail}`;
+          traces.append(pill);
+        }
+        const execution = r.execution || {};
         const execLine = failedTransport
-          ? `EXECUTION FAILED | No HTTP response observed | No citable evidence | ${escapeHtml(r.reason || '')}`
+          ? `EXECUTION FAILED | No HTTP response observed | No citable evidence | ${r.reason || ''}`
           : r.result === 'success'
-            ? `HTTP OBSERVED | HTTP ${r.execution.status_code} (${r.execution.response_length}B, ${r.execution.duration_ms}ms) | Evidence: ${escapeHtml(r.evidence_id || '')} | Tags: ${(r.tags || []).join(', ') || 'none'}`
-            : `GATE REJECTED | Failed Stage: ${escapeHtml(r.failed_stage || '')} -- ${escapeHtml(r.reason || '')}`;
-        return `
-          <div class="turn-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong style="font-size:14.5px;">Turn ${idx + 1}: ${p.proposal_id || 'proposal'} [${p.action_type || ''} / ${p.vuln_class || ''}]</strong>
-              <span class="badge ${failedTransport ? 'err' : (v.approved ? 'ok' : 'err')}">${failedTransport ? 'TRANSPORT FAILED' : (v.approved ? 'GATE APPROVED' : 'GATE REJECTED')}</span>
-            </div>
-            <div style="font-size:13.5px;margin-top:8px;">
-              <code>${p.http_method || 'GET'} ${p.target_url || ''}</code> |
-              param: <code>${escapeHtml(p.parameter || '-')}</code> |
-              payload: <code>${typeof p.payload === 'object' ? JSON.stringify(p.payload) : (p.payload || '-')}</code> |
-              citations: <code>${(p.cited_evidence_ids || []).join(', ') || 'none'}</code>
-            </div>
-            <div style="font-size:13px;color:var(--muted);margin-top:6px;">${escapeHtml(p.reasoning_note || '')}</div>
-            <div style="margin-top:8px;">${traces}</div>
-            <div style="font-size:13px;margin-top:10px;font-family:var(--mono);font-weight:600;color:${r.result === 'success' ? 'var(--ok-text)' : 'var(--err-text)'};">${execLine}</div>
-          </div>
-        `;
-      }).join('');
+            ? `HTTP OBSERVED | HTTP ${execution.status_code} (${execution.response_length}B, ${execution.duration_ms}ms) | Evidence: ${r.evidence_id || ''} | Tags: ${(r.tags || []).join(', ') || 'none'}`
+            : `GATE REJECTED | Failed Stage: ${r.failed_stage || ''} -- ${r.reason || ''}`;
+        card.append(header, details,
+          makeElement('div', p.reasoning_note, '', 'font-size:13px;color:var(--muted);margin-top:6px;'),
+          traces, makeElement('div', execLine, '',
+            `font-size:13px;margin-top:10px;font-family:var(--mono);font-weight:600;color:${r.result === 'success' ? 'var(--ok-text)' : 'var(--err-text)'};`));
+        return card;
+      }));
     }
 
     async function runAutonomousTurns() {
       const turns = parseInt(document.getElementById('turnCount').value || '1', 10);
       const out = document.getElementById('turnsOutput');
       const signal = startRequestController('turns', 'cancelTurnsBtn');
-      out.innerHTML = `<div style="color:var(--muted);font-size:14px;">Executing ${turns} autonomous turn(s)...</div>`;
+      showPanelMessage(out, `Executing ${turns} autonomous turn(s)...`);
       try {
         const res = await operatorFetch('/api/v1/gui/run-turns', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -3162,9 +3208,9 @@ _GUI_HTML = """<!DOCTYPE html>
         }
         await refreshAll();
       } catch (err) {
-        out.innerHTML = err.name === 'AbortError'
-          ? '<div style="color:var(--muted);font-size:14px;">Autonomous run cancelled.</div>'
-          : `<div style="color:var(--err-text);font-size:14px;">Error: ${escapeHtml(err.message)}</div>`;
+        showPanelMessage(out, err.name === 'AbortError'
+          ? 'Autonomous run cancelled.' : 'Error: ' + err.message,
+          err.name !== 'AbortError');
         if (err.name !== 'AbortError') throw err;
       } finally {
         finishRequestController('turns', 'cancelTurnsBtn');
@@ -3200,28 +3246,39 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     async function loadAuditFolders() {
+      const box = document.getElementById('foldersList');
+      box.replaceChildren();
       const res = await operatorFetch('/api/v1/gui/audit-folders');
       if (!res.ok) throw new Error(`Audit folders unavailable (HTTP ${res.status})`);
       const data = await res.json();
-      const box = document.getElementById('foldersList');
       if (!data.folders || !data.folders.length) {
-        box.innerHTML = '<div style="color:var(--muted);font-size:13.5px;">No subfolders in audit_logs/.</div>';
+        showPanelMessage(box, 'No subfolders in audit_logs/.');
         return;
       }
-      box.innerHTML = data.folders.map(f => `
-        <div class="folder-box">
-          <div class="folder-title">${f.name} <span style="color:var(--muted);font-weight:400;">(${f.file_count})</span></div>
-          <div>
-            ${f.files.map(file =>
-              `<span class="file-item" onclick="viewAuditFile('${f.name}', '${file}')">${file}</span>`
-            ).join('')}
-          </div>
-        </div>
-      `).join('');
+      box.replaceChildren(...data.folders.map(f => {
+        const folder = makeElement('div', '', 'folder-box');
+        const title = makeElement('div', f.name + ' ', 'folder-title');
+        title.append(makeElement('span', `(${f.file_count})`, '', 'color:var(--muted);font-weight:400;'));
+        const files = makeElement('div');
+        for (const file of f.files) {
+          const button = makeElement('button', file, 'file-item');
+          button.type = 'button';
+          button.addEventListener('click', async () => {
+            try { await viewAuditFile(f.name, file); }
+            catch (err) {
+              document.getElementById('jsonInspector').textContent = 'Audit file unavailable.';
+            }
+          });
+          files.append(button);
+        }
+        folder.append(title, files);
+        return folder;
+      }));
     }
 
     async function viewAuditFile(folder, filename) {
       const res = await operatorFetch(`/api/v1/gui/audit-file?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(filename)}`);
+      if (!res.ok) throw new Error('Audit record unavailable');
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = `audit_logs/${folder}/${filename}`;
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);

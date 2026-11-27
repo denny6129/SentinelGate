@@ -1089,7 +1089,7 @@ def test_verify_console_labels_simulated_vs_real_evidence():
     assert "SIMULATED_GATE" in html
     assert "LIVE_HTTP" in html
     assert "NOT RUN" in html
-    assert "escapeHtml(c.detail)" in html
+    assert "makeElement('div', c.detail" in html
 
 
 
@@ -2581,3 +2581,11 @@ def test_sg_operator_gui_status_uses_text_rendering():
         "const limit = 200",
     ):
         assert marker in passive_view
+
+    for sink in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "escapeHtml("):
+        assert sink not in html
+    assert "element.textContent = String(text ?? '');" in html
+    assert "pill.title =" in html
+    assert "button.addEventListener('click', async () =>" in html
+    assert "await viewAuditFile(f.name, file)" in html
+    assert "window.location.reload()" in html

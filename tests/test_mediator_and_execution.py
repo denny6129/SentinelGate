@@ -5504,3 +5504,54 @@ def test_sg_trusted_provider_destination_policy(monkeypatch):
 
     main._build_llm_provider(main.active_profile)
     assert len(calls) == 1
+
+
+def test_sg_audit_browser_confines_json_records(tmp_path, monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
+    folders = "/api/v1/gui/audit-folders"
+    read = "/api/v1/gui/audit-file"
+    root = tmp_path / "audit_logs"
+    assert client.get(folders).json() == {"folders": []}
+    assert not root.exists()
+    session = root / "session-1"
+    session.mkdir(parents=True)
+    (session / "record.json").write_text('{"status":"REJECTED"}', encoding="utf-8")
+    (session / "private.txt").write_text("private", encoding="utf-8")
+    (session / "large.json").write_bytes(b" " * 1025)
+    (session / "invalid.json").write_text("not json", encoding="utf-8")
+    sibling = tmp_path / "audit_logs-other"
+    sibling.mkdir()
+    outside = sibling / "record.json"
+    outside.write_text('{"outside":true}', encoding="utf-8")
+    monkeypatch.setattr(main, "_AUDIT_BROWSER_MAX_BYTES", 1024)
+
+    def get(folder, filename):
+        return client.get(read, params={"folder": folder, "filename": filename})
+
+    assert get("session-1", "record.json").json() == {"status": "REJECTED"}
+    for folder, filename in (("../audit_logs-other", "record.json"),
+                             (str(sibling), "record.json"),
+                             ("session-1", str(outside)),
+                             ("session-1", "../session-1/record.json"),
+                             ("session-1", "private.txt"),
+                             ("session-1", "large.json"),
+                             ("session-1", "invalid.json")):
+        assert get(folder, filename).status_code == 404
+
+    # Platforms without symlink privileges still exercise all ordinary path checks.
+    try:
+        (session / "linked.json").symlink_to(outside)
+        (root / "linked-session").symlink_to(sibling, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    assert get("session-1", "linked.json").status_code == 404
+    assert get("linked-session", "record.json").status_code == 404
+    result = client.get(folders).json()["folders"]
+    assert result == [{"name": "session-1", "file_count": 2,
+                       "files": ["invalid.json", "record.json"]}]
+    assert outside.read_text(encoding="utf-8") == '{"outside":true}'

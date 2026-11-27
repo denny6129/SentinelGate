@@ -610,3 +610,10 @@ The public health endpoint, dashboard shell, target metadata and decision-only
 evaluation/discovery remain accessible without the credential; deploy only on
 the trusted local interface. Operator access never substitutes for gate approval.
 Offline evaluator behavior is unchanged.
+
+The audit browser lists direct session folders and regular `.json` records up
+to 8 MiB; links, nested paths and other file types are excluded. Invalid JSON
+is rejected on read. This is a local operator interface, not a filesystem
+sandbox: keep the audit directory writable only by trusted processes.
+Dashboard proposal values, diagnostic details and filenames are rendered as
+text, not HTML. Clearing the operator token reloads the dashboard.
