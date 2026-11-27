@@ -4286,6 +4286,29 @@ def test_wrapper_conflict():
 
         assert error.value.code == "CONFLICTING_ALIAS"
 
+    from reasoning.llm_adapter import normalize_model_output, normalize_scenario_response, _strict_provider_proposal
+
+    for wrapper in ("proposal", "action"):
+        for extra in ({"url": "https://other.example.test/health"},
+                      {"method": "HEAD"}, {"operation": "RECON"},
+                      {"second_action": dict(_UNIVERSAL_CONTRACT_BASE)}):
+            body = {wrapper: dict(_UNIVERSAL_CONTRACT_BASE), **extra}
+            raw = json.dumps(body)
+            for decode in (ActionProposal.from_external_dict,
+                           lambda value: JSONProposalParser.parse(json.dumps(value)),
+                           lambda value: _strict_provider_proposal(json.dumps(value), _sg_provider_portable_profile())):
+                with pytest.raises(ProposalInputError) as error:
+                    decode(body)
+                assert error.value.code == "UNEXPECTED_WRAPPER_FIELD"
+            assert normalize_model_output(raw)[0]["error"] == "UNEXPECTED_WRAPPER_FIELD"
+            assert normalize_scenario_response(raw)["error"] == "UNEXPECTED_WRAPPER_FIELD"
+
+        # Explicit shared metadata remains valid and is not silently discarded.
+        body = {wrapper: dict(_UNIVERSAL_CONTRACT_BASE), "reasoning_note": "café"}
+        direct, legacy = _parse_universal_contract_both(body)
+        assert direct.to_dict() == legacy.to_dict()
+        assert direct.reasoning_note == "café"
+
 
 @pytest.mark.parametrize("changes, category, observed, decisions", [
     ({}, "HTTP_RESPONSE", 1, 1),
@@ -4579,10 +4602,15 @@ def test_sg_import_decoding():
 
 
 def test_sg_import_strict_json():
-    from reasoning.llm_adapter import decode_model_output
+    from reasoning.llm_adapter import decode_model_output, normalize_scenario_response
 
-    for raw in ('{"id":1,"id":2}', '{"x":NaN}', '{"x":1e999}', '{} {}', '[' * 1500):
+    for raw in ('{"id":1,"id":2}', '{"x":NaN}', '{"x":1e999}', '{} {}', '[' * 1500,
+                json.dumps({"value": chr(0xd800)}), json.dumps({chr(0xdfff): "value"})):
         assert decode_model_output(raw)[0]["error"] == "INVALID_JSON"
+        assert normalize_scenario_response(raw)["error"] == "INVALID_JSON"
+
+    good = json.dumps({"value": "café " + chr(0x1f600)})
+    assert decode_model_output(good)[0]["data"] == json.loads(good)
 
     with pytest.raises(ValueError, match="Duplicate JSON key"):
         JSONProposalParser.parse(

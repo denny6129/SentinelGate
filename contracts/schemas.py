@@ -275,13 +275,14 @@ def normalize_external_proposal(
     if wrappers:
         inner = dict(data[wrappers[0]])
         check_verdicts(inner)
+        shared = ("target_id", "action_type", "reasoning_note", "schema_version")
+        if set(data) - {wrappers[0], *shared}:
+            raise ProposalInputError(
+                "UNEXPECTED_WRAPPER_FIELD", "proposal",
+                "Unexpected field outside the proposal wrapper."
+            )
 
-        for key in (
-            "target_id",
-            "action_type",
-            "reasoning_note",
-            "schema_version",
-        ):
+        for key in shared:
             if key in data:
                 if (
                     key in inner
@@ -1154,17 +1155,7 @@ class ActionProposal:
             param_location.value if isinstance(param_location, ParamLocation)
             else str(param_location or "query").strip().lower()
         )
-        location_aliases = {
-            "url": "query",
-            "query_string": "query",
-            "body": "json_body",
-            "json": "json_body",
-            "json_body": "json_body",
-            "form_data": "form",
-            "headers": "header",
-            "path_segment": "path",
-        }
-        normalized_location = location_aliases.get(raw_location, raw_location)
+        normalized_location = _LOCATION_ALIASES.get(raw_location, raw_location)
         # A malformed location is flagged, not silently treated as an approved query request.
         location_valid = True
         if isinstance(param_location, ParamLocation):

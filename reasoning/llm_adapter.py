@@ -291,8 +291,11 @@ def _load_model_json(text: str) -> Any:
             raise ValueError("Non-finite JSON number")
         return number
 
-    return json.loads(text, object_pairs_hook=unique_object,
+    data = json.loads(text, object_pairs_hook=unique_object,
                       parse_constant=finite_number, parse_float=finite_number)
+    # JSON escapes can decode to isolated surrogates, even in valid UTF-8 input.
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return data
 
 
 def decode_model_output(text: str, *, format: str = "json") -> List[Dict[str, Any]]:
@@ -953,9 +956,6 @@ def _strict_provider_proposal(
     try:
         data = _load_model_json(text)
 
-        # Catch overflowed numbers and malformed Unicode as well.
-        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-
     except (ValueError, RecursionError, OverflowError):
         raise json.JSONDecodeError("Invalid provider JSON", "", 0) from None
 
@@ -975,24 +975,11 @@ def _strict_provider_proposal(
         if isinstance(data.get(key), dict)
     ]
 
-    if wrappers:
-        outer_fields = {
-            wrappers[0], "target_id", "action_type",
-            "reasoning_note", "schema_version",
-        }
-
-        if len(wrappers) != 1 or set(data) - outer_fields:
-            raise ValueError("Unexpected proposal envelope fields")
-
-        body = data[wrappers[0]]
-    else:
-        body = data
-
+    # The shared normalizer owns wrapper and alias conflict checks.
+    normalized = normalize_external_proposal(data)
+    body = data[wrappers[0]] if wrappers else data
     if set(body) - allowed:
         raise ValueError("Unexpected proposal fields")
-
-    # Keep alias conflict checks and field validation centralized.
-    normalized = normalize_external_proposal(data)
 
     method = normalized.get("http_method")
 
