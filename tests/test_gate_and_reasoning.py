@@ -1139,6 +1139,8 @@ def test_sg_audit_summary_api_is_read_only(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     def forbidden(*args, **kwargs):
         raise AssertionError(
             "Report attempted a network or LLM request"
@@ -1173,7 +1175,7 @@ def test_sg_audit_summary_api_is_read_only(monkeypatch):
         ],
     )
 
-    response = TestClient(main.app).get(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).get(
         "/api/v1/gui/audit-report"
     )
 
@@ -1423,6 +1425,8 @@ def test_sg_campaign_metrics_api_offline(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     def forbidden(*args, **kwargs):
         raise AssertionError(
             "Campaign metrics called network, LLM or status"
@@ -1458,7 +1462,7 @@ def test_sg_campaign_metrics_api_offline(monkeypatch):
         ],
     )
 
-    response = TestClient(main.app).get(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).get(
         "/api/v1/gui/campaign-metrics"
     )
 
@@ -1683,6 +1687,8 @@ def test_sg_campaign_run_endpoint_is_offline(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     def forbidden(*args, **kwargs):
         raise AssertionError(
             "Unexpected outbound call"
@@ -1706,7 +1712,7 @@ def test_sg_campaign_run_endpoint_is_offline(monkeypatch):
         lambda: [],
     )
 
-    response = TestClient(main.app).get(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).get(
         "/api/v1/gui/campaign-runs"
     )
 
@@ -2084,6 +2090,8 @@ def test_sg_integrity_endpoint_and_console_are_read_only(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     def forbidden(*args, **kwargs):
         raise AssertionError("Unexpected outbound call")
 
@@ -2111,7 +2119,7 @@ def test_sg_integrity_endpoint_and_console_are_read_only(monkeypatch):
         lambda: [],
     )
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
     response = client.get("/api/v1/gui/campaign-runs")
 
     assert response.status_code == 200
@@ -2339,6 +2347,8 @@ def test_sg_integrity_api_and_console_are_read_only(
 ):
     import main
     from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
     from reporting.integrity_manifest import (
         seal_audit_directory,
     )
@@ -2378,7 +2388,7 @@ def test_sg_integrity_api_and_console_are_read_only(
         forbidden,
     )
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
 
     before = sorted(
         (p.name, p.read_bytes())
@@ -2615,6 +2625,8 @@ def test_sg_session_catalog_api_is_offline_and_console_present(
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     def forbidden(*args, **kwargs):
         raise AssertionError(
             "No network or LLM allowed"
@@ -2657,7 +2669,7 @@ def test_sg_session_catalog_api_is_offline_and_console_present(
         encoding="utf-8",
     )
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
 
     response = client.get(
         "/api/v1/gui/audit-session-integrity"

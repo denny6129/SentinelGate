@@ -590,3 +590,23 @@ DNS aliases, shared IP addresses and provider-side network access
 require independent deployment controls. The application must not
 be described as fully network-isolated on the basis of this
 allowlist alone.
+
+## Operator access to the demo API
+
+Configure a random URL-safe operator credential (43-128 characters) in
+`SENTINELGATE_OPERATOR_TOKEN` before starting the demo. For example, generate
+a value locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+Keep the generated value private and outside version control. Docker Compose
+passes this setting to the core. Restart or recreate the core after changing it.
+
+Enter the same value in the dashboard's operator field, then select Refresh.
+API clients must send `X-SG-Operator-Token` for execution, configuration,
+diagnostics, detailed status, evidence, reports, audit files and observer events.
+Missing or incorrect credentials return 403; an unconfigured server returns 503.
+Successful protected responses are marked `Cache-Control: no-store`.
+
+Live Docker API tests also require the same environment variable.
+The public health endpoint, dashboard shell, target metadata and decision-only
+evaluation/discovery remain accessible without the credential; deploy only on
+the trusted local interface. Operator access never substitutes for gate approval.
+Offline evaluator behavior is unchanged.

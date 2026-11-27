@@ -276,7 +276,7 @@ def _live_api_request(route, body=None):
     import os
     from urllib.error import HTTPError
     from urllib.parse import urlsplit
-    from urllib.request import Request, build_opener, HTTPRedirectHandler
+    from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
     base = os.getenv("SG_API_URL", "http://127.0.0.1:8000").rstrip("/")
     parsed = urlsplit(base)
@@ -291,14 +291,21 @@ def _live_api_request(route, body=None):
 
     data = None if body is None else json.dumps(body).encode("utf-8")
 
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    if route == "/api/v1/evaluate-and-execute":
+        token = os.environ.get("SENTINELGATE_OPERATOR_TOKEN", "")
+        if not token:
+            raise ValueError("Set the existing operator token for live API tests")
+        headers["X-SG-Operator-Token"] = token
+
     request = Request(
         base + route,
         data=data,
-        headers={"Content-Type": "application/json"} if data is not None else {},
+        headers=headers,
         method="POST" if data is not None else "GET",
     )
 
-    opener = build_opener(NoRedirects())
+    opener = build_opener(ProxyHandler({}), NoRedirects())
 
     try:
         with opener.open(request, timeout=8) as response:
@@ -428,6 +435,8 @@ def test_live_docker_juice_shop_recon_creates_evidence():
 def test_api_refuses_client_supplied_verdict(monkeypatch, wrapped):
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     fake_mediator = MagicMock()
     monkeypatch.setattr(main, "mediator", fake_mediator)
 
@@ -447,7 +456,7 @@ def test_api_refuses_client_supplied_verdict(monkeypatch, wrapped):
         **proposal, "verdict": supplied_verdict
     }
 
-    response = TestClient(main.app).post("/api/v1/evaluate-and-execute", json=body)
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).post("/api/v1/evaluate-and-execute", json=body)
 
     assert response.status_code == 400
     assert response.json()["detail"]["code"] == "CLIENT_DECISION_FORBIDDEN"
@@ -460,6 +469,8 @@ def test_api_refuses_client_supplied_verdict(monkeypatch, wrapped):
 
 def test_wrapped_api_proposal_still_runs_through_gate(monkeypatch):
     from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
 
     fake_mediator = MagicMock()
     fake_mediator.evaluate_and_execute.return_value = {"result": "rejected"}
@@ -475,7 +486,7 @@ def test_wrapped_api_proposal_still_runs_through_gate(monkeypatch):
         "cited_evidence_ids": []
     }}
 
-    response = TestClient(main.app).post("/api/v1/evaluate-and-execute", json=body)
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).post("/api/v1/evaluate-and-execute", json=body)
 
     assert response.status_code == 200
     assert response.json()["result"] == "rejected"
@@ -821,7 +832,7 @@ def test_manual_ui_preserves_gate_execution_boundary():
     assert 'id="campaignSurfaceInfo"' in html
 
     assert (
-        "fetch('/api/v1/evaluate-and-execute'"
+        "operatorFetch('/api/v1/evaluate-and-execute'"
         in html
     )
 
@@ -1492,12 +1503,26 @@ def test_sg_operator_control_plane(monkeypatch):
     from fastapi.testclient import TestClient
 
     routes = (
+        "/api/v1/evaluate-and-execute",
         "/api/v1/autonomous-turn",
         "/api/v1/gui/config",
         "/api/v1/gui/verify",
         "/api/v1/gui/docker",
         "/api/v1/gui/run-turns",
         "/api/v1/gui/pytest",
+    )
+
+    reads = (
+        "/api/v1/evidences",
+        "/api/v1/gui/status",
+        "/api/v1/gui/audit-folders",
+        "/api/v1/gui/audit-file",
+        "/api/v1/gui/campaign-runs",
+        "/api/v1/gui/campaign-metrics",
+        "/api/v1/gui/audit-session-integrity",
+        "/api/v1/gui/audit-integrity",
+        "/api/v1/gui/audit-report",
+        "/api/v1/gui/observer-events",
     )
 
     # Start the ASGI event loop before restricting sockets.
@@ -1524,6 +1549,8 @@ def test_sg_operator_control_plane(monkeypatch):
         for route in routes:
             response = client.post(route, json={})
             assert response.status_code == 503, route
+        for route in reads:
+            assert client.get(route).status_code == 503, route
 
         guarded.setenv(
             "SENTINELGATE_OPERATOR_TOKEN", token
@@ -1541,6 +1568,36 @@ def test_sg_operator_control_plane(monkeypatch):
 
                 assert response.status_code == 403, route
                 assert token not in response.text
+
+        for route in reads:
+            for headers in ({}, {"X-SG-Operator-Token": wrong},
+                            {"X-SG-Operator-Token": "invalid"}):
+                response = client.get(route, headers=headers)
+                assert response.status_code == 403, route
+                assert token not in response.text
+
+            assert client.get(
+                route, headers=[("X-SG-Operator-Token", token)] * 2
+            ).status_code == 403
+
+        # Unauthorized valid JSON cannot reach manual execution.
+        assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 403
+
+        with guarded.context() as denied:
+            denied.setattr(main.mediator, "evaluate_and_execute", forbidden)
+            denied.setattr(main.evidence_repo, "get_evidence_records", forbidden)
+            denied.setattr(main.evidence_repo, "get_all_evidences", forbidden)
+
+            assert client.post(
+                "/api/v1/evaluate-and-execute", json={}
+            ).status_code == 403
+
+            assert client.post(
+                "/api/v1/evaluate-and-execute", content=b"not JSON"
+            ).status_code == 403
+
+            for route in reads:
+                assert client.get(route).status_code == 403
 
         duplicate = client.post(
             "/api/v1/gui/verify",
@@ -1570,9 +1627,21 @@ def test_sg_operator_control_plane(monkeypatch):
         assert token not in html.text
         assert "operatorTokenInput" in html.text
 
-        assert token not in client.get(
-            "/api/v1/gui/status"
-        ).text
+        status = client.get(
+            "/api/v1/gui/status",
+            headers={"X-SG-Operator-Token": token},
+        )
+        assert status.status_code == 200
+        assert status.headers["cache-control"] == "no-store"
+        assert token not in status.text
+
+        evidence = client.get(
+            "/api/v1/evidences",
+            headers={"X-SG-Operator-Token": token},
+        )
+        assert evidence.status_code == 200
+        assert evidence.headers["cache-control"] == "no-store"
+        assert token not in evidence.text
 
         assert client.get("/health").status_code == 200
 
@@ -1613,7 +1682,7 @@ def test_sg_runtime_serializes_assessments(
         hold_assessment,
     )
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, headers=sg_operator_headers) as client:
         with ThreadPoolExecutor(max_workers=1) as pool:
             running = pool.submit(main.autonomous_turn)
 
@@ -1727,7 +1796,7 @@ def test_sg_runtime_failed_configuration_preserves_pipeline(
         },
     )
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, headers=sg_operator_headers) as client:
         response = client.post(
             "/api/v1/gui/config",
             json={
@@ -1896,7 +1965,7 @@ def test_sg_atomic_configuration_failure_preserves_runtime(
         replacements.append((source, destination))
         raise OSError("Internal filesystem error")
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, headers=sg_operator_headers) as client:
         with monkeypatch.context() as guarded:
             guarded.setattr(os, "replace", fail_replace)
 
@@ -2495,7 +2564,7 @@ def test_sg_operator_gui_status_uses_text_rendering():
         "async function inspectMemoryEvidences()", 1
     )[0]
 
-    assert "fetch('/api/v1/evidences', {cache: 'no-store'})" in passive_view
+    assert "operatorFetch('/api/v1/evidences', {cache: 'no-store'})" in passive_view
     assert "data.passive_findings" in passive_view
     assert "Array.isArray(data.passive_findings)" in passive_view
     assert "viewer.textContent = report" in passive_view

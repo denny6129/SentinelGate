@@ -989,6 +989,8 @@ def test_sg_http_api_rejects_forged_client_verdict(
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     mediator, executor, repo, _ = _sg_observation_harness(
         tmp_path,
         {
@@ -1023,7 +1025,7 @@ def test_sg_http_api_rejects_forged_client_verdict(
         }
     )
 
-    response = TestClient(main.app).post(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).post(
         "/api/v1/evaluate-and-execute",
         json=payload,
     )
@@ -1043,6 +1045,8 @@ def test_sg_http_api_rechecks_scope_for_nested_proposal(
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     mediator, executor, repo, _ = _sg_observation_harness(
         tmp_path,
         {
@@ -1056,7 +1060,7 @@ def test_sg_http_api_rechecks_scope_for_nested_proposal(
         main, "mediator", mediator
     )
 
-    response = TestClient(main.app).post(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).post(
         "/api/v1/evaluate-and-execute",
         json={
             "proposal": {
@@ -1084,6 +1088,8 @@ def test_sg_http_api_valid_nested_proposal_uses_gate_and_executor(
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     mediator, executor, repo, proposal = (
         _sg_observation_harness(
             tmp_path,
@@ -1101,7 +1107,7 @@ def test_sg_http_api_valid_nested_proposal_uses_gate_and_executor(
         main, "mediator", mediator
     )
 
-    response = TestClient(main.app).post(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).post(
         "/api/v1/evaluate-and-execute",
         json={
             "proposal": {
@@ -1132,6 +1138,8 @@ def test_sg_http_api_invalid_proposal_wrapper_returns_400(
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     mediator, executor, repo, _ = _sg_observation_harness(
         tmp_path,
         {
@@ -1144,7 +1152,7 @@ def test_sg_http_api_invalid_proposal_wrapper_returns_400(
         main, "mediator", mediator
     )
 
-    response = TestClient(main.app).post(
+    response = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}).post(
         "/api/v1/evaluate-and-execute",
         json={
             "proposal": [1, 2],
@@ -1508,6 +1516,8 @@ def test_sg_lazy_audit_session_reporting_endpoints_are_readonly(
     import main
     from pathlib import Path
     from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
     from evidence_store.repository import EvidenceRepository
 
     monkeypatch.setenv(
@@ -1526,7 +1536,7 @@ def test_sg_lazy_audit_session_reporting_endpoints_are_readonly(
         repo,
     )
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
 
     assert client.get(
         "/api/v1/gui/audit-report"
@@ -3943,13 +3953,15 @@ def test_sg_live_ingress_rejects_malformed_transport(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     class ForbiddenMediator:
         def evaluate_and_execute(self, *args, **kwargs):
             raise AssertionError("Invalid submission reached the mediator")
 
     monkeypatch.setattr(main, "mediator", ForbiddenMediator())
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
     endpoint = "/api/v1/evaluate-and-execute"
 
     invalid = [
@@ -3993,6 +4005,8 @@ def test_sg_live_ingress_preserves_gate_authority(tmp_path, monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
+
     mediator, executor, repo, proposal = _sg_observation_harness(
         tmp_path,
         {"status_code": 200, "response_data": "OK",
@@ -4001,7 +4015,7 @@ def test_sg_live_ingress_preserves_gate_authority(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main, "mediator", mediator)
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64})
     endpoint = "/api/v1/evaluate-and-execute"
 
     data = {
@@ -4641,6 +4655,7 @@ def test_sg_runtime_registered_security_boundary():
     from fastapi.routing import APIRoute
 
     administrative = {
+        "/api/v1/evaluate-and-execute",
         "/api/v1/autonomous-turn",
         "/api/v1/gui/config",
         "/api/v1/gui/verify",
@@ -4674,6 +4689,20 @@ def test_sg_runtime_registered_security_boundary():
         "/api/v1/gui/observer-events",
     }
 
+    protected_reads = {
+        "/api/v1/evidences",
+        "/api/v1/gui/status",
+        "/api/v1/gui/audit-folders",
+        "/api/v1/gui/audit-file",
+        "/api/v1/gui/campaign-runs",
+        "/api/v1/gui/campaign-metrics",
+        "/api/v1/gui/audit-session-integrity",
+        "/api/v1/gui/audit-integrity",
+        "/api/v1/gui/audit-report",
+        "/api/v1/gui/observer-events",
+    }
+    seen_reads = set()
+
     write_methods = {"POST", "PUT", "PATCH", "DELETE"}
 
     registered = [
@@ -4702,7 +4731,8 @@ def test_sg_runtime_registered_security_boundary():
             )
         )
 
-        if protected_write:
+        protected_read = "GET" in methods and route.path in protected_reads
+        if protected_write or protected_read:
             dependencies = route.dependant.dependencies
 
             assert any(
@@ -4710,7 +4740,10 @@ def test_sg_runtime_registered_security_boundary():
                 for dependency in dependencies
             ), route.path
 
-            seen_admin.add(route.path)
+            if protected_write:
+                seen_admin.add(route.path)
+            if protected_read:
+                seen_reads.add(route.path)
 
         if (
             route.path in synchronized
@@ -4736,6 +4769,7 @@ def test_sg_runtime_registered_security_boundary():
             seen_runtime.add(route.path)
 
     assert administrative.issubset(seen_admin)
+    assert protected_reads == seen_reads
     assert synchronized.issubset(seen_runtime)
 
     assert main.mediator._managed_execution is not None
@@ -4753,6 +4787,8 @@ def test_sg_runtime_api_managed_transport(
     import main
 
     from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
     from execution.authorization import ExecutionAuthorizationError
 
     mediator, executor, session, repo = _sg_bound_mediator(
@@ -4787,7 +4823,7 @@ def test_sg_runtime_api_managed_transport(
 
     # Start the ASGI portal before installing the socket guards.
     # Windows uses a local socket pair for event-loop initialization.
-    with TestClient(main.app) as client:
+    with TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}) as client:
         with monkeypatch.context() as guarded:
             guarded.setattr(
                 socket.socket, "connect", forbidden
@@ -5132,6 +5168,8 @@ def test_sg_header_evidence_roundtrip(tmp_path, monkeypatch):
     import socket
     import main
     from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
     from execution.http_client import _capture_passive_headers
     from gate.passive_verification import (
         ResponseObservation, evaluate_passive_check,
@@ -5238,7 +5276,7 @@ def test_sg_header_evidence_roundtrip(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("Passive evidence discovery attempted network access")
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, headers={"X-SG-Operator-Token": "a" * 64}) as client:
         with monkeypatch.context() as guarded:
             guarded.setattr(socket.socket, "connect", forbidden)
             guarded.setattr(socket, "getaddrinfo", forbidden)

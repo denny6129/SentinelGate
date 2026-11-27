@@ -429,7 +429,7 @@ def _save_env_batch(
 
 
 
-from fastapi import Depends, Request as ASGIRequest
+from fastapi import Depends, Request as ASGIRequest, Response
 
 
 async def _read_live_proposal_body(request: ASGIRequest) -> Dict[str, Any]:
@@ -590,8 +590,39 @@ def evaluate_readonly(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     )
 
 
+def _require_operator(request: ASGIRequest, response: Response):
+    """Protected API operations require a credential outside the proposal contract."""
+    import hmac
+    import re
+
+    expected = os.environ.get("SENTINELGATE_OPERATOR_TOKEN", "")
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", expected):
+        raise HTTPException(
+            status_code=503,
+            detail="Operator access not configured",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    values = request.headers.getlist("x-sg-operator-token")
+
+    if (
+        len(values) != 1
+        or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", values[0])
+        or not hmac.compare_digest(values[0], expected)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operator authorization required",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+
+
 @app.post(
     "/api/v1/evaluate-and-execute",
+    dependencies=[Depends(_require_operator)],
     openapi_extra={
         "requestBody": {
             "required": True,
@@ -634,35 +665,6 @@ def evaluate_and_execute(
         ) from exc
 
 
-
-
-
-def _require_operator(request: ASGIRequest):
-    """Administrative operations require a credential outside the proposal contract."""
-    import hmac
-    import re
-
-    expected = os.environ.get("SENTINELGATE_OPERATOR_TOKEN", "")
-
-    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", expected):
-        raise HTTPException(
-            status_code=503,
-            detail="Operator access not configured",
-        )
-
-    values = request.headers.getlist("x-sg-operator-token")
-
-    if (
-        len(values) != 1
-        or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", values[0])
-        or not hmac.compare_digest(values[0], expected)
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Operator authorization required",
-        )
-
-
 @app.post(
     "/api/v1/autonomous-turn",
     dependencies=[Depends(_require_operator)],
@@ -677,7 +679,7 @@ def autonomous_turn() -> Dict[str, Any]:
         raise HTTPException(status_code=502, detail=f"Autonomous turn failed: {exc}") from exc
 
 
-@app.get("/api/v1/evidences")
+@app.get("/api/v1/evidences", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_evidences() -> Dict[str, Any]:
     from gate.passive_verification import evaluate_evidence_passively
@@ -797,7 +799,7 @@ def serve_gui_dashboard() -> str:
     return _GUI_HTML
 
 
-@app.get("/api/v1/gui/status")
+@app.get("/api/v1/gui/status", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_gui_status() -> Dict[str, Any]:
     wrapped = getattr(llm_provider, "_wrapped", llm_provider)
@@ -1454,7 +1456,7 @@ def run_pytest_from_gui() -> Dict[str, Any]:
     return {"passed": proc.returncode == 0, "returncode": proc.returncode, "output": ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()}
 
 
-@app.get("/api/v1/gui/audit-folders")
+@app.get("/api/v1/gui/audit-folders", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def list_audit_folders() -> Dict[str, Any]:
     base = ROOT_DIR / "audit_logs"
@@ -1467,7 +1469,7 @@ def list_audit_folders() -> Dict[str, Any]:
     return {"folders": folders}
 
 
-@app.get("/api/v1/gui/audit-file")
+@app.get("/api/v1/gui/audit-file", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     base = (ROOT_DIR / "audit_logs").resolve()
@@ -1477,7 +1479,7 @@ def read_audit_file(folder: str, filename: str) -> Dict[str, Any]:
     return json.loads(target.read_text(encoding="utf-8"))
 
 
-@app.get("/api/v1/gui/campaign-runs")
+@app.get("/api/v1/gui/campaign-runs", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_campaign_runs() -> Dict[str, Any]:
     """Read-only per-campaign reports; no outbound calls."""
@@ -1487,7 +1489,7 @@ def get_campaign_runs() -> Dict[str, Any]:
     )
 
 
-@app.get("/api/v1/gui/campaign-metrics")
+@app.get("/api/v1/gui/campaign-metrics", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_campaign_metrics() -> Dict[str, Any]:
     """Read-only session metrics; no target or LLM request."""
@@ -1497,7 +1499,7 @@ def get_campaign_metrics() -> Dict[str, Any]:
     )
 
 
-@app.get("/api/v1/gui/audit-session-integrity")
+@app.get("/api/v1/gui/audit-session-integrity", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_saved_audit_session_integrity(
     session: str = None,
@@ -1523,7 +1525,7 @@ def get_saved_audit_session_integrity(
         ) from exc
 
 
-@app.get("/api/v1/gui/audit-integrity")
+@app.get("/api/v1/gui/audit-integrity", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_audit_integrity() -> Dict[str, Any]:
     """Read-only verification of the active session's signed snapshot."""
@@ -1532,7 +1534,7 @@ def get_audit_integrity() -> Dict[str, Any]:
     )
 
 
-@app.get("/api/v1/gui/audit-report")
+@app.get("/api/v1/gui/audit-report", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_active_audit_report() -> Dict[str, Any]:
     """Read-only summary of the current audit repository session."""
@@ -1543,7 +1545,7 @@ def get_active_audit_report() -> Dict[str, Any]:
     )
 
 
-@app.get("/api/v1/gui/observer-events")
+@app.get("/api/v1/gui/observer-events", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_observer_events() -> Dict[str, Any]:
     return {"events": _to_serializable(audit_observer.events), "verdicts": _to_serializable(audit_observer.verdicts)}
@@ -2035,8 +2037,8 @@ _GUI_HTML = """<!DOCTYPE html>
       Clear / Cancella
     </button>
     <div style="font-size:12px;margin-top:5px;">
-      Required for configuration and runtime controls.
-      Richiesto per configurazione e controlli.
+      Required for execution, configuration and sensitive data. Enter the token, then Refresh.
+      Richiesto per esecuzione, configurazione e dati sensibili. Inserire il token e aggiornare.
     </div>
   </div>
 
@@ -2878,7 +2880,8 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     async function refreshStatus() {
-      const res = await fetch('/api/v1/gui/status');
+      const res = await operatorFetch('/api/v1/gui/status');
+      if (!res.ok) throw new Error(`Operator status unavailable (HTTP ${res.status})`);
       const s = await res.json();
       currentTargetUrl = s.target_base_url;
 
@@ -3182,7 +3185,7 @@ _GUI_HTML = """<!DOCTYPE html>
         cited_evidence_ids: cites,
         reasoning_note: document.getElementById('manNote').value.trim()
       };
-      const res = await fetch('/api/v1/evaluate-and-execute', {
+      const res = await operatorFetch('/api/v1/evaluate-and-execute', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload)
       });
@@ -3197,7 +3200,8 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     async function loadAuditFolders() {
-      const res = await fetch('/api/v1/gui/audit-folders');
+      const res = await operatorFetch('/api/v1/gui/audit-folders');
+      if (!res.ok) throw new Error(`Audit folders unavailable (HTTP ${res.status})`);
       const data = await res.json();
       const box = document.getElementById('foldersList');
       if (!data.folders || !data.folders.length) {
@@ -3217,7 +3221,7 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     async function viewAuditFile(folder, filename) {
-      const res = await fetch(`/api/v1/gui/audit-file?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(filename)}`);
+      const res = await operatorFetch(`/api/v1/gui/audit-file?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(filename)}`);
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = `audit_logs/${folder}/${filename}`;
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
@@ -3231,7 +3235,7 @@ _GUI_HTML = """<!DOCTYPE html>
         'Individual Campaign Runs ? read-only';
 
       try {
-        const response = await fetch(
+        const response = await operatorFetch(
           '/api/v1/gui/campaign-runs'
         );
 
@@ -3257,7 +3261,7 @@ _GUI_HTML = """<!DOCTYPE html>
         'Campaign Metrics ? session aggregate (read-only)';
 
       try {
-        const response = await fetch(
+        const response = await operatorFetch(
           '/api/v1/gui/campaign-metrics'
         );
 
@@ -3283,7 +3287,7 @@ _GUI_HTML = """<!DOCTYPE html>
         'Saved Audit Sessions ? signature verification';
 
       try {
-        const response = await fetch(
+        const response = await operatorFetch(
           '/api/v1/gui/audit-session-integrity'
         );
 
@@ -3309,7 +3313,7 @@ _GUI_HTML = """<!DOCTYPE html>
         'Audit Integrity ? signed snapshot verification';
 
       try {
-        const response = await fetch(
+        const response = await operatorFetch(
           '/api/v1/gui/audit-integrity'
         );
 
@@ -3328,7 +3332,7 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     async function inspectAuditReport() {
-      const res = await fetch('/api/v1/gui/audit-report');
+      const res = await operatorFetch('/api/v1/gui/audit-report');
 
       if (!res.ok) {
         document.getElementById('viewerTitle').innerText =
@@ -3411,7 +3415,7 @@ _GUI_HTML = """<!DOCTYPE html>
       viewer.textContent = 'Loading passive findings...';
 
       try {
-        const res = await fetch('/api/v1/evidences', {cache: 'no-store'});
+        const res = await operatorFetch('/api/v1/evidences', {cache: 'no-store'});
         if (!res.ok) throw new Error('Evidence request failed');
 
         const report = formatPassiveFindings(await res.json());
@@ -3425,14 +3429,14 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     async function inspectMemoryEvidences() {
-      const res = await fetch('/api/v1/evidences');
+      const res = await operatorFetch('/api/v1/evidences');
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = 'GET /api/v1/evidences (Active Session Store):';
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
     }
 
     async function inspectObserverEvents() {
-      const res = await fetch('/api/v1/gui/observer-events');
+      const res = await operatorFetch('/api/v1/gui/observer-events');
       const data = await res.json();
       document.getElementById('viewerTitle').innerText = 'AuditObserver Live Telemetry Events:';
       document.getElementById('jsonInspector').innerText = JSON.stringify(data, null, 2);
@@ -3447,6 +3451,10 @@ _GUI_HTML = """<!DOCTYPE html>
 
     async function refreshAll() {
       applyThemeAndLanguage();
+      if (!document.getElementById('operatorTokenInput').value.trim()) {
+        document.getElementById('statusSubtitle').textContent = 'Enter the operator token and select Refresh.';
+        return;
+      }
       try {
         await refreshStatus();
       } catch (err) {
