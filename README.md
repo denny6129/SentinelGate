@@ -565,9 +565,9 @@ prevent changes in target DNS after validation.
 ### Trusted provider destinations
 
 The Docker deployment sets `SG_TRUSTED_PROVIDER_URLS` to `[]` by
-default. Custom providers configured through the operator-managed
-`SENTINELGATE_PROVIDER_CONFIG` require an exact endpoint match in
-this independent JSON allowlist.
+default. All live demo providers require an exact endpoint match in this
+independent JSON allowlist, including the named Groq preset through either
+legacy or operator-managed JSON configuration. Mock mode is unaffected.
 
 For example, an operator can set the following environment value
 before starting the deployment:
@@ -580,10 +580,14 @@ The example hostname is illustrative. Replace it with the exact
 trusted provider endpoint. Credentials remain separate from this
 allowlist.
 
-The named Groq preset retains its designated endpoint restriction.
-Mock mode does not need a provider endpoint. Standalone Python
-operation retains its existing operator-managed configuration
-unless the trusted endpoint policy is explicitly enabled.
+For Groq, set `SG_TRUSTED_PROVIDER_URLS=["https://api.groq.com/openai/v1"]`
+in the trusted operator environment or local `.env` before starting Compose.
+The preset cannot select a different endpoint. The same canonical endpoint
+is checked for both configuration paths. An empty allowlist disables live
+providers. Standalone Python operation retains its operator-managed
+configuration unless the trusted endpoint policy is explicitly enabled.
+The dashboard reports the constructed provider kind and disables configuration
+controls for operator-managed JSON settings; change those settings at startup.
 
 This is a destination configuration policy, not a network firewall.
 DNS aliases, shared IP addresses and provider-side network access

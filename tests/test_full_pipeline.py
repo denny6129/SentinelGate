@@ -1419,6 +1419,13 @@ def test_sg_console_status_is_passive(monkeypatch):
     assert result["target_id"] == main.active_profile.target_id
     assert result["target_base_url"] == main.http_client.target_base_url
 
+    monkeypatch.setenv("LLM_PROVIDER_MODE", "groq")
+    monkeypatch.setenv("LLM_API_KEY", "unused-synthetic-key")
+    assert main.get_gui_status()["provider_mode"] == main.llm_provider.configured_kind
+    assert main.get_gui_status()["has_api_key"] == bool(
+        getattr(main.llm_provider._wrapped, "api_key", None)
+    )
+
     # Unknown connectivity is neither a successful probe nor a failure.
     assert "NOT CHECKED" in main._GUI_HTML
     assert "NON VERIFICATO" in main._GUI_HTML
@@ -2540,6 +2547,9 @@ def test_sg_operator_gui_status_uses_text_rendering():
 
     # Provider selection is explicit and independent of adapter class names.
     assert "document.getElementById('providerMode').value = s.provider_mode;" in html
+    assert 'value="openai-compatible" disabled' in html
+    assert "const locked = s.provider_config_locked === true;" in html
+    assert "button.disabled = locked;" in html
 
     for badge in ("bTarget", "bDocker", "bLLM"):
         assert f"setStatusBadge({badge}," in html

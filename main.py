@@ -41,6 +41,8 @@ from reasoning.llm_adapter import (
     JSONProposalParser,
     build_configured_provider,
     _load_model_json,
+    _GROQ_API_BASE,
+    _groq_base_url,
 )
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
@@ -207,6 +209,8 @@ def _validate_runtime_provider_destination(config):
                 bool(parsed.hostname)
                 and parsed.username is None
                 and parsed.password is None
+                and not parsed.netloc.endswith(":")
+                and "%" not in parsed.netloc
                 and (port is None or 1 <= port <= 65535)
                 and (
                     parsed.scheme == "https"
@@ -232,9 +236,14 @@ def _validate_runtime_provider_destination(config):
             or len(set(allowed)) != len(allowed)):
         raise ValueError("Invalid trusted provider endpoint policy")
 
-    if (type(config) is not dict
-            or not valid_url(config.get("base_url"))
-            or config["base_url"] not in allowed):
+    endpoint = None
+    if type(config) is dict:
+        if config.get("kind") == "groq" and "base_url" not in config:
+            endpoint = _GROQ_API_BASE
+        elif config.get("kind") == "openai-compatible":
+            endpoint = config.get("base_url")
+
+    if not valid_url(endpoint) or endpoint not in allowed:
         raise ValueError("Provider endpoint is not explicitly trusted")
 
     return config
@@ -253,7 +262,9 @@ def _build_llm_provider(
         except (ValueError, RecursionError):
             raise ValueError("Invalid SENTINELGATE_PROVIDER_CONFIG") from None
         base_adapter = build_configured_provider(_validate_runtime_provider_destination(config), profile=p)
-        return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+        provider = CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+        provider.configured_kind = config["kind"]
+        return provider
 
     p = profile if profile is not None else active_profile
 
@@ -284,11 +295,15 @@ def _build_llm_provider(
             if model is None else model
         )
 
+        _groq_base_url(os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL", _GROQ_API_BASE))
+        _validate_runtime_provider_destination({"kind": "groq"})
         base_adapter = _instantiate_groq_adapter(
             api_key=key, model=name, profile=p
         )
 
-    return CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+    provider = CircuitBreakerLLMDecorator(wrapped_provider=base_adapter)
+    provider.configured_kind = selected
+    return provider
 
 
 # The offline service must never construct any live runtime components.
@@ -813,11 +828,10 @@ def get_gui_status() -> Dict[str, Any]:
 
     return {
         "adapter": adapter_name,
-        "provider_mode": os.getenv("LLM_PROVIDER_MODE", "mock"),
+        "provider_mode": getattr(llm_provider, "configured_kind", "unknown"),
         "model": model_name,
         "breaker_state": breaker_state,
-        "has_api_key": (bool(getattr(wrapped, "api_key", None)) if _PROVIDER_CONFIG_TEXT is not None
-                        else bool((os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip())),
+        "has_api_key": bool(getattr(wrapped, "api_key", None)),
         "provider_config_locked": _PROVIDER_CONFIG_TEXT is not None,
         "target_base_url": current_target,
         "target_id": active_profile.target_id,
@@ -2105,6 +2119,7 @@ _GUI_HTML = """<!DOCTYPE html>
         <select id="providerMode">
           <option value="groq" data-i18n="optLiveLlm">Live LLM API (Groq / OpenAI-Compatible)</option>
           <option value="mock" selected data-i18n="optMockLlm">Offline Deterministic Mock Provider</option>
+          <option value="openai-compatible" disabled>Operator-managed OpenAI-compatible provider</option>
         </select>
 
         <div class="label-row">
@@ -2962,6 +2977,14 @@ _GUI_HTML = """<!DOCTYPE html>
       }
       document.getElementById('customModelInput').value = s.model;
       document.getElementById('providerMode').value = s.provider_mode;
+      const locked = s.provider_config_locked === true;
+      for (const id of ['providerMode', 'modelSelect', 'customModelInput', 'apiKeyInput', 'targetSelect', 'sessionLabel']) {
+        document.getElementById(id).disabled = locked;
+      }
+      for (const button of document.querySelectorAll('[data-i18n="btnApplyConfig"], [data-i18n="btnNewSession"]')) {
+        button.disabled = locked;
+        button.title = locked ? 'Provider configuration is operator-managed' : '';
+      }
 
       const targetSel = document.getElementById('targetSelect');
       const permitted = s.allowed_targets || [];

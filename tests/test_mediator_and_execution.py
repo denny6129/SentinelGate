@@ -5447,6 +5447,7 @@ def test_sg_trusted_provider_destination_policy(monkeypatch):
         json.dumps(["http://remote.example.test/v1"]),
         json.dumps(["https://user:secret@provider.example.test/v1"]),
         json.dumps(["https://provider.example.test:0/v1"]),
+        json.dumps(["https://provider.example.test:/v1"]),
         json.dumps(["https://provider.example.test/v1?key=x"]),
         json.dumps(["https://provider.example.test/v1#fragment"]),
     )
@@ -5502,8 +5503,40 @@ def test_sg_trusted_provider_destination_policy(monkeypatch):
         "SG_TRUSTED_PROVIDER_URLS", json.dumps([endpoint])
     )
 
-    main._build_llm_provider(main.active_profile)
+    provider = main._build_llm_provider(main.active_profile)
+    assert provider.configured_kind == "openai-compatible"
     assert len(calls) == 1
+
+    groq = {"kind": "groq", "model": "synthetic-model",
+            "credential_env": "SG_SYNTHETIC_PROVIDER_KEY", "json_mode": True}
+    groq_url = "https://api.groq.com/openai/v1"
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", json.dumps(groq))
+    with pytest.raises(ValueError, match="not explicitly trusted"):
+        main._build_llm_provider(main.active_profile)
+    assert len(calls) == 1
+    monkeypatch.setenv("SG_TRUSTED_PROVIDER_URLS", json.dumps([groq_url]))
+    provider = main._build_llm_provider(main.active_profile)
+    assert provider.configured_kind == "groq"
+    assert calls[-1][0][0] == groq
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="not explicitly trusted"):
+        validate({**groq, "base_url": groq_url})
+
+    monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", None)
+    monkeypatch.setattr(main, "_instantiate_groq_adapter", fake_factory)
+    monkeypatch.setenv("LLM_BASE_URL", groq_url)
+    monkeypatch.setenv("SG_TRUSTED_PROVIDER_URLS", "[]")
+    with pytest.raises(ValueError, match="not explicitly trusted"):
+        main._build_llm_provider(main.active_profile, mode="groq", api_key="synthetic-key")
+    assert len(calls) == 2
+    monkeypatch.setenv("SG_TRUSTED_PROVIDER_URLS", json.dumps([groq_url]))
+    provider = main._build_llm_provider(main.active_profile, mode="groq", api_key="synthetic-key")
+    assert provider.configured_kind == "groq"
+    assert len(calls) == 3
+    monkeypatch.setenv("LLM_BASE_URL", endpoint)
+    with pytest.raises(ValueError):
+        main._build_llm_provider(main.active_profile, mode="groq", api_key="synthetic-key")
+    assert len(calls) == 3
 
 
 def test_sg_audit_browser_confines_json_records(tmp_path, monkeypatch):
