@@ -458,10 +458,11 @@ class TargetProfile:
                 or parsed.fragment
                 or "\\" in url
                 or "%" in parsed.netloc
+                or parsed.netloc.endswith(":")
             ):
                 return None
             # Default ports are made explicit so http://host and http://host:80 compare as the same origin.
-            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
             if port < 1 or port > 65535:
                 return None
             host = parsed.hostname.lower().rstrip(".")
@@ -481,7 +482,7 @@ class TargetProfile:
         if origin is None:
             return False
         parsed = urlsplit(url)
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
         if (
             parsed.scheme.lower() not in self.allowed_schemes
             or not self.is_host_allowed(parsed.hostname or "")
@@ -621,8 +622,7 @@ def resolve_profile(target_id: Optional[str] = None) -> TargetProfile:
     )
     allowed_schemes = frozenset(urlsplit(item).scheme.lower() for item in origins)
     allowed_ports = frozenset(
-        urlsplit(item).port or (443 if urlsplit(item).scheme.lower() == "https" else 80)
-        for item in origins
+        urlsplit(item).port for item in normalized_origins
     )
     # A custom target starts with read-oriented GET/HEAD permissions unless the operator configures more.
     methods = frozenset(
@@ -1247,7 +1247,7 @@ class ActionProposal:
         parsed = urlsplit(self.target_url)
         query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
         host = (parsed.hostname or "").lower().rstrip(".")
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
         canonical_url = f"{parsed.scheme.lower()}://{host}:{port}{parsed.path or '/'}?{query}"
         canonical = json.dumps({
             "target_id": self.target_id,

@@ -268,23 +268,26 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
             return False, f"Host '{hostname}' is out of scope. Allowed: {sorted(self.config.allowed_hosts)}."
 
         try:
-            port = parsed_port or (443 if parsed.scheme.lower() == "https" else 80)
+            port = parsed_port if parsed_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
         except ValueError:
             return False, f"Malformed port or host in target URL '{target_url}'."
+
+        if not 1 <= port <= 65535 or parsed.netloc.endswith(":"):
+            return False, "Malformed target URL or port."
 
         if port not in self.config.allowed_ports:
             return False, f"Port {port} is out of scope. Allowed: {sorted(self.config.allowed_ports)}."
 
-        origin_host = f"[{hostname}]" if ":" in hostname else hostname
-        origin = f"{parsed.scheme.lower()}://{origin_host}:{port}"
+        origin = TargetProfile._origin(target_url)
+        if origin is None:
+            return False, "Malformed target URL or origin."
         # A known host plus a permitted port is not necessarily an approved combination.
         # Compare the full normalized origin instead of mixing allowed values from different entries.
         # This also makes failures easier to explain in the audit trace.
         normalized_origins = {
             self._normalize_origin(item) for item in self.config.allowed_origins
         }
-        normalized_origins.discard(None)
-        if not normalized_origins or origin not in normalized_origins:
+        if None in normalized_origins or origin not in normalized_origins:
             return False, (
                 f"Origin '{origin}' is not explicitly authorized for target "
                 f"'{self.config.target_id}'."
@@ -295,23 +298,13 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
     @staticmethod
     # A canonical origin includes the effective port even when the URL omits the default one.
     def _normalize_origin(value: str) -> Optional[str]:
-        try:
-            parsed = urlsplit((value or "").strip())
-            if (
-                parsed.scheme.lower() not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.path not in {"", "/"}
-                or parsed.query
-                or parsed.fragment
-            ):
-                return None
-            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-            host = parsed.hostname.lower().rstrip(".")
-            return f"{parsed.scheme.lower()}://{f'[{host}]' if ':' in host else host}:{port}"
-        except (TypeError, ValueError):
+        origin = TargetProfile._origin(value)
+        if origin is None:
             return None
+        parsed = urlsplit(value)
+        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+            return None
+        return origin
 
 
 class DuplicateActionSuppressionFilter(GateFilterHandler):

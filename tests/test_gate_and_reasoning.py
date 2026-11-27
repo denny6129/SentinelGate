@@ -7081,3 +7081,44 @@ def test_sg_provider_endpoint_and_transport_boundary(monkeypatch):
         )
 
     assert calls[-1]["http_client"].is_closed
+
+
+def test_sg_explicit_port_scope_consistency(monkeypatch):
+    from execution.http_client import HTTPClient
+
+    def forbid_network(*args, **kwargs):
+        raise AssertionError("Scope checks must not access the network")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbid_network)
+    monkeypatch.setattr(socket.socket, "connect", forbid_network)
+    profile = replace(
+        _sg_preview_profile(),
+        base_url="https://example.test",
+        allowed_ports=frozenset({443}),
+        allowed_origins=frozenset({"https://example.test"}),
+    )
+    client = HTTPClient(profile=profile)
+
+    def preview(url, selected=profile):
+        proposal = ActionProposal.from_external_dict({
+            **_sg_preview_proposal().to_dict(), "target_url": url,
+        })
+        return evaluate_preview(proposal, EvaluationSnapshot(selected))
+
+    for url in ("https://example.test/health", "https://example.test:443/health"):
+        assert profile.is_url_allowed(url)
+        assert preview(url)["decision"] == "ALLOW"
+        assert client.resolve_url(url) == url
+
+    for url in ("https://example.test:0/health", "https://example.test:/health"):
+        assert TargetProfile._origin(url) is None
+        assert not profile.is_url_allowed(url)
+        assert preview(url)["rule_code"] == "SCOPE_REJECTED"
+        with pytest.raises(ValueError):
+            client.resolve_url(url)
+
+    # An invalid scope entry must not be silently ignored by the gate.
+    for origin in ("https://example.test:0", "https://example.test:"):
+        malformed = replace(profile, allowed_origins=profile.allowed_origins | {origin})
+        assert not malformed.is_url_allowed(profile.base_url)
+        assert preview(profile.base_url, malformed)["rule_code"] == "SCOPE_REJECTED"
