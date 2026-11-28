@@ -278,6 +278,27 @@ The demo retains its existing target-selection behavior.
 To return to normal offline operation, remove the environment variable
 and restart. The offline API does not yet provide the graphical console.
 
+### Offline request limits
+
+The offline HTTP service accepts request bodies up to 8 MiB, measured
+as bytes before application JSON decoding. Oversized declared or
+received bodies return HTTP 413 with `REQUEST_BODY_TOO_LARGE`.
+Invalid or inconsistent Content-Length values reaching the application
+return HTTP 400 with `INVALID_CONTENT_LENGTH`.
+
+Requests without Content-Length are subject to the same byte limit.
+Interrupted body reception does not invoke the evaluation route.
+Valid bodies retain their original content.
+
+Existing stricter proposal, batch and active-run limits remain in force.
+The request cap accommodates JSON encoding overhead and does not increase
+any decoded model-output or proposal limits. It applies to the offline
+service, not the historical demo console.
+
+This is a per-request application boundary, not a global memory budget.
+Transport buffering, slow clients, concurrent requests, journal growth
+and filesystem quotas require separate operational safeguards.
+
 ### Offline run audit records
 
 Set `SENTINELGATE_RUN_AUDIT_DIR` to an existing absolute directory

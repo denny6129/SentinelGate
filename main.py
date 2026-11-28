@@ -3703,6 +3703,73 @@ _GUI_HTML = """<!DOCTYPE html>
 
 
 
+_OFFLINE_MAX_BODY_BYTES = 8 * 1024 * 1024
+
+
+class _OfflineRequestBodyLimit:
+    """Bound HTTP request bytes before FastAPI decodes JSON or calls a route."""
+
+    def __init__(self, app, *, max_bytes=_OFFLINE_MAX_BODY_BYTES):
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        from fastapi.responses import JSONResponse
+
+        async def reject(status, code):
+            response = JSONResponse({"detail": {"code": code}}, status_code=status)
+            await response(scope, receive, send)
+
+        lengths = [value for name, value in scope.get("headers", ())
+                   if name.lower() == b"content-length"]
+        declared = None
+        if lengths:
+            if len(lengths) != 1 or not lengths[0].isdigit():
+                await reject(400, "INVALID_CONTENT_LENGTH")
+                return
+            digits = lengths[0].lstrip(b"0") or b"0"
+            if len(digits) > len(str(self.max_bytes)) or int(digits) > self.max_bytes:
+                await reject(413, "REQUEST_BODY_TOO_LARGE")
+                return
+            declared = int(digits)
+
+        # Count actual chunks even when Content-Length is absent or incorrect.
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(chunk) > self.max_bytes - len(body):
+                await reject(413, "REQUEST_BODY_TOO_LARGE")
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+        if declared is not None and declared != len(body):
+            await reject(400, "INVALID_CONTENT_LENGTH")
+            return
+
+        async def buffered_receive():
+            if body is not None:
+                return consume_body()
+            return await receive()
+
+        def consume_body():
+            nonlocal body
+            data = bytes(body)
+            body = None
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        await self.app(scope, buffered_receive, send)
+
+
 def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
     """Bounded local registry of decision-only runs."""
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
@@ -3929,6 +3996,7 @@ if RUNTIME_MODE == "offline":
         evaluate_readonly,
         methods=["POST"],
     )
+    app.add_middleware(_OfflineRequestBodyLimit)
     _mount_offline_run_routes(
         app, audit_root=os.getenv("SENTINELGATE_RUN_AUDIT_DIR")
     )

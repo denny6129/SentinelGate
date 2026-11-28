@@ -2532,6 +2532,14 @@ with ExitStack() as stack:
 
         client = TestClient(main.app)
 
+        for route in ("/api/v1/evaluate", "/api/v1/runs",
+                      "/api/v1/runs/unknown/evaluate", "/api/v1/runs/unknown/batch"):
+            oversized = client.post(route, content=b"{}", headers={
+                "content-type": "application/json",
+                "content-length": str(main._OFFLINE_MAX_BODY_BYTES + 1)})
+            assert oversized.status_code == 413
+            assert oversized.json()["detail"]["code"] == "REQUEST_BODY_TOO_LARGE"
+
         health = client.get("/health").json()
 
         assert health["mode"] == "offline"
@@ -2949,6 +2957,65 @@ def test_sg_run_api_rejects_untrusted_proposal(sg_run_api):
     for body in ([], {"proposal": {}, "approved": True},
                  {"proposal": []}, {"proposal": {}}, forged):
         assert client.post(path, json=body).status_code == 400
+
+
+def test_sg_offline_request_body_limit():
+    import asyncio
+    import json
+    from main import _OfflineRequestBodyLimit
+
+    async def exchange(headers, messages):
+        calls, sent = [], []
+        queue = iter(messages)
+        reads = 0
+
+        async def receive():
+            nonlocal reads
+            reads += 1
+            return next(queue)
+
+        async def send(message):
+            sent.append(message)
+
+        async def downstream(scope, receive, send):
+            calls.append(await receive())
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = _OfflineRequestBodyLimit(downstream, max_bytes=8)
+        await middleware({"type": "http", "headers": headers}, receive, send)
+        return calls, sent, reads
+
+    def run(headers, messages):
+        return asyncio.run(exchange(headers, messages))
+
+    def chunk(body, more=False):
+        return {"type": "http.request", "body": body, "more_body": more}
+
+    def rejected(headers, messages, status, code, reads):
+        calls, sent, actual_reads = run(headers, messages)
+        assert not calls and actual_reads == reads
+        assert sent[0]["status"] == status
+        assert json.loads(sent[1]["body"]) == {"detail": {"code": code}}
+
+    # Exact boundary, including multibyte UTF-8, survives intact.
+    content = "eeee\u00e9\u00e9".encode("utf-8")
+    for headers in ([], [(b"content-length", b"8")]):
+        calls, sent, reads = run(headers, [chunk(content[:5], True), chunk(content[5:])])
+        assert calls == [chunk(content)] and sent[0]["status"] == 200 and reads == 2
+    assert run([], [chunk(b"")])[0] == [chunk(b"")]
+
+    rejected([(b"content-length", b"9")], [], 413, "REQUEST_BODY_TOO_LARGE", 0)
+    rejected([(b"content-length", b"9" * 5000)], [], 413, "REQUEST_BODY_TOO_LARGE", 0)
+    for headers in ([], [(b"content-length", b"8")]):
+        rejected(headers, [chunk(b"1234", True), chunk(b"56789", True)],
+                 413, "REQUEST_BODY_TOO_LARGE", 2)
+    for headers in ([(b"content-length", b"-1")], [(b"content-length", b"x")],
+                    [(b"content-length", b"1"), (b"content-length", b"1")]):
+        rejected(headers, [], 400, "INVALID_CONTENT_LENGTH", 0)
+    rejected([(b"content-length", b"4")], [chunk(b"abc")],
+             400, "INVALID_CONTENT_LENGTH", 1)
+    assert run([], [chunk(b"abc", True), {"type": "http.disconnect"}]) == ([], [], 2)
 
 
 def test_sg_run_api_capacity(sg_run_api):
