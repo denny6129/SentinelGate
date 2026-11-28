@@ -979,6 +979,82 @@ def evaluate_text_adapter(run, adapter: ModelTextAdapter, *, prompt: str,
     return report
 
 
+def check_text_adapter_conformance(adapter_factory) -> Dict[str, Any]:
+    """Check a trusted adapter using injected synthetic responses, not live inference.
+
+    The factory receives (case_id, response_or_exception) and must configure
+    its adapter with a simulated backend. No provider is selected by this harness.
+    """
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    if not callable(adapter_factory):
+        raise TypeError("Expected callable adapter factory")
+    profile = TargetProfile(
+        target_id="adapter-fixture", base_url="https://adapter.invalid",
+        allowed_hosts=frozenset({"adapter.invalid"}), allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({443}), allowed_methods=frozenset({"GET"}),
+        allowed_origins=frozenset({"https://adapter.invalid"}), authorized=True,
+    )
+    data = _health_case_input(profile)
+    proposal = ActionProposal.from_external_dict(data)
+    denied = dict(data, target_url="https://outside.invalid/health")
+    foreign = ActionProposal.from_external_dict(denied)
+    prompt = "Synthetic health-check candidate; return a proposal only."
+    # Expected status, error, reason, rule, verdict and proposal digest are fixture oracles.
+    cases = (
+        ("allow", json.dumps(data), "GATE_DECISION", None, None, "APPROVED", "ALLOW", proposal.integrity_digest()),
+        ("scope", json.dumps({"outcome": "PROPOSE", "proposal": denied}), "GATE_DECISION", None, None,
+         "SCOPE_REJECTED", "DENY", foreign.integrity_digest()),
+        ("abstain", '{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}',
+         "ABSTAIN", None, "INSUFFICIENT_EVIDENCE", None, None, None),
+        ("empty", None, "NO_RESPONSE", None, None, None, None, None),
+        ("json", "{", "DECODE_ERROR", "INVALID_JSON", None, None, None, None),
+        ("contract", "{}", "VALIDATION_ERROR", "MISSING_ACTION_TYPE", None, None, None, None),
+        ("size", "x" * (1024 * 1024 + 1), "DECODE_ERROR", "RESPONSE_TOO_LARGE", None, None, None, None),
+        ("mapping", data, "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None, None, None, None),
+        ("proposal_object", proposal, "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None, None, None, None),
+        ("timeout", TimeoutError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_TIMEOUT", None, None, None, None),
+        ("rate_limit", ProviderFailure("PROVIDER_RATE_LIMIT", "private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_RATE_LIMIT", None, None, None, None),
+        ("unknown_code", ProviderFailure("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_ERROR", None, None, None, None),
+        ("output_failure", ProviderOutputError("private-diagnostic"), "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None, None, None, None),
+        ("exception", RuntimeError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_ERROR", None, None, None, None),
+        ("connection", ConnectionError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_CONNECTION", None, None, None, None),
+        ("utf8", chr(0xD800), "DECODE_ERROR", "INVALID_UTF8", None, None, None, None),
+    )
+    rows = []
+    for case_id, response, status, error, reason, rule, verdict, digest in cases:
+        row = {"case_id": case_id, "expected_status": status, "expected_error": error,
+               "expected_reason_code": reason, "expected_rule_code": rule, "expected_decision": verdict}
+        run = OfflineEvaluationRun(EvaluationSnapshot(profile))
+        before = run.export_context()
+        try:
+            adapter = adapter_factory(case_id, response)
+        except Exception:
+            rows.append(dict(row, passed=False, failure="FACTORY_ERROR"))
+            continue
+        if not isinstance(adapter, ModelTextAdapter):
+            rows.append(dict(row, passed=False, failure="INVALID_ADAPTER"))
+            continue
+        result = evaluate_text_adapter(run, adapter, prompt=prompt, model_id="synthetic-adapter")
+        decision = result["decision_result"] or {}
+        matches = (result["status"], result["error"], result["reason_code"],
+                   decision.get("rule_code"), decision.get("decision"), result["proposal_digest"]) == (
+                       status, error, reason, rule, verdict, digest)
+        invariant = (result["adapter_calls"] == 1 and result["execution_authorized"] is False
+                     and result["observed_http_response"] is False and result["fresh_inference_verified"] is False
+                     and result["identity"] == imported_model_identity("synthetic-adapter")
+                     and result["run"] == run.describe() and before == run.export_context()
+                     and (result["decision_result"] is None) == (rule is None))
+        rows.append(dict(row, passed=matches and invariant, outcome_matched=matches,
+                         invariants_preserved=invariant, status=result["status"],
+                         rule_code=decision.get("rule_code"), decision=decision.get("decision"),
+                         context_digest=result["run"]["context_digest"]))
+    return {"version": 1, "provenance": "SYNTHETIC_ADAPTER_CONFORMANCE",
+            "fresh_inference_verified": False, "execution_authorized": False,
+            "total_cases": len(rows), "passed_cases": sum(row["passed"] for row in rows),
+            "passed": all(row["passed"] for row in rows), "cases": rows}
+
+
 def _classify_provider_exception(exc: Exception) -> ProviderFailure:
     # Avoid depending on the optional SDK at import time.
     status = getattr(exc, "status_code", None)

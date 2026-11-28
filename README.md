@@ -620,6 +620,54 @@ data-handling policies remain the operator's responsibility.
 The existing ILLMProvider and OpenAI-compatible integrations remain
 available.
 
+### Reusable model adapter conformance harness
+
+Independent adapter developers can import:
+
+    from reasoning.llm_adapter import check_text_adapter_conformance
+
+The function accepts a callable factory with the following contract:
+
+    adapter_factory(case_id, response_or_exception) -> ModelTextAdapter
+
+Configure the adapter with a simulated backend that returns the supplied
+response or raises the supplied exception. The factory should construct
+an independent adapter for each case.
+
+The harness supplies 16 fixed synthetic cases covering valid proposals,
+foreign-origin rejection, abstention, absent responses, malformed JSON,
+invalid proposals, oversized responses, invalid UTF-8, non-text objects,
+timeouts, connection failures, rate limits and unexpected exceptions.
+
+It compares expected statuses, error codes, abstention reasons, gate
+rule codes, verdicts and normalized proposal digests. Each evaluation
+uses its own pinned synthetic context.
+
+For example:
+
+    report = check_text_adapter_conformance(adapter_factory)
+    assert report["passed"]
+
+The structured report identifies failed cases without including raw
+backend responses or private factory exception messages.
+
+Conformance has SYNTHETIC_ADAPTER_CONFORMANCE provenance. Passing
+the suite does not prove that a genuine model generated a response
+or that an adapter is compatible with a specific hosted provider.
+
+Use the real adapter implementation with an injected test transport
+when testing provider-specific response handling. A trivial fixture
+adapter only verifies the common evaluation interface.
+
+The harness itself does not select a model provider, send target HTTP
+requests or authorize execution. Arbitrary third-party Python remains
+trusted code. Run conformance in an isolated environment with simulated
+transport and without provider credentials or target access.
+
+The single-call invariant concerns the evaluator's adapter invocation,
+not hidden retries or requests made internally by arbitrary adapters.
+Live provider behavior requires separate experimental verification.
+
 ### Provider response interoperability
 
 Provider output remains proposal-only regardless of the model name

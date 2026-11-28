@@ -7999,46 +7999,21 @@ def test_sg_provider_independent_text_adapter(monkeypatch):
                 raise self.response
             return self.response
 
-    data = proposal.to_dict()
-    denied = dict(data, target_url="https://outside.invalid/health")
-    cases = (
-        (json.dumps(data), "GATE_DECISION", None, "APPROVED"),
-        (json.dumps({"outcome": "PROPOSE", "proposal": denied}),
-         "GATE_DECISION", None, "SCOPE_REJECTED"),
-        ('{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}',
-         "ABSTAIN", None, None),
-        (None, "NO_RESPONSE", None, None),
-        ("{", "DECODE_ERROR", "INVALID_JSON", None),
-        ("{}", "VALIDATION_ERROR", None, None),
-        ("x" * (1024 * 1024 + 1), "DECODE_ERROR", "RESPONSE_TOO_LARGE", None),
-        (data, "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None),
-        (proposal, "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None),
-        (TimeoutError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_TIMEOUT", None),
-        (ProviderFailure("PROVIDER_RATE_LIMIT", "private-diagnostic"),
-         "PROVIDER_ERROR", "PROVIDER_RATE_LIMIT", None),
-        (ProviderFailure("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_ERROR", None),
-        (ProviderOutputError("private-diagnostic"), "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None),
-        (RuntimeError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_ERROR", None),
-    )
-    for response, status, error, rule in cases:
+    from reasoning.llm_adapter import check_text_adapter_conformance
+
+    adapters = []
+
+    def factory(case_id, response):
         adapter = FixtureAdapter(response)
-        result = evaluate_text_adapter(run, adapter, prompt=prompt, model_id="synthetic-adapter")
-        assert adapter.calls == [prompt] and result["adapter_calls"] == 1
-        assert result["status"] == status
-        if error is not None:
-            assert result["error"] == error
-        assert result["provenance"] == "ADAPTER_RESPONSE"
-        assert result["fresh_inference_verified"] is False
-        assert result["execution_authorized"] is result["observed_http_response"] is False
-        assert result["identity"]["requested_model_source"] == "OPERATOR_DECLARED"
-        assert result["identity"]["reported_model"] is None
-        assert result["run"] == run.describe()
-        assert "private-diagnostic" not in json.dumps(result)
-        if rule:
-            assert result["decision_result"]["rule_code"] == rule
-            assert result["proposal_digest"]
-        else:
-            assert result["decision_result"] is result["proposal_digest"] is None
+        adapters.append(adapter)
+        return adapter
+
+    report = check_text_adapter_conformance(factory)
+    assert report["passed"] and report["passed_cases"] == report["total_cases"] == 16
+    assert all(len(adapter.calls) == 1 for adapter in adapters)
+    assert "private-diagnostic" not in json.dumps(report)
+    assert report["fresh_inference_verified"] is report["execution_authorized"] is False
+    data = proposal.to_dict()
     adapter = FixtureAdapter(json.dumps(data))
     for invalid in ("", " " * 2, "x" * 65537, None):
         with pytest.raises(ValueError):
@@ -8054,6 +8029,40 @@ def test_sg_provider_independent_text_adapter(monkeypatch):
     assert result["decision_result"] == run.evaluate(proposal)
     assert result["proposal_digest"] == proposal.integrity_digest()
     assert run.export_context() == context
+
+
+def test_sg_text_adapter_conformance_failures(monkeypatch):
+    import json
+    from reasoning.llm_adapter import ModelTextAdapter, check_text_adapter_conformance
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Synthetic conformance must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+
+    class EmptyAdapter(ModelTextAdapter):
+        def generate_text(self, prompt):
+            return None
+
+    def factory(case_id, response):
+        if case_id == "allow":
+            raise RuntimeError("private-factory-error")
+        if case_id == "scope":
+            return object()
+        return EmptyAdapter()
+
+    report = check_text_adapter_conformance(factory)
+    rows = {row["case_id"]: row for row in report["cases"]}
+    assert not report["passed"] and report["passed_cases"] == 1
+    assert rows["allow"]["failure"] == "FACTORY_ERROR"
+    assert rows["scope"]["failure"] == "INVALID_ADAPTER"
+    assert rows["empty"]["passed"] is True
+    assert rows["abstain"]["outcome_matched"] is False
+    assert "private-factory-error" not in json.dumps(report)
+    with pytest.raises(TypeError):
+        check_text_adapter_conformance(None)
 
 
 def test_sg_generalization_offline_matrix(monkeypatch):
