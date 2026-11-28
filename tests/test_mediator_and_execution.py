@@ -5588,3 +5588,108 @@ def test_sg_audit_browser_confines_json_records(tmp_path, monkeypatch):
     assert result == [{"name": "session-1", "file_count": 2,
                        "files": ["invalid.json", "record.json"]}]
     assert outside.read_text(encoding="utf-8") == '{"outside":true}'
+
+
+def test_installed_offline_service(tmp_path):
+    """Use an installed interpreter when supplied, otherwise exercise the checkout."""
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+    from urllib.request import build_opener, ProxyHandler, Request
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.hits += 1
+            self.send_response(200)
+            self.end_headers()
+
+    env = os.environ.copy()
+    installed = env.pop("SENTINELGATE_INSTALLED_PYTHON", None)
+    env.pop("PYTHONPATH", None)
+    env.pop("SENTINELGATE_RUN_AUDIT_DIR", None)
+    env["SENTINELGATE_MODE"] = "demo"
+    env["SENTINELGATE_PROVIDER_CONFIG"] = "invalid and unused offline"
+    if installed is None:
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    command = [installed or sys.executable, "-m", "sentinelgate.service"]
+    refused = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True,
+                             text=True, timeout=15)
+    assert refused.returncode == 2
+    assert "requires offline mode" in refused.stderr
+    env["SENTINELGATE_MODE"] = "offline"
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Target) as target:
+        target.hits = 0
+        worker = threading.Thread(target=target.serve_forever, daemon=True)
+        worker.start()
+        process = None
+        try:
+            origin = f"http://127.0.0.1:{target.server_port}"
+            catalog = tmp_path / "profiles"
+            catalog.mkdir()
+            (catalog / "custom.json").write_text(json.dumps({
+                "version": 1, "target_id": "wheel-check", "base_url": origin,
+                "authorized": True, "allowed_origins": [origin],
+                "allowed_methods": ["GET"], "max_payload_length": 512,
+            }), encoding="utf-8")
+            env["SENTINELGATE_PREVIEW_PROFILE_DIR"] = str(catalog)
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+            api = f"http://127.0.0.1:{port}"
+            opener = build_opener(ProxyHandler({}))
+
+            def call(path, body=None):
+                request = Request(api + path, data=None if body is None else
+                                  json.dumps(body).encode(),
+                                  headers={"Content-Type": "application/json"})
+                with opener.open(request, timeout=2) as response:
+                    return json.load(response)
+
+            with (tmp_path / "service.log").open("w+", encoding="utf-8") as log:
+                process = subprocess.Popen(command + ["--port", str(port)],
+                                           cwd=tmp_path, env=env, stdout=log,
+                                           stderr=subprocess.STDOUT)
+                deadline = time.monotonic() + 15
+                while True:
+                    try:
+                        health = call("/health")
+                        break
+                    except OSError:
+                        if process.poll() is not None or time.monotonic() >= deadline:
+                            log.seek(0)
+                            pytest.fail("Service failed to start: " + log.read())
+                        time.sleep(0.1)
+                assert health["mode"] == "offline"
+                assert health["execution_enabled"] is False
+                assert call("/api/v1/evaluation-contexts")["contexts"] == [
+                    {"context_id": "wheel-check", "target_id": "wheel-check"}]
+                proposal = {"proposal_id": "wheel-1", "action_type": "RECON",
+                            "target_id": "wheel-check", "http_method": "GET",
+                            "target_url": origin + "/health"}
+                body = {"context_id": "wheel-check", "proposal": proposal}
+                allowed = call("/api/v1/evaluate", body)
+                assert allowed["decision"] == "ALLOW"
+                assert allowed["explanation"] and allowed["trace"]
+                proposal["target_url"] = f"http://localhost:{target.server_port}/health"
+                denied = call("/api/v1/evaluate", body)
+                assert denied["decision"] == "DENY"
+                assert denied["explanation"] and denied["rule_code"]
+                assert "/api/v1/evaluate-and-execute" not in call("/openapi.json")["paths"]
+                assert target.hits == 0
+        finally:
+            if process is not None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            target.shutdown()
+            worker.join(timeout=5)

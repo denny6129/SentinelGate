@@ -99,8 +99,23 @@ For example, create a directory outside the repository and save `catalog.json`:
 }
 ```
 
-In PowerShell set `$env:SENTINELGATE_PREVIEW_PROFILE_DIR` to that directory and
-start the API with `py -m uvicorn main:app --host 127.0.0.1 --port 8000`.
+Install the service extra from the built distribution (the default install remains
+lightweight). For example, from a directory outside the checkout in PowerShell:
+
+```powershell
+py -m venv .venv
+$python = (Resolve-Path .venv\Scripts\python.exe).Path
+& $python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0.dev0-py3-none-any.whl"
+$env:SENTINELGATE_PREVIEW_PROFILE_DIR = (Resolve-Path .\profiles).Path
+Remove-Item Env:SENTINELGATE_MODE -ErrorAction SilentlyContinue
+& $python -m sentinelgate.service --port 8000
+```
+
+Replace the wheel URI with your actual wheel location and save the example profile
+above under `profiles/catalog.json` first. The installed `sentinelgate-api` command
+is equivalent. It binds only to loopback, rejects demo mode and does not require
+provider credentials. From a checkout, `py -m uvicorn main:app --host 127.0.0.1 --port 8000`
+remains supported.
 
 `GET /api/v1/evaluation-contexts` lists the selected offline context IDs.
 
@@ -112,9 +127,9 @@ live executor or alter its authorization.
 
 ### Runtime modes
 
-The default is offline. Start with:
+The default is offline. From an installed service, start with:
 
-    py -m uvicorn main:app --host 127.0.0.1 --port 8000
+    sentinelgate-api --port 8000
 
 Configure the profile directory in the process environment before startup.
 Only health, context listing, and decision routes are exposed, along with
