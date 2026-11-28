@@ -85,6 +85,24 @@ this catalog. Invalid files, an empty catalog, or duplicate IDs (including IDs
 reserved by the live registry) stop startup. With no catalog configured, the
 default offline mode exposes an empty context list, not a built-in lab.
 
+The installed base CLI (no service extra needed) exports the structural schema
+and generates a deliberately unauthorized starter profile:
+
+```powershell
+sentinelgate profile schema --out profile-schema.json
+sentinelgate profile template --out engagement.json
+sentinelgate profile validate engagement.json
+```
+
+The first two commands print JSON if `--out` is omitted and refuse to overwrite
+existing files. The generated template fails validation until the operator
+explicitly declares authorization and supplies valid scope. Replace the
+placeholder origin and target ID, and supply only the exact permitted origins
+and methods before enabling authorization. A valid profile is not proof of
+permission; the operator must independently establish permission.
+Keep the exported schema outside the service profile catalog. The v1 profile
+scope covers entire origins, not selected paths. All three commands are offline.
+
 For example, create a directory outside the repository and save `catalog.json`:
 
 ```json

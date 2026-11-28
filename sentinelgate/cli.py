@@ -143,6 +143,12 @@ def main(argv=None):
 
     profile = commands.add_parser("profile", help="Inspect authorized target profiles")
     profile_commands = profile.add_subparsers(dest="operation", required=True)
+    for operation, help_text in (
+        ("schema", "Export the versioned profile JSON Schema"),
+        ("template", "Generate an unauthorized starter profile"),
+    ):
+        command = profile_commands.add_parser(operation, help=help_text)
+        command.add_argument("--out", help="Write a new JSON file instead of printing it")
     validate = profile_commands.add_parser("validate", help="Validate a profile without network access")
     validate.add_argument("path")
 
@@ -154,6 +160,23 @@ def main(argv=None):
 
     if args.command in ("replay", "experiment", "compare"):
         return _run_experiment_command(args)
+
+    if args.command == "profile" and args.operation in ("schema", "template"):
+        from contracts.schemas import target_profile_schema
+
+        schema = target_profile_schema()
+        if args.operation == "schema":
+            return _report_output(schema, args.out)
+        # Deliberately invalid until the operator supplies scope and authorization.
+        return _report_output({
+            "version": schema["properties"]["version"]["const"],
+            "target_id": "replace-me",
+            "base_url": "https://replace-me.invalid",
+            "authorized": False,
+            "allowed_origins": ["https://replace-me.invalid"],
+            "allowed_methods": ["GET"],
+            "max_payload_length": 512,
+        }, args.out)
 
     from contracts.schemas import ActionProposal, ProposalInputError, load_target_profile, _read_contract_json
     from gate.handlers import EvaluationSnapshot, evaluate_preview

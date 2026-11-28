@@ -3792,6 +3792,46 @@ def test_sg_cli_evaluation(tmp_path, monkeypatch, capsys):
         assert result["rule_code"] == code
 
 
+def test_sg_cli_profile_export(tmp_path, monkeypatch, capsys):
+    import json
+    import socket
+    from contracts.schemas import target_profile_schema
+    from sentinelgate.cli import main
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Profile CLI attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    schema = target_profile_schema()
+    for operation in ("schema", "template"):
+        assert main(["profile", operation]) == 0
+        printed = json.loads(capsys.readouterr().out)
+        path = tmp_path / (operation + ".json")
+        args = ["profile", operation, "--out", str(path)]
+        assert main(args) == 0
+        assert not capsys.readouterr().out
+        assert json.loads(path.read_text(encoding="utf-8")) == printed
+        original = path.read_bytes()
+        assert main(args) == 2
+        assert json.loads(capsys.readouterr().err)["error"] == "REPORT_WRITE_FAILED"
+        assert path.read_bytes() == original
+        if operation == "schema":
+            assert printed == schema
+        else:
+            assert set(printed) == set(schema["required"])
+            assert printed["authorized"] is False
+            assert printed["base_url"].endswith(".invalid")
+            assert main(["profile", "validate", str(path)]) == 2
+            assert json.loads(capsys.readouterr().err)["error"] == "INVALID_PROFILE"
+            printed.update(target_id="local-fixture", base_url="http://127.0.0.1:3000",
+                           allowed_origins=["http://127.0.0.1:3000"], authorized=True)
+            path.write_text(json.dumps(printed), encoding="utf-8")
+            assert main(["profile", "validate", str(path)]) == 0
+            assert json.loads(capsys.readouterr().out) == {
+                "valid": True, "target_id": "local-fixture", "mode": "offline"}
+
+
 def test_sg_cli_rejects_invalid_input(tmp_path, capsys):
     import json
     from sentinelgate.cli import main
