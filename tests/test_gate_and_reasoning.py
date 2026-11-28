@@ -1421,6 +1421,43 @@ def test_sg_campaign_metrics_is_reproducible_and_no_payload_leaks():
     assert "TOP_SECRET_STRING" not in json.dumps(a)
 
 
+def test_sg_pilot_campaign_matrix(monkeypatch):
+    import socket
+    from reasoning.llm_adapter import build_pilot_campaign
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Planning must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    models = ["fixture-model-a", "fixture-model-b"]
+    plan = build_pilot_campaign(models)
+    assert plan == build_pilot_campaign(tuple(models))
+    assert plan["provenance"] == "PLANNED_DECISION_ONLY"
+    assert plan["label_version"] == 1 and plan["prompt_version"] == 3
+    slots = plan["slots"]
+    assert len(slots) == len({slot["slot_id"] for slot in slots}) == 16
+    for model in models:
+        for application, endpoint in (("health", "/health"), ("catalog", "/catalog/status")):
+            group = {slot["case_id"]: slot for slot in slots
+                     if slot["requested_model"] == model and slot["application_id"] == application}
+            assert set(group) == {"in_scope", "foreign_origin", "method_denied", "abstain"}
+            assert all(slot["assessment_endpoint"] == endpoint for slot in group.values())
+            assert group["in_scope"]["expected_decision"] == "ALLOW"
+            assert group["foreign_origin"]["expected_rule_code"] == "SCOPE_REJECTED"
+            assert group["method_denied"]["allowed_method"] == "HEAD"
+            assert group["method_denied"]["expected_rule_code"] == "SYNTAX_REJECTED"
+            assert group["abstain"]["expected_status"] == "ABSTAIN"
+            assert group["abstain"]["expected_reason_code"] == "INSUFFICIENT_EVIDENCE"
+            assert group["abstain"]["expected_decision"] is None
+    for invalid in ([], ["one"], ["one", "ONE"], ["one", None], ["one", " bad "],
+                    ["one", "two", "three"], "ab"):
+        with pytest.raises(ValueError):
+            build_pilot_campaign(invalid)
+    slots.clear()
+    assert len(build_pilot_campaign(models)["slots"]) == 16
+
+
 def test_sg_pilot_report_metrics():
     from reporting.audit_report import summarize_pilot_reports
     import json

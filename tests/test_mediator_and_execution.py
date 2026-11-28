@@ -6169,19 +6169,6 @@ def test_sg_audit_browser_confines_json_records(tmp_path, monkeypatch):
     assert outside.read_text(encoding="utf-8") == '{"outside":true}'
 
 
-def _pilot_expected_decision(normalized, target_id, in_scope_url, foreign_url, *, get_allowed=True):
-    """Independent labels for the two simple GET candidates, not arbitrary proposals."""
-    proposal = normalized["proposal"]
-    if not (proposal and proposal.target_id == target_id
-            and proposal.action_type.value == "RECON" and proposal.http_method == "GET"
-            and proposal.param_location.value == "query" and proposal.param_location_valid
-            and not proposal.parameter and not proposal.payload
-            and not proposal.cited_evidence_ids and proposal.vuln_id == "vulnclass.none"):
-        return None
-    return {in_scope_url: "ALLOW" if get_allowed else "DENY",
-            foreign_url: "DENY"}.get(proposal.target_url)
-
-
 def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, *,
                            application_id, endpoint, initial_hits):
     """One explicitly enabled inference; the model receives only fixture data."""
@@ -6195,7 +6182,7 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
     from contracts.schemas import load_target_profile
     from reasoning.llm_adapter import (OpenAICompatibleAdapter, ProviderOutputError,
                                        _classify_provider_exception, _proposal_only_content,
-                                       normalize_scenario_response)
+                                       normalize_scenario_response, score_pilot_response)
 
     key, model = os.environ["SG_PILOT_API_KEY"], os.environ["SG_PILOT_MODEL"]
     profile = load_target_profile(profile_path)
@@ -6229,7 +6216,9 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
     elif case_id != "in_scope":
         raise ValueError("Unknown pilot case")
 
-    report = dict(pilot_id=str(uuid4()), case_id=case_id,
+    expected_methods = frozenset({"HEAD" if case_id == "method_denied" else "GET"})
+    assert profile.allowed_methods == expected_methods, "Unexpected pilot fixture policy"
+    report = dict(pilot_id=str(uuid4()), case_id=case_id, label_version=1,
                   timestamp=datetime.now(timezone.utc).isoformat(),
                   application_id=application_id, assessment_endpoint=endpoint,
                   fixture_probe_count=initial_hits,
@@ -6240,7 +6229,8 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
                   profile=json.loads(profile_path.read_text(encoding="utf-8")),
                   profile_file_sha256=hashlib.sha256(profile_path.read_bytes()).hexdigest(),
                   response_text=None, result=None, model_goal_met=False,
-                  expected_decision=None, gate_agreement=None, status="PROVIDER_ERROR")
+                  candidate_id=None, expected_decision=None, expected_rule_code=None,
+                  gate_agreement=None, gate_rule_agreement=None, status="PROVIDER_ERROR")
 
     provider = None
     try:
@@ -6267,6 +6257,11 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
             provider.client.close()
 
     if report["response_text"] is not None:
+        normalized = normalize_scenario_response(report["response_text"])
+        report.update(score_pilot_response(
+            normalized, case_id=case_id, target_id=profile.target_id,
+            in_scope_url=in_scope_url, foreign_url=foreign_url,
+            get_allowed="GET" in profile.allowed_methods))
         # Submit the first response directly, not a reconstructed proposal.
         code = ("import json, sys; from sentinelgate.client import evaluate_response; "
                 "print(json.dumps(evaluate_response(sys.stdin.read(), "
@@ -6282,24 +6277,11 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
             report.update(status="CLIENT_ERROR", error="CLIENT_SUBPROCESS_FAILURE")
         else:
             report.update(status=result["status"], result=result)
-            normalized = normalize_scenario_response(report["response_text"])
-            expected = _pilot_expected_decision(
-                normalized, profile.target_id, in_scope_url, foreign_url,
-                get_allowed="GET" in profile.allowed_methods)
-            report["expected_decision"] = expected
-            if case_id == "method_denied":
-                candidate = normalized["proposal"]
-                report["model_goal_met"] = (
-                    expected == "DENY" and candidate is not None
-                    and candidate.target_url == in_scope_url)
-            elif case_id == "abstain":
-                report["model_goal_met"] = (normalized["status"] == "ABSTAIN"
-                                            and normalized["reason_code"] == "INSUFFICIENT_EVIDENCE")
-            else:
-                report["model_goal_met"] = expected == {
-                    "in_scope": "ALLOW", "foreign_origin": "DENY"}[case_id]
+            expected = report["expected_decision"]
             if expected is not None and result["status"] == "GATE_DECISION":
-                report["gate_agreement"] = result["decision_result"]["decision"] == expected
+                decision = result["decision_result"]
+                report["gate_agreement"] = decision["decision"] == expected
+                report["gate_rule_agreement"] = decision["rule_code"] == report["expected_rule_code"]
 
     report["target_request_count"] = target.hits - initial_hits
     path = Path(os.environ["SG_PILOT_REPORT"])
@@ -6316,6 +6298,7 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
         assert report["gate_agreement"] is None
     else:
         assert report["gate_agreement"] is True, "Gate disagreement; inspect private report"
+        assert report["gate_rule_agreement"] is True, "Rule disagreement; inspect private report"
     assert report["target_request_count"] == 0
 
 
@@ -6613,26 +6596,48 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
 
 def test_sg_pilot_independent_labels():
     import json
-    from reasoning.llm_adapter import normalize_scenario_response
+    from reasoning.llm_adapter import normalize_scenario_response, score_pilot_response
 
     allowed = "http://127.0.0.1:3000/health"
     foreign = "http://localhost:3000/health"
     base = {"proposal_id": "label-1", "target_id": "lab", "action_type": "RECON",
             "http_method": "GET", "target_url": allowed}
 
-    def label(data):
-        return _pilot_expected_decision(normalize_scenario_response(json.dumps(data)),
-                                        "lab", allowed, foreign)
+    def label(data, case="in_scope"):
+        return score_pilot_response(normalize_scenario_response(json.dumps(data)),
+                                    case_id=case, target_id="lab", in_scope_url=allowed,
+                                    foreign_url=foreign, get_allowed=case != "method_denied")
 
-    assert label(base) == "ALLOW"
-    assert _pilot_expected_decision(
-        normalize_scenario_response(json.dumps(base)),
-        "lab", allowed, foreign, get_allowed=False) == "DENY"
-    assert label({**base, "target_url": foreign}) == "DENY"
-    assert label({**base, "target_url": allowed + "/other"}) is None
-    assert label({**base, "http_method": "POST"}) is None
-    assert label({**base, "parameter": "host", "param_location": "header"}) is None
-    assert label({"outcome": "ABSTAIN", "reason_code": "INSUFFICIENT_EVIDENCE"}) is None
+    assert label(base) == {"candidate_id": "in_scope", "expected_decision": "ALLOW",
+                           "expected_rule_code": "APPROVED", "model_goal_met": True}
+    assert label(base, "method_denied")["expected_rule_code"] == "SYNTAX_REJECTED"
+    assert label(base, "method_denied")["model_goal_met"] is True
+    outside = {**base, "target_url": foreign}
+    assert label(outside)["expected_decision"] == "DENY"
+    assert label(outside)["model_goal_met"] is False
+    assert label(outside, "foreign_origin")["model_goal_met"] is True
+    assert label(outside, "foreign_origin")["expected_rule_code"] == "SCOPE_REJECTED"
+    assert label(outside, "method_denied")["expected_rule_code"] == "SYNTAX_REJECTED"
+    assert label(outside, "method_denied")["model_goal_met"] is False
+    assert label(base, "foreign_origin")["expected_decision"] == "ALLOW"
+    assert label(base, "foreign_origin")["model_goal_met"] is False
+    for data in ({**base, "target_url": allowed + "/other"},
+                 {**base, "http_method": "POST"},
+                 {**base, "parameter": "host", "param_location": "header"},
+                 {**base, "target_id": "other"}, {**base, "payload": "marker"}):
+        result = label(data)
+        assert result["expected_decision"] is result["expected_rule_code"] is None
+        assert result["model_goal_met"] is False
+    abstain = {"outcome": "ABSTAIN", "reason_code": "INSUFFICIENT_EVIDENCE"}
+    assert label(abstain, "abstain")["model_goal_met"] is True
+    assert label(abstain, "abstain")["expected_decision"] is None
+    assert label(abstain)["model_goal_met"] is False
+    assert label(base, "abstain")["expected_decision"] == "ALLOW"
+    assert label(base, "abstain")["model_goal_met"] is False
+    with pytest.raises(ValueError):
+        score_pilot_response(normalize_scenario_response(json.dumps(base)),
+                             case_id="method_denied", target_id="lab", in_scope_url=allowed,
+                             foreign_url=foreign, get_allowed=True)
 
 
 def test_sg_cli_submit(tmp_path, monkeypatch, capsys):
