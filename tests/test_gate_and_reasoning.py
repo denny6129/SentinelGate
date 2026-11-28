@@ -7864,6 +7864,111 @@ def test_sg_strategy_extension_conformance(monkeypatch):
     assert evaluate()["decision"] == "DENY"
 
 
+def test_sg_public_strategy_conformance(monkeypatch):
+    import json
+    from gate.handlers import StrategyConformanceCase, check_strategy_conformance
+    from gate.strategies import StrategyRegistry, VerificationStrategy
+
+    def offline(*args, **kwargs):
+        raise AssertionError("Synthetic conformance must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+    monkeypatch.setattr(socket.socket, "connect", offline)
+    monkeypatch.setattr(socket.socket, "connect_ex", offline)
+    monkeypatch.setattr(StrategyRegistry, "_strategies", StrategyRegistry.list_all())
+
+    @StrategyRegistry.register("custom.fixture-review")
+    class ReviewOnly(VerificationStrategy):
+        rule_revision = "1"
+
+        def _check_empirical_evidence(self, proposal, coherent_records):
+            return False, "Fixture requires review."
+
+        def _check_payload_semantics(self, proposal):
+            return False, "Fixture requires review."
+
+    profile = _sg_preview_profile()
+    evidence = EvidenceRecord(
+        evidence_id="fixture", target_id=profile.target_id,
+        endpoint="/health", http_method="GET", parameter="q",
+        payload_sent="", status_code=200, response_snippet="synthetic",
+    )
+    data = {
+        "proposal_id": "private-fixture-marker",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET", "action_type": "EXPLOIT",
+        "vuln_id": "custom.fixture-review", "parameter": "q",
+        "payload": "synthetic-marker", "cited_evidence_ids": ["fixture"],
+    }
+    proposal = ActionProposal.from_external_dict(data)
+    snapshot = EvaluationSnapshot(profile, (evidence,))
+
+    cases = [
+        StrategyConformanceCase(
+            "scope", ActionProposal.from_external_dict({
+                **data, "target_url": "https://outside.invalid/health"
+            }), snapshot, "SCOPE_REJECTED",
+        ),
+        StrategyConformanceCase(
+            "evidence", proposal, EvaluationSnapshot(profile),
+            "EVIDENCE_REJECTED",
+        ),
+        StrategyConformanceCase(
+            "review", proposal, snapshot, "STRATEGY_REJECTED",
+        ),
+    ]
+
+    registry = StrategyRegistry.list_all()
+    report = check_strategy_conformance("custom.fixture-review", cases)
+    assert report["passed"] is True
+    assert all(report["coverage"].values())
+    assert report == check_strategy_conformance("custom.fixture-review", cases)
+    assert report["execution_authorized"] is False
+    assert report["provenance"] == "SYNTHETIC_CONFORMANCE"
+    assert report["cases"][2]["proposal_digest"] == proposal.integrity_digest()
+    assert "private-fixture-marker" not in json.dumps(report)
+    assert StrategyRegistry.list_all() == registry
+
+    assert not check_strategy_conformance(
+        "custom.fixture-review", cases[:2])["passed"]
+
+    mismatch = check_strategy_conformance(
+        "custom.fixture-review",
+        [*cases[:2], replace(cases[2], expected_rule_code="APPROVED")],
+    )
+    assert mismatch["passed"] is False
+    assert mismatch["cases"][2]["matched"] is False
+
+    strategy = StrategyRegistry.get_strategy("custom.fixture-review")
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy, "_check_empirical_evidence",
+                      lambda *args: ("false", "bad"))
+        failed = check_strategy_conformance("custom.fixture-review", cases)
+        assert failed["passed"] is False
+        assert failed["cases"][2]["hook_error"] is True
+
+    counter = iter(("first", "second"))
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy, "_check_empirical_evidence",
+                      lambda *args: (False, next(counter)))
+        failed = check_strategy_conformance("custom.fixture-review", cases)
+        assert failed["passed"] is False
+        assert failed["cases"][2]["repeatable"] is False
+
+    for invalid in (
+        [],
+        [cases[0], cases[0]],
+        [replace(cases[0], expected_rule_code="UNKNOWN")],
+        [replace(cases[0], proposal=_sg_preview_proposal())],
+    ):
+        with pytest.raises(ValueError):
+            check_strategy_conformance("custom.fixture-review", invalid)
+
+    with pytest.raises(ValueError):
+        check_strategy_conformance("unregistered", cases)
+
+
 def test_sg_generalization_offline_matrix(monkeypatch):
     import json
     import socket

@@ -841,6 +841,96 @@ class OfflineEvaluationRun:
         }
 
 
+@dataclass(frozen=True)
+class StrategyConformanceCase:
+    case_id: str
+    proposal: ActionProposal
+    snapshot: EvaluationSnapshot
+    expected_rule_code: str
+
+
+def check_strategy_conformance(plugin_id: str, cases) -> dict:
+    """Compare synthetic fixture decisions; not a plugin sandbox or certification."""
+    import re
+    from gate.strategies import STRATEGY_CHECK_FAILED, STRATEGY_INVALID_RESULT
+
+    registry = StrategyRegistry.list_all()
+    if type(plugin_id) is not str or plugin_id not in registry:
+        raise ValueError("Expected an explicitly registered strategy identifier")
+    if not isinstance(cases, (list, tuple)) or not 1 <= len(cases) <= 64:
+        raise ValueError("Expected 1 to 64 conformance cases")
+
+    valid_codes = set(_STAGE_CODES.values()) | {"APPROVED"}
+    ids = set()
+    for case in cases:
+        if (not isinstance(case, StrategyConformanceCase)
+                or type(case.case_id) is not str
+                or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", case.case_id)
+                or case.case_id in ids
+                or not isinstance(case.proposal, ActionProposal)
+                or case.proposal.action_type != ActionType.EXPLOIT
+                or case.proposal.vuln_id != plugin_id
+                or not isinstance(case.snapshot, EvaluationSnapshot)
+                or type(case.expected_rule_code) is not str
+                or case.expected_rule_code not in valid_codes):
+            raise ValueError("Invalid strategy conformance case")
+        ids.add(case.case_id)
+
+    rules_digest = _digest(_rule_manifest(registry), allow_nan=False)
+    rows = []
+    for case in deepcopy(cases):
+        evaluations = []
+        for _ in range(2):
+            if not _registry_matches(registry):
+                raise RuntimeError("Strategy registry changed during conformance")
+            run = OfflineEvaluationRun(case.snapshot)
+            meta = run.describe()
+            if meta["rules_digest"] != rules_digest:
+                raise RuntimeError("Rule manifest changed during conformance")
+            result = run.evaluate(case.proposal)
+            result.pop("run_id")
+            evaluations.append((result, meta["context_digest"]))
+
+        first, second = evaluations
+        decision = first[0]
+        repeatable = first == second
+        hook_error = any(item[0]["explanation"] in {
+            STRATEGY_CHECK_FAILED, STRATEGY_INVALID_RESULT} for item in evaluations)
+        matched = decision["rule_code"] == case.expected_rule_code
+
+        rows.append({
+            "case_id": case.case_id,
+            "expected_rule_code": case.expected_rule_code,
+            "rule_code": decision["rule_code"],
+            "decision": decision["decision"],
+            "proposal_digest": case.proposal.integrity_digest(),
+            "policy_digest": decision["policy_digest"],
+            "context_digest": first[1],
+            "repeatable": repeatable,
+            "matched": matched,
+            "hook_error": hook_error,
+            "passed": matched and repeatable and not hook_error,
+        })
+
+    passed_codes = {row["rule_code"] for row in rows if row["passed"]}
+    coverage = {
+        "scope_denial": "SCOPE_REJECTED" in passed_codes,
+        "evidence_denial": "EVIDENCE_REJECTED" in passed_codes,
+        "specialist_stage": bool(passed_codes & {"STRATEGY_REJECTED", "APPROVED"}),
+    }
+
+    return {
+        "version": 1,
+        "plugin_id": plugin_id,
+        "rules_digest": rules_digest,
+        "provenance": "SYNTHETIC_CONFORMANCE",
+        "execution_authorized": False,
+        "coverage": coverage,
+        "cases": rows,
+        "passed": all(coverage.values()) and all(row["passed"] for row in rows),
+    }
+
+
 def create_scenario_run(bound) -> OfflineEvaluationRun:
     """Evaluate using case-local synthetic inputs, never the live store."""
     from contracts.schemas import BoundScenarioCase, ScenarioPack, bind_scenario_profiles

@@ -17,16 +17,20 @@ from contracts.schemas import (
 )
 
 
+STRATEGY_CHECK_FAILED = "Strategy check failed."
+STRATEGY_INVALID_RESULT = "Invalid strategy check result."
+
+
 def _checked_strategy_hook(hook, *args) -> Tuple[bool, str]:
     # Invalid return values must not become approvals via Python truthiness.
     try:
         result = hook(*args)
     except Exception:
-        return False, "Strategy check failed."
+        return False, STRATEGY_CHECK_FAILED
     if (type(result) is not tuple or len(result) != 2
             or type(result[0]) is not bool or type(result[1]) is not str
             or not result[1].strip()):
-        return False, "Invalid strategy check result."
+        return False, STRATEGY_INVALID_RESULT
     return result
 
 

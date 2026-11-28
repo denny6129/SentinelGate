@@ -737,6 +737,62 @@ the existing gate without making HTTP requests.
 The gate rule revision is 2. Previous rule-manifest contexts remain
 reportable but cannot be silently restored under changed rule semantics.
 
+### Reusable strategy conformance harness
+
+Independent developers can import the public conformance interface from
+the installed base package:
+
+```python
+from gate.handlers import StrategyConformanceCase, check_strategy_conformance
+```
+
+Explicitly register the trusted strategy first. Supply a list or tuple
+of up to 64 `StrategyConformanceCase` objects. Each case contains a unique
+case ID, a validated ActionProposal, an EvaluationSnapshot and an
+independently specified expected rule code.
+
+Use synthetic profiles and evidence for conformance. For example:
+
+```python
+cases = [
+    StrategyConformanceCase("scope", outside_proposal, snapshot, "SCOPE_REJECTED"),
+    StrategyConformanceCase("evidence", proposal, empty_snapshot, "EVIDENCE_REJECTED"),
+    StrategyConformanceCase("review", proposal, snapshot, "STRATEGY_REJECTED"),
+]
+
+report = check_strategy_conformance("custom.review", cases)
+assert report["passed"]
+```
+
+The proposal and snapshot objects in this example must be supplied by
+the extension developer. All proposals must target the selected
+registered strategy.
+
+The harness requires successful scope-denial, evidence-denial and
+specialist-stage fixtures. It evaluates each fixture twice using
+independent offline runs and compares the full semantic decisions,
+excluding ephemeral run identifiers.
+
+Ordinary specialist denials may be valid expected results. Invalid
+hook results and hook exceptions are conformance failures even when
+the resulting gate verdict is DENY. The existing contract failure
+messages are reserved diagnostics.
+
+Reports identify the rule manifest, policy, proposal and replay context
+by digest without including full proposal bodies or decision explanations.
+The report provenance is `SYNTHETIC_CONFORMANCE`.
+
+Passing conformance establishes agreement and repeatability for the
+supplied fixtures only. It does not certify plugin correctness, prove
+absence of side effects or establish authorization to execute actions.
+Specialist-stage coverage does not by itself prove that every hook was
+exercised. Include additional strategy-specific cases as appropriate.
+
+The harness does not instantiate a model provider or execution client.
+Third-party strategy implementations remain trusted Python code and
+are not sandboxed. Review them before loading and run extension tests
+in an isolated environment without target access.
+
 ### Discover taxonomy and verification capabilities
 
 The read-only `GET /api/v1/plugins` endpoint is available in both the
