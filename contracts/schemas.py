@@ -456,11 +456,16 @@ class TargetProfile:
                 or not parsed.netloc
                 or parsed.username is not None
                 or parsed.password is not None
-                or parsed.fragment
+                or "#" in url
                 or "\\" in url
                 or "%" in parsed.netloc
                 or parsed.netloc.endswith(":")
             ):
+                return None
+            # urlsplit accepts trailing text after a bracketed host; reject ambiguous authorities.
+            authority_pattern = (r"\[[^\[\]]+\](?::[0-9]+)?" if parsed.netloc.startswith("[")
+                                 else r"[^:\[\]]+(?::[0-9]+)?")
+            if not re.fullmatch(authority_pattern, parsed.netloc):
                 return None
             # Default ports are made explicit so http://host and http://host:80 compare as the same origin.
             port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
@@ -473,6 +478,13 @@ class TargetProfile:
             return f"{parsed.scheme.lower()}://{host}:{port}"
         except (ValueError, TypeError):
             return None
+
+    @staticmethod
+    def _scope_origin(value: str) -> Optional[str]:
+        origin = TargetProfile._origin(value)
+        if origin is None or "?" in value or urlsplit(value).path not in {"", "/"}:
+            return None
+        return origin
 
     def is_url_allowed(self, url: str) -> bool:
         """Require authorization and exact origin, never a Cartesian host/port match."""
@@ -493,16 +505,8 @@ class TargetProfile:
         # Host, port and scheme must match together. Checking them as separate allowlists would accidentally permit
         # combinations that were never approved. Also reject scope entries containing paths or query strings.
         entries = self.allowed_origins or frozenset({self._origin(self.base_url) or ""})
-        normalized = set()
-        for item in entries:
-            parsed_item = urlsplit(item)
-            if parsed_item.path not in {"", "/"} or parsed_item.query or parsed_item.fragment:
-                return False
-            entry_origin = self._origin(item)
-            if entry_origin is None:
-                return False
-            normalized.add(entry_origin)
-        return origin in normalized
+        normalized = {self._scope_origin(item) for item in entries}
+        return None not in normalized and origin in normalized
 
 
 TARGET_PROFILES: Dict[str, TargetProfile] = {
@@ -815,24 +819,10 @@ def load_target_profile(path: Any) -> TargetProfile:
         return values
 
     def origin(value):
-        normalized = TargetProfile._origin(value)
-
+        normalized = TargetProfile._scope_origin(value)
         if normalized is None:
-            raise ValueError("Invalid HTTP(S) origin")
-
+            raise ValueError("Invalid HTTP(S) origin; path/query restrictions are not supported")
         parts = urlsplit(value)
-
-        # Path restrictions cannot be silently interpreted as origin scope.
-        if (
-            parts.path not in ("", "/")
-            or "?" in value
-            or "#" in value
-            or parts.port == 0
-        ):
-            raise ValueError(
-                "Only exact origins are supported; "
-                "path/query restrictions are not"
-            )
 
         host = parts.hostname.rstrip(".")
 

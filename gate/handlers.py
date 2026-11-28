@@ -199,6 +199,7 @@ class SyntacticSanityFilter(GateFilterHandler):
                 "host", "connection", "proxy-connection", "upgrade", "transfer-encoding",
                 "content-length", "forwarded", "x-forwarded-host", "x-forwarded-server",
                 "x-original-url", "x-rewrite-url", "proxy-authorization", "proxy-authenticate",
+                "x-forwarded-for", "x-forwarded-proto", "te", "trailer",
             }
             name = prop.parameter.strip().lower()
             if not name or name in prohibited:
@@ -227,7 +228,7 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
         self.config = config or GatePolicyConfig()
 
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        target_url = envelope.proposal.target_url.strip()
+        target_url = envelope.proposal.target_url
         try:
             parsed = urlsplit(target_url)
             parsed_port = parsed.port
@@ -235,7 +236,7 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
             return False, "Malformed target URL or port."
 
         # Scope must be selected by the operator, never inferred from what the model asks to probe.
-    # If this flag is unset, no later filter can override the denial.
+        # If this flag is unset, no later filter can override the denial.
         if not self.config.authorized:
             return False, "No authorized target profile is active; execution is disabled."
 
@@ -260,7 +261,7 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
         if parsed.username is not None or parsed.password is not None:
             return False, "Target URLs containing user credentials are not permitted."
 
-        if parsed.fragment:
+        if "#" in target_url:
             return False, "Target URLs containing fragments are not permitted."
 
         if parsed.scheme.lower() not in self.config.allowed_schemes:
@@ -289,7 +290,7 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
         # Compare the full normalized origin instead of mixing allowed values from different entries.
         # This also makes failures easier to explain in the audit trace.
         normalized_origins = {
-            self._normalize_origin(item) for item in self.config.allowed_origins
+            TargetProfile._scope_origin(item) for item in self.config.allowed_origins
         }
         if None in normalized_origins or origin not in normalized_origins:
             return False, (
@@ -298,17 +299,6 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
             )
 
         return True, f"Target {hostname}:{port}{parsed.path} is in scope."
-
-    @staticmethod
-    # A canonical origin includes the effective port even when the URL omits the default one.
-    def _normalize_origin(value: str) -> Optional[str]:
-        origin = TargetProfile._origin(value)
-        if origin is None:
-            return None
-        parsed = urlsplit(value)
-        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-            return None
-        return origin
 
 
 class DuplicateActionSuppressionFilter(GateFilterHandler):

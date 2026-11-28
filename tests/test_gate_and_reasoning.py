@@ -4201,6 +4201,66 @@ def test_file_profile_portable_schema(tmp_path):
             load_target_profile(path)
 
 
+def test_file_profile_policy_consistency(tmp_path, monkeypatch):
+    import json
+    from contracts.schemas import load_target_profile
+    from execution.http_client import HTTPClient
+
+    def offline(*args, **kwargs):
+        raise AssertionError("Policy checks must not use the network")
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+    monkeypatch.setattr(socket.socket, "connect", offline)
+    path = tmp_path / "profile.json"
+    data = _sg_file_profile(
+        allowed_origins=["https://catalog.example", "http://[::1]:8080"],
+        max_payload_length=4,
+        allowed_header_names=["X-Lab", "TE", "X-Forwarded-For"],
+    )
+    path.write_text(json.dumps(data), encoding="utf-8")
+    profile = load_target_profile(path)
+    client = HTTPClient(profile=profile)
+
+    def preview(url, selected=profile, **overrides):
+        proposal = ActionProposal.from_external_dict({
+            "proposal_id": "profile-check", "target_id": profile.target_id,
+            "target_url": url, "http_method": "GET", "action_type": "RECON", **overrides})
+        return evaluate_preview(proposal, EvaluationSnapshot(selected))
+
+    base = "https://catalog.example/health"
+    for url in (base, "https://CATALOG.example:443/health", "http://[::1]:8080/health"):
+        assert profile.is_url_allowed(url)
+        assert preview(url)["decision"] == "ALLOW"
+        assert client.resolve_url(url) == url
+
+    for url in (base + " ", " " + base, base + "#", "https://catalog.example:8080/health",
+                "http://catalog.example:8080/health", "http://[::1]extra:8080/health"):
+        assert not profile.is_url_allowed(url)
+        assert preview(url)["rule_code"] == "SCOPE_REJECTED"
+        with pytest.raises(ValueError):
+            client.resolve_url(url)
+
+    for origin in ("https://catalog.example?", "https://catalog.example#",
+                   "http://[::1]extra:8080", "http://["):
+        path.write_text(json.dumps({
+            **data, "allowed_origins": data["allowed_origins"] + [origin]
+        }), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_target_profile(path)
+        malformed = replace(profile, allowed_origins=profile.allowed_origins | {origin})
+        assert not malformed.is_url_allowed(base)
+        assert preview(base, malformed)["rule_code"] == "SCOPE_REJECTED"
+
+    assert preview(base, http_method="HEAD")["rule_code"] == "SYNTAX_REJECTED"
+    assert preview(base, parameter="q", payload="\u00e9\u00e9")["decision"] == "ALLOW"
+    assert preview(base, parameter="q", payload="\u00e9\u00e9\u00e9")["rule_code"] == "SYNTAX_REJECTED"
+    assert preview(base, param_location="header", parameter="X-Lab", payload="ok")["decision"] == "ALLOW"
+
+    for header in ("X-Other", "TE", "X-Forwarded-For"):
+        assert preview(base, param_location="header", parameter=header,
+                       payload="ok")["rule_code"] == "SYNTAX_REJECTED"
+
+
 def test_file_profile_rejects_duplicate_fields(tmp_path):
     from contracts.schemas import load_target_profile
 
