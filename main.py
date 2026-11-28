@@ -3772,11 +3772,20 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                 folder = audit_root / run.run_id
                 try:
                     folder.mkdir(exist_ok=False)
-                    journal = EvidenceRepository(storage_dir=str(folder))
                 except OSError as exc:
                     raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
-                persist(journal, run, "RUN_CREATED", metadata=run.describe(),
-                        context=run.export_context())
+                try:
+                    journal = EvidenceRepository(storage_dir=str(folder))
+                    persist(journal, run, "RUN_CREATED", metadata=run.describe(),
+                            context=run.export_context())
+                except (OSError, HTTPException) as exc:
+                    # Only remove our newly created folder, and only if empty.
+                    # Preserve partial or ambiguous records for operator inspection.
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+                    raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
             runs[run.run_id] = (run, journal)
 
         return run.describe()

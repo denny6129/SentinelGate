@@ -280,6 +280,13 @@ is reported as null. The digests identify recorded inputs; they do not prove
 journal authenticity or enable replay without the original proposal. Retain
 original proposals separately under the operator's own access and retention
 policy. Use one application process per audit root.
+If a run cannot persist its initial event, the server removes only its newly
+created empty directory. Existing or nonempty directories are preserved for
+inspection. Failed event publication returns HTTP 503; a failed close leaves
+the run active. Unpublished temporary files are ignored by report and restore
+operations, not automatically deleted. Recovery assumes a single writer and
+does not guarantee exactly-once delivery after a lost HTTP response or
+power-loss durability of filesystem directory entries.
 
 ## Explicit provider configuration
 

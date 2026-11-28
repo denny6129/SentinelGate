@@ -3086,30 +3086,112 @@ def test_sg_run_journal_decision_bindings(sg_run_journal):
 
 
 def test_sg_run_journal_write_failure(sg_run_journal, monkeypatch):
+    import json
+    import main
+    from evidence_store import repository
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
     client, profile, root = sg_run_journal
     base = "/api/v1/runs"
     body = {"context_id": profile.target_id}
+    proposal = _sg_api_proposal(profile)
+    batch = {"format": "json", "text": json.dumps(proposal["proposal"])}
 
-    def fail(*args, **kwargs):
-        raise OSError("simulated disk failure")
+    def files():
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def unavailable(response):
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "RUN_AUDIT_WRITE_FAILED"
+
+    real_replace = repository.os.replace
+    attempted = []
+
+    def fail_publication(source, destination):
+        from pathlib import Path
+        staged = Path(source)
+        if staged.name.startswith(".sentinelgate-audit-"):
+            attempted.append(json.loads(staged.read_text(encoding="utf-8"))["status"])
+            raise OSError("simulated publication failure")
+        return real_replace(source, destination)
 
     with monkeypatch.context() as patch:
-        patch.setattr(EvidenceRepository, "save_evidence", fail)
-        assert client.post(base, json=body).status_code == 503
+        patch.setattr(repository.os, "replace", fail_publication)
+        unavailable(client.post(base, json=body))
+        assert not list(root.iterdir())
 
     a = client.post(base, json=body)
     b = client.post(base, json=body)
     assert a.status_code == b.status_code == 201
+    meta = a.json()
+    path = base + "/" + meta["run_id"]
+    first = client.post(path + "/evaluate", json=proposal)
+    assert first.status_code == 200
+    before = files()
+    report = client.get(path + "/report").json()
 
-    path = base + "/" + a.json()["run_id"]
     with monkeypatch.context() as patch:
-        patch.setattr(EvidenceRepository, "save_evidence", fail)
-        assert client.post(path + "/evaluate", json=_sg_api_proposal(profile)).status_code == 503
-        assert client.delete(path).status_code == 503
-        assert client.get(path).status_code == 200
+        patch.setattr(repository.os, "replace", fail_publication)
+        unavailable(client.post(path + "/evaluate", json=proposal))
+        unavailable(client.post(path + "/batch", json=batch))
+        unavailable(client.delete(path))
+        assert client.get(path).json() == meta
+        assert client.get(path + "/report").json() == report
+        assert files() == before
 
-    assert client.delete(path).status_code == 200
+    assert attempted == ["RUN_CREATED", "RUN_DECISION", "RUN_BATCH", "RUN_CLOSED"]
+    # A process interrupted before publication may leave a partial staged file.
+    staged = root / meta["run_id"] / ".sentinelgate-audit-interrupted.tmp"
+    staged.write_bytes(b'{"status":')
+    before = files()
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=root)
+    with TestClient(app) as restarted:
+        assert restarted.get(path + "/report").json() == report
+        assert restarted.post(path + "/restore", json=body).json() == meta
+        assert files() == before
+        assert restarted.post(path + "/evaluate", json=proposal).json() == first.json()
+        assert restarted.post(path + "/batch", json=batch).status_code == 200
+        assert restarted.delete(path).status_code == 200
+        final = restarted.get(path + "/report").json()
+        assert final["closed"] is True
+        assert final["decision_events"] == 3 and final["batch_events"] == 1
+        assert restarted.post(path + "/restore", json=body).status_code == 409
+    assert staged.read_bytes() == b'{"status":'
 
+def test_sg_run_journal_creation_preserves_existing_artifacts(sg_run_journal, monkeypatch):
+    import uuid
+
+    client, profile, root = sg_run_journal
+    body = {"context_id": profile.target_id}
+    base = "/api/v1/runs"
+    run_id = uuid.UUID(hex="a" * 32)
+    folder = root / run_id.hex
+    folder.mkdir()
+    marker = folder / "operator-note.txt"
+    marker.write_bytes(b"preserve")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(uuid, "uuid4", lambda: run_id)
+        assert client.post(base, json=body).status_code == 503
+    assert marker.read_bytes() == b"preserve"
+    assert list(folder.iterdir()) == [marker]
+
+    def fail_after_artifact(self, *args, **kwargs):
+        from pathlib import Path
+        Path(self.storage_dir, "partial.tmp").write_bytes(b"partial")
+        raise OSError("ambiguous publication failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EvidenceRepository, "save_evidence", fail_after_artifact)
+        assert client.post(base, json=body).status_code == 503
+    partials = list(root.rglob("partial.tmp"))
+    assert len(partials) == 1 and partials[0].read_bytes() == b"partial"
+    for directory in root.iterdir():
+        assert client.get(base + "/" + directory.name).status_code == 404
+    assert client.post(base, json=body).status_code == 201
+    assert client.post(base, json=body).status_code == 201
 
 def test_sg_run_journal_requires_absolute_existing_root(tmp_path):
     import main
