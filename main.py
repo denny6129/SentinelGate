@@ -3890,12 +3890,73 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
         if len(runs) >= max_runs:
             raise HTTPException(409, detail={"code": "RUN_LIMIT_REACHED"})
 
+    @application.get("/ready")
+    def readiness():
+        from fastapi.responses import JSONResponse
+        from tempfile import TemporaryDirectory
+
+        if audit_root is None:
+            return {"status": "ready", "audit_persistence": "DISABLED"}
+        # Exercise creation, write, flush, publication and cleanup on the
+        # actual filesystem without producing journal events.
+        with lock:
+            try:
+                if audit_root.resolve(strict=True) != audit_root or not audit_root.is_dir():
+                    raise OSError("Unsafe audit root")
+                with TemporaryDirectory(prefix=".sg-readiness-", dir=audit_root) as directory:
+                    staged = pathlib.Path(directory) / "staged"
+                    with staged.open("xb") as stream:
+                        stream.write(b"sentinelgate-readiness")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(staged, staged.with_name("published"))
+            except (OSError, RuntimeError):
+                return JSONResponse({"status": "not_ready", "audit_persistence": "UNAVAILABLE"},
+                                    status_code=503)
+        return {"status": "ready", "audit_persistence": "AVAILABLE"}
+
     @application.post(root, status_code=201)
     def create_run(body: Any = Body(...)):
-        profile = selected_profile(body)
+        import re
+        from reporting.session_catalog import read_offline_run_report
+
+        request_id = None
+        if isinstance(body, dict) and "request_id" in body:
+            if set(body) != {"context_id", "request_id"}:
+                raise HTTPException(400, detail={"code": "INVALID_RUN_ENVELOPE"})
+            request_id = body["request_id"]
+            if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+                raise HTTPException(400, detail={"code": "INVALID_REQUEST_ID"})
+            if audit_root is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            body = {"context_id": body["context_id"]}
+        context_id = field(body, "context_id", str)
         with lock:
+            if request_id is not None:
+                existing = runs.get(request_id)
+                if existing is not None:
+                    metadata = existing[0].describe()
+                    if metadata["target_id"] != context_id:
+                        raise HTTPException(409, detail={"code": "REQUEST_ID_CONFLICT"})
+                    return metadata
+                folder = audit_root / request_id
+                if folder.exists() or folder.is_symlink():
+                    try:
+                        report = read_offline_run_report(audit_root, request_id)
+                    except (OSError, ValueError, RecursionError) as exc:
+                        raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+                    if report["target_id"] != context_id:
+                        raise HTTPException(409, detail={"code": "REQUEST_ID_CONFLICT"})
+                    if report["closed"]:
+                        code = "RUN_ALREADY_CLOSED"
+                    elif report["integrity_state"] != "UNSEALED":
+                        code = "RUN_REPORT_ONLY"
+                    else:
+                        code = "RUN_RESTORE_REQUIRED"
+                    raise HTTPException(409, detail={"code": code, "run_id": request_id})
+            profile = selected_profile(body)
             check_capacity()
-            run = OfflineEvaluationRun(EvaluationSnapshot(profile))
+            run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=request_id)
             journal = None
             if audit_root is not None:
                 folder = audit_root / run.run_id

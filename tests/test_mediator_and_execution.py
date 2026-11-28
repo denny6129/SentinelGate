@@ -2540,6 +2540,11 @@ with ExitStack() as stack:
             assert oversized.status_code == 413
             assert oversized.json()["detail"]["code"] == "REQUEST_BODY_TOO_LARGE"
 
+        readiness = client.get("/ready")
+        assert readiness.status_code == 200
+        assert readiness.json() == {"status": "ready", "audit_persistence": (
+            "AVAILABLE" if os.getenv("SENTINELGATE_RUN_AUDIT_DIR") else "DISABLED")}
+
         health = client.get("/health").json()
 
         assert health["mode"] == "offline"
@@ -2617,6 +2622,7 @@ with ExitStack() as stack:
 
         assert set(client.get("/openapi.json").json()["paths"]) == {
             "/health",
+            "/ready",
             "/api/v1/evaluation-contexts",
             "/api/v1/plugins",
             "/api/v1/evaluate",
@@ -3215,6 +3221,86 @@ def test_sg_run_journal_decision_bindings(sg_run_journal):
     assert legacy["legacy_direct_decisions"] == 1
     assert len(legacy["direct_decision_bindings"]) == 1
     assert legacy["decision_counts"] == report["decision_counts"]
+
+
+def test_sg_run_persistence_readiness(sg_run_journal, sg_run_api, monkeypatch):
+    import main
+
+    client, _, root = sg_run_journal
+    memory, _, _ = sg_run_api
+    assert memory.get("/ready").json() == {"status": "ready", "audit_persistence": "DISABLED"}
+    assert client.get("/ready").json() == {"status": "ready", "audit_persistence": "AVAILABLE"}
+    assert not list(root.iterdir())
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated storage failure")
+
+    for method in ("fsync", "replace"):
+        with monkeypatch.context() as patch:
+            patch.setattr(main.os, method, fail)
+            response = client.get("/ready")
+            assert response.status_code == 503
+            assert response.json() == {"status": "not_ready", "audit_persistence": "UNAVAILABLE"}
+            assert not list(root.iterdir())
+    assert client.get("/ready").status_code == 200
+    assert main._offline_health()["status"] == "healthy"
+
+
+def test_sg_run_creation_retry(sg_run_journal, sg_run_api):
+    import main
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    client, profile, root = sg_run_journal
+    memory, _, _ = sg_run_api
+    base = "/api/v1/runs"
+    key = "a" * 32
+    body = {"context_id": profile.target_id, "request_id": key}
+    path = base + "/" + key
+    assert memory.post(base, json=body).status_code == 409
+    for invalid in ("../outside", "A" * 32, "", None, 12):
+        assert client.post(base, json=dict(body, request_id=invalid)).status_code == 400
+    barrier = threading.Barrier(2)
+
+    def create():
+        barrier.wait(timeout=5)
+        return client.post(base, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = list(pool.map(lambda _: create(), range(2)))
+    assert a.status_code == b.status_code == 201
+    assert a.json() == b.json() and a.json()["run_id"] == key
+    assert len(list((root / key).glob("*.json"))) == 1
+    assert client.post(base, json=dict(body, context_id="different")).json()["detail"]["code"] == "REQUEST_ID_CONFLICT"
+    assert client.post(base, json={"context_id": profile.target_id}).status_code == 201
+    # Retry remains possible even when active capacity is exhausted.
+    assert client.post(base, json=body).json() == a.json()
+    before = {p: p.read_bytes() for p in root.rglob("*.json")}
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=root)
+    with TestClient(app) as restarted:
+        response = restarted.post(base, json=body)
+        assert response.status_code == 409
+        assert response.json()["detail"] == {"code": "RUN_RESTORE_REQUIRED", "run_id": key}
+        assert restarted.post(base, json=dict(body, context_id="different")).json()["detail"]["code"] == "REQUEST_ID_CONFLICT"
+        assert {p: p.read_bytes() for p in root.rglob("*.json")} == before
+        restored = restarted.post(path + "/restore", json={"context_id": profile.target_id})
+        assert restored.status_code == 200 and restored.json() == a.json()
+        assert restarted.post(base, json=body).json() == a.json()
+        assert restarted.delete(path).status_code == 200
+        assert restarted.post(base, json=body).json()["detail"] == {"code": "RUN_ALREADY_CLOSED", "run_id": key}
+        assert len(list((root / key).glob("*.json"))) == 2
+    assert len(list(root.iterdir())) == 2
+    partial = root / ("b" * 32)
+    partial.mkdir()
+    marker = partial / "partial.tmp"
+    marker.write_bytes(b"preserve")
+    refused = client.post(base, json=dict(body, request_id=partial.name))
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "INVALID_RUN_JOURNAL"
+    assert marker.read_bytes() == b"preserve"
 
 
 def test_sg_run_journal_privacy(sg_run_journal):

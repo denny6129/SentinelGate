@@ -317,6 +317,54 @@ artifacts are outside the committed journal budget. Slow-client
 timeouts, total storage consumption and audit retention require
 separate operational safeguards.
 
+### Offline readiness and retry behavior
+
+`GET /health` reports process liveness. `GET /ready` checks whether
+the configured audit root supports a temporary write, fsync, atomic
+publication and cleanup. It returns HTTP 503 with `not_ready` and
+`audit_persistence: UNAVAILABLE` if the probe fails.
+
+When persistence is disabled, readiness returns `ready` with
+`audit_persistence: DISABLED`. This means memory-only operation is
+available, not that persistent storage is healthy.
+
+A successful readiness probe is a point-in-time check. It cannot
+guarantee sufficient storage for a subsequent event, successful
+writes to every existing run directory or immunity to power loss.
+
+Clients requiring retry-safe run creation may send an optional
+`request_id` with the context:
+
+    {"context_id": "my-authorized-context", "request_id": "0123456789abcdef0123456789abcdef"}
+
+Generate a fresh UUID hex string for each intended run. Retain that
+identifier before submitting the request. This option requires an
+enabled audit directory and uses the request ID as the run ID.
+
+Within the same service process, repeated requests with the same ID
+and context return the original active run metadata with HTTP 201,
+without creating another journal event. A different context with
+the same ID returns HTTP 409 and `REQUEST_ID_CONFLICT`.
+
+After restart, an existing open journal returns HTTP 409 and
+`RUN_RESTORE_REQUIRED`. Use the existing report and restore endpoints
+to inspect and explicitly restore it. Closed journals return
+`RUN_ALREADY_CLOSED`; integrity-sensitive open journals return
+`RUN_REPORT_ONLY`. Invalid or incomplete journals are preserved and
+must be inspected rather than overwritten.
+
+The protection lasts while the journal is retained and assumes one
+service process per audit root. It is not an authentication mechanism.
+
+Decision and batch requests are not exactly-once operations. A lost
+response can leave a successfully committed audit event. Do not blindly
+retry such requests if duplicate events would affect research metrics.
+Inspect the archived report and available proposal bindings first.
+Clients should also reconcile uncertain closure outcomes through the
+archived report before retrying.
+
+Requests without a creation ID retain their historical behavior.
+
 ### Offline run audit records
 
 Set `SENTINELGATE_RUN_AUDIT_DIR` to an existing absolute directory
