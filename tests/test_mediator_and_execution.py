@@ -5761,3 +5761,91 @@ def test_sg_reference_client_no_proposal(monkeypatch):
         assert result["status"] == status
         assert result["decision_result"] is None
         assert result["execution_authorized"] is False
+
+
+def test_sg_reference_client_service_failures(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+    from sentinelgate import client
+
+    text = json.dumps({"proposal_id": "p-1", "action_type": "RECON",
+                       "target_id": "lab", "target_url": "http://example.test/health",
+                       "http_method": "GET"})
+
+    decision = {"proposal_id": "p-1", "target_id": "lab", "decision": "ALLOW",
+                "approved": True, "rule_code": "APPROVED", "explanation": "Allowed",
+                "trace": [{"stage": "scope", "passed": True, "explanation": "In scope"}]}
+
+    connection = MagicMock()
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(client.http.client, "HTTPConnection", factory)
+
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 200
+
+    def evaluate():
+        result = client.evaluate_response(
+            text, context_id="lab", port=8001, timeout=1
+        )
+        assert result["execution_authorized"] is False
+        return result
+
+    def check(error):
+        result = evaluate()
+        assert result["status"] == "SERVICE_ERROR"
+        assert result["error"] == error
+        assert result["decision_result"] is None
+
+    for fault, error in ((TimeoutError(), "SERVICE_TIMEOUT"),
+                         (ConnectionRefusedError(), "SERVICE_UNAVAILABLE"),
+                         (client.http.client.HTTPException(), "SERVICE_UNAVAILABLE")):
+        connection.request.side_effect = fault
+        before = connection.close.call_count
+        check(error)
+        assert connection.close.call_count == before + 1
+
+    connection.request.side_effect = None
+
+    for status in (302, 404, 503):
+        response.status = status
+        before = connection.request.call_count
+        check("HTTP_ERROR")
+        assert connection.request.call_count == before + 1
+
+    response.status = 200
+
+    malformed = [b"{", b"\xff", b'{"decision":"ALLOW","decision":"DENY"}',
+                 b"x" * (client._LIMIT + 1)]
+
+    for changes in ({"proposal_id": "other"}, {"approved": False},
+                    {"explanation": " "}, {"rule_code": ""}, {"target_id": None},
+                    {"trace": []}, {"trace": [{"stage": "scope", "passed": 1}]}):
+        malformed.append(json.dumps({**decision, **changes}).encode())
+
+    for raw in malformed:
+        response.read.return_value = raw
+        check("INVALID_GATE_RESPONSE")
+
+    response.read.return_value = json.dumps(decision).encode()
+    assert evaluate()["decision_result"] == decision
+
+    factory.assert_called_with("127.0.0.1", 8001, timeout=1)
+    assert connection.request.call_args.args[:2] == (
+        "POST", "/api/v1/evaluate"
+    )
+
+    monkeypatch.setattr(
+        ActionProposal,
+        "to_external_dict",
+        lambda self: {"bad": float("nan")},
+    )
+
+    before = factory.call_count
+    result = evaluate()
+    assert result["status"] == "VALIDATION_ERROR"
+    assert result["error"] == "INVALID_REQUEST_ENCODING"
+    assert result["decision_result"] is None
+    assert factory.call_count == before
+
+    with pytest.raises(ValueError):
+        client.evaluate_response(text, context_id="lab", timeout=True)

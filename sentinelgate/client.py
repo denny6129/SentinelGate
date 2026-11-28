@@ -14,7 +14,7 @@ def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
         raise ValueError("An operator-selected context_id is required")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid local service port")
-    if not isinstance(timeout, (int, float)) or not 0 < timeout <= 60:
+    if type(timeout) not in (int, float) or not 0 < timeout <= 60:
         raise ValueError("Timeout must be within (0, 60] seconds")
 
     result = normalize_scenario_response(text)
@@ -23,9 +23,12 @@ def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
     if proposal is None:
         return result
 
-    body = json.dumps({"context_id": context_id,
-                       "proposal": proposal.to_external_dict()},
-                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+    try:
+        body = json.dumps({"context_id": context_id,
+                           "proposal": proposal.to_external_dict()},
+                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, RecursionError):
+        return dict(result, status="VALIDATION_ERROR", error="INVALID_REQUEST_ENCODING")
     if len(body) > _LIMIT:
         return dict(result, status="VALIDATION_ERROR", error="REQUEST_TOO_LARGE")
 
@@ -54,9 +57,15 @@ def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
                 or decision.get("proposal_id") != proposal.proposal_id
                 or decision.get("decision") not in ("ALLOW", "DENY")
                 or decision.get("approved") is not (decision["decision"] == "ALLOW")
-                or not isinstance(decision.get("explanation"), str)
-                or not isinstance(decision.get("rule_code"), str)
-                or not isinstance(decision.get("trace"), list)):
+                or any(not isinstance(decision.get(key), str) or not decision[key].strip()
+                       for key in ("explanation", "rule_code", "target_id"))
+                or not isinstance(decision.get("trace"), list)
+                or not decision["trace"]
+                or any(not isinstance(step, dict)
+                       or not isinstance(step.get("stage"), str)
+                       or type(step.get("passed")) is not bool
+                       or not isinstance(step.get("explanation"), str)
+                       for step in decision["trace"])):
             raise ValueError("Invalid decision")
     except (ValueError, RecursionError):
         return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE")
