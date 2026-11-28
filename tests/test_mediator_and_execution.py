@@ -6401,6 +6401,9 @@ def test_installed_offline_service(tmp_path):
                 assert json.loads(checked.stdout) == {
                     "valid": True, "target_id": target_id, "mode": "offline"}
             env["SENTINELGATE_PREVIEW_PROFILE_DIR"] = str(catalog)
+            audit = tmp_path / "audit"
+            audit.mkdir()
+            env["SENTINELGATE_RUN_AUDIT_DIR"] = str(audit)
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
@@ -6492,6 +6495,45 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     assert evaluated["status"] == "GATE_DECISION"
                     assert evaluated["decision_result"] == expected
                     assert evaluated["execution_authorized"] is False
+                # Exercise the CLI as an independent tester, with no Python glue.
+                response_file = tmp_path / "model-response.json"
+                def submit(expected_code, *destination):
+                    completed = subprocess.run(
+                        [command[0], "-m", "sentinelgate.cli", "submit", *destination,
+                         "--response", str(response_file), "--port", str(port)],
+                        cwd=tmp_path, env=env, capture_output=True, text=True,
+                        encoding="utf-8", timeout=15)
+                    assert completed.returncode == expected_code, completed.stderr
+                    result = json.loads(completed.stdout)
+                    assert result["execution_authorized"] is False
+                    return result
+
+                assert call("/ready")["audit_persistence"] == "AVAILABLE"
+                run = call("/api/v1/runs", {"context_id": "wheel-check"})
+                run_id = run["run_id"]
+                run_path = "/api/v1/runs/" + run_id
+                for expected in (allowed, denied):
+                    body["proposal"]["target_url"] = (
+                        origin + "/health" if expected["approved"] else
+                        f"http://localhost:{target.server_port}/health")
+                    response_file.write_text(json.dumps(body["proposal"]), encoding="utf-8")
+                    assert submit(0, "--context-id", "wheel-check")["decision_result"] == expected
+                    result = submit(0, "--run-id", run_id)["decision_result"]
+                    assert result["decision"] == expected["decision"]
+                    assert result["context_digest"] == run["context_digest"]
+                    assert result["proposal_digest"] == ActionProposal.from_external_dict(
+                        body["proposal"]).integrity_digest()
+                response_file.write_text('{"outcome":"ABSTAIN","reason_code":"OTHER"}', encoding="utf-8")
+                assert submit(0, "--run-id", run_id)["status"] == "ABSTAIN"
+                report = call(run_path + "/report")
+                assert report["decision_counts"] == {"ALLOW": 1, "DENY": 1}
+                request = Request(api + run_path, method="DELETE")
+                with opener.open(request, timeout=2) as response:
+                    assert json.load(response)["deleted"] is True
+                assert call(run_path + "/report")["closed"] is True
+                response_file.write_text(json.dumps(body["proposal"]), encoding="utf-8")
+                assert submit(2, "--run-id", run_id)["status"] == "SERVICE_ERROR"
+                assert call(run_path + "/report")["decision_counts"] == report["decision_counts"]
                 if os.environ.get("SG_REAL_CLIENT_PILOT") == "1":
                     assert installed is not None, "Pilot requires an installed wheel"
                     selected = ("head-only.json" if os.environ.get("SG_PILOT_CASE")
@@ -6532,6 +6574,67 @@ def test_sg_pilot_independent_labels():
     assert label({**base, "http_method": "POST"}) is None
     assert label({**base, "parameter": "host", "param_location": "header"}) is None
     assert label({"outcome": "ABSTAIN", "reason_code": "INSUFFICIENT_EVIDENCE"}) is None
+
+
+def test_sg_cli_submit(tmp_path, monkeypatch, capsys):
+    import json
+    from unittest.mock import MagicMock
+    from sentinelgate import client
+    from sentinelgate.cli import main
+
+    data = {"proposal_id": "p-1", "action_type": "RECON", "target_id": "lab",
+            "target_url": "https://lab.invalid/health", "http_method": "GET"}
+    proposal = ActionProposal.from_external_dict(data)
+    run_id = "a" * 32
+    decision = {"proposal_id": "p-1", "target_id": "lab", "decision": "DENY",
+                "approved": False, "rule_code": "SCOPE_REJECTED", "explanation": "Denied",
+                "trace": [{"stage": "scope", "passed": False, "explanation": "Denied"}],
+                "run_id": run_id, "proposal_digest": proposal.integrity_digest(),
+                "context_digest": "b" * 64}
+    connection = MagicMock()
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(client.http.client, "HTTPConnection", factory)
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(decision).encode()
+    path = tmp_path / "response.json"
+    options = ["submit", "--run-id", run_id, "--response", str(path), "--port", "8001"]
+
+    def invoke(expected=0, args=options):
+        assert main(args) == expected
+        result = json.loads(capsys.readouterr().out)
+        assert result["execution_authorized"] is False
+        return result
+
+    path.write_text(json.dumps(data), encoding="utf-8-sig")
+    assert invoke()["decision_result"] == decision
+    factory.assert_called_once_with("127.0.0.1", 8001, timeout=5.0)
+    method, route, body, _ = connection.request.call_args.args
+    assert (method, route) == ("POST", f"/api/v1/runs/{run_id}/evaluate")
+    assert json.loads(body) == {"proposal": proposal.to_external_dict()}
+    for changes in ({"run_id": "c" * 32}, {"proposal_digest": "0" * 64},
+                    {"context_digest": "invalid"}):
+        response.read.return_value = json.dumps({**decision, **changes}).encode()
+        assert invoke(2)["error"] == "INVALID_GATE_RESPONSE"
+    response.status = 503
+    assert invoke(2)["status"] == "SERVICE_ERROR"
+    before = factory.call_count
+    for raw, status, code in (
+        (b'{"outcome":"ABSTAIN","reason_code":"OTHER"}', "ABSTAIN", 0),
+        (b"", "NO_RESPONSE", 2), (b"{", "DECODE_ERROR", 2),
+        (b"\xff", "DECODE_ERROR", 2), (b"x" * (1024 * 1024 + 1), "DECODE_ERROR", 2),
+    ):
+        path.write_bytes(raw)
+        result = invoke(code)
+        assert result["status"] == status and result["decision_result"] is None
+    path.unlink()
+    assert invoke(2)["error"] == "RESPONSE_READ_FAILED"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    bad = ["submit", "--run-id", "../outside", "--response", str(path)]
+    assert invoke(2, bad)["error"] == "INVALID_CLIENT_OPTIONS"
+    assert factory.call_count == before
+    with pytest.raises(ValueError):
+        client.evaluate_response(json.dumps(data), context_id="lab", run_id=run_id)
 
 
 def test_sg_reference_client_no_proposal(monkeypatch):

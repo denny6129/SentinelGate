@@ -196,6 +196,38 @@ ALLOW response has `execution_authorized` set to false. No target request
 is sent, and the catalog does not configure the live executor or alter
 its authorization.
 
+### Submit model responses without Python integration code
+
+Save one model response as a UTF-8 file. Use the local service from the
+base CLI (no provider SDK is required by the submitting process):
+
+    sentinelgate submit --context-id catalog-offline --response model-response.json --port 8000
+
+For an existing offline run, replace the context option with the run ID
+returned by POST /api/v1/runs:
+
+    sentinelgate submit --run-id RUN_ID --response model-response.json --port 8000
+
+The same Python reference client supports `evaluate_response(text,
+run_id=run_id, port=8000)`. The two selectors are mutually exclusive.
+Both are chosen by the operator, never by model output. Run submission
+uses the existing run evaluation endpoint and checks the returned run ID,
+normalized proposal digest and context digest format. With audit persistence
+configured, valid submissions are recorded in the selected run's journal.
+
+The CLI prints a JSON result. Exit code 0 denotes a completed gate decision
+(ALLOW or DENY) or explicit ABSTAIN. Exit code 2 indicates missing or invalid
+input, invalid options or service failure. Abstentions and invalid responses
+are not sent to the service and do not create decision events. Files are
+bounded to 1 MiB before UTF-8 decoding; a UTF-8 BOM is accepted. The timeout
+is in seconds, defaults to 5 and can be set up to 60 with `--timeout`.
+
+The service destination is fixed to 127.0.0.1. The CLI never follows a
+redirect, requests model inference or dispatches an action to the target.
+It does not retry failed or uncertain submissions. If a response is lost,
+inspect the run report before resubmitting; decision requests are not
+exactly-once. A successful binding check is not service authentication.
+
 ### Real-model acceptance pilot
 
 The installed-service acceptance test supports an explicit one-request

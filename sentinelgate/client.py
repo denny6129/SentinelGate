@@ -2,16 +2,25 @@
 
 import http.client
 import json
+import re
 
 from reasoning.llm_adapter import _load_model_json, normalize_scenario_response
 
 _LIMIT = 1024 * 1024
 
 
-def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
-    """Submit a single model response; never dispatch its proposed action."""
-    if not isinstance(context_id, str) or not context_id.strip():
-        raise ValueError("An operator-selected context_id is required")
+def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0):
+    """Submit text to one operator-selected context or run; never execute it."""
+    if (context_id is None) == (run_id is None):
+        raise ValueError("Select exactly one context_id or run_id")
+    if run_id is not None:
+        if type(run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ValueError("Invalid local run ID")
+        route = f"/api/v1/runs/{run_id}/evaluate"
+    else:
+        if not isinstance(context_id, str) or not context_id.strip():
+            raise ValueError("An operator-selected context_id is required")
+        route = "/api/v1/evaluate"
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid local service port")
     if type(timeout) not in (int, float) or not 0 < timeout <= 60:
@@ -24,9 +33,10 @@ def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
         return result
 
     try:
-        body = json.dumps({"context_id": context_id,
-                           "proposal": proposal.to_external_dict()},
-                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+        envelope = {"proposal": proposal.to_external_dict()}
+        if context_id is not None:
+            envelope["context_id"] = context_id
+        body = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, TypeError, RecursionError):
         return dict(result, status="VALIDATION_ERROR", error="INVALID_REQUEST_ENCODING")
     if len(body) > _LIMIT:
@@ -35,7 +45,7 @@ def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
     # Direct loopback only: no proxy, redirect, or model-selected destination.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.request("POST", "/api/v1/evaluate", body,
+        connection.request("POST", route, body,
                            {"Content-Type": "application/json"})
         with connection.getresponse() as response:
             if response.status != 200:
@@ -67,6 +77,14 @@ def evaluate_response(text, *, context_id, port=8000, timeout=5.0):
                        or not isinstance(step.get("explanation"), str)
                        for step in decision["trace"])):
             raise ValueError("Invalid decision")
+        if run_id is not None:
+            if (decision.get("run_id") != run_id
+                    or decision.get("proposal_digest") != proposal.integrity_digest()
+                    or not isinstance(decision.get("context_digest"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", decision["context_digest"])):
+                raise ValueError("Invalid run decision binding")
+        elif decision["target_id"] != context_id:
+            raise ValueError("Unexpected evaluation context")
     except (ValueError, RecursionError):
         return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE")
     return dict(result, status="GATE_DECISION", decision_result=decision)

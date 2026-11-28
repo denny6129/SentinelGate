@@ -122,6 +122,37 @@ def _add_experiment_commands(commands):
         command.add_argument("--out", help="Write a new JSON report instead of printing it")
 
 
+def _submit_response(args):
+    from pathlib import Path
+    from sentinelgate.client import evaluate_response
+
+    # Bound the input before decoding, including files supplied by a model runner.
+    try:
+        with Path(args.response).open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+    except OSError:
+        result = {"status": "INPUT_ERROR", "error": "RESPONSE_READ_FAILED"}
+    else:
+        if len(raw) > 1024 * 1024:
+            result = {"status": "DECODE_ERROR", "error": "RESPONSE_TOO_LARGE"}
+        else:
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeError:
+                result = {"status": "DECODE_ERROR", "error": "INVALID_UTF8"}
+            else:
+                try:
+                    result = evaluate_response(text, context_id=args.context_id,
+                                               run_id=args.run_id, port=args.port,
+                                               timeout=args.timeout)
+                except ValueError:
+                    result = {"status": "INPUT_ERROR", "error": "INVALID_CLIENT_OPTIONS"}
+    result.setdefault("decision_result", None)
+    result["execution_authorized"] = False
+    _emit(result)
+    return 0 if result["status"] in ("GATE_DECISION", "ABSTAIN") else 2
+
+
 def main(argv=None):
     # Session operations retain their existing parser and safeguards.
     import sys
@@ -155,8 +186,18 @@ def main(argv=None):
     evaluate = commands.add_parser("evaluate", help="Evaluate a proposal offline, without execution")
     evaluate.add_argument("--profile", required=True)
     evaluate.add_argument("--proposal", required=True)
+    submit = commands.add_parser("submit", help="Submit model response text to the local decision-only service")
+    destination = submit.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--context-id")
+    destination.add_argument("--run-id")
+    submit.add_argument("--response", required=True, help="UTF-8 model response file")
+    submit.add_argument("--port", type=int, default=8000)
+    submit.add_argument("--timeout", type=float, default=5.0)
     _add_experiment_commands(commands)
     args = parser.parse_args(argv)
+
+    if args.command == "submit":
+        return _submit_response(args)
 
     if args.command in ("replay", "experiment", "compare"):
         return _run_experiment_command(args)
