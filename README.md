@@ -452,14 +452,18 @@ identifiers alone. This update does not rewrite historical audits.
 
 ### Discover taxonomy and verification capabilities
 
-The existing read-only `GET /api/v1/plugins` endpoint now returns
-both registered plugin metadata and a descriptive taxonomy snapshot.
+The read-only `GET /api/v1/plugins` endpoint is available in both the
+installed offline service and the explicit lab demo, even without a
+configured evaluation context.
 
-The original `plugins` field remains available for existing clients.
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/plugins
+```
 
-The new `taxonomy` field contains the taxonomy version, capability
-counts, weakness classifications and exact strategy registration
-status.
+The `proposal_schema_version` field identifies the accepted public proposal
+schema. `plugins` lists registered strategy metadata in identifier order;
+`taxonomy` describes the taxonomy version, capability counts, weakness
+classifications and exact strategy registration status.
 
 Capability states are:
 

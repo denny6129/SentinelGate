@@ -2537,6 +2537,20 @@ with ExitStack() as stack:
         assert health["mode"] == "offline"
         assert health["execution_enabled"] is False
 
+        from contracts.schemas import SCHEMA_VERSION
+        from gate.taxonomy import describe_capabilities
+
+        registered = main.StrategyRegistry.list_all()
+        response = client.get("/api/v1/plugins")
+        assert response.status_code == 200
+        capabilities = response.json()
+        assert capabilities["proposal_schema_version"] == SCHEMA_VERSION
+        assert capabilities["taxonomy"] == describe_capabilities(registered)
+        assert [p["plugin_id"] for p in capabilities["plugins"]] == sorted(registered)
+        assert capabilities["taxonomy"]["authorization_required"] is True
+        assert client.get("/api/v1/plugins").json() == capabilities
+        assert main.StrategyRegistry.list_all() == registered
+
         listing = client.get("/api/v1/evaluation-contexts").json()
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -2596,6 +2610,7 @@ with ExitStack() as stack:
         assert set(client.get("/openapi.json").json()["paths"]) == {
             "/health",
             "/api/v1/evaluation-contexts",
+            "/api/v1/plugins",
             "/api/v1/evaluate",
             "/api/v1/runs",
             "/api/v1/runs/{run_id}",
@@ -5675,6 +5690,14 @@ def test_installed_offline_service(tmp_path):
                         time.sleep(0.1)
                 assert health["mode"] == "offline"
                 assert health["execution_enabled"] is False
+                from contracts.schemas import SCHEMA_VERSION
+                from gate.strategies import StrategyRegistry
+                from gate.taxonomy import describe_capabilities
+                registered = StrategyRegistry.list_all()
+                capabilities = call("/api/v1/plugins")
+                assert capabilities["proposal_schema_version"] == SCHEMA_VERSION
+                assert capabilities["taxonomy"] == describe_capabilities(registered)
+                assert [p["plugin_id"] for p in capabilities["plugins"]] == sorted(registered)
                 assert call("/api/v1/evaluation-contexts")["contexts"] == [
                     {"context_id": "wheel-check", "target_id": "wheel-check"}]
                 proposal = {"proposal_id": "wheel-1", "action_type": "RECON",

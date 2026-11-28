@@ -19,6 +19,7 @@ from contracts.schemas import (
     ActionType,
     EvidenceRecord,
     FindingTag,
+    SCHEMA_VERSION,
     TARGET_PROFILES,
     VulnClass,
     resolve_profile,
@@ -784,7 +785,7 @@ def get_plugins() -> Dict[str, Any]:
 
     registered = StrategyRegistry.list_all()
     plugins = []
-    for plugin_id, strategy in registered.items():
+    for plugin_id, strategy in sorted(registered.items()):
         plugins.append({
             "plugin_id": plugin_id,
             "cwe_ids": list(strategy.cwe_ids),
@@ -793,6 +794,7 @@ def get_plugins() -> Dict[str, Any]:
             "success_indicators": strategy.success_indicators(),
         })
     return {
+        "proposal_schema_version": SCHEMA_VERSION,
         "plugins": plugins,
         "taxonomy": describe_capabilities(registered),
     }
@@ -3907,6 +3909,8 @@ if RUNTIME_MODE == "offline":
         list_evaluation_contexts,
         methods=["GET"],
     )
+
+    app.add_api_route("/api/v1/plugins", get_plugins, methods=["GET"])
 
     app.add_api_route(
         "/api/v1/evaluate",
