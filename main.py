@@ -3704,12 +3704,17 @@ _GUI_HTML = """<!DOCTYPE html>
 
 
 _OFFLINE_MAX_BODY_BYTES = 8 * 1024 * 1024
+_OFFLINE_MAX_CONCURRENT_REQUESTS = 16
 
 
 class _OfflineRequestBodyLimit:
     """Bound HTTP request bytes before FastAPI decodes JSON or calls a route."""
 
-    def __init__(self, app, *, max_bytes=_OFFLINE_MAX_BODY_BYTES):
+    def __init__(self, app, *, max_bytes=_OFFLINE_MAX_BODY_BYTES,
+                 max_concurrent=_OFFLINE_MAX_CONCURRENT_REQUESTS):
+        if type(max_concurrent) is not int or max_concurrent <= 0:
+            raise ValueError("max_concurrent must be a positive integer")
+        self._slots = threading.BoundedSemaphore(max_concurrent)
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
         self.app = app
@@ -3720,6 +3725,18 @@ class _OfflineRequestBodyLimit:
             await self.app(scope, receive, send)
             return
 
+        if not self._slots.acquire(blocking=False):
+            from fastapi.responses import JSONResponse
+            response = JSONResponse({"detail": {"code": "REQUEST_CAPACITY_REACHED"}},
+                                    status_code=503, headers={"Retry-After": "1"})
+            await response(scope, receive, send)
+            return
+        try:
+            await self._serve_http(scope, receive, send)
+        finally:
+            self._slots.release()
+
+    async def _serve_http(self, scope, receive, send):
         from fastapi.responses import JSONResponse
 
         async def reject(status, code):
@@ -3770,6 +3787,9 @@ class _OfflineRequestBodyLimit:
         await self.app(scope, buffered_receive, send)
 
 
+_OFFLINE_MAX_JOURNAL_FILES = 4096
+
+
 def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
     """Bounded local registry of decision-only runs."""
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
@@ -3788,12 +3808,37 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
     def persist(journal, run, status, **fields):
         if journal is None:
             return
+        from evidence_store.repository import AuditSizeLimitError
+        from reporting.session_catalog import OFFLINE_EVENT_MAX_BYTES, OFFLINE_JOURNAL_MAX_BYTES
+        from reporting.integrity_manifest import MANIFEST_NAME
+
+        # All callers hold the run registry lock. Count committed files on disk,
+        # including after restoration, and reserve one event and its bytes for closure.
+        reserve = 0 if status == "RUN_CLOSED" else OFFLINE_EVENT_MAX_BYTES
+        file_limit = _OFFLINE_MAX_JOURNAL_FILES - (status != "RUN_CLOSED")
+        available = OFFLINE_JOURNAL_MAX_BYTES - reserve
+        count = 0
         try:
+            if available <= 0 or file_limit <= 0:
+                raise AuditSizeLimitError("Journal budget exhausted")
+            with os.scandir(journal.storage_dir) as entries:
+                for entry in entries:
+                    if not (entry.name.endswith(".json") or entry.name == MANIFEST_NAME):
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise OSError("Unsafe journal entry")
+                    size = entry.stat(follow_symlinks=False).st_size
+                    available -= size
+                    count += 1
+                    if size > OFFLINE_EVENT_MAX_BYTES or available <= 0 or count >= file_limit:
+                        raise AuditSizeLimitError("Journal budget exhausted")
             journal.save_evidence({
                 "status": status, "mode": "offline", "run_id": run.run_id,
                 "target_id": run.describe()["target_id"],
                 "observed_http_response": False, **fields,
-            })
+            }, max_serialized_bytes=min(available, OFFLINE_EVENT_MAX_BYTES))
+        except AuditSizeLimitError as exc:
+            raise HTTPException(507, detail={"code": "RUN_JOURNAL_LIMIT_REACHED"}) from exc
         except OSError as exc:
             raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
 
@@ -3852,6 +3897,8 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                         folder.rmdir()
                     except OSError:
                         pass
+                    if isinstance(exc, HTTPException):
+                        raise
                     raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
             runs[run.run_id] = (run, journal)
 

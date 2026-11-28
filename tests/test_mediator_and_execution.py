@@ -3018,6 +3018,71 @@ def test_sg_offline_request_body_limit():
     assert run([], [chunk(b"abc", True), {"type": "http.disconnect"}]) == ([], [], 2)
 
 
+def test_sg_offline_concurrent_request_limit():
+    import asyncio
+    import json
+    from main import _OfflineRequestBodyLimit
+
+    async def exercise():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def downstream(scope, receive, send):
+            calls.append(scope["path"])
+            if scope["path"] == "/hold":
+                entered.set()
+                await release.wait()
+            elif scope["path"] == "/fail":
+                raise RuntimeError("downstream failure")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = _OfflineRequestBodyLimit(downstream, max_bytes=8, max_concurrent=1)
+
+        async def exchange(path, *, disconnect=False, no_read=False):
+            sent = []
+
+            async def receive():
+                assert not no_read, "Rejected request body was read"
+                return ({"type": "http.disconnect"} if disconnect else
+                        {"type": "http.request", "body": b"", "more_body": False})
+
+            async def send(message):
+                sent.append(message)
+
+            await middleware({"type": "http", "path": path, "headers": []}, receive, send)
+            return sent
+
+        holder = asyncio.create_task(exchange("/hold"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            rejected = await exchange("/busy", no_read=True)
+            assert rejected[0]["status"] == 503
+            assert (b"retry-after", b"1") in rejected[0]["headers"]
+            assert json.loads(rejected[1]["body"])["detail"]["code"] == "REQUEST_CAPACITY_REACHED"
+            assert calls == ["/hold"]
+        finally:
+            release.set()
+            await holder
+
+        assert (await exchange("/ok"))[0]["status"] == 200
+        assert await exchange("/disconnect", disconnect=True) == []
+        with pytest.raises(RuntimeError, match="downstream failure"):
+            await exchange("/fail")
+        assert (await exchange("/ok"))[0]["status"] == 200
+
+        entered.clear()
+        release.clear()
+        holder = asyncio.create_task(exchange("/hold"))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        holder.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await holder
+        assert (await exchange("/ok"))[0]["status"] == 200
+
+    asyncio.run(exercise())
+
+
 def test_sg_run_api_capacity(sg_run_api):
     client, _, profile = sg_run_api
     root = "/api/v1/runs"
@@ -3150,6 +3215,82 @@ def test_sg_run_journal_decision_bindings(sg_run_journal):
     assert legacy["legacy_direct_decisions"] == 1
     assert len(legacy["direct_decision_bindings"]) == 1
     assert legacy["decision_counts"] == report["decision_counts"]
+
+
+def test_sg_run_journal_budget(sg_run_journal, monkeypatch):
+    import json
+    import main
+    from evidence_store.repository import AuditSizeLimitError
+    from reporting import session_catalog
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+    body = {"context_id": profile.target_id}
+    proposal = _sg_api_proposal(profile)
+
+    def rejected(response):
+        assert response.status_code == 507
+        assert response.json()["detail"]["code"] == "RUN_JOURNAL_LIMIT_REACHED"
+
+    def files(run_id):
+        return {p.name: p.read_bytes() for p in (root / run_id).glob("*.json")}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_OFFLINE_MAX_JOURNAL_FILES", 3)
+        run_id = client.post(base, json=body).json()["run_id"]
+        path = base + "/" + run_id
+        assert client.post(path + "/evaluate", json=proposal).status_code == 200
+        before = files(run_id)
+        rejected(client.post(path + "/evaluate", json=proposal))
+        rejected(client.post(path + "/batch", json={"format": "json", "text": json.dumps(proposal["proposal"])}))
+        assert files(run_id) == before
+        assert client.get(path + "/report").status_code == 200
+        app = FastAPI()
+        main._mount_offline_run_routes(app, audit_root=root)
+        with TestClient(app) as restarted:
+            assert restarted.post(path + "/restore", json=body).status_code == 200
+            rejected(restarted.post(path + "/evaluate", json=proposal))
+            assert files(run_id) == before
+            assert restarted.delete(path).status_code == 200
+            assert restarted.get(path + "/report").json()["closed"] is True
+        assert len(files(run_id)) == 3
+
+    # Use a separate application to avoid the original in-memory registry after restore.
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=root)
+    with TestClient(app) as other:
+        run_id = other.post(base, json=body).json()["run_id"]
+        path = base + "/" + run_id
+        before = files(run_id)
+        used = sum(map(len, before.values()))
+        with monkeypatch.context() as patch:
+            patch.setattr(session_catalog, "OFFLINE_JOURNAL_MAX_BYTES",
+                          used + session_catalog.OFFLINE_EVENT_MAX_BYTES + 1)
+            rejected(other.post(path + "/evaluate", json=proposal))
+            assert files(run_id) == before
+            assert other.delete(path).status_code == 200
+            assert other.get(path + "/report").status_code == 200
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session_catalog, "OFFLINE_JOURNAL_MAX_BYTES", 1)
+            folders = set(root.iterdir())
+            rejected(other.post(base, json=body))
+            assert set(root.iterdir()) == folders
+
+    # Repository counts encoded bytes, not characters, before publication.
+    directory = root / "byte-check"
+    repo = EvidenceRepository(storage_dir=str(directory))
+    event = {"status": "TEST", "timestamp": "fixed", "note": "\u00e9"}
+    file = repo.save_evidence(event)
+    from pathlib import Path
+    size = Path(file).stat().st_size
+    before = set(directory.iterdir())
+    with pytest.raises(AuditSizeLimitError):
+        repo.save_evidence(event, max_serialized_bytes=size - 1)
+    assert set(directory.iterdir()) == before
+    assert Path(repo.save_evidence(event, max_serialized_bytes=size)).stat().st_size == size
 
 
 def test_sg_run_journal_write_failure(sg_run_journal, monkeypatch):

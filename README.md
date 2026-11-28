@@ -295,9 +295,27 @@ The request cap accommodates JSON encoding overhead and does not increase
 any decoded model-output or proposal limits. It applies to the offline
 service, not the historical demo console.
 
-This is a per-request application boundary, not a global memory budget.
-Transport buffering, slow clients, concurrent requests, journal growth
-and filesystem quotas require separate operational safeguards.
+The offline middleware admits up to 16 concurrent HTTP requests per
+service process before buffering their bodies. Additional requests return
+HTTP 503 with `REQUEST_CAPACITY_REACHED` and `Retry-After: 1`.
+The admission slot is released after completion, failure, disconnect
+or cancellation.
+
+Persisted offline runs share the journal reader's 1 MiB per-record
+and 32 MiB aggregate byte limits. The writer also permits at most
+4096 committed journal files per run, reserving one record and
+1 MiB for closure. The limits count serialized bytes on disk,
+including previously committed records after restoration.
+
+Exhausted journal budgets return HTTP 507 with
+`RUN_JOURNAL_LIMIT_REACHED`. Existing records are not removed,
+and a run can normally still be closed using its reserved capacity.
+
+These are per-process admission and per-run persistence limits,
+not global memory or filesystem quotas. Temporary files and unrelated
+artifacts are outside the committed journal budget. Slow-client
+timeouts, total storage consumption and audit retention require
+separate operational safeguards.
 
 ### Offline run audit records
 

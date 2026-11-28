@@ -41,6 +41,10 @@ def _slugify(value: str, max_len: int = 48) -> str:
 
 
 # Evidence stays typed in memory and is written as JSON for later inspection.
+class AuditSizeLimitError(ValueError):
+    """Serialized event would exceed its caller's persistence budget."""
+
+
 class EvidenceRepository:
     def __init__(
         self,
@@ -422,6 +426,7 @@ class EvidenceRepository:
     def save_evidence(
         self,
         evidence: Union[EvidenceRecord, Dict[str, Any]],
+        *, max_serialized_bytes: Optional[int] = None,
     ) -> str:
         """Write a complete audit event before registering evidence.
 
@@ -466,6 +471,13 @@ class EvidenceRepository:
             indent=2,
             ensure_ascii=False,
         )
+
+        if max_serialized_bytes is not None:
+            if type(max_serialized_bytes) is not int or max_serialized_bytes < 0:
+                raise ValueError("Invalid audit byte budget")
+            # Match the text stream's platform newline translation (including Windows).
+            if len(content.replace("\n", os.linesep).encode("utf-8")) > max_serialized_bytes:
+                raise AuditSizeLimitError("Serialized event exceeds budget")
 
         target_dir = self._ensure_session_dir(
             create=True

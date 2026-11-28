@@ -11,6 +11,8 @@ from reporting.integrity_manifest import verify_audit_directory
 
 _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MAX_SESSIONS = 40
+OFFLINE_EVENT_MAX_BYTES = 1024 * 1024
+OFFLINE_JOURNAL_MAX_BYTES = 32 * 1024 * 1024
 
 
 def list_session_integrity(
@@ -161,7 +163,7 @@ def _read_offline_run_journal(audit_root, run_id):
         size = entry.stat().st_size
         total_bytes += size
 
-        if size > 1024 * 1024 or total_bytes > 32 * 1024 * 1024:
+        if size > OFFLINE_EVENT_MAX_BYTES or total_bytes > OFFLINE_JOURNAL_MAX_BYTES:
             raise ValueError("Journal exceeds report size limit")
 
         if entry.name == MANIFEST_NAME:
