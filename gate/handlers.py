@@ -640,6 +640,40 @@ _STAGE_CODES = {
 }
 
 
+# Bump when built-in decision semantics change, even if identifiers do not.
+GATE_RULE_REVISION = 1
+
+
+def _rule_manifest(strategies) -> dict:
+    from gate.taxonomy import TAXONOMY_VERSION
+
+    def qualified(cls):
+        return cls.__module__ + "." + cls.__qualname__
+
+    plugins = {}
+    for key, strategy in strategies.items():
+        revision = getattr(strategy, "rule_revision", None)
+        if revision is not None and (type(revision) is not str or not revision.strip()):
+            raise ValueError("Invalid strategy rule revision")
+        plugins[key] = {
+            "implementation": qualified(type(strategy)),
+            "plugin_id": strategy.plugin_id,
+            "revision": revision,
+            "allowed_locations": sorted(strategy.allowed_locations),
+            "required_evidence_tags": sorted(strategy.required_evidence_tags),
+            "default_param_location": strategy.default_param_location,
+        }
+    return {
+        "version": 1,
+        "gate_revision": GATE_RULE_REVISION,
+        "taxonomy_version": TAXONOMY_VERSION,
+        "filters": [{"implementation": qualified(cls),
+                     "rejection_code": _STAGE_CODES.get(cls.__name__, "POLICY_REJECTED")}
+                    for cls in _GATE_FILTER_TYPES],
+        "strategies": plugins,
+    }
+
+
 def evaluate_preview(proposal: ActionProposal, snapshot: EvaluationSnapshot) -> dict:
     """Evaluate a proposal offline without observers, network or persisted state.
 
@@ -733,6 +767,8 @@ class OfflineEvaluationRun:
         self._run_id = uuid4().hex if run_id is None else run_id
         self._schema_version = SCHEMA_VERSION
         self._strategies = StrategyRegistry.list_all()
+        self._rules = json.loads(_canonical_json(_rule_manifest(self._strategies), allow_nan=False))
+        self._rules_digest = _digest(self._rules, allow_nan=False)
         self._context_digest = _digest(self.export_context())
 
         self._policy_digest = _policy_digest(
@@ -746,10 +782,11 @@ class OfflineEvaluationRun:
     def export_context(self) -> dict:
         """JSON-compatible copy of the pinned decision inputs."""
         return json.loads(_canonical_json({
-            "version": 1,
+            "version": 2,
             "snapshot": asdict(self._snapshot),
             "schema_version": self._schema_version,
             "strategy_ids": sorted(self._strategies),
+            "rule_manifest": self._rules,
         }))
 
     def describe(self) -> dict:
@@ -758,6 +795,7 @@ class OfflineEvaluationRun:
             "target_id": self._snapshot.profile.target_id,
             "schema_version": self._schema_version,
             "policy_digest": self._policy_digest,
+            "rules_digest": self._rules_digest,
             "context_digest": self._context_digest,
             "strategy_ids": sorted(self._strategies),
             "mode": "offline",
@@ -771,9 +809,13 @@ class OfflineEvaluationRun:
 
     def _check_registry(self):
         if not _registry_matches(self._strategies):
-            raise RuntimeError(
-                "Strategy registry changed; create a new run"
-            )
+            raise RuntimeError("Strategy registry changed; create a new run")
+        try:
+            current = _digest(_rule_manifest(self._strategies), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("Rule manifest changed; create a new run") from exc
+        if current != self._rules_digest:
+            raise RuntimeError("Rule manifest changed; create a new run")
 
     def evaluate(self, proposal: ActionProposal) -> dict:
         if not isinstance(proposal, ActionProposal):

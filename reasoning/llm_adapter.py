@@ -478,7 +478,8 @@ def replay_recorded_response(run, text: Optional[str]) -> Dict[str, Any]:
     metadata = run.describe()
     return dict(result, provenance="RECORDED_RESPONSE_REPLAY", fresh_inference=False,
                 observed_http_response=False, execution_authorized=False,
-                context_digest=metadata["context_digest"], schema_version=metadata["schema_version"],
+                context_digest=metadata["context_digest"], rules_digest=metadata["rules_digest"],
+                schema_version=metadata["schema_version"],
                 proposal_digest=proposal.integrity_digest() if proposal is not None else None)
 
 

@@ -4754,6 +4754,94 @@ def test_sg_run_rejects_invalid_snapshot(case):
         )
 
 
+def test_sg_run_rule_manifest(monkeypatch, tmp_path):
+    import hashlib
+    import json
+    from gate import handlers
+    from gate.strategies import StrategyRegistry
+
+    snapshot, proposal = _sg_run_inputs()
+    run = handlers.OfflineEvaluationRun(snapshot)
+    meta = run.describe()
+    context = run.export_context()
+    manifest = context["rule_manifest"]
+    assert context["version"] == 2
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(encoded.encode("utf-8")).hexdigest() == meta["rules_digest"]
+    assert [item["implementation"].rsplit(".", 1)[-1] for item in manifest["filters"]] == [
+        step["stage"] for step in run.evaluate(proposal)["trace"]]
+    assert set(manifest["strategies"]) == set(meta["strategy_ids"])
+    assert handlers.OfflineEvaluationRun(snapshot).export_context() == context
+
+    context["rule_manifest"]["filters"].clear()
+    assert run.export_context()["rule_manifest"]["filters"]
+    registry = StrategyRegistry.list_all()
+    with monkeypatch.context() as patch:
+        patch.setattr(StrategyRegistry, "_strategies", dict(reversed(list(registry.items()))))
+        assert handlers.OfflineEvaluationRun(snapshot).describe()["rules_digest"] == meta["rules_digest"]
+        assert run.evaluate(proposal)["decision"] == "ALLOW"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handlers, "GATE_RULE_REVISION", manifest["gate_revision"] + 1)
+        newer = handlers.OfflineEvaluationRun(snapshot)
+        assert newer.describe()["policy_digest"] == meta["policy_digest"]
+        assert newer.describe()["rules_digest"] != meta["rules_digest"]
+        assert newer.describe()["context_digest"] != meta["context_digest"]
+        with pytest.raises(RuntimeError, match="Rule manifest changed"):
+            run.evaluate(proposal)
+
+    key, strategy = next(iter(registry.items()))
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy, "rule_revision", "test-revision", raising=False)
+        assert handlers.OfflineEvaluationRun(snapshot).describe()["rules_digest"] != meta["rules_digest"]
+        with pytest.raises(RuntimeError, match="Rule manifest changed"):
+            run.evaluate(proposal)
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy, "allowed_locations", frozenset())
+        assert handlers.OfflineEvaluationRun(snapshot).describe()["rules_digest"] != meta["rules_digest"]
+        with pytest.raises(RuntimeError, match="Rule manifest changed"):
+            run.evaluate(proposal)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy, "rule_revision", 2, raising=False)
+        with pytest.raises(RuntimeError, match="Rule manifest changed"):
+            run.evaluate(proposal)
+
+    # Same identifier does not imply the same implementation across runs.
+    replacement = type("ReplacementStrategy", (type(strategy),), {})()
+    with monkeypatch.context() as patch:
+        patch.setattr(StrategyRegistry, "_strategies", {**registry, key: replacement})
+        assert handlers.OfflineEvaluationRun(snapshot).describe()["rules_digest"] != meta["rules_digest"]
+        with pytest.raises(RuntimeError, match="Strategy registry changed"):
+            run.evaluate(proposal)
+    assert run.describe() == meta
+    assert run.evaluate(proposal)["decision"] == "ALLOW"
+
+    # Historical context formats are report-only, not silently upgraded.
+    from reporting.session_catalog import read_offline_run_report, restore_offline_run
+
+    root = tmp_path.resolve()
+    folder = root / run.run_id
+    folder.mkdir()
+    file = folder / "created.json"
+    event = {"status": "RUN_CREATED", "mode": "offline", "run_id": run.run_id,
+             "target_id": snapshot.profile.target_id, "observed_http_response": False,
+             "metadata": run.describe(), "context": run.export_context()}
+    file.write_text(json.dumps(event), encoding="utf-8")
+    assert restore_offline_run(root, run.run_id, snapshot.profile).describe() == meta
+    event["context"]["version"] = 1
+    del event["context"]["rule_manifest"]
+    del event["metadata"]["rules_digest"]
+    encoded = json.dumps(event["context"], sort_keys=True, separators=(",", ":"))
+    event["metadata"]["context_digest"] = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    file.write_text(json.dumps(event), encoding="utf-8")
+    before = file.read_bytes()
+    assert read_offline_run_report(root, run.run_id)["decision_events"] == 0
+    with pytest.raises(ValueError, match="differs"):
+        restore_offline_run(root, run.run_id, snapshot.profile)
+    assert file.read_bytes() == before
+
+
 def test_sg_run_rejects_registry_change(monkeypatch):
     from gate.handlers import OfflineEvaluationRun
     from gate.strategies import StrategyRegistry
@@ -5541,6 +5629,7 @@ def test_sg_recorded_response_replay(monkeypatch):
     assert original["decision_result"] == evaluate_preview(proposal, snapshot)
     assert original["proposal_digest"] == proposal.integrity_digest()
     assert original["context_digest"] == run.describe()["context_digest"]
+    assert original["rules_digest"] == run.describe()["rules_digest"]
     assert original["provenance"] == "RECORDED_RESPONSE_REPLAY"
     assert original["fresh_inference"] is original["execution_authorized"] is original["observed_http_response"] is False
     assert "run_id" not in original["decision_result"]

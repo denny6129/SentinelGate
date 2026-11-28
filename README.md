@@ -289,6 +289,18 @@ an open, unsealed run can be restored after restart through
 `POST /api/v1/runs/{run_id}/restore`, with `{"context_id": "..."}`.
 The stored context must match the currently authorized profile.
 Closed, sealed and older snapshot-free journals remain report-only.
+New offline contexts use format version 2 and include a rule manifest:
+core rule revision, taxonomy version, ordered filters and rejection codes,
+strategy implementation names, optional declared plugin revisions and
+strategy constraints. `rules_digest` identifies this manifest separately
+from the unchanged `policy_digest`; `context_digest` binds both the
+snapshot and manifest. Recorded-response replay also returns `rules_digest`.
+Existing format-1 journals remain readable but cannot be restored by a
+format-2 evaluator. Create a new authorized run instead. The rule manifest
+is not a code signature: bump `GATE_RULE_REVISION` for changes in built-in
+rule semantics and declare/update a string `rule_revision` for custom
+strategies. Undeclared plugin revisions are null. Identical declarations
+cannot prove identical code or behavior.
 Direct run evaluation responses and their persisted decisions include the
 pinned `context_digest` and a full normalized `proposal_digest`, distinct
 from the shorter duplicate-suppression fingerprint. Archived reports expose
