@@ -322,6 +322,34 @@ Pilot reports distinguish `fixture_probe_count` from `target_request_count`
 use separate fixture instances; they are not a test against a deployed
 third-party website.
 
+### Managed HTTP observation acceptance
+
+The managed-observation regression reuses the health and catalog fixture
+implementations from the decision-only acceptance tests, but starts separate
+servers and repositories.
+
+For each application it creates a GET-only authorized loopback profile and
+a second monitored loopback origin that is excluded from the profile.
+The real managed mediator and scoped HTTP transport are used.
+
+The test rejects direct execution without authorization, a proposal for
+the excluded origin, a disallowed method and a repeated proposal.
+Exactly one authorized benign GET must reach the selected application.
+The excluded origin must receive zero requests.
+
+Only the genuine observed HTTP response becomes citable evidence.
+Rejected proposals remain audit events. Reloading the repository must
+preserve the observation content, evidence identity and complete audit events.
+
+The reconstructed EvidenceRecord timestamp is currently excluded from
+the semantic reload comparison because it can differ from the original
+record timestamp. The persisted audit event is compared in full.
+Timestamp fidelity requires separate verification and correction.
+
+These are deterministic, real-HTTP laboratory tests, not fresh-model
+experiments. They do not execute archived campaign proposals, request
+model inference or alter the offline decision-only service.
+
 ### Recorded response reproducibility
 
 The Python function `reasoning.llm_adapter.replay_recorded_response`

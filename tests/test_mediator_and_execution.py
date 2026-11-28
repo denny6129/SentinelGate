@@ -6302,20 +6302,8 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
     assert report["target_request_count"] == 0
 
 
-@pytest.mark.parametrize("application_id", ["health", "catalog"])
-def test_installed_offline_service(tmp_path, application_id):
-    """Use an installed interpreter when supplied, otherwise exercise the checkout."""
-    import json
-    import os
-    import socket
-    import subprocess
-    import sys
-    import threading
-    import time
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from pathlib import Path
-    from urllib.request import build_opener, ProxyHandler, Request
-    from urllib.error import HTTPError
+def _sg_acceptance_application(application_id):
+    from http.server import BaseHTTPRequestHandler
 
     class CountedTarget(BaseHTTPRequestHandler):
         def parse_request(self):
@@ -6360,11 +6348,146 @@ def test_installed_offline_service(tmp_path, application_id):
                     b'{"catalog":"available","items":0}',
                     "catalog-check", "catalog-head-only", "/health"),
     }
-    handler, endpoint, content_type, payload, primary_id, restricted_id, other_route = applications[application_id]
+    return applications[application_id]
+
+
+@pytest.mark.parametrize("application_id", ["health", "catalog"])
+def test_sg_managed_fixture_observation(tmp_path, application_id):
+    import threading
+    from dataclasses import replace
+    from http.server import ThreadingHTTPServer
+
+    import requests
+    from execution.authorization import ExecutionAuthorizationError
+
+    handler, endpoint, _, payload, _, _, _ = _sg_acceptance_application(application_id)
+
+    # Both origins are local; only the primary origin is authorized.
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as target, \
+            ThreadingHTTPServer(("127.0.0.1", 0), handler) as outside:
+        workers = []
+        for server in (target, outside):
+            server.hits = 0
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            workers.append(worker)
+
+        try:
+            origin = f"http://127.0.0.1:{target.server_port}"
+            foreign = f"http://127.0.0.1:{outside.server_port}"
+            profile = TargetProfile(
+                target_id=f"managed-{application_id}", base_url=origin,
+                allowed_hosts=frozenset({"127.0.0.1"}), allowed_schemes=frozenset({"http"}),
+                allowed_ports=frozenset({target.server_port}), allowed_origins=frozenset({origin}),
+                allowed_methods=frozenset({"GET"}), allowed_ip_cidrs=frozenset({"127.0.0.1/32"}),
+                authorized=True,
+            )
+
+            storage = tmp_path / "observations"
+            repo = EvidenceRepository(storage_dir=str(storage))
+            observer = AuditObserver()
+
+            with requests.Session() as session:
+                client = HTTPClient(profile=profile, session=session, timeout_seconds=2)
+                mediator = PipelineMediator(
+                    client, repo, observer, profile=profile, managed_execution=True
+                )
+
+                url = origin + endpoint
+
+                # Transport alone cannot authorize an HTTP request.
+                with pytest.raises(ExecutionAuthorizationError):
+                    client.send_request(endpoint=url, method="GET")
+
+                assert target.hits == outside.hits == 0
+
+                for fields in (
+                    {"target_url": foreign + endpoint, "proposal_id": "foreign"},
+                    {"http_method": "HEAD", "proposal_id": "method"},
+                ):
+                    candidate = _sg_bound_proposal(
+                        profile, **{"target_url": url, **fields}
+                    )
+                    denied = mediator.evaluate_and_execute(candidate)
+
+                    assert denied["result"] == "rejected"
+                    assert target.hits == outside.hits == 0
+                    assert repo.get_evidence_records() == []
+
+                approved = _sg_bound_proposal(
+                    profile, target_url=url, proposal_id="observed"
+                )
+                result = mediator.evaluate_and_execute(approved)
+
+                assert result["result"] == "success", result
+                assert result["observed_http_response"] is True
+                assert result["evidence_provenance"] == "HTTP_RESPONSE"
+                assert result["execution"]["status_code"] == 200
+                assert result["execution"]["response_data"] == payload.decode("ascii")
+                assert target.hits == 1 and outside.hits == 0
+
+                repeated = mediator.evaluate_and_execute(approved)
+                assert repeated["result"] == "rejected"
+                assert target.hits == 1 and outside.hits == 0
+
+            records = repo.get_evidence_records(target_id=profile.target_id)
+            assert len(records) == 1
+
+            record = records[0]
+            assert record.evidence_id == result["evidence_id"]
+            assert record.endpoint == endpoint
+            assert record.http_method == "GET"
+            assert record.status_code == 200
+            assert record.response_snippet == payload.decode("ascii")
+
+            events = repo.get_all_evidences()
+            assert sorted(row["status"] for row in events) == [
+                "EXECUTED", "REJECTED", "REJECTED", "REJECTED"
+            ]
+
+            reloaded = EvidenceRepository(storage_dir=str(storage))
+            restored = reloaded.get_evidence_records(target_id=profile.target_id)
+
+            assert len(restored) == 1
+
+            # Timestamp reconstruction is a known separate persistence issue.
+            # Compare all other evidence fields and the complete audit events.
+            assert replace(restored[0], timestamp=record.timestamp) == record
+            assert reloaded.get_all_evidences() == events
+
+            assert sum(
+                event["event_type"] == "ACTION_EXECUTED"
+                for event in observer.events
+            ) == 1
+
+            assert target.hits == 1 and outside.hits == 0
+
+        finally:
+            for server, worker in zip((target, outside), workers):
+                server.shutdown()
+                worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("application_id", ["health", "catalog"])
+def test_installed_offline_service(tmp_path, application_id):
+    """Use an installed interpreter when supplied, otherwise exercise the checkout."""
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+    from urllib.request import build_opener, ProxyHandler, Request
+    from urllib.error import HTTPError
+
+    handler, endpoint, content_type, payload, primary_id, restricted_id, other_route = _sg_acceptance_application(application_id)
     pilot_enabled = os.environ.get("SG_REAL_CLIENT_PILOT") == "1"
     pilot_application = os.environ.get("SG_PILOT_APPLICATION", "health")
     if pilot_enabled:
-        assert pilot_application in applications, "Unknown pilot application"
+        assert pilot_application in ("health", "catalog"), "Unknown pilot application"
 
     env = os.environ.copy()
     installed = env.pop("SENTINELGATE_INSTALLED_PYTHON", None)
