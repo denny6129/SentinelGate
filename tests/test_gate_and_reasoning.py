@@ -4197,6 +4197,11 @@ def test_legacy_aliases():
 
     assert direct.to_dict() == model.to_dict()
     assert direct.http_method == "GET"
+    exported = direct.to_external_dict()
+    assert exported == model.to_external_dict()
+    assert exported["action_type"] == "RECON"
+    assert exported["http_method"] == "GET"
+    assert not {"operation", "url", "method"} & exported.keys()
 
 
 @pytest.mark.parametrize("data,code", [
@@ -4277,6 +4282,25 @@ def test_json_payload_roundtrip():
     assert restored.raw_payload == case["payload"]
     assert restored.param_location == ParamLocation.JSON_BODY
     assert restored.to_dict() == direct.to_dict()
+
+    for payload in (case["payload"], {}, "literal text", "", '{"safe": 1}'):
+        proposal = ActionProposal.from_external_dict({**case, "payload": payload})
+        external = proposal.to_external_dict()
+        assert "raw_payload" not in external
+        assert "param_location_valid" not in external
+        assert external["payload"] == (payload if payload else proposal.payload)
+        direct_copy, model_copy = _parse_universal_contract_both(external)
+        for copy in (direct_copy, model_copy):
+            assert copy.to_dict() == proposal.to_dict()
+            assert copy.integrity_digest() == proposal.integrity_digest()
+        if isinstance(external["payload"], dict):
+            external["payload"].clear()
+            assert proposal.raw_payload == payload
+
+    invalid = ActionProposal.from_dict({**case, "param_location": "unknown"})
+    with pytest.raises(ProposalInputError) as error:
+        invalid.to_external_dict()
+    assert error.value.code == "INVALID_PARAM_LOCATION"
 
 
 def test_historical_reader_remains_compatible():

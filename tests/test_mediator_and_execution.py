@@ -2209,6 +2209,13 @@ def test_sg_readonly_http_matches_python_gate(monkeypatch):
     assert response.json() == expected
     assert response.json()["decision"] == "ALLOW"
 
+    canonical = ActionProposal.from_external_dict(body["proposal"]).to_external_dict()
+    response = TestClient(main.app).post(
+        "/api/v1/evaluate", json={**body, "proposal": canonical}
+    )
+    assert response.status_code == 200
+    assert response.json() == expected
+
 
 def test_sg_readonly_http_unknown_context():
     from fastapi.testclient import TestClient

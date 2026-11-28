@@ -1270,6 +1270,19 @@ class ActionProposal:
             "schema_version": self.schema_version,
         }
 
+    def to_external_dict(self) -> Dict[str, Any]:
+        """Return a canonical proposal for the public v1 evaluation API."""
+        data = self.to_dict()
+        if not data.pop("param_location_valid"):
+            raise ProposalInputError(
+                "INVALID_PARAM_LOCATION", "param_location",
+                "Unsupported parameter location."
+            )
+        raw = data.pop("raw_payload")
+        if raw:
+            data["payload"] = raw
+        return data
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ActionProposal":
         # Older stored requests may still have the original field names, so keep this conversion backward-compatible.

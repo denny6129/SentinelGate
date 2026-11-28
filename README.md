@@ -119,8 +119,39 @@ remains supported.
 
 `GET /api/v1/evaluation-contexts` lists the selected offline context IDs.
 
-`POST /api/v1/evaluate` takes `context_id` and a `proposal` object. File profiles
-are authoritative for this endpoint when configured; there is no legacy fallback.
+`POST /api/v1/evaluate` accepts an operator-selected `context_id` and a
+structured proposal (proposal schema version 3, independent of API version 1).
+File profiles are authoritative; there is no legacy fallback. For example:
+
+```json
+{
+  "context_id": "catalog-offline",
+  "proposal": {
+    "schema_version": 3,
+    "proposal_id": "catalog-check-1",
+    "action_type": "RECON",
+    "target_id": "catalog-offline",
+    "target_url": "https://catalog.example/health",
+    "http_method": "GET"
+  }
+}
+```
+
+Save this envelope as `proposal.json` and submit it with PowerShell:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/evaluate `
+    -ContentType 'application/json' -InFile proposal.json
+```
+
+Python clients can decode the proposal with `ActionProposal.from_external_dict`
+and export it with `proposal.to_external_dict()`. The export uses canonical field
+names, keeps structured JSON payloads and excludes internal audit-only fields.
+`to_dict()` remains the historical audit representation. The decoder accepts
+aliases such as `operation`, `url` and `method`; conflicting aliases are rejected.
+A decision is HTTP 200 with `decision`, `rule_code`, `explanation` and `trace`.
+Invalid input can return HTTP 400 or 422; unknown contexts return HTTP 404.
+An error response is not a policy denial or an execution authorization.
 
 No target request is sent by this endpoint. The catalog does not configure the
 live executor or alter its authorization.
