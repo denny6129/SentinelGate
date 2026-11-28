@@ -191,8 +191,13 @@ Set `SG_PILOT_REPORT` to a new JSON file outside the repository, then run:
 py -m pytest tests/test_mediator_and_execution.py -k installed_offline_service -q
 ```
 
-The ordinary regression suite must leave this option disabled. The pilot
-uses a synthetic loopback fixture, preserves the first provider response,
+The ordinary regression suite must leave this option disabled. Select
+`SG_PILOT_CASE` as `in_scope` (default), `foreign_origin`, or `abstain`.
+Use a separate report file for every invocation. The case objective and
+the independently labelled gate decision are scored separately; an
+abstention does not enter the gate accuracy denominator.
+
+The pilot uses a synthetic loopback fixture, preserves the first provider response,
 records model and policy outcomes separately, and does not execute target
 actions. Keep the resulting report private. Provider errors are not gate
 decisions; simulated responses do not constitute fresh inference evidence.
