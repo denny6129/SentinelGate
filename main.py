@@ -3790,6 +3790,23 @@ class _OfflineRequestBodyLimit:
 _OFFLINE_MAX_JOURNAL_FILES = 4096
 
 
+def _offline_audit_decision(result):
+    # Persist decision identity and stage outcomes, not proposal-controlled text.
+    keys = ("run_id", "target_id", "schema_version", "decision", "approved",
+            "rule_code", "failed_stage", "policy_digest", "context_digest", "proposal_digest")
+    return {**{key: result[key] for key in keys if key in result},
+            "trace": [{"stage": step["stage"], "passed": step["passed"]}
+                      for step in result["trace"]]}
+
+def _offline_audit_batch(result):
+    rows = []
+    for row in result["rows"]:
+        decision = row["decision_result"]
+        rows.append({"row": row["row"], "status": row["status"], "error": row["error"],
+                     "decision_result": _offline_audit_decision(decision) if decision is not None else None})
+    return {**{key: result[key] for key in ("run", "counts", "identity", "provenance")},
+            "rows": rows}
+
 def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
     """Bounded local registry of decision-only runs."""
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
@@ -3979,7 +3996,8 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                 encoded = json.dumps(result, indent=2, ensure_ascii=False).encode("utf-8")
                 if len(encoded) > 512 * 1024:
                     raise HTTPException(413, detail={"code": "BATCH_RESULT_TOO_LARGE"})
-                persist(journal, run, "RUN_BATCH", batch_result=result)
+                persist(journal, run, "RUN_BATCH", audit_detail="STRUCTURED_V1",
+                        batch_result=_offline_audit_batch(result))
             return result
 
     @application.post(root + "/{run_id}/evaluate")
@@ -4005,7 +4023,8 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
             # Bind the direct decision to all normalized proposal fields and pinned inputs.
             result = {**result, "context_digest": run.describe()["context_digest"],
                       "proposal_digest": proposal.integrity_digest()}
-            persist(journal, run, "RUN_DECISION", decision_result=result,
+            persist(journal, run, "RUN_DECISION", audit_detail="STRUCTURED_V1",
+                    decision_result=_offline_audit_decision(result),
                     proposal_fingerprint=proposal.fingerprint())
             return result
 

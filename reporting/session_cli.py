@@ -145,7 +145,21 @@ def main(
         help="Explicitly authorize creating the manifest",
     )
 
+    retention = commands.add_parser("retention-check", help="Review one closed offline run without deleting it")
+    retention.add_argument("run_id")
+    retention.add_argument("--audit-root", type=Path, required=True)
+    retention.add_argument("--older-than-days", type=int, required=True)
+
     args = parser.parse_args(argv)
+    if args.command == "retention-check":
+        from reporting.session_catalog import inspect_offline_retention
+        try:
+            output = inspect_offline_retention(args.audit_root, args.run_id,
+                                               older_than_days=args.older_than_days)
+        except (ValueError, OSError, RecursionError):
+            parser.exit(2, "Offline retention check refused: invalid journal or retention input\n")
+        print(json.dumps(output, indent=2, ensure_ascii=True))
+        return 0
 
     # Environment variables take precedence over .env.
     # Never display the signing key.

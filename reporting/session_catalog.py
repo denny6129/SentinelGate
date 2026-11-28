@@ -315,6 +315,44 @@ def read_offline_run_report(audit_root, run_id):
     return _read_offline_run_journal(audit_root, run_id)[0]
 
 
+def inspect_offline_retention(audit_root, run_id, *, older_than_days, now=None):
+    """Review one closed journal; never delete or modify files."""
+    import time
+    from reporting.integrity_manifest import MANIFEST_NAME
+
+    if type(older_than_days) is not int or not 1 <= older_than_days <= 3650:
+        raise ValueError("Retention age must be 1 to 3650 days")
+    report = read_offline_run_report(audit_root, run_id)
+    folder = Path(audit_root) / run_id
+    latest = folder.stat().st_mtime
+    total = 0
+    unknown = False
+    for entry in folder.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            unknown = True
+            continue
+        info = entry.stat()
+        latest = max(latest, info.st_mtime)
+        total += info.st_size
+        if entry.suffix != ".json" and entry.name != MANIFEST_NAME:
+            unknown = True
+    clock = time.time() if now is None else now
+    if not report["closed"]:
+        reason = "RUN_NOT_CLOSED"
+    elif report["integrity_state"] != "UNSEALED":
+        reason = "INTEGRITY_HOLD"
+    elif unknown:
+        reason = "UNRECOGNIZED_ARTIFACTS"
+    elif clock - latest < older_than_days * 86400:
+        reason = "RETENTION_AGE_NOT_REACHED"
+    else:
+        reason = "ELIGIBLE_FOR_OPERATOR_REVIEW"
+    return {"run_id": run_id, "closed": report["closed"],
+            "integrity_state": report["integrity_state"], "older_than_days": older_than_days,
+            "regular_file_bytes": total, "reason": reason,
+            "eligible_for_review": reason == "ELIGIBLE_FOR_OPERATOR_REVIEW",
+            "deleted": False}
+
 def restore_offline_run(audit_root, run_id, profile):
     """Validate an open local run against the current authorized profile."""
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun

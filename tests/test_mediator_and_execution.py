@@ -3217,6 +3217,84 @@ def test_sg_run_journal_decision_bindings(sg_run_journal):
     assert legacy["decision_counts"] == report["decision_counts"]
 
 
+def test_sg_run_journal_privacy(sg_run_journal):
+    import json
+
+    client, profile, root = sg_run_journal
+    run_id = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()["run_id"]
+    path = "/api/v1/runs/" + run_id
+    marker = "synthetic-private-marker-293"
+    body = _sg_api_proposal(profile)
+    body["proposal"].update(proposal_id=marker, target_url=profile.base_url + "/" + marker,
+                            reasoning_note=marker)
+    direct = client.post(path + "/evaluate", json=body)
+    assert direct.status_code == 200 and direct.json()["decision"] == "ALLOW"
+    assert marker in direct.text
+    rejected = dict(body["proposal"], target_url="https://outside.invalid/" + marker)
+    batch = client.post(path + "/batch", json={"format": "json", "text": json.dumps([
+        body["proposal"], rejected, {marker: marker}])})
+    assert batch.status_code == 200
+    assert marker in batch.text
+    events = [json.loads(file.read_text(encoding="utf-8")) for file in (root / run_id).glob("*.json")]
+    assert marker not in json.dumps(events)
+    event = next(item for item in events if item["status"] == "RUN_DECISION")
+    saved = event["decision_result"]
+    assert event["audit_detail"] == "STRUCTURED_V1"
+    assert "proposal_id" not in saved and "explanation" not in saved
+    assert all(set(step) == {"stage", "passed"} for step in saved["trace"])
+    assert saved["policy_digest"] == direct.json()["policy_digest"]
+    for field in ("context_digest", "proposal_digest"):
+        if field in direct.json():
+            assert saved[field] == direct.json()[field]
+    report = client.get(path + "/report").json()
+    assert report["decision_counts"] == {"ALLOW": 2, "DENY": 1}
+    assert report["input_error_counts"]["VALIDATION_ERROR"] == 1
+    assert client.delete(path).status_code == 200
+
+def test_sg_run_retention_review(sg_run_journal, capsys):
+    import json
+    import os
+    import time
+    from reporting.session_catalog import inspect_offline_retention
+    from sentinelgate.cli import main as cli
+
+    client, profile, root = sg_run_journal
+    run_id = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()["run_id"]
+    folder = root / run_id
+    clock = time.time()
+
+    def review():
+        return inspect_offline_retention(root, run_id, older_than_days=30, now=clock)
+
+    assert review()["reason"] == "RUN_NOT_CLOSED"
+    assert client.delete("/api/v1/runs/" + run_id).status_code == 200
+    assert review()["reason"] == "RETENTION_AGE_NOT_REACHED"
+    old = clock - 31 * 86400
+    for file in folder.iterdir():
+        os.utime(file, (old, old))
+    os.utime(folder, (old, old))
+    before = {file: file.read_bytes() for file in folder.iterdir()}
+    result = review()
+    assert result["eligible_for_review"] is True and result["deleted"] is False
+    assert result["regular_file_bytes"] == sum(map(len, before.values()))
+    assert cli(["session", "retention-check", run_id, "--audit-root", str(root),
+                "--older-than-days", "30"]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+    assert {file: file.read_bytes() for file in folder.iterdir()} == before
+    marker = folder / "partial.tmp"
+    marker.write_bytes(b"preserve")
+    assert review()["reason"] == "UNRECOGNIZED_ARTIFACTS"
+    assert marker.read_bytes() == b"preserve"
+    marker.unlink()
+    from reporting.integrity_manifest import seal_audit_directory
+    seal_audit_directory(folder, key="k" * 32)
+    assert review()["reason"] == "INTEGRITY_HOLD"
+    for name in ("../outside", "unknown"):
+        with pytest.raises(ValueError):
+            inspect_offline_retention(root, name, older_than_days=30)
+    with pytest.raises(ValueError):
+        inspect_offline_retention(root, run_id, older_than_days=0)
+
 def test_sg_run_journal_budget(sg_run_journal, monkeypatch):
     import json
     import main
@@ -3726,7 +3804,9 @@ def test_sg_run_journal_batch(sg_run_journal, monkeypatch):
     event = json.loads(file.read_text(encoding="utf-8"))
 
     assert event["status"] == "RUN_BATCH"
-    assert event["batch_result"] == response.json()
+    assert event["audit_detail"] == "STRUCTURED_V1"
+    from main import _offline_audit_batch
+    assert event["batch_result"] == _offline_audit_batch(response.json())
     assert event["batch_result"]["identity"]["requested_model"] == "custom-model-A"
     assert event["batch_result"]["provenance"] == "IMPORTED_RESPONSE"
     assert event["observed_http_response"] is False

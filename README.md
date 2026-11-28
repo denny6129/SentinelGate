@@ -322,7 +322,38 @@ separate operational safeguards.
 Set `SENTINELGATE_RUN_AUDIT_DIR` to an existing absolute directory
 to retain run creation, decision and closure events. Each run has its
 own subdirectory. These records are not live HTTP evidence.
-The directory may contain sensitive decision details; keep it private.
+New direct and batch decision events use the `STRUCTURED_V1` audit detail
+format. They retain decision codes, filter stage outcomes, policy identity
+and available context/proposal digests, but omit detailed explanations
+and model-supplied proposal identifiers. Batch validation retains structured
+error codes rather than model-supplied field names.
+
+Immediate API responses retain their full explanations. Existing archived
+records are not rewritten. Batch model labels and operator-owned profile
+snapshots remain stored and may contain sensitive configuration information.
+Never put credentials or secrets into profile descriptions, identifiers or
+model labels. Digests are not anonymization or encryption.
+
+Keep audit directories private using operating-system permissions. The
+offline service is intended for a trusted local operator; its loopback
+deployment does not authenticate individual local clients. Do not expose
+the service or audit directories to untrusted users.
+
+For a read-only review of a closed offline run, use the local CLI:
+
+    sentinelgate session retention-check RUN_ID --audit-root ABSOLUTE_DIRECTORY --older-than-days 30
+
+The retention age is chosen explicitly by the operator. The command checks
+the journal and its latest filesystem modification time. Open runs, sealed
+or integrity-sensitive journals, and directories containing unrecognized
+artifacts are held. Eligible runs are candidates for operator review only.
+
+The command never deletes, rewrites, unseals or restores records.
+Stop the service before reviewing archives for manual cleanup. Independently
+confirm retention obligations, backups and research requirements before
+removing anything. Old journals may still contain detailed explanations.
+Automatic expiry, secure erasure, encryption and global filesystem quotas
+are not provided.
 Without this setting, runs remain in memory. With journaling enabled,
 an open, unsealed run can be restored after restart through
 `POST /api/v1/runs/{run_id}/restore`, with `{"context_id": "..."}`.
