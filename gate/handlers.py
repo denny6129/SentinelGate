@@ -641,7 +641,7 @@ _STAGE_CODES = {
 
 
 # Bump when built-in decision semantics change, even if identifiers do not.
-GATE_RULE_REVISION = 1
+GATE_RULE_REVISION = 2
 
 
 def _rule_manifest(strategies) -> dict:

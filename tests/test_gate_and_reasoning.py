@@ -7754,6 +7754,116 @@ def test_sg_strategy_registration_is_explicit_and_unique(monkeypatch):
     assert not StrategyRegistry.has_strategy("unknown.example")
 
 
+def test_sg_strategy_extension_conformance(monkeypatch):
+    from gate.strategies import StrategyRegistry, VerificationStrategy
+
+    original = StrategyRegistry.list_all()
+    monkeypatch.setattr(StrategyRegistry, "_strategies", dict(original))
+    calls = []
+
+    class ReviewOnly(VerificationStrategy):
+        rule_revision = "1"
+        required_evidence_tags = frozenset({"custom.review"})
+        allowed_locations = frozenset({"query"})
+
+        def _check_empirical_evidence(self, proposal, coherent_records):
+            calls.append("evidence")
+            return False, "Independent review required."
+
+        def _check_payload_semantics(self, proposal):
+            calls.append("payload")
+            return False, "Independent review required."
+
+    for field, value in (
+        ("allowed_locations", {"query"}),
+        ("allowed_locations", frozenset()),
+        ("allowed_locations", frozenset({"invalid"})),
+        ("default_param_location", "path"),
+        ("required_evidence_tags", ["custom.review"]),
+        ("required_evidence_tags", frozenset({""})),
+        ("cwe_ids", ("not-a-cwe",)),
+        ("cwe_ids", ("CWE-1", "CWE-1")),
+        ("rule_revision", 1),
+    ):
+        invalid = type("Invalid", (ReviewOnly,), {field: value})
+        with pytest.raises(ValueError):
+            StrategyRegistry.register("custom.review")(invalid)
+        assert StrategyRegistry.list_all() == original
+
+    class ReplacesOnInit(ReviewOnly):
+        def __init__(self):
+            self.verify_prerequisites = lambda *args: (
+                False, "not a valid entry point")
+
+    with pytest.raises(TypeError, match="common verification entry point"):
+        StrategyRegistry.register("custom.review")(ReplacesOnInit)
+    assert StrategyRegistry.list_all() == original
+    StrategyRegistry.register("custom.review")(ReviewOnly)
+    strategy = StrategyRegistry.get_strategy("custom.review")
+
+    def offline(*args, **kwargs):
+        raise AssertionError("Extension conformance must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+    monkeypatch.setattr(socket.socket, "connect", offline)
+
+    profile = _sg_preview_profile()
+    data = {
+        "proposal_id": "extension-review",
+        "target_id": profile.target_id,
+        "target_url": profile.base_url + "/health",
+        "http_method": "GET",
+        "action_type": "EXPLOIT",
+        "vuln_id": "custom.review",
+        "parameter": "q",
+        "payload": "synthetic-marker",
+        "cited_evidence_ids": ["fixture"],
+    }
+    evidence = EvidenceRecord(
+        evidence_id="fixture", target_id=profile.target_id,
+        endpoint="/health", http_method="GET", parameter="q",
+        payload_sent="", status_code=200, response_snippet="synthetic",
+        custom_tags=("custom.review",),
+    )
+
+    def evaluate(records=(evidence,), **overrides):
+        proposal = ActionProposal.from_external_dict({**data, **overrides})
+        return evaluate_preview(proposal, EvaluationSnapshot(profile, records))
+
+    assert evaluate(target_url="https://outside.invalid/health")[
+        "rule_code"] == "SCOPE_REJECTED"
+    assert evaluate(())["rule_code"] == "EVIDENCE_REJECTED"
+    assert evaluate(param_location="form")["rule_code"] == "STRATEGY_REJECTED"
+    assert evaluate((replace(evidence, endpoint="/unrelated"),))[
+        "rule_code"] == "STRATEGY_REJECTED"
+    assert not calls
+    assert evaluate()["rule_code"] == "STRATEGY_REJECTED"
+    assert calls == ["evidence"]
+
+    def broken(*args):
+        raise RuntimeError("private diagnostic marker")
+
+    for field in ("_check_empirical_evidence", "_check_payload_semantics"):
+        for hook in (
+            broken,
+            lambda *args: ("false", "bad"),
+            lambda *args: True,
+            lambda *args: (False, None),
+            lambda *args: (False, ""),
+        ):
+            with monkeypatch.context() as patch:
+                if field == "_check_payload_semantics":
+                    patch.setattr(strategy, "_check_empirical_evidence",
+                                  lambda *args: (True, "fixture"))
+                patch.setattr(strategy, field, hook)
+                result = evaluate()
+                assert result["decision"] == "DENY"
+                assert result["rule_code"] == "STRATEGY_REJECTED"
+                assert "private diagnostic marker" not in str(result)
+
+    assert evaluate()["decision"] == "DENY"
+
+
 def test_sg_generalization_offline_matrix(monkeypatch):
     import json
     import socket

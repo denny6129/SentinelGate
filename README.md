@@ -697,6 +697,46 @@ Previously stored proposals whose original labels were already
 collapsed cannot be reconstructed reliably from their canonical
 identifiers alone. This update does not rewrite historical audits.
 
+### Third-party verification strategy contract
+
+Trusted Python integrations may register a `VerificationStrategy` through
+`StrategyRegistry.register(identifier)` before creating evaluation runs.
+Registration must be explicit and performed by the operator, not by an
+LLM response.
+
+An extension implements `_check_empirical_evidence` and
+`_check_payload_semantics`. Both return exactly a `(bool, str)` tuple
+with a nonempty explanation. Malformed results and hook exceptions
+produce a controlled denial.
+
+Strategy declarations must provide:
+
+- A unique canonical identifier compatible with the registration key.
+- A nonempty frozenset of supported parameter location strings.
+- A default parameter location included in that set.
+- A frozenset of evidence tag strings, including custom tags if needed.
+- A tuple of unique canonical CWE references, or an empty tuple.
+- An optional nonempty string `rule_revision`, updated when the
+  implementation semantics change.
+
+Extensions retain the common `verify_prerequisites` entry point.
+The existing scope, citation, duplicate-action and common safety checks
+remain part of the central verification pipeline. Registration does not
+grant authorization to contact a target.
+
+Third-party strategies are trusted Python code, not sandboxed programs.
+Review their implementation before loading them. They must not perform
+network requests, mutate evaluation inputs, dispatch actions or change
+the registry during evaluation. Registration checks validate the contract;
+they do not prove arbitrary third-party code is safe.
+
+The offline conformance regression includes a synthetic review-only
+extension and malformed hook results. It exercises the extension through
+the existing gate without making HTTP requests.
+
+The gate rule revision is 2. Previous rule-manifest contexts remain
+reportable but cannot be silently restored under changed rule semantics.
+
 ### Discover taxonomy and verification capabilities
 
 The read-only `GET /api/v1/plugins` endpoint is available in both the

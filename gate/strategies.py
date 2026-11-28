@@ -11,9 +11,23 @@ from contracts.schemas import (
     EvidenceRecord,
     FindingTag,
     PluginDecision,
+    ParamLocation,
     VulnClass,
     normalize_vuln_class,
 )
+
+
+def _checked_strategy_hook(hook, *args) -> Tuple[bool, str]:
+    # Invalid return values must not become approvals via Python truthiness.
+    try:
+        result = hook(*args)
+    except Exception:
+        return False, "Strategy check failed."
+    if (type(result) is not tuple or len(result) != 2
+            or type(result[0]) is not bool or type(result[1]) is not str
+            or not result[1].strip()):
+        return False, "Invalid strategy check result."
+    return result
 
 
 class VerificationStrategy(ABC):
@@ -103,14 +117,14 @@ class VerificationStrategy(ABC):
             )
 
         # Specialist rules establish that the observed response actually suggests this weakness.
-        precondition_ok, precondition_msg = self._check_empirical_evidence(
-            proposal, coherent_records
+        precondition_ok, precondition_msg = _checked_strategy_hook(
+            self._check_empirical_evidence, proposal, coherent_records
         )
         if not precondition_ok:
             return False, precondition_msg
 
         # After evidence is verified, check the submitted payload shape for this class.
-        payload_ok, payload_msg = self._check_payload_semantics(proposal)
+        payload_ok, payload_msg = _checked_strategy_hook(self._check_payload_semantics, proposal)
         if not payload_ok:
             return False, payload_msg
 
@@ -236,6 +250,32 @@ def verify_generic_exploit(
     )
 
 
+def _validate_strategy_metadata(strategy: VerificationStrategy, plugin_id: str) -> None:
+    if type(strategy.plugin_id) is not str or strategy.plugin_id not in {"", plugin_id}:
+        raise ValueError("Strategy identifier does not match registration key")
+    locations = strategy.allowed_locations
+    if (type(locations) is not frozenset or not locations
+            or any(type(item) is not str or item not in {p.value for p in ParamLocation}
+                   for item in locations)):
+        raise ValueError("Invalid strategy allowed locations")
+    if (type(strategy.default_param_location) is not str
+            or strategy.default_param_location not in locations):
+        raise ValueError("Invalid strategy default location")
+    tags = strategy.required_evidence_tags
+    if (type(tags) is not frozenset
+            or any(type(tag) is not str or not tag.strip() or len(tag) > 128 for tag in tags)):
+        raise ValueError("Invalid strategy evidence tags")
+    references = strategy.cwe_ids
+    if (type(references) is not tuple
+            or any(type(ref) is not str or not re.fullmatch(r"CWE-[1-9][0-9]*", ref)
+                   for ref in references)
+            or len(set(references)) != len(references)):
+        raise ValueError("Invalid strategy CWE references")
+    revision = getattr(strategy, "rule_revision", None)
+    if revision is not None and (type(revision) is not str or not revision.strip()):
+        raise ValueError("Invalid strategy rule revision")
+
+
 class StrategyRegistry:
     # Plugins register by identifier; the core gate never needs a CWE switch statement.
     # Every registered identifier points to one validator.
@@ -264,13 +304,18 @@ class StrategyRegistry:
         def decorator(strategy_cls: Type[VerificationStrategy]):
             if not isinstance(strategy_cls, type) or not issubclass(strategy_cls, VerificationStrategy):
                 raise TypeError("Strategy must implement VerificationStrategy")
-            if strategy_cls.plugin_id not in {"", plugin_id}:
+            if type(strategy_cls.plugin_id) is not str or strategy_cls.plugin_id not in {"", plugin_id}:
                 raise ValueError("Strategy identifier does not match registration key")
             if strategy_cls.verify_prerequisites is not VerificationStrategy.verify_prerequisites:
                 raise TypeError("Strategy must retain the common verification entry point")
             if plugin_id in cls._strategies:
                 raise ValueError("Strategy identifier already registered: " + plugin_id)
             instance = strategy_cls()
+            entry = instance.verify_prerequisites
+            if (getattr(entry, "__func__", None) is not VerificationStrategy.verify_prerequisites
+                    or getattr(entry, "__self__", None) is not instance):
+                raise TypeError("Strategy must retain the common verification entry point")
+            _validate_strategy_metadata(instance, plugin_id)
             instance.plugin_id = plugin_id
             cls._strategies[plugin_id] = instance
             return strategy_cls
