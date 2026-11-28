@@ -231,8 +231,24 @@ def _read_offline_run_journal(audit_root, run_id):
             raise ValueError("Inconsistent run decision")
         return result["decision"]
 
+    # Old direct decisions have neither binding. Do not invent either digest.
+    bindings = []
     for event in decisions:
-        counts[decision_key(event.get("decision_result"))] += 1
+        result = event.get("decision_result")
+        outcome = decision_key(result)
+        counts[outcome] += 1
+        fields = {"context_digest", "proposal_digest"} & result.keys()
+        if not fields:
+            continue
+        digest = result.get("proposal_digest")
+        if (fields != {"context_digest", "proposal_digest"}
+                or context is None
+                or result["context_digest"] != metadata.get("context_digest")
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("Invalid direct decision binding")
+        bindings.append({"proposal_digest": digest, "decision": outcome})
+
+    bindings.sort(key=lambda item: (item["proposal_digest"], item["decision"]))
 
     for batch in batches:
         if not isinstance(batch, dict) or batch.get("run") != metadata:
@@ -281,6 +297,9 @@ def _read_offline_run_journal(audit_root, run_id):
         "closed": bool(closed),
         "decision_events": sum(counts.values()),
         "decision_counts": counts,
+        "context_digest": metadata["context_digest"] if context is not None else None,
+        "direct_decision_bindings": bindings,
+        "legacy_direct_decisions": len(decisions) - len(bindings),
         "batch_events": len(batches), "input_error_counts": errors,
         "batch_attributions": batch_attributions,
         "http_observed": 0,

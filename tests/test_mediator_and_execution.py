@@ -3027,6 +3027,64 @@ def test_sg_run_journal_isolation(sg_run_journal):
         assert reopened.get_evidence_records() == []
 
 
+def test_sg_run_journal_decision_bindings(sg_run_journal):
+    import json
+    from reporting.session_catalog import read_offline_run_report
+
+    client, profile, root = sg_run_journal
+    meta = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    run_id = meta["run_id"]
+    path = "/api/v1/runs/" + run_id
+    body = _sg_api_proposal(profile)
+    first = ActionProposal.from_external_dict(body["proposal"])
+    first_response = client.post(path + "/evaluate", json=body)
+    assert first_response.status_code == 200
+    assert first_response.json()["proposal_digest"] == first.integrity_digest()
+    assert first_response.json()["context_digest"] == meta["context_digest"]
+
+    body["proposal"]["reasoning_note"] = "another assessment rationale"
+    second = ActionProposal.from_external_dict(body["proposal"])
+    assert first.fingerprint() == second.fingerprint()
+    assert first.integrity_digest() != second.integrity_digest()
+
+    second_response = client.post(path + "/evaluate", json=body)
+    assert second_response.status_code == 200
+    assert second_response.json()["proposal_digest"] == second.integrity_digest()
+
+    files = list((root / run_id).glob("*.json"))
+    before = {file: file.read_bytes() for file in files}
+    report = read_offline_run_report(root, run_id)
+
+    assert report == client.get(path + "/report").json()
+    assert report["context_digest"] == meta["context_digest"]
+    assert report["direct_decision_bindings"] == [
+        {"proposal_digest": digest, "decision": "ALLOW"}
+        for digest in sorted([first.integrity_digest(), second.integrity_digest()])]
+    assert report["legacy_direct_decisions"] == 0
+    assert before == {file: file.read_bytes() for file in files}
+    assert not EvidenceRepository(storage_dir=str(root / run_id)).get_evidence_records()
+
+    file = next(file for file in files if json.loads(before[file])["status"] == "RUN_DECISION")
+    for changed in ({"context_digest": "0" * 64}, {"proposal_digest": "invalid"},
+                    {"proposal_digest": None}):
+        event = json.loads(before[file])
+        event["decision_result"].update(changed)
+        file.write_text(json.dumps(event), encoding="utf-8")
+        assert client.get(path + "/report").status_code == 409
+
+    event = json.loads(before[file])
+    del event["decision_result"]["proposal_digest"]
+    file.write_text(json.dumps(event), encoding="utf-8")
+    assert client.get(path + "/report").status_code == 409
+
+    del event["decision_result"]["context_digest"]
+    file.write_text(json.dumps(event), encoding="utf-8")
+    legacy = client.get(path + "/report").json()
+    assert legacy["legacy_direct_decisions"] == 1
+    assert len(legacy["direct_decision_bindings"]) == 1
+    assert legacy["decision_counts"] == report["decision_counts"]
+
+
 def test_sg_run_journal_write_failure(sg_run_journal, monkeypatch):
     client, profile, root = sg_run_journal
     base = "/api/v1/runs"
@@ -3100,6 +3158,9 @@ def test_sg_run_report_after_restart(sg_run_journal, monkeypatch):
         report = result.json()
         assert report["run_id"] == a and report["closed"] is True
         assert report["decision_counts"] == {"ALLOW": 1, "DENY": 1}
+        assert report["context_digest"]
+        assert sorted(item["decision"] for item in report["direct_decision_bindings"]) == ["ALLOW", "DENY"]
+        assert report["legacy_direct_decisions"] == 0
         assert report["http_observed"] == 0
         assert report["integrity_state"] == "UNSEALED"
 

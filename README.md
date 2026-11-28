@@ -271,7 +271,15 @@ an open, unsealed run can be restored after restart through
 `POST /api/v1/runs/{run_id}/restore`, with `{"context_id": "..."}`.
 The stored context must match the currently authorized profile.
 Closed, sealed and older snapshot-free journals remain report-only.
-Use one application process per audit root.
+Direct run evaluation responses and their persisted decisions include the
+pinned `context_digest` and a full normalized `proposal_digest`, distinct
+from the shorter duplicate-suppression fingerprint. Archived reports expose
+these direct decision bindings and count legacy direct decisions separately;
+batch results retain their existing run metadata. A missing stored context
+is reported as null. The digests identify recorded inputs; they do not prove
+journal authenticity or enable replay without the original proposal. Retain
+original proposals separately under the operator's own access and retention
+policy. Use one application process per audit root.
 
 ## Explicit provider configuration
 

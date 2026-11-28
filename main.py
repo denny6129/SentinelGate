@@ -3879,6 +3879,9 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                     409, detail={"code": "RUN_CONTEXT_CHANGED"}
                 ) from exc
 
+            # Bind the direct decision to all normalized proposal fields and pinned inputs.
+            result = {**result, "context_digest": run.describe()["context_digest"],
+                      "proposal_digest": proposal.integrity_digest()}
             persist(journal, run, "RUN_DECISION", decision_result=result,
                     proposal_fingerprint=proposal.fingerprint())
             return result
