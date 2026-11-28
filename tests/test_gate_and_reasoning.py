@@ -7969,6 +7969,93 @@ def test_sg_public_strategy_conformance(monkeypatch):
         check_strategy_conformance("unregistered", cases)
 
 
+def test_sg_provider_independent_text_adapter(monkeypatch):
+    import json
+    import socket
+    from gate.handlers import OfflineEvaluationRun
+    from reasoning.llm_adapter import (
+        ModelTextAdapter, ProviderFailure, ProviderOutputError, evaluate_text_adapter,
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Synthetic adapter fixture attempted network access")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+    snapshot, proposal = _sg_run_inputs()
+    run = OfflineEvaluationRun(snapshot)
+    context = run.export_context()
+    prompt = "Describe a synthetic health-check candidate; do not execute."
+
+    class FixtureAdapter(ModelTextAdapter):
+        def __init__(self, response):
+            self.response = response
+            self.calls = []
+
+        def generate_text(self, supplied):
+            self.calls.append(supplied)
+            if isinstance(self.response, Exception):
+                raise self.response
+            return self.response
+
+    data = proposal.to_dict()
+    denied = dict(data, target_url="https://outside.invalid/health")
+    cases = (
+        (json.dumps(data), "GATE_DECISION", None, "APPROVED"),
+        (json.dumps({"outcome": "PROPOSE", "proposal": denied}),
+         "GATE_DECISION", None, "SCOPE_REJECTED"),
+        ('{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}',
+         "ABSTAIN", None, None),
+        (None, "NO_RESPONSE", None, None),
+        ("{", "DECODE_ERROR", "INVALID_JSON", None),
+        ("{}", "VALIDATION_ERROR", None, None),
+        ("x" * (1024 * 1024 + 1), "DECODE_ERROR", "RESPONSE_TOO_LARGE", None),
+        (data, "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None),
+        (proposal, "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None),
+        (TimeoutError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_TIMEOUT", None),
+        (ProviderFailure("PROVIDER_RATE_LIMIT", "private-diagnostic"),
+         "PROVIDER_ERROR", "PROVIDER_RATE_LIMIT", None),
+        (ProviderFailure("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_ERROR", None),
+        (ProviderOutputError("private-diagnostic"), "OUTPUT_ERROR", "INVALID_ADAPTER_RESPONSE", None),
+        (RuntimeError("private-diagnostic"), "PROVIDER_ERROR", "PROVIDER_ERROR", None),
+    )
+    for response, status, error, rule in cases:
+        adapter = FixtureAdapter(response)
+        result = evaluate_text_adapter(run, adapter, prompt=prompt, model_id="synthetic-adapter")
+        assert adapter.calls == [prompt] and result["adapter_calls"] == 1
+        assert result["status"] == status
+        if error is not None:
+            assert result["error"] == error
+        assert result["provenance"] == "ADAPTER_RESPONSE"
+        assert result["fresh_inference_verified"] is False
+        assert result["execution_authorized"] is result["observed_http_response"] is False
+        assert result["identity"]["requested_model_source"] == "OPERATOR_DECLARED"
+        assert result["identity"]["reported_model"] is None
+        assert result["run"] == run.describe()
+        assert "private-diagnostic" not in json.dumps(result)
+        if rule:
+            assert result["decision_result"]["rule_code"] == rule
+            assert result["proposal_digest"]
+        else:
+            assert result["decision_result"] is result["proposal_digest"] is None
+    adapter = FixtureAdapter(json.dumps(data))
+    for invalid in ("", " " * 2, "x" * 65537, None):
+        with pytest.raises(ValueError):
+            evaluate_text_adapter(run, adapter, prompt=invalid)
+    with pytest.raises(ValueError):
+        evaluate_text_adapter(run, adapter, prompt=prompt, model_id=" bad ")
+    with pytest.raises(TypeError):
+        evaluate_text_adapter(snapshot, adapter, prompt=prompt)
+    with pytest.raises(TypeError):
+        evaluate_text_adapter(run, object(), prompt=prompt)
+    assert adapter.calls == []
+    result = evaluate_text_adapter(run, adapter, prompt=prompt)
+    assert result["decision_result"] == run.evaluate(proposal)
+    assert result["proposal_digest"] == proposal.integrity_digest()
+    assert run.export_context() == context
+
+
 def test_sg_generalization_offline_matrix(monkeypatch):
     import json
     import socket

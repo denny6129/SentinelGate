@@ -582,6 +582,44 @@ These checks demonstrate isolation for the tested Docker topology.
 They do not establish isolation against privileged host users,
 arbitrary executable agents or compromised trusted components.
 
+### Provider-independent text adapters
+
+Trusted integrations can import the provider-independent interface:
+
+    from reasoning.llm_adapter import ModelTextAdapter, evaluate_text_adapter
+
+Implement ModelTextAdapter.generate_text(prompt) to return plain response
+text or None. Supply a pinned OfflineEvaluationRun and an explicitly
+constructed adapter to evaluate_text_adapter:
+
+    result = evaluate_text_adapter(
+        run,
+        adapter,
+        prompt="Return one JSON description of a benign authorized health check.",
+        model_id="operator-selected-model",
+    )
+
+The evaluator reuses strict response normalization and the existing
+offline gate. Prompts are limited to 64 KiB of UTF-8 text. Responses
+retain the existing 1 MiB normalization limit.
+
+Each accepted evaluation invokes the adapter once. There are no
+automatic retries, fallback models or mock substitutions. Invalid
+output objects and transport failures remain distinct from gate
+decisions. Exception details are not exposed in provider errors.
+
+Reports identify their provenance as ADAPTER_RESPONSE and model
+attribution as operator-declared. An adapter invocation alone does
+not verify genuine fresh inference.
+
+The evaluator does not execute target requests or grant execution
+authorization. Third-party adapters are trusted Python integrations,
+not sandboxed components. Their transport, credentials, timeouts and
+data-handling policies remain the operator's responsibility.
+
+The existing ILLMProvider and OpenAI-compatible integrations remain
+available.
+
 ### Provider response interoperability
 
 Provider output remains proposal-only regardless of the model name

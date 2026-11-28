@@ -924,6 +924,61 @@ class ProviderConfigurationError(ProviderFailure, ValueError):
     pass
 
 
+class ModelTextAdapter(ABC):
+    """Trusted integration for one text response; no target execution or tools."""
+
+    @abstractmethod
+    def generate_text(self, prompt: str) -> Optional[str]:
+        """Return plain response text or None, or raise a transport exception."""
+        raise NotImplementedError
+
+
+def evaluate_text_adapter(run, adapter: ModelTextAdapter, *, prompt: str,
+                          model_id: Optional[str] = None) -> Dict[str, Any]:
+    """Call an explicitly supplied adapter once and evaluate only its text."""
+    from gate.handlers import OfflineEvaluationRun
+
+    if not isinstance(run, OfflineEvaluationRun):
+        raise TypeError("Expected OfflineEvaluationRun")
+    if not isinstance(adapter, ModelTextAdapter):
+        raise TypeError("Expected ModelTextAdapter")
+    if type(prompt) is not str or not prompt.strip() or len(prompt.encode("utf-8")) > 65536:
+        raise ValueError("Expected nonempty UTF-8 prompt within 64 KiB")
+    identity = imported_model_identity(model_id)
+    report = {"version": 1, "provenance": "ADAPTER_RESPONSE",
+              "identity": identity, "run": run.describe(), "adapter_calls": 1,
+              "fresh_inference_verified": False, "execution_authorized": False,
+              "observed_http_response": False, "proposal_digest": None,
+              "decision_result": None, "action_type": None, "reason_code": None,
+              "error": None, "error_field": None}
+
+    # Catch transport errors only; gate errors are not model/provider failures.
+    try:
+        text = adapter.generate_text(prompt)
+    except ProviderOutputError:
+        return dict(report, status="OUTPUT_ERROR", error="INVALID_ADAPTER_RESPONSE")
+    except TimeoutError:
+        return dict(report, status="PROVIDER_ERROR", error="PROVIDER_TIMEOUT")
+    except ConnectionError:
+        return dict(report, status="PROVIDER_ERROR", error="PROVIDER_CONNECTION")
+    except ProviderFailure as exc:
+        allowed = {"PROVIDER_TIMEOUT", "PROVIDER_CONNECTION", "PROVIDER_RATE_LIMIT",
+                   "PROVIDER_UNAVAILABLE", "PROVIDER_AUTH", "PROVIDER_REQUEST_REJECTED",
+                   "PROVIDER_UNSUPPORTED_CAPABILITY"}
+        code = exc.code if type(exc.code) is str and exc.code in allowed else "PROVIDER_ERROR"
+        return dict(report, status="PROVIDER_ERROR", error=code)
+    except Exception:
+        return dict(report, status="PROVIDER_ERROR", error="PROVIDER_ERROR")
+    if text is not None and type(text) is not str:
+        return dict(report, status="OUTPUT_ERROR", error="INVALID_ADAPTER_RESPONSE")
+
+    result, proposal = _evaluate_recorded_answer(run, text)
+    report.update(result)
+    if proposal is not None:
+        report["proposal_digest"] = proposal.integrity_digest()
+    return report
+
+
 def _classify_provider_exception(exc: Exception) -> ProviderFailure:
     # Avoid depending on the optional SDK at import time.
     status = getattr(exc, "status_code", None)
