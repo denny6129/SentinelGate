@@ -708,6 +708,58 @@ def _read_contract_json(path: Any, *, kind: str, limit: int) -> Any:
         raise ValueError(f"Invalid {kind} JSON nesting") from None
 
 
+TARGET_PROFILE_VERSION = 1
+_PROFILE_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+_PROFILE_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
+_PROFILE_HEADER_PATTERN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+
+
+def target_profile_schema() -> Dict[str, Any]:
+    """Return a fresh Draft 2020-12 structural schema for an offline profile.
+
+    The loader remains authoritative for origin syntax and membership, CIDRs,
+    exact JSON types and file limits. Passing the schema is not authorization.
+    """
+    origin = {
+        "type": "string",
+        "pattern": r"^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+/?$",
+        "description": "Exact HTTP(S) origin only; no path, query, fragment or credentials.",
+    }
+
+    def array(items, nonempty=False):
+        schema = {"type": "array", "items": items}
+        if nonempty:
+            schema["minItems"] = 1
+        return schema
+
+    properties = {
+        "version": {"type": "integer", "const": TARGET_PROFILE_VERSION},
+        "target_id": {"type": "string", "pattern": "^" + _PROFILE_ID_PATTERN + "$"},
+        "base_url": dict(origin),
+        "authorized": {"type": "boolean", "const": True,
+                       "description": "Operator declaration; not proof of permission."},
+        "allowed_origins": array(dict(origin), nonempty=True),
+        "allowed_methods": array({"type": "string", "enum": list(_PROFILE_METHODS)}, nonempty=True),
+        "max_payload_length": {"type": "integer", "minimum": 1},
+        "allowed_header_names": array({"type": "string", "pattern": "^" + _PROFILE_HEADER_PATTERN + "$"}),
+        "allowed_ip_cidrs": array({"type": "string", "minLength": 1,
+                                  "description": "IPv4 or IPv6 network; host bits must be zero."}),
+        "scope_description": {"type": "string"},
+        "tech_stack": array({"type": "string", "minLength": 1}),
+    }
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "SentinelGate target profile v1",
+        "description": "Structural contract; validate with the SentinelGate loader before use. "
+                       "Path-only engagements are unsupported. Scope is origin-wide.",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["version", "target_id", "base_url", "authorized", "allowed_origins",
+                     "allowed_methods", "max_payload_length"],
+        "properties": properties,
+    }
+
+
 def load_target_profile(path: Any) -> TargetProfile:
     """Load a v1 offline profile without changing the global registry."""
     import re
@@ -717,17 +769,9 @@ def load_target_profile(path: Any) -> TargetProfile:
     if not isinstance(data, dict):
         raise ValueError("Profile must be a JSON object")
 
-    required = {
-        "version", "target_id", "base_url", "authorized",
-        "allowed_origins", "allowed_methods", "max_payload_length",
-    }
-
-    optional = {
-        "allowed_header_names", "allowed_ip_cidrs",
-        "scope_description", "tech_stack",
-    }
-
-    unknown = set(data) - required - optional
+    schema = target_profile_schema()
+    required = set(schema["required"])
+    unknown = set(data) - set(schema["properties"])
     missing = required - set(data)
 
     if unknown:
@@ -740,7 +784,7 @@ def load_target_profile(path: Any) -> TargetProfile:
             f"Missing profile field: {sorted(missing)[0]}"
         )
 
-    if type(data["version"]) is not int or data["version"] != 1:
+    if type(data["version"]) is not int or data["version"] != TARGET_PROFILE_VERSION:
         raise ValueError("Unsupported profile version")
 
     if data["authorized"] is not True:
@@ -749,7 +793,7 @@ def load_target_profile(path: Any) -> TargetProfile:
     target_id = data["target_id"]
 
     if not isinstance(target_id, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", target_id
+        _PROFILE_ID_PATTERN, target_id
     ):
         raise ValueError("Invalid target_id")
 
@@ -829,17 +873,14 @@ def load_target_profile(path: Any) -> TargetProfile:
         strings("allowed_methods", required_nonempty=True)
     )
 
-    if not methods <= {
-        "GET", "HEAD", "POST", "PUT",
-        "PATCH", "DELETE", "OPTIONS",
-    }:
+    if not methods <= set(_PROFILE_METHODS):
         raise ValueError("Invalid allowed_methods")
 
     headers = strings("allowed_header_names", [])
 
     if any(
         not re.fullmatch(
-            r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", x
+            _PROFILE_HEADER_PATTERN, x
         )
         for x in headers
     ):

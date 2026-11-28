@@ -4159,6 +4159,48 @@ def test_file_profile_rejects_invalid_scope(tmp_path, overrides):
         load_target_profile(path)
 
 
+def test_file_profile_portable_schema(tmp_path):
+    import json
+    from contracts.schemas import load_target_profile, target_profile_schema
+
+    schema = target_profile_schema()
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == set(_sg_file_profile())
+    assert schema["properties"]["version"]["const"] == 1
+    assert schema["properties"]["authorized"]["const"] is True
+    assert "allowed_paths" not in schema["properties"]
+    assert json.loads(json.dumps(schema)) == schema
+
+    # Schema discovery must not be able to mutate the authoritative contract.
+    schema["required"].clear()
+    schema["properties"]["allowed_methods"]["items"]["enum"].append("CONNECT")
+    assert set(target_profile_schema()["required"]) == set(_sg_file_profile())
+
+    path = tmp_path / "profile.json"
+    valid = _sg_file_profile(allowed_header_names=["X-Lab"],
+                             allowed_ip_cidrs=["127.0.0.0/8"],
+                             scope_description="Authorized fixture", tech_stack=["python"])
+    assert set(valid) == set(target_profile_schema()["properties"])
+    path.write_text(json.dumps(valid), encoding="utf-8")
+    profile = load_target_profile(path)
+
+    assert profile.allowed_header_names == frozenset({"x-lab"})
+    assert profile.allowed_ip_cidrs == frozenset({"127.0.0.0/8"})
+    assert profile.is_url_allowed("https://catalog.example/health")
+    assert not profile.is_url_allowed("https://other.example/health")
+
+    for data in ({**valid, "allowed_methods": ["CONNECT"]},
+                 {**valid, "allowed_paths": ["/health"]},
+                 {**valid, "base_url": "https://catalog.example/health"},
+                 {**valid, "version": 1.0},
+                 {**valid, "max_payload_length": 512.0},
+                 {k: v for k, v in valid.items() if k != "authorized"}):
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_target_profile(path)
+
+
 def test_file_profile_rejects_duplicate_fields(tmp_path):
     from contracts.schemas import load_target_profile
 
