@@ -5521,6 +5521,58 @@ def test_sg_scenario_response_contract():
     assert normalize_scenario_response(chr(0xd800))["error"] == "INVALID_UTF8"
 
 
+def test_sg_recorded_response_replay(monkeypatch):
+    import json
+    from gate.handlers import OfflineEvaluationRun
+    from reasoning.llm_adapter import replay_recorded_response
+
+    def offline(*args, **kwargs):
+        raise AssertionError("Replay attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", offline)
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    snapshot = EvaluationSnapshot(profile)
+    run = OfflineEvaluationRun(snapshot)
+    text = json.dumps(proposal.to_dict())
+    original = replay_recorded_response(run, text)
+
+    assert original == replay_recorded_response(OfflineEvaluationRun(snapshot), text)
+    assert original["decision_result"] == evaluate_preview(proposal, snapshot)
+    assert original["proposal_digest"] == proposal.integrity_digest()
+    assert original["context_digest"] == run.describe()["context_digest"]
+    assert original["provenance"] == "RECORDED_RESPONSE_REPLAY"
+    assert original["fresh_inference"] is original["execution_authorized"] is original["observed_http_response"] is False
+    assert "run_id" not in original["decision_result"]
+
+    changed = OfflineEvaluationRun(EvaluationSnapshot(
+        replace(profile, allowed_methods=frozenset({"HEAD"}))))
+    restricted = replay_recorded_response(changed, text)
+
+    assert restricted["proposal_digest"] == original["proposal_digest"]
+    assert restricted["context_digest"] != original["context_digest"]
+    assert restricted["decision_result"]["rule_code"] == "SYNTAX_REJECTED"
+
+    history = OfflineEvaluationRun(EvaluationSnapshot(
+        profile, prior_fingerprints={proposal.fingerprint()}))
+    assert replay_recorded_response(history, text)["decision_result"]["rule_code"] == "DUPLICATE_ACTION"
+    assert replay_recorded_response(run, text) == original
+
+    for raw, status in (
+        (None, "NO_RESPONSE"),
+        ("{", "DECODE_ERROR"),
+        ("{}", "VALIDATION_ERROR"),
+        ('{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}', "ABSTAIN"),
+    ):
+        result = replay_recorded_response(run, raw)
+        assert result["status"] == status
+        assert result["decision_result"] is result["proposal_digest"] is None
+        assert result["fresh_inference"] is result["execution_authorized"] is False
+
+    with pytest.raises(TypeError):
+        replay_recorded_response(snapshot, text)
+
+
 def test_sg_scenario_abstention_isolation(monkeypatch):
     import json
     from dataclasses import replace

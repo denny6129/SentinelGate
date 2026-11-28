@@ -240,6 +240,24 @@ requests or execution authorization. The optional live inference runs
 use separate fixture instances; they are not a test against a deployed
 third-party website.
 
+### Recorded response reproducibility
+
+The Python function `reasoning.llm_adapter.replay_recorded_response`
+evaluates archived model text against an explicitly supplied
+`OfflineEvaluationRun`. It reuses the strict response normalizer and the
+existing offline gate, retaining abstentions and input errors as
+non-decisions.
+
+Replay results identify the normalized proposal and the supplied replay
+context by digest. Ephemeral run IDs are excluded from semantic decisions
+so equivalent inputs can be compared across independent runs.
+
+The provenance is `RECORDED_RESPONSE_REPLAY`. Replay does not contact a
+model provider, execute a proposal or establish an HTTP observation.
+A reconstructed context digest identifies the replay inputs and is not
+proof of the original historical context. Changes to implementation,
+policy, evidence or prior actions may legitimately change a result.
+
 ### Runtime modes
 
 The default is offline. From an installed service, start with:

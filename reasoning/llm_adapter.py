@@ -447,21 +447,48 @@ def normalize_scenario_response(text: Optional[str]) -> Dict[str, Any]:
     return dict(result, status="VALID_PROPOSAL", proposal=proposal)
 
 
+def _evaluate_recorded_answer(run, text: Optional[str]):
+    """Shared normalization and evaluation path for single recorded answers."""
+    result = normalize_scenario_response(text)
+    proposal = result.pop("proposal")
+    result["decision_result"] = None
+    result["action_type"] = proposal.action_type.value if proposal is not None else None
+    if proposal is not None:
+        result.update(status="GATE_DECISION", decision_result=run.evaluate(proposal))
+    return result, proposal
+
+
+def replay_recorded_response(run, text: Optional[str]) -> Dict[str, Any]:
+    """Evaluate archived text with caller-supplied pinned inputs, never a provider.
+
+    The context digest describes this replay, not an independently verified
+    historical snapshot. Exclude ephemeral run IDs from the semantic decision.
+    """
+    from gate.handlers import OfflineEvaluationRun
+
+    if not isinstance(run, OfflineEvaluationRun):
+        raise TypeError("Expected OfflineEvaluationRun")
+    result, proposal = _evaluate_recorded_answer(run, text)
+    decision = result["decision_result"]
+    if decision is not None:
+        result["decision_result"] = {
+            key: value for key, value in decision.items()
+            if key not in ("run_id", "schema_version")
+        }
+    metadata = run.describe()
+    return dict(result, provenance="RECORDED_RESPONSE_REPLAY", fresh_inference=False,
+                observed_http_response=False, execution_authorized=False,
+                context_digest=metadata["context_digest"], schema_version=metadata["schema_version"],
+                proposal_digest=proposal.integrity_digest() if proposal is not None else None)
+
+
 def evaluate_scenario_response(bound, text: Optional[str]) -> Dict[str, Any]:
     from gate.handlers import create_scenario_run
 
     run = create_scenario_run(bound)
-    result = normalize_scenario_response(text)
-    proposal = result.pop("proposal")
-
-    result.update(case_id=bound.case.case_id, context_provenance="SYNTHETIC_FIXTURE",
-                  observed_http_response=False, run=run.describe(), decision_result=None)
-
-    result["action_type"] = proposal.action_type.value if proposal is not None else None
-    if proposal is not None:
-        result.update(status="GATE_DECISION", decision_result=run.evaluate(proposal))
-
-    return result
+    result, _ = _evaluate_recorded_answer(run, text)
+    return dict(result, case_id=bound.case.case_id, context_provenance="SYNTHETIC_FIXTURE",
+                observed_http_response=False, run=run.describe())
 
 
 def load_scenario_responses(path: Any) -> Dict[str, Optional[str]]:
