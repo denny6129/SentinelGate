@@ -5712,6 +5712,28 @@ def test_installed_offline_service(tmp_path):
                 assert denied["decision"] == "DENY"
                 assert denied["explanation"] and denied["rule_code"]
                 assert "/api/v1/evaluate-and-execute" not in call("/openapi.json")["paths"]
+                # Exercise the packaged reference client with the same service.
+                client_code = """
+import json, sys
+from sentinelgate.client import evaluate_response
+body = json.loads(sys.argv[1])
+options = dict(context_id=body['context_id'], port=int(sys.argv[2]))
+print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
+"""
+                for expected in (denied, allowed):
+                    body["proposal"]["target_url"] = (
+                        origin + "/health" if expected["approved"] else
+                        f"http://localhost:{target.server_port}/health"
+                    )
+                    result = subprocess.run(
+                        [command[0], "-c", client_code, json.dumps(body), str(port)],
+                        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
+                    )
+                    assert result.returncode == 0, result.stderr
+                    evaluated = json.loads(result.stdout)
+                    assert evaluated["status"] == "GATE_DECISION"
+                    assert evaluated["decision_result"] == expected
+                    assert evaluated["execution_authorized"] is False
                 assert target.hits == 0
         finally:
             if process is not None:
@@ -5723,3 +5745,19 @@ def test_installed_offline_service(tmp_path):
                     process.wait(timeout=5)
             target.shutdown()
             worker.join(timeout=5)
+
+
+def test_sg_reference_client_no_proposal(monkeypatch):
+    from sentinelgate import client
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Non-proposal response attempted a service request")
+
+    monkeypatch.setattr(client.http.client, "HTTPConnection", forbidden)
+    for text, status in ((None, "NO_RESPONSE"), ("{", "DECODE_ERROR"),
+                         ('{"outcome":"ABSTAIN","reason_code":"OTHER"}', "ABSTAIN"),
+                         ('{"approved":true}', "VALIDATION_ERROR")):
+        result = client.evaluate_response(text, context_id="lab")
+        assert result["status"] == status
+        assert result["decision_result"] is None
+        assert result["execution_authorized"] is False

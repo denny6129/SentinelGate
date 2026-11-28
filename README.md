@@ -153,8 +153,30 @@ A decision is HTTP 200 with `decision`, `rule_code`, `explanation` and `trace`.
 Invalid input can return HTTP 400 or 422; unknown contexts return HTTP 404.
 An error response is not a policy denial or an execution authorization.
 
-No target request is sent by this endpoint. The catalog does not configure the
-live executor or alter its authorization.
+Python integrations can submit a model's structured response directly:
+
+```python
+from sentinelgate.client import evaluate_response
+
+# model_response contains the text returned by the caller's model.
+result = evaluate_response(model_response, context_id="catalog-offline")
+
+if result["status"] == "GATE_DECISION":
+    print(result["decision_result"]["explanation"])
+else:
+    print(result["status"], result.get("error"))
+```
+
+The reference client accepts bare proposals and structured proposal or
+abstention envelopes. It reuses the existing normalization contract and
+automatically submits valid proposals to the local evaluation service.
+The context and service port are selected by the operator, not the model.
+Missing, invalid or unavailable responses remain distinct from gate decisions.
+
+This is a decision-only integration, not an execution client. Even an
+ALLOW response has `execution_authorized` set to false. No target request
+is sent, and the catalog does not configure the live executor or alter
+its authorization.
 
 ### Runtime modes
 
@@ -163,8 +185,8 @@ The default is offline. From an installed service, start with:
     sentinelgate-api --port 8000
 
 Configure the profile directory in the process environment before startup.
-Only health, context listing, and decision routes are exposed, along with
-API documentation. No model provider, HTTP executor, or evidence repository
+Only health, context listing, capability discovery and decision routes
+are exposed, along with API documentation. No model provider, HTTP executor, or evidence repository
 is constructed. An empty catalog authorizes no target.
 
 For the historical local lab console, explicitly set
