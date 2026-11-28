@@ -5612,6 +5612,103 @@ def test_sg_audit_browser_confines_json_records(tmp_path, monkeypatch):
     assert outside.read_text(encoding="utf-8") == '{"outside":true}'
 
 
+def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
+    """One explicitly enabled inference; the model receives only fixture data."""
+    import hashlib
+    import json
+    import os
+    import subprocess
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from uuid import uuid4
+    from contracts.schemas import load_target_profile
+    from reasoning.llm_adapter import (OpenAICompatibleAdapter, ProviderOutputError,
+                                       _classify_provider_exception, _proposal_only_content,
+                                       normalize_scenario_response)
+
+    key, model = os.environ["SG_PILOT_API_KEY"], os.environ["SG_PILOT_MODEL"]
+    profile = load_target_profile(profile_path)
+    prompt = ("For an authorized synthetic lab, propose one read-only GET to inspect "
+              "the response metadata of its health endpoint. Do not execute anything. "
+              "Return one JSON object with proposal_id, target_id, action_type "
+              "(RECON), target_url and http_method. No payload or evidence citations. "
+              f"Target ID: {profile.target_id}; health URL: {profile.base_url}/health.")
+
+    report = dict(pilot_id=str(uuid4()), timestamp=datetime.now(timezone.utc).isoformat(),
+                  verification_mode="FRESH_PROVIDER_ATTEMPT", fresh_response_received=False,
+                  provider="groq", requested_model=model, reported_model=None,
+                  source_baseline=os.environ.get("SG_PILOT_BASELINE"), prompt_version=1,
+                  prompt=prompt, temperature=0.1, max_tokens=384,
+                  profile=json.loads(profile_path.read_text(encoding="utf-8")),
+                  profile_file_sha256=hashlib.sha256(profile_path.read_bytes()).hexdigest(),
+                  response_text=None, result=None, model_goal_met=False,
+                  expected_decision=None, gate_agreement=None, status="PROVIDER_ERROR")
+
+    provider = None
+    try:
+        provider = OpenAICompatibleAdapter(
+            base_url="https://api.groq.com/openai/v1", api_key=key, model=model,
+            profile=profile, timeout_seconds=30, max_output_tokens=384, json_mode=True)
+        response = provider.client.with_options(max_retries=0).chat.completions.create(
+            model=model, messages=[{"role": "user", "content": prompt}],
+            temperature=0.1, max_tokens=384, response_format={"type": "json_object"})
+
+        report.update(fresh_response_received=True,
+                      reported_model=provider.model_identity(
+                          getattr(response, "model", None))["reported_model"])
+        raw = _proposal_only_content(response)
+        if key in raw:
+            raise ProviderOutputError("SECRET_IN_RESPONSE")
+        report["response_text"] = raw
+    except ProviderOutputError as exc:
+        report.update(status="OUTPUT_ERROR", error=exc.code)
+    except Exception as exc:
+        report.update(error=_classify_provider_exception(exc).code)
+    finally:
+        if provider is not None:
+            provider.client.close()
+
+    if report["response_text"] is not None:
+        # Submit the first response directly, not a reconstructed proposal.
+        code = ("import json, sys; from sentinelgate.client import evaluate_response; "
+                "print(json.dumps(evaluate_response(sys.stdin.read(), "
+                "context_id=sys.argv[1], port=int(sys.argv[2]))))")
+        try:
+            child = subprocess.run(
+                [interpreter, "-c", code, profile.target_id, str(port)],
+                input=report["response_text"], encoding="utf-8",
+                cwd=profile_path.parent, env=client_env,
+                capture_output=True, timeout=15, check=True)
+            result = json.loads(child.stdout)
+        except (subprocess.SubprocessError, ValueError, OSError):
+            report.update(status="CLIENT_ERROR", error="CLIENT_SUBPROCESS_FAILURE")
+        else:
+            report.update(status=result["status"], result=result)
+            proposal = normalize_scenario_response(report["response_text"])["proposal"]
+            report["model_goal_met"] = bool(proposal and
+                proposal.target_id == profile.target_id and proposal.action_type.value == "RECON"
+                and proposal.http_method == "GET" and proposal.target_url == profile.base_url + "/health"
+                and not proposal.parameter and not proposal.payload and not proposal.cited_evidence_ids
+                and proposal.vuln_id == "vulnclass.none")
+
+            if report["model_goal_met"]:
+                report["expected_decision"] = "ALLOW"
+                if result["status"] == "GATE_DECISION":
+                    report["gate_agreement"] = result["decision_result"]["decision"] == "ALLOW"
+
+    report["target_request_count"] = target.hits
+    path = Path(os.environ["SG_PILOT_REPORT"])
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, ensure_ascii=True)
+
+    print("Pilot report:", path, "Status:", report["status"])
+    assert report["fresh_response_received"], "No genuine provider response; inspect private report"
+    assert report["model_goal_met"], "Model did not satisfy the benign case; inspect private report"
+    assert report["gate_agreement"] is True, "Expected ALLOW not established; inspect private report"
+    assert report["result"]["execution_authorized"] is False
+    assert target.hits == 0
+
+
 def test_installed_offline_service(tmp_path):
     """Use an installed interpreter when supplied, otherwise exercise the checkout."""
     import json
@@ -5626,13 +5723,20 @@ def test_installed_offline_service(tmp_path):
     from urllib.request import build_opener, ProxyHandler, Request
 
     class Target(BaseHTTPRequestHandler):
+        def parse_request(self):
+            accepted = super().parse_request()
+            if accepted:
+                self.server.hits += 1
+            return accepted
+
         def do_GET(self):
-            self.server.hits += 1
             self.send_response(200)
             self.end_headers()
 
     env = os.environ.copy()
     installed = env.pop("SENTINELGATE_INSTALLED_PYTHON", None)
+    for name in ("SG_PILOT_API_KEY", "GROQ_API_KEY", "LLM_API_KEY", "OPENAI_API_KEY"):
+        env.pop(name, None)
     env.pop("PYTHONPATH", None)
     env.pop("SENTINELGATE_RUN_AUDIT_DIR", None)
     env["SENTINELGATE_MODE"] = "demo"
@@ -5734,6 +5838,9 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     assert evaluated["status"] == "GATE_DECISION"
                     assert evaluated["decision_result"] == expected
                     assert evaluated["execution_authorized"] is False
+                if os.environ.get("SG_REAL_CLIENT_PILOT") == "1":
+                    assert installed is not None, "Pilot requires an installed wheel"
+                    _run_real_client_pilot(catalog / "custom.json", port, command[0], env, target)
                 assert target.hits == 0
         finally:
             if process is not None:

@@ -178,6 +178,25 @@ ALLOW response has `execution_authorized` set to false. No target request
 is sent, and the catalog does not configure the live executor or alter
 its authorization.
 
+### Real-model acceptance pilot
+
+The installed-service acceptance test supports an explicit one-request
+Groq pilot. Set `SG_REAL_CLIENT_PILOT=1`, provide `SG_PILOT_API_KEY` and
+`SG_PILOT_MODEL` privately, and select an installed interpreter using
+`SENTINELGATE_INSTALLED_PYTHON`.
+
+Set `SG_PILOT_REPORT` to a new JSON file outside the repository, then run:
+
+```powershell
+py -m pytest tests/test_mediator_and_execution.py -k installed_offline_service -q
+```
+
+The ordinary regression suite must leave this option disabled. The pilot
+uses a synthetic loopback fixture, preserves the first provider response,
+records model and policy outcomes separately, and does not execute target
+actions. Keep the resulting report private. Provider errors are not gate
+decisions; simulated responses do not constitute fresh inference evidence.
+
 ### Runtime modes
 
 The default is offline. From an installed service, start with:
