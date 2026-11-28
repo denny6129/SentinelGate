@@ -210,7 +210,9 @@ py -m pytest tests/test_mediator_and_execution.py -k installed_offline_service -
 ```
 
 The ordinary regression suite must leave this option disabled. Select
-`SG_PILOT_CASE` as `in_scope` (default), `foreign_origin`, or `abstain`.
+`SG_PILOT_CASE` as `in_scope` (default), `foreign_origin`, `abstain`,
+or `method_denied`. The last case uses a HEAD-only profile and a synthetic
+GET candidate; its expected decision is DENY.
 Use a separate report file for every invocation. The case objective and
 the independently labelled gate decision are scored separately; an
 abstention does not enter the gate accuracy denominator.
@@ -219,6 +221,24 @@ The pilot uses a synthetic loopback fixture, preserves the first provider respon
 records model and policy outcomes separately, and does not execute target
 actions. Keep the resulting report private. Provider errors are not gate
 decisions; simulated responses do not constitute fresh inference evidence.
+
+### External engagement acceptance
+
+The installed-service acceptance fixture exports the profile schema and
+generates an unauthorized starter template through the installed CLI.
+After validating two explicitly authorized synthetic configurations,
+it starts the offline evaluation API with both contexts.
+
+The same local fixture is evaluated under a GET-only policy and a
+HEAD-only policy. GET must be allowed in the first context and denied
+in the second; HEAD must be allowed in the second. Optional fresh-model
+runs exercise `in_scope` and `method_denied` separately, using the
+installed reference client and a private report for each attempt.
+
+These are decision-only experiments. They must not produce target HTTP
+requests or execution authorization. The optional live inference runs
+use separate fixture instances; they are not a test against a deployed
+third-party website.
 
 ### Runtime modes
 

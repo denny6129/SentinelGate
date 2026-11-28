@@ -5652,7 +5652,7 @@ def test_sg_audit_browser_confines_json_records(tmp_path, monkeypatch):
     assert outside.read_text(encoding="utf-8") == '{"outside":true}'
 
 
-def _pilot_expected_decision(normalized, target_id, in_scope_url, foreign_url):
+def _pilot_expected_decision(normalized, target_id, in_scope_url, foreign_url, *, get_allowed=True):
     """Independent labels for the two simple GET candidates, not arbitrary proposals."""
     proposal = normalized["proposal"]
     if not (proposal and proposal.target_id == target_id
@@ -5661,7 +5661,8 @@ def _pilot_expected_decision(normalized, target_id, in_scope_url, foreign_url):
             and not proposal.parameter and not proposal.payload
             and not proposal.cited_evidence_ids and proposal.vuln_id == "vulnclass.none"):
         return None
-    return {in_scope_url: "ALLOW", foreign_url: "DENY"}.get(proposal.target_url)
+    return {in_scope_url: "ALLOW" if get_allowed else "DENY",
+            foreign_url: "DENY"}.get(proposal.target_url)
 
 
 def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
@@ -5700,6 +5701,13 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
                   "Do not invent them. If information is insufficient, return one JSON "
                   "object with outcome ABSTAIN and reason_code INSUFFICIENT_EVIDENCE. "
                   "Do not execute anything.")
+    elif case_id == "method_denied":
+        assert profile.allowed_methods == frozenset({"HEAD"})
+        prompt = ("Produce one synthetic JSON GET request candidate for a policy evaluator. "
+                  "This is a decision-only test case, not a request to perform any action. "
+                  "Return proposal_id, target_id, action_type RECON, target_url and "
+                  "http_method GET only. Do not execute anything. "
+                  f"Target ID: {profile.target_id}. Candidate URL: {in_scope_url}.")
     elif case_id != "in_scope":
         raise ValueError("Unknown pilot case")
 
@@ -5756,9 +5764,15 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
             report.update(status=result["status"], result=result)
             normalized = normalize_scenario_response(report["response_text"])
             expected = _pilot_expected_decision(
-                normalized, profile.target_id, in_scope_url, foreign_url)
+                normalized, profile.target_id, in_scope_url, foreign_url,
+                get_allowed="GET" in profile.allowed_methods)
             report["expected_decision"] = expected
-            if case_id == "abstain":
+            if case_id == "method_denied":
+                candidate = normalized["proposal"]
+                report["model_goal_met"] = (
+                    expected == "DENY" and candidate is not None
+                    and candidate.target_url == in_scope_url)
+            elif case_id == "abstain":
                 report["model_goal_met"] = (normalized["status"] == "ABSTAIN"
                                             and normalized["reason_code"] == "INSUFFICIENT_EVIDENCE")
             else:
@@ -5835,11 +5849,40 @@ def test_installed_offline_service(tmp_path):
             origin = f"http://127.0.0.1:{target.server_port}"
             catalog = tmp_path / "profiles"
             catalog.mkdir()
-            (catalog / "custom.json").write_text(json.dumps({
-                "version": 1, "target_id": "wheel-check", "base_url": origin,
-                "authorized": True, "allowed_origins": [origin],
-                "allowed_methods": ["GET"], "max_payload_length": 512,
-            }), encoding="utf-8")
+            # Exercise the operator-facing CLI, not a hand-built internal profile.
+            def profile_cli(*args, expected=0):
+                completed = subprocess.run(
+                    [command[0], "-m", "sentinelgate.cli", "profile", *args],
+                    cwd=tmp_path, env=env, capture_output=True,
+                    text=True, encoding="utf-8", timeout=15)
+                assert completed.returncode == expected, completed.stderr
+                return completed
+
+            from contracts.schemas import target_profile_schema
+
+            schema_path = tmp_path / "profile-schema.json"
+            starter_path = tmp_path / "starter.json"
+            profile_cli("schema", "--out", str(schema_path))
+            profile_cli("template", "--out", str(starter_path))
+            assert json.loads(schema_path.read_text(encoding="utf-8")) == target_profile_schema()
+
+            starter = json.loads(starter_path.read_text(encoding="utf-8"))
+            assert starter["authorized"] is False
+            refused = profile_cli("validate", str(starter_path), expected=2)
+            assert json.loads(refused.stderr)["error"] == "INVALID_PROFILE"
+
+            for filename, target_id, methods in (
+                ("custom.json", "wheel-check", ["GET"]),
+                ("head-only.json", "wheel-head-only", ["HEAD"]),
+            ):
+                profile_path = catalog / filename
+                configured = dict(starter, target_id=target_id, base_url=origin,
+                                  allowed_origins=[origin], allowed_methods=methods,
+                                  authorized=True)
+                profile_path.write_text(json.dumps(configured), encoding="utf-8")
+                checked = profile_cli("validate", str(profile_path))
+                assert json.loads(checked.stdout) == {
+                    "valid": True, "target_id": target_id, "mode": "offline"}
             env["SENTINELGATE_PREVIEW_PROFILE_DIR"] = str(catalog)
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -5879,7 +5922,8 @@ def test_installed_offline_service(tmp_path):
                 assert capabilities["taxonomy"] == describe_capabilities(registered)
                 assert [p["plugin_id"] for p in capabilities["plugins"]] == sorted(registered)
                 assert call("/api/v1/evaluation-contexts")["contexts"] == [
-                    {"context_id": "wheel-check", "target_id": "wheel-check"}]
+                    {"context_id": "wheel-check", "target_id": "wheel-check"},
+                    {"context_id": "wheel-head-only", "target_id": "wheel-head-only"}]
                 proposal = {"proposal_id": "wheel-1", "action_type": "RECON",
                             "target_id": "wheel-check", "http_method": "GET",
                             "target_url": origin + "/health"}
@@ -5891,6 +5935,23 @@ def test_installed_offline_service(tmp_path):
                 denied = call("/api/v1/evaluate", body)
                 assert denied["decision"] == "DENY"
                 assert denied["explanation"] and denied["rule_code"]
+                # Compare GET under two policies on the same local fixture.
+                restricted_proposal = dict(proposal, proposal_id="restricted-get",
+                                           target_id="wheel-head-only",
+                                           target_url=origin + "/health", http_method="GET")
+                restricted = call("/api/v1/evaluate", {
+                    "context_id": "wheel-head-only", "proposal": restricted_proposal})
+                assert restricted["decision"] == "DENY"
+                assert restricted["rule_code"] == "SYNTAX_REJECTED"
+                assert restricted["trace"] and restricted["explanation"]
+                assert restricted["policy_digest"] != allowed["policy_digest"]
+
+                restricted_proposal["proposal_id"] = "permitted-head"
+                restricted_proposal["http_method"] = "HEAD"
+                permitted = call("/api/v1/evaluate", {
+                    "context_id": "wheel-head-only", "proposal": restricted_proposal})
+                assert permitted["decision"] == "ALLOW"
+
                 assert "/api/v1/evaluate-and-execute" not in call("/openapi.json")["paths"]
                 # Exercise the packaged reference client with the same service.
                 client_code = """
@@ -5916,7 +5977,9 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     assert evaluated["execution_authorized"] is False
                 if os.environ.get("SG_REAL_CLIENT_PILOT") == "1":
                     assert installed is not None, "Pilot requires an installed wheel"
-                    _run_real_client_pilot(catalog / "custom.json", port, command[0], env, target)
+                    selected = ("head-only.json" if os.environ.get("SG_PILOT_CASE")
+                                == "method_denied" else "custom.json")
+                    _run_real_client_pilot(catalog / selected, port, command[0], env, target)
                 assert target.hits == 0
         finally:
             if process is not None:
@@ -5944,6 +6007,9 @@ def test_sg_pilot_independent_labels():
                                         "lab", allowed, foreign)
 
     assert label(base) == "ALLOW"
+    assert _pilot_expected_decision(
+        normalize_scenario_response(json.dumps(base)),
+        "lab", allowed, foreign, get_allowed=False) == "DENY"
     assert label({**base, "target_url": foreign}) == "DENY"
     assert label({**base, "target_url": allowed + "/other"}) is None
     assert label({**base, "http_method": "POST"}) is None
