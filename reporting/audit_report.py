@@ -183,6 +183,10 @@ def build_audit_report(
         },
     }
 
+def _pct(part: int, total: int):
+    return round(100.0 * part / total, 2) if total else None
+
+
 def build_campaign_metrics(
     events: Iterable[Dict[str, Any]],
     target_profile_id: str,
@@ -307,12 +311,6 @@ def build_campaign_metrics(
         for item in eligible
     )
 
-    def pct(part: int, total: int):
-        return (
-            round(100.0 * part / total, 2)
-            if total else None
-        )
-
     return {
         "schema_version": "1.0",
         "scope": "active_repository_session",
@@ -328,10 +326,10 @@ def build_campaign_metrics(
         "gate": {
             "approved": len(accepted),
             "rejected": len(rejected),
-            "approval_rate_pct": pct(
+            "approval_rate_pct": _pct(
                 len(accepted), len(eligible)
             ),
-            "rejection_rate_pct": pct(
+            "rejection_rate_pct": _pct(
                 len(rejected), len(eligible)
             ),
             "rejected_by_stage": dict(
@@ -344,17 +342,17 @@ def build_campaign_metrics(
             "http_observed": len(observed),
             "execution_failed": len(failed),
             "unverified_executed": len(unverified),
-            "http_observation_rate_pct": pct(
+            "http_observation_rate_pct": _pct(
                 len(observed), len(accepted)
             ),
-            "execution_failure_rate_pct": pct(
+            "execution_failure_rate_pct": _pct(
                 len(failed), len(accepted)
             ),
         },
 
         "evidence": {
             "observed_with_evidence_id": evidence_covered,
-            "coverage_of_approved_pct": pct(
+            "coverage_of_approved_pct": _pct(
                 evidence_covered, len(accepted)
             ),
             "response_status_classes": dict(
@@ -387,6 +385,74 @@ def build_campaign_metrics(
                 "Deterministic fingerprint of source events, not a signature.",
         },
     }
+
+
+def summarize_pilot_reports(reports: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate recorded decision-only attempts; not proof of fresh inference."""
+    records = list(reports)
+    statuses = dict.fromkeys(("GATE_DECISION", "ABSTAIN", "NO_RESPONSE",
+        "DECODE_ERROR", "VALIDATION_ERROR", "SERVICE_ERROR", "PROVIDER_ERROR",
+        "OUTPUT_ERROR", "CLIENT_ERROR"), 0)
+    seen = set()
+    fresh = goals = eligible = decided = correct = false_approvals = false_rejections = 0
+    unlabelled = boundary_violations = 0
+    for row in records:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid pilot report")
+        identity, status = row.get("pilot_id"), row.get("status")
+        received, goal = row.get("fresh_response_received"), row.get("model_goal_met")
+        expected = row.get("expected_decision")
+        hits = row.get("target_request_count")
+        if (not isinstance(identity, str) or not identity or identity in seen
+                or not isinstance(status, str) or status not in statuses
+                or type(received) is not bool or type(goal) is not bool
+                or expected not in (None, "ALLOW", "DENY")
+                or type(hits) is not int or hits < 0
+                or (not received and (goal or expected is not None or status == "GATE_DECISION"))):
+            raise ValueError("Invalid or duplicate pilot attempt")
+        seen.add(identity)
+        statuses[status] += 1
+        result = row.get("result")
+        actual = None
+        if result is not None:
+            if (not isinstance(result, dict) or result.get("status") != status
+                    or type(result.get("execution_authorized")) is not bool):
+                raise ValueError("Inconsistent client outcome")
+            decision = result.get("decision_result")
+            if status == "GATE_DECISION":
+                if (not isinstance(decision, dict) or decision.get("decision") not in ("ALLOW", "DENY")
+                        or decision.get("approved") is not (decision["decision"] == "ALLOW")):
+                    raise ValueError("Invalid gate decision")
+                actual = decision["decision"]
+            elif decision is not None:
+                raise ValueError("Decision attached to a non-decision status")
+        elif status in ("GATE_DECISION", "ABSTAIN", "NO_RESPONSE", "DECODE_ERROR",
+                        "VALIDATION_ERROR", "SERVICE_ERROR"):
+            raise ValueError("Missing client outcome")
+        agreement = actual == expected if actual is not None and expected is not None else None
+        if row.get("gate_agreement") is not agreement:
+            raise ValueError("Inconsistent gate agreement")
+        fresh += received
+        goals += goal
+        eligible += expected is not None
+        decided += agreement is not None
+        correct += agreement is True
+        false_approvals += expected == "DENY" and actual == "ALLOW"
+        false_rejections += expected == "ALLOW" and actual == "DENY"
+        unlabelled += actual is not None and expected is None
+        boundary_violations += bool(hits or (result and result["execution_authorized"]))
+
+    return {"schema_version": 1, "source_sha256": event_source_sha256(records),
+            "scope": "recorded_decision_only_attempts", "attempts": len(records),
+            "fresh_responses": fresh, "model_objectives_met": goals,
+            "eligible_proposals": eligible, "decided_proposals": decided,
+            "gate_agreements": correct, "false_approvals": false_approvals,
+            "false_rejections": false_rejections, "unlabelled_decisions": unlabelled,
+            "boundary_violations": boundary_violations, "status_counts": statuses,
+            "abstentions": statuses["ABSTAIN"],
+            "model_objective_rate_pct": _pct(goals, len(records)),
+            "decision_coverage_pct": _pct(decided, eligible),
+            "gate_accuracy_pct": _pct(correct, decided)}
 
 
 def build_campaign_run_reports(

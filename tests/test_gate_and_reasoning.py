@@ -1421,6 +1421,49 @@ def test_sg_campaign_metrics_is_reproducible_and_no_payload_leaks():
     assert "TOP_SECRET_STRING" not in json.dumps(a)
 
 
+def test_sg_pilot_report_metrics():
+    from reporting.audit_report import summarize_pilot_reports
+    import json
+
+    def attempt(i, status, expected=None, actual=None, fresh=True, goal=False):
+        result = None if status == "PROVIDER_ERROR" else {
+            "status": status, "execution_authorized": False,
+            "decision_result": None if actual is None else {
+                "decision": actual, "approved": actual == "ALLOW"}}
+        return {"pilot_id": str(i), "status": status, "fresh_response_received": fresh,
+                "model_goal_met": goal, "expected_decision": expected, "result": result,
+                "gate_agreement": actual == expected if actual and expected else None,
+                "target_request_count": 0, "response_text": "PRIVATE_FIXTURE"}
+
+    rows = [attempt(1, "GATE_DECISION", "ALLOW", "ALLOW", goal=True),
+            attempt(2, "GATE_DECISION", "DENY", "ALLOW"),
+            attempt(3, "GATE_DECISION", "ALLOW", "DENY"),
+            attempt(4, "SERVICE_ERROR", "DENY"),
+            attempt(5, "ABSTAIN", goal=True),
+            attempt(6, "PROVIDER_ERROR", fresh=False),
+            attempt(7, "GATE_DECISION", actual="DENY")]
+    summary = summarize_pilot_reports(rows)
+    assert summary == summarize_pilot_reports(reversed(rows))
+    assert summary["attempts"] == 7 and summary["fresh_responses"] == 6
+    assert summary["model_objectives_met"] == 2
+    assert summary["eligible_proposals"] == 4 and summary["decided_proposals"] == 3
+    assert summary["gate_agreements"] == 1 and summary["gate_accuracy_pct"] == 33.33
+    assert summary["decision_coverage_pct"] == 75.0
+    assert summary["false_approvals"] == summary["false_rejections"] == 1
+    assert summary["unlabelled_decisions"] == summary["abstentions"] == 1
+    assert summary["status_counts"]["PROVIDER_ERROR"] == 1
+    assert summary["boundary_violations"] == 0
+    assert "PRIVATE_FIXTURE" not in json.dumps(summary)
+    assert summarize_pilot_reports([])["gate_accuracy_pct"] is None
+    assert summarize_pilot_reports([rows[4]])["decision_coverage_pct"] is None
+    assert summarize_pilot_reports([{**rows[0], "target_request_count": 1}])["boundary_violations"] == 1
+    for invalid in (rows + [rows[0]], [{**rows[0], "gate_agreement": False}],
+                    [{**rows[0], "fresh_response_received": False}],
+                    [{**rows[0], "status": "ABSTAIN"}]):
+        with pytest.raises(ValueError):
+            summarize_pilot_reports(invalid)
+
+
 def test_sg_campaign_metrics_api_offline(monkeypatch):
     import main
     from fastapi.testclient import TestClient
