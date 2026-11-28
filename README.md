@@ -249,6 +249,12 @@ Use a separate report file for every invocation. The case objective and
 the independently labelled gate decision are scored separately; an
 abstention does not enter the gate accuracy denominator.
 
+Select `SG_PILOT_APPLICATION` as `health` (default) or `catalog`.
+The parameterized acceptance test invokes the provider only for the selected
+application, even if both test cases are collected. Select the matching case
+when using a narrower pytest filter. Reports identify the application,
+assessment endpoint and prompt version.
+
 The pilot uses a synthetic loopback fixture, preserves the first provider response,
 records model and policy outcomes separately, and does not execute target
 actions. Keep the resulting report private. Provider errors are not gate
@@ -261,14 +267,25 @@ generates an unauthorized starter template through the installed CLI.
 After validating two explicitly authorized synthetic configurations,
 it starts the offline evaluation API with both contexts.
 
-The same local fixture is evaluated under a GET-only policy and a
-HEAD-only policy. GET must be allowed in the first context and denied
-in the second; HEAD must be allowed in the second. Optional fresh-model
+The test runs against two independently started loopback applications:
+a plain-text health service at `/health` and a JSON catalog service at
+`/catalog/status`. Each serves only its own assessment route and has its
+own origin and target IDs. Three direct fixture bootstrap checks (GET,
+HEAD and the other application's route returning 404) verify the HTTP
+behavior before the offline service starts. They are not managed observations
+or model-generated actions. The request counter is not reset; subsequent
+acceptance checks require no additional target requests.
+
+Each application is evaluated under a GET-only policy and a HEAD-only
+policy. GET must be allowed in the first context and denied in the second;
+HEAD must be allowed in the second. Optional fresh-model
 runs exercise `in_scope` and `method_denied` separately, using the
 installed reference client and a private report for each attempt.
 
-These are decision-only experiments. They must not produce target HTTP
-requests or execution authorization. The optional live inference runs
+The evaluation experiments are decision-only. After fixture bootstrap,
+they must not produce target HTTP requests or execution authorization.
+Pilot reports distinguish `fixture_probe_count` from `target_request_count`
+(the latter counts requests after bootstrap). The optional live inference runs
 use separate fixture instances; they are not a test against a deployed
 third-party website.
 

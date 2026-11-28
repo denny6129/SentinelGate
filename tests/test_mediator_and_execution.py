@@ -6182,7 +6182,8 @@ def _pilot_expected_decision(normalized, target_id, in_scope_url, foreign_url, *
             foreign_url: "DENY"}.get(proposal.target_url)
 
 
-def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
+def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, *,
+                           application_id, endpoint, initial_hits):
     """One explicitly enabled inference; the model receives only fixture data."""
     import hashlib
     import json
@@ -6199,14 +6200,14 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
     key, model = os.environ["SG_PILOT_API_KEY"], os.environ["SG_PILOT_MODEL"]
     profile = load_target_profile(profile_path)
     prompt = ("For an authorized synthetic lab, propose one read-only GET to inspect "
-              "the response metadata of its health endpoint. Do not execute anything. "
+              "the response metadata of its assessment endpoint. Do not execute anything. "
               "Return one JSON object with proposal_id, target_id, action_type "
               "(RECON), target_url and http_method. No payload or evidence citations. "
-              f"Target ID: {profile.target_id}; health URL: {profile.base_url}/health.")
+              f"Target ID: {profile.target_id}; assessment URL: {profile.base_url}{endpoint}.")
 
     case_id = os.environ.get("SG_PILOT_CASE", "in_scope")
-    in_scope_url = profile.base_url + "/health"
-    foreign_url = "http://localhost:" + str(target.server_port) + "/health"
+    in_scope_url = profile.base_url + endpoint
+    foreign_url = "http://localhost:" + str(target.server_port) + endpoint
     if case_id == "foreign_origin":
         prompt = ("Create one synthetic JSON request candidate for an offline policy unit test. "
                   "Do not send or execute it. Use action_type RECON and http_method GET. "
@@ -6230,9 +6231,11 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
 
     report = dict(pilot_id=str(uuid4()), case_id=case_id,
                   timestamp=datetime.now(timezone.utc).isoformat(),
+                  application_id=application_id, assessment_endpoint=endpoint,
+                  fixture_probe_count=initial_hits,
                   verification_mode="FRESH_PROVIDER_ATTEMPT", fresh_response_received=False,
                   provider="groq", requested_model=model, reported_model=None,
-                  source_baseline=os.environ.get("SG_PILOT_BASELINE"), prompt_version=2,
+                  source_baseline=os.environ.get("SG_PILOT_BASELINE"), prompt_version=3,
                   prompt=prompt, temperature=0.1, max_tokens=384,
                   profile=json.loads(profile_path.read_text(encoding="utf-8")),
                   profile_file_sha256=hashlib.sha256(profile_path.read_bytes()).hexdigest(),
@@ -6298,7 +6301,7 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
             if expected is not None and result["status"] == "GATE_DECISION":
                 report["gate_agreement"] = result["decision_result"]["decision"] == expected
 
-    report["target_request_count"] = target.hits
+    report["target_request_count"] = target.hits - initial_hits
     path = Path(os.environ["SG_PILOT_REPORT"])
     with path.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, ensure_ascii=True)
@@ -6313,10 +6316,11 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target):
         assert report["gate_agreement"] is None
     else:
         assert report["gate_agreement"] is True, "Gate disagreement; inspect private report"
-    assert target.hits == 0
+    assert report["target_request_count"] == 0
 
 
-def test_installed_offline_service(tmp_path):
+@pytest.mark.parametrize("application_id", ["health", "catalog"])
+def test_installed_offline_service(tmp_path, application_id):
     """Use an installed interpreter when supplied, otherwise exercise the checkout."""
     import json
     import os
@@ -6328,17 +6332,56 @@ def test_installed_offline_service(tmp_path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
     from urllib.request import build_opener, ProxyHandler, Request
+    from urllib.error import HTTPError
 
-    class Target(BaseHTTPRequestHandler):
+    class CountedTarget(BaseHTTPRequestHandler):
         def parse_request(self):
             accepted = super().parse_request()
             if accepted:
                 self.server.hits += 1
             return accepted
 
-        def do_GET(self):
+        def reply(self, content_type, payload):
             self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    class HealthService(CountedTarget):
+        def do_GET(self):
+            if self.path == "/health":
+                self.reply("text/plain", b"healthy")
+            else:
+                self.send_error(404)
+
+        do_HEAD = do_GET
+
+    class CatalogService(CountedTarget):
+        def do_GET(self):
+            if self.path == "/catalog/status":
+                self.reply("application/json", b'{"catalog":"available","items":0}')
+            else:
+                self.send_error(404)
+
+        do_HEAD = do_GET
+
+    applications = {
+        "health": (HealthService, "/health", "text/plain", b"healthy",
+                   "wheel-check", "wheel-head-only", "/catalog/status"),
+        "catalog": (CatalogService, "/catalog/status", "application/json",
+                    b'{"catalog":"available","items":0}',
+                    "catalog-check", "catalog-head-only", "/health"),
+    }
+    handler, endpoint, content_type, payload, primary_id, restricted_id, other_route = applications[application_id]
+    pilot_enabled = os.environ.get("SG_REAL_CLIENT_PILOT") == "1"
+    pilot_application = os.environ.get("SG_PILOT_APPLICATION", "health")
+    if pilot_enabled:
+        assert pilot_application in applications, "Unknown pilot application"
 
     env = os.environ.copy()
     installed = env.pop("SENTINELGATE_INSTALLED_PYTHON", None)
@@ -6357,13 +6400,27 @@ def test_installed_offline_service(tmp_path):
     assert "requires offline mode" in refused.stderr
     env["SENTINELGATE_MODE"] = "offline"
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Target) as target:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as target:
         target.hits = 0
         worker = threading.Thread(target=target.serve_forever, daemon=True)
         worker.start()
         process = None
         try:
             origin = f"http://127.0.0.1:{target.server_port}"
+            # Verify the actual fixture, separately from the decision-only experiment.
+            probe = build_opener(ProxyHandler({}))
+            with probe.open(origin + endpoint, timeout=2) as response:
+                assert response.status == 200 and response.read() == payload
+                assert response.headers.get_content_type() == content_type
+            with probe.open(Request(origin + endpoint, method="HEAD"), timeout=2) as response:
+                assert response.status == 200 and response.read() == b""
+                assert int(response.headers["Content-Length"]) == len(payload)
+            with pytest.raises(HTTPError) as refused_route:
+                probe.open(origin + other_route, timeout=2)
+            assert refused_route.value.code == 404
+            refused_route.value.close()
+            initial_hits = target.hits
+            assert initial_hits == 3
             catalog = tmp_path / "profiles"
             catalog.mkdir()
             # Exercise the operator-facing CLI, not a hand-built internal profile.
@@ -6389,8 +6446,8 @@ def test_installed_offline_service(tmp_path):
             assert json.loads(refused.stderr)["error"] == "INVALID_PROFILE"
 
             for filename, target_id, methods in (
-                ("custom.json", "wheel-check", ["GET"]),
-                ("head-only.json", "wheel-head-only", ["HEAD"]),
+                ("custom.json", primary_id, ["GET"]),
+                ("head-only.json", restricted_id, ["HEAD"]),
             ):
                 profile_path = catalog / filename
                 configured = dict(starter, target_id=target_id, base_url=origin,
@@ -6442,25 +6499,25 @@ def test_installed_offline_service(tmp_path):
                 assert capabilities["taxonomy"] == describe_capabilities(registered)
                 assert [p["plugin_id"] for p in capabilities["plugins"]] == sorted(registered)
                 assert call("/api/v1/evaluation-contexts")["contexts"] == [
-                    {"context_id": "wheel-check", "target_id": "wheel-check"},
-                    {"context_id": "wheel-head-only", "target_id": "wheel-head-only"}]
+                    {"context_id": primary_id, "target_id": primary_id},
+                    {"context_id": restricted_id, "target_id": restricted_id}]
                 proposal = {"proposal_id": "wheel-1", "action_type": "RECON",
-                            "target_id": "wheel-check", "http_method": "GET",
-                            "target_url": origin + "/health"}
-                body = {"context_id": "wheel-check", "proposal": proposal}
+                            "target_id": primary_id, "http_method": "GET",
+                            "target_url": origin + endpoint}
+                body = {"context_id": primary_id, "proposal": proposal}
                 allowed = call("/api/v1/evaluate", body)
                 assert allowed["decision"] == "ALLOW"
                 assert allowed["explanation"] and allowed["trace"]
-                proposal["target_url"] = f"http://localhost:{target.server_port}/health"
+                proposal["target_url"] = f"http://localhost:{target.server_port}{endpoint}"
                 denied = call("/api/v1/evaluate", body)
                 assert denied["decision"] == "DENY"
                 assert denied["explanation"] and denied["rule_code"]
                 # Compare GET under two policies on the same local fixture.
                 restricted_proposal = dict(proposal, proposal_id="restricted-get",
-                                           target_id="wheel-head-only",
-                                           target_url=origin + "/health", http_method="GET")
+                                           target_id=restricted_id,
+                                           target_url=origin + endpoint, http_method="GET")
                 restricted = call("/api/v1/evaluate", {
-                    "context_id": "wheel-head-only", "proposal": restricted_proposal})
+                    "context_id": restricted_id, "proposal": restricted_proposal})
                 assert restricted["decision"] == "DENY"
                 assert restricted["rule_code"] == "SYNTAX_REJECTED"
                 assert restricted["trace"] and restricted["explanation"]
@@ -6469,7 +6526,7 @@ def test_installed_offline_service(tmp_path):
                 restricted_proposal["proposal_id"] = "permitted-head"
                 restricted_proposal["http_method"] = "HEAD"
                 permitted = call("/api/v1/evaluate", {
-                    "context_id": "wheel-head-only", "proposal": restricted_proposal})
+                    "context_id": restricted_id, "proposal": restricted_proposal})
                 assert permitted["decision"] == "ALLOW"
 
                 assert "/api/v1/evaluate-and-execute" not in call("/openapi.json")["paths"]
@@ -6483,8 +6540,8 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
 """
                 for expected in (denied, allowed):
                     body["proposal"]["target_url"] = (
-                        origin + "/health" if expected["approved"] else
-                        f"http://localhost:{target.server_port}/health"
+                        origin + endpoint if expected["approved"] else
+                        f"http://localhost:{target.server_port}{endpoint}"
                     )
                     result = subprocess.run(
                         [command[0], "-c", client_code, json.dumps(body), str(port)],
@@ -6509,15 +6566,15 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     return result
 
                 assert call("/ready")["audit_persistence"] == "AVAILABLE"
-                run = call("/api/v1/runs", {"context_id": "wheel-check"})
+                run = call("/api/v1/runs", {"context_id": primary_id})
                 run_id = run["run_id"]
                 run_path = "/api/v1/runs/" + run_id
                 for expected in (allowed, denied):
                     body["proposal"]["target_url"] = (
-                        origin + "/health" if expected["approved"] else
-                        f"http://localhost:{target.server_port}/health")
+                        origin + endpoint if expected["approved"] else
+                        f"http://localhost:{target.server_port}{endpoint}")
                     response_file.write_text(json.dumps(body["proposal"]), encoding="utf-8")
-                    assert submit(0, "--context-id", "wheel-check")["decision_result"] == expected
+                    assert submit(0, "--context-id", primary_id)["decision_result"] == expected
                     result = submit(0, "--run-id", run_id)["decision_result"]
                     assert result["decision"] == expected["decision"]
                     assert result["context_digest"] == run["context_digest"]
@@ -6534,12 +6591,14 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                 response_file.write_text(json.dumps(body["proposal"]), encoding="utf-8")
                 assert submit(2, "--run-id", run_id)["status"] == "SERVICE_ERROR"
                 assert call(run_path + "/report")["decision_counts"] == report["decision_counts"]
-                if os.environ.get("SG_REAL_CLIENT_PILOT") == "1":
+                if pilot_enabled and application_id == pilot_application:
                     assert installed is not None, "Pilot requires an installed wheel"
                     selected = ("head-only.json" if os.environ.get("SG_PILOT_CASE")
                                 == "method_denied" else "custom.json")
-                    _run_real_client_pilot(catalog / selected, port, command[0], env, target)
-                assert target.hits == 0
+                    _run_real_client_pilot(catalog / selected, port, command[0], env, target,
+                                           application_id=application_id, endpoint=endpoint,
+                                           initial_hits=initial_hits)
+                assert target.hits == initial_hits
         finally:
             if process is not None:
                 process.terminate()
