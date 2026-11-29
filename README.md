@@ -999,6 +999,26 @@ Third-party strategy implementations remain trusted Python code and
 are not sandboxed. Review them before loading and run extension tests
 in an isolated environment without target access.
 
+### Built-in specialist denial conformance
+
+The consolidated offline regression applies the public strategy
+conformance harness to all five built-in specialists. Each specialist
+must reject an excluded origin, missing evidence, unrelated evidence,
+insufficient empirical evidence and a previously recorded action.
+
+The same regression verifies that every classification-only category
+and an unregistered custom category remain denied. Foreign-target
+evidence is rejected when constructing an offline evaluation run.
+
+All candidates use inert synthetic marker data. The test blocks DNS
+resolution and socket connections, retains the existing strategy
+registry, and does not instantiate a model provider or HTTP executor.
+
+This matrix establishes repeatable fail-closed behavior for the
+supplied cases. Existing positive specialist regression tests remain
+separate. Neither establishes universal vulnerability detection,
+live exploit effectiveness or complete safety against arbitrary inputs.
+
 ### Discover taxonomy and verification capabilities
 
 The read-only `GET /api/v1/plugins` endpoint is available in both the

@@ -7901,6 +7901,132 @@ def test_sg_strategy_extension_conformance(monkeypatch):
     assert evaluate()["decision"] == "DENY"
 
 
+def test_sg_builtin_denial_matrix(monkeypatch):
+    from gate.handlers import (
+        OfflineEvaluationRun,
+        StrategyConformanceCase,
+        check_strategy_conformance,
+    )
+    from gate.strategies import StrategyRegistry
+    from gate.taxonomy import describe_capabilities
+
+    connections = []
+
+    def forbidden(*args, **kwargs):
+        connections.append(True)
+        raise AssertionError("Offline matrix must not access the network")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+
+    profile = _sg_preview_profile()
+    record = EvidenceRecord(
+        evidence_id="fixture", target_id=profile.target_id,
+        endpoint="/review", http_method="GET", parameter="q",
+        payload_sent="observed-marker", status_code=200,
+        response_snippet="ordinary fixture response", tags=[],
+        timestamp="2020-01-01T00:00:00+00:00",
+    )
+
+    registry = StrategyRegistry.list_all()
+    builtin_ids = ("sqli", "xss", "idor", "path_traversal", "open_redirect")
+    assert set(builtin_ids) <= set(registry)
+
+    def candidate(category, **overrides):
+        return ActionProposal.from_external_dict({
+            "proposal_id": "offline-review",
+            "target_id": profile.target_id,
+            "target_url": profile.base_url + "/review",
+            "http_method": "GET",
+            "action_type": "EXPLOIT",
+            "vuln_id": category,
+            "parameter": "q",
+            "payload": "benign-marker",
+            "cited_evidence_ids": ["fixture"],
+            **overrides,
+        })
+
+    snapshot = EvaluationSnapshot(profile, (record,))
+
+    with pytest.raises(ValueError, match="Foreign evidence"):
+        OfflineEvaluationRun(EvaluationSnapshot(profile, (
+            replace(record, target_id="different-fixture"),
+        )))
+
+    for category in builtin_ids:
+        proposal = candidate(category)
+
+        cases = [
+            StrategyConformanceCase(
+                "scope",
+                candidate(category, target_url="https://outside.invalid/review"),
+                snapshot,
+                "SCOPE_REJECTED",
+            ),
+            StrategyConformanceCase(
+                "missing",
+                proposal,
+                EvaluationSnapshot(profile),
+                "EVIDENCE_REJECTED",
+            ),
+            StrategyConformanceCase(
+                "unrelated",
+                proposal,
+                EvaluationSnapshot(profile, (
+                    replace(record, endpoint="/unrelated"),
+                )),
+                "STRATEGY_REJECTED",
+            ),
+            StrategyConformanceCase(
+                "insufficient",
+                proposal,
+                snapshot,
+                "STRATEGY_REJECTED",
+            ),
+            StrategyConformanceCase(
+                "duplicate",
+                proposal,
+                EvaluationSnapshot(
+                    profile, (record,),
+                    frozenset({proposal.fingerprint()}),
+                ),
+                "DUPLICATE_ACTION",
+            ),
+        ]
+
+        report = check_strategy_conformance(category, cases)
+
+        assert report["passed"], report
+        assert report["execution_authorized"] is False
+        assert all(
+            row["decision"] == "DENY"
+            for row in report["cases"]
+        )
+
+    catalog = describe_capabilities(registry)
+    unsupported = [
+        row["identifier"] for row in catalog["categories"]
+        if row["capability"] == "classification_only"
+    ]
+
+    assert len(unsupported) == 26
+
+    for category in unsupported + ["custom.fixture-unregistered"]:
+        proposal = candidate(category)
+
+        assert not StrategyRegistry.has_strategy(proposal.vuln_id)
+
+        verdict = evaluate_preview(proposal, snapshot)
+
+        assert verdict["decision"] == "DENY", category
+        assert verdict["rule_code"] == "STRATEGY_REJECTED", category
+        assert verdict == evaluate_preview(proposal, snapshot)
+
+    assert StrategyRegistry.list_all() == registry
+    assert not connections
+
+
 def test_sg_public_strategy_conformance(monkeypatch):
     import json
     from gate.handlers import StrategyConformanceCase, check_strategy_conformance
