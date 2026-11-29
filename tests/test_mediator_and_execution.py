@@ -1296,6 +1296,51 @@ def test_sg_reload_preserves_valid_http_observation_after_restart(
     assert restored.next_evidence_id() == "ev-002"
 
 
+def test_sg_observation_timestamp_fidelity(tmp_path):
+    import json
+    from datetime import datetime, timezone
+
+    event = {"status": "EXECUTED", "observed_http_response": True,
+             "evidence_provenance": "HTTP_RESPONSE", "action_id": "a1",
+             "proposal_id": "p1", "target_id": "lab", "endpoint": "/health",
+             "http_method": "GET", "evidence_id": "ev-001",
+             "execution_result": {"status_code": 200, "response_data": "OK"}}
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    valid = ("2020-01-02T03:04:05.123456+00:00", "2020-01-02T03:04:05Z",
+             "2020-01-02T04:04:05+01:00")
+    invalid = (None, "", "not-a-time", "2020-01-02T03:04:05", 123, [])
+    for i, timestamp in enumerate(valid + invalid, 1):
+        row = dict(event, evidence_id=f"ev-{i:03d}", timestamp=timestamp)
+        original = json.dumps(row, sort_keys=True)
+        repo.save_http_observation(row)
+        assert json.dumps(row, sort_keys=True) == original
+        record = next(r for r in repo.get_evidence_records() if r.evidence_id == row["evidence_id"])
+        assert record.timestamp == (timestamp if i <= len(valid) else "")
+
+    # A legacy file has no timestamp. Reading must not rewrite or invent one.
+    legacy = dict(event, evidence_id="ev-010")
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    before = path.read_bytes()
+
+    # A new event without a timestamp receives its time at persistence, as before.
+    repo.save_http_observation(dict(event, evidence_id="ev-011"))
+    current = {r.evidence_id: r for r in repo.get_evidence_records()}
+    saved = {r["evidence_id"]: r for r in repo.get_all_evidences()}
+    stamp = current["ev-011"].timestamp
+    assert stamp == saved["ev-011"]["timestamp"]
+    assert datetime.fromisoformat(stamp).utcoffset() == timezone.utc.utcoffset(None)
+
+    for _ in range(2):
+        restored = EvidenceRepository(storage_dir=str(tmp_path))
+        actual = {r.evidence_id: r for r in restored.get_evidence_records()}
+        assert actual["ev-010"].timestamp == ""
+        assert {k: v for k, v in actual.items() if k != "ev-010"} == current
+        assert restored.get_all_evidences() == repo.get_all_evidences()
+
+    assert path.read_bytes() == before
+
+
 def test_sg_reload_rejects_duplicate_evidence_ids(tmp_path):
     import json
     from evidence_store.repository import EvidenceRepository
@@ -6354,7 +6399,6 @@ def _sg_acceptance_application(application_id):
 @pytest.mark.parametrize("application_id", ["health", "catalog"])
 def test_sg_managed_fixture_observation(tmp_path, application_id):
     import threading
-    from dataclasses import replace
     from http.server import ThreadingHTTPServer
 
     import requests
@@ -6450,9 +6494,9 @@ def test_sg_managed_fixture_observation(tmp_path, application_id):
 
             assert len(restored) == 1
 
-            # Timestamp reconstruction is a known separate persistence issue.
-            # Compare all other evidence fields and the complete audit events.
-            assert replace(restored[0], timestamp=record.timestamp) == record
+            assert restored[0] == record
+            executed = next(row for row in events if row["status"] == "EXECUTED")
+            assert record.timestamp and record.timestamp == executed["timestamp"]
             assert reloaded.get_all_evidences() == events
 
             assert sum(

@@ -354,6 +354,18 @@ class EvidenceRepository:
         ):
             return None
 
+        # Preserve observation time from the persisted event, never the reload clock.
+        # Historical events without a usable timestamp retain unknown time.
+        timestamp = data.get("timestamp")
+        if isinstance(timestamp, str):
+            try:
+                if datetime.fromisoformat(timestamp).utcoffset() is None:
+                    timestamp = ""
+            except (ValueError, OverflowError):
+                timestamp = ""
+        else:
+            timestamp = ""
+
         body = execution.get("response_data") or ""
 
         return EvidenceRecord(
@@ -373,6 +385,7 @@ class EvidenceRepository:
             response_length=response_length,
             target_id=target_id,
             route_template=endpoint,
+            timestamp=timestamp,
             param_location=str(
                 data.get("param_location") or ""
             ),

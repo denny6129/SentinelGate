@@ -437,7 +437,7 @@ class PipelineMediator:
             "param_location": proposal.param_location.value,
             "vuln_id": proposal.vuln_id,
             "execution_result": exec_result,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": evidence_record.timestamp,
         }
         # Observers also receive successful action events for the control console and trace files.
         # The repository alone validates and registers persisted observations.

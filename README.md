@@ -341,10 +341,20 @@ Only the genuine observed HTTP response becomes citable evidence.
 Rejected proposals remain audit events. Reloading the repository must
 preserve the observation content, evidence identity and complete audit events.
 
-The reconstructed EvidenceRecord timestamp is currently excluded from
-the semantic reload comparison because it can differ from the original
-record timestamp. The persisted audit event is compared in full.
-Timestamp fidelity requires separate verification and correction.
+The complete reconstructed EvidenceRecord must match the original record,
+including its timestamp. The mediator shares one observation timestamp
+between the evidence record and persisted audit event. Repository reload
+preserves the original timezone-aware ISO timestamp without substituting
+the current time.
+
+Legacy events without a usable timezone-aware timestamp expose an empty
+timestamp, meaning unknown observation time. Their original audit data is
+preserved and existing evidence eligibility rules remain unchanged.
+A newly persisted event without a timestamp retains the existing behavior
+of receiving its timestamp at persistence.
+
+Timestamp fidelity preserves recorded time; it is not independent proof
+that the original clock was accurate or that an audit file is authentic.
 
 These are deterministic, real-HTTP laboratory tests, not fresh-model
 experiments. They do not execute archived campaign proposals, request
