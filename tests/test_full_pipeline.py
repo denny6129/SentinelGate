@@ -541,7 +541,7 @@ def test_compose_local_only_network_configuration():
     )
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(
-        r"(?m)^FROM python:3\.11-slim@sha256:[0-9a-f]{64}$",
+        r"(?m)^FROM python:3\.11-slim-trixie@sha256:[0-9a-f]{64}$",
         dockerfile,
     )
     assert "-r requirements-docker.lock" in dockerfile

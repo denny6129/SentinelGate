@@ -1343,3 +1343,95 @@ This is a deterministic policy-conformance benchmark, not a measurement of
 real model performance, vulnerability discovery or attack success. The
 response sets and labels are synthetic and developer-designed, not independent
 annotations or a representative sample of production requests.
+
+## Container security maintenance
+
+The Docker runtime uses a digest-pinned Python 3.11 slim
+Debian Trixie base, pinned application dependencies and
+explicit Debian security package versions.
+
+Packaging tools are upgraded during installation. After
+dependency compatibility is checked, pip and ensurepip are
+removed from the final runtime filesystem. This container
+is intended to run SentinelGate, not install additional
+Python packages or bootstrap virtual environments.
+
+The container hardening evaluation on 2026-11-29 used
+Docker Scout v1.28.0 and source baseline eabd716:
+
+| Metric | Original | Hardened candidate |
+| --- | ---: | ---: |
+| Total vulnerability findings | 40 | 28 |
+| Critical | 0 | 0 |
+| High | 2 | 0 |
+| Medium | 7 | 1 |
+| Low | 29 | 27 |
+| Unspecified | 2 | 0 |
+
+All 32 application dependency pins were preserved.
+The isolated Linux regression reported 539 passed and
+5 skipped, with no failures.
+
+The following residual findings were reported against
+Debian operating-system packages. No fixed versions
+were reported by the scanner at the time of assessment.
+
+| Advisory | Source package | Severity |
+| --- | --- | --- |
+| CVE-2025-45582 | tar | MEDIUM |
+| CVE-2011-3374 | apt | LOW |
+| CVE-2017-18018 | coreutils | LOW |
+| CVE-2025-5278 | coreutils | LOW |
+| CVE-2026-56391 | coreutils | LOW |
+| CVE-2026-56392 | coreutils | LOW |
+| CVE-2026-102473 | dash | LOW |
+| CVE-2026-102474 | dash | LOW |
+| CVE-2026-53910 | diffutils | LOW |
+| CVE-2010-4756 | glibc | LOW |
+| CVE-2018-20796 | glibc | LOW |
+| CVE-2019-1010022 | glibc | LOW |
+| CVE-2019-1010023 | glibc | LOW |
+| CVE-2019-1010024 | glibc | LOW |
+| CVE-2019-1010025 | glibc | LOW |
+| CVE-2019-9192 | glibc | LOW |
+| CVE-2010-0928 | openssl | LOW |
+| CVE-2026-137898 | pam | LOW |
+| CVE-2011-4116 | perl | LOW |
+| CVE-2007-5686 | shadow | LOW |
+| CVE-2021-45346 | sqlite3 | LOW |
+| CVE-2025-70873 | sqlite3 | LOW |
+| CVE-2013-4392 | systemd | LOW |
+| CVE-2023-31437 | systemd | LOW |
+| CVE-2023-31438 | systemd | LOW |
+| CVE-2023-31439 | systemd | LOW |
+| CVE-2005-2541 | tar | LOW |
+| CVE-2022-0563 | util-linux | LOW |
+
+
+### Residual risk and limitations
+
+The remaining medium-severity finding concerns GNU Tar
+(CVE-2025-45582). Untrusted archives must not be extracted
+as part of normal deployment or assessment workflows.
+
+The remaining findings are not automatically considered
+unreachable or harmless. Individual applicability and
+formal residual-risk acceptance require further review.
+
+The scan is a dated observation, not a guarantee that the
+container is vulnerability-free. New advisories and fixed
+packages may become available after the assessment.
+
+Removing files from the runtime filesystem does not
+necessarily remove their contents from inherited image
+layers. Exact package pins improve build repeatability
+but do not guarantee byte-identical builds or indefinite
+availability of upstream packages.
+
+Reassess the container periodically and before publishing
+a new release. Review applicable security updates, rebuild
+the image, repeat the regression suite and retain the
+resulting security reports.
+
+These container-specific changes do not restrict normal
+host-based Python installations of SentinelGate.

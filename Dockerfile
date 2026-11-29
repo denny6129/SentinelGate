@@ -1,4 +1,4 @@
-FROM python:3.11-slim@sha256:61e01f72680f86a5279ad510818ab7b2ee9f049822589d4e34e33e044360356c
+FROM python:3.11-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 # prevent python from writing .pyc files and buffer stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -8,10 +8,24 @@ WORKDIR /app
 
 # install dependencies first to leverage Docker layer caching
 COPY requirements.txt requirements-docker.lock ./
+RUN python -m pip install --no-cache-dir --only-binary=:all: --upgrade pip==26.2.0 setuptools==84.1.0
+
 RUN python -m pip install --no-cache-dir -r requirements-docker.lock -r requirements.txt \
-    && python -m pip check
+    && python -m pip check \
+    && python -m pip uninstall --yes pip \
+    && python -c "import shutil, sysconfig; shutil.rmtree(sysconfig.get_path('stdlib') + '/ensurepip')"
 
 # copy project source code
+# Install verified Debian security updates
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends \
+       --only-upgrade --no-remove \
+       libzstd1=1.5.7+dfsg-1+deb13u1 \
+       login.defs=1:4.17.4-2+deb13u1 \
+       passwd=1:4.17.4-2+deb13u1 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY . .
 
 EXPOSE 8000
