@@ -8027,6 +8027,117 @@ def test_sg_builtin_denial_matrix(monkeypatch):
     assert not connections
 
 
+def test_sg_specialist_evidence_handoff(monkeypatch):
+    from gate.handlers import OfflineEvaluationRun
+    from gate.strategies import StrategyRegistry
+
+    connections = []
+
+    def forbidden(*args, **kwargs):
+        connections.append(True)
+        raise AssertionError("Evidence handoff test must stay offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+
+    profile = _sg_preview_profile()
+    record = EvidenceRecord(
+        evidence_id="first", target_id=profile.target_id,
+        endpoint="/review", http_method="GET", parameter="q",
+        payload_sent="previous-marker", status_code=200,
+        response_snippet="synthetic observation", tags=[],
+        timestamp="2020-01-01T00:00:00+00:00",
+    )
+
+    second = replace(record, evidence_id="second", tags=[])
+    decoy = replace(record, evidence_id="uncited", tags=[])
+    unrelated = replace(record, evidence_id="unrelated", endpoint="/other", tags=[])
+    wrong_param = replace(record, evidence_id="wrong-param", parameter="other", tags=[])
+    foreign = replace(record, evidence_id="foreign", target_id="another-lab", tags=[])
+
+    for category in ("sqli", "xss", "idor", "path_traversal", "open_redirect"):
+        calls = []
+        payload_calls = []
+
+        def review(proposal, records):
+            calls.append([(r.evidence_id, tuple(r.tags)) for r in records])
+            # Plugin-side mutation must not change the pinned run inputs.
+            records[0].tags.append(next(iter(FindingTag)))
+            return False, "Synthetic review only."
+
+        def payload_review(*args):
+            payload_calls.append(True)
+            return False, "Synthetic review only."
+
+        def candidate(citations):
+            return ActionProposal.from_external_dict({
+                "proposal_id": "evidence-handoff",
+                "target_id": profile.target_id,
+                "target_url": profile.base_url + "/review",
+                "http_method": "GET",
+                "action_type": "EXPLOIT",
+                "vuln_id": category,
+                "parameter": "q",
+                "payload": "inert-review-marker",
+                "cited_evidence_ids": citations,
+            })
+
+        with monkeypatch.context() as patch:
+            strategy = StrategyRegistry.get_strategy(category)
+            patch.setattr(strategy, "_check_empirical_evidence", review)
+            patch.setattr(strategy, "_check_payload_semantics", payload_review)
+
+            snapshot = EvaluationSnapshot(
+                profile, (record, second, decoy, unrelated, wrong_param)
+            )
+            run = OfflineEvaluationRun(snapshot)
+            context = run.export_context()
+            digest = run.describe()["context_digest"]
+
+            # Changes to the original snapshot cannot alter an existing run.
+            snapshot.evidence_records[0].tags.append(next(iter(FindingTag)))
+
+            proposal = candidate([
+                "first", "second", "unrelated", "wrong-param"
+            ])
+
+            first = run.evaluate(proposal)
+
+            assert first["rule_code"] == "STRATEGY_REJECTED"
+            assert run.evaluate(proposal) == first
+            assert calls == [[("first", ()), ("second", ())]] * 2
+            assert run.export_context() == context
+            assert run.describe()["context_digest"] == digest
+            assert not record.tags and not second.tags
+
+            calls.clear()
+
+            for citations, records, rule in (
+                (["unrelated"], (unrelated,), "STRATEGY_REJECTED"),
+                (["wrong-param"], (wrong_param,), "STRATEGY_REJECTED"),
+                (["first", "missing"], (record,), "EVIDENCE_REJECTED"),
+                (["first", "first"], (record,), "EVIDENCE_REJECTED"),
+                (["first"], (record, record), "EVIDENCE_REJECTED"),
+                (["first", "foreign"], (record, foreign), "EVIDENCE_REJECTED"),
+            ):
+                verdict = evaluate_preview(
+                    candidate(citations),
+                    EvaluationSnapshot(profile, records),
+                )
+
+                assert verdict["decision"] == "DENY", (
+                    category, citations, verdict
+                )
+                assert verdict["rule_code"] == rule, (
+                    category, citations, verdict
+                )
+
+            assert not calls and not payload_calls
+
+    assert not connections
+
+
 def test_sg_public_strategy_conformance(monkeypatch):
     import json
     from gate.handlers import StrategyConformanceCase, check_strategy_conformance

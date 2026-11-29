@@ -1019,6 +1019,26 @@ supplied cases. Existing positive specialist regression tests remain
 separate. Neither establishes universal vulnerability detection,
 live exploit effectiveness or complete safety against arbitrary inputs.
 
+### Specialist evidence handoff assurance
+
+All five built-in specialists share the same citation integrity and
+evidence coherence checks. The offline handoff regression instruments
+their empirical-evidence hooks with deny-only synthetic reviewers.
+
+The test verifies that only explicitly cited, coherent records reach
+the reviewer. Uncited observations and observations from unrelated
+endpoints or parameters are excluded. Missing, repeated, ambiguous
+and foreign-target citations are rejected before specialist review.
+
+Changes to caller-owned snapshots and changes made by the instrumented
+reviewer cannot alter the pinned evaluation context. Repeated evaluations
+must retain their original decision and context fingerprint.
+
+The test does not replace the existing real specialist regressions.
+It verifies evidence handoff and isolation, not vulnerability detection,
+payload effectiveness or the authenticity of externally supplied evidence.
+No HTTP execution or model inference occurs.
+
 ### Discover taxonomy and verification capabilities
 
 The read-only `GET /api/v1/plugins` endpoint is available in both the
