@@ -5,6 +5,47 @@ SentinelGate decouples LLM offensive reasoning from target execution by introduc
 
 ---
 
+## Security contract and deployment assumptions
+
+SentinelGate is an independent, deterministic proposal evaluator and a
+managed HTTP execution boundary for explicitly authorized assessments.
+Model independence means that any caller producing the supported structured
+contract can be integrated; it does not mean that arbitrary model output is
+valid. Target independence means that scope is configured by the operator,
+not that every application or weakness has been experimentally verified.
+
+| Boundary | Operator responsibility |
+| --- | --- |
+| Authorization | Obtain permission independently; an authorized profile is a declaration, not proof of consent. |
+| Offline evaluation | ALLOW is a policy verdict, not an execution credential or proof of a vulnerability. |
+| Managed execution | Use only the managed mediator and enforce network isolation outside the application. Prevent untrusted agents from bypassing the gate through their own tools. |
+| Local service | Keep the installed offline API on a trusted loopback interface; local clients are not individually authenticated. Do not publish it as a multi-tenant or Internet-facing service. |
+| Extensions | Load only reviewed, trusted Python strategies and adapters. They are not sandboxed. |
+| Evidence and audit | Treat externally supplied evidence as untrusted until its provenance is established. Digests identify recorded inputs, not their authenticity. Restrict access to stored observations. |
+| Coverage | Unsupported specialist categories remain unsupported; fail-closed tests do not establish universal detection accuracy. |
+
+Keep provider credentials, operator tokens, engagement details and private
+experimental records outside the distribution. Use a dedicated virtual
+environment: this development package installs several top-level Python
+modules, including `main`, that can conflict with other projects. Review
+package contents before distributing and verify the recorded wheel hash.
+
+The base installation is decision-only; use the documented service extra
+for the local API. The historical Docker demo and the managed Python
+integration require separate operator authorization and isolation. Never
+interpret a successful offline decision as permission to bypass the managed
+execution path.
+
+### Release acceptance gates
+
+Before publishing a release, record the exact source commit, tested wheel
+hash, dependency versions and experimental results. Review dependency and
+container-image security, distribution contents and licensing. Verify a
+fresh installation and an external tester's integration. A tested wheel
+and successful regression do not constitute an independent security audit.
+Document remaining limitations and do not claim that a pending acceptance
+check has passed. Do not publish private evidence or credentials.
+
 ## Local lab startup and readiness
 
 For the bundled authorized demonstration lab, install Docker Desktop
@@ -74,7 +115,7 @@ sentinelgate/
 ├── Dockerfile              # Container build definition for the SentinelGate service
 ├── docker-compose.yml      # Spins up SentinelGate + OWASP Juice Shop (target-app) on an isolated network
 └── main.py                 # FastAPI entrypoint running the Reason -> Gate -> Execute -> Store loop
-
+```
 
 ## Offline evaluation with custom profiles
 

@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "sentinelgate"
 version = "0.1.0.dev0"
 description = "Offline policy evaluation of LLM web testing proposals"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
