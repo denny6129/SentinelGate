@@ -552,6 +552,17 @@ def test_compose_local_only_network_configuration():
     assert all(re.fullmatch(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+", line)
                for line in entries)
 
+    assert core["user"] == "10001:10001"
+    assert core["read_only"] is True
+    assert int(core["mem_limit"]) == 1024 ** 3
+    assert float(core["cpus"]) == 2.0
+    assert core["pids_limit"] == 128
+    assert core["environment"]["SENTINELGATE_CONFIG_DIR"] == "/var/lib/sentinelgate/config"
+    assert any(item["type"] == "volume" and item["source"] == "runtime-config"
+               and item["target"] == "/var/lib/sentinelgate/config"
+               for item in core["volumes"])
+    assert re.search(r"(?m)^USER 10001:10001$", dockerfile)
+
     # Only SentinelGate's operator interface is published.
     assert len(core["ports"]) == 1
 
@@ -1854,6 +1865,7 @@ def test_sg_atomic_configuration_file(tmp_path, monkeypatch):
     from dotenv import dotenv_values
 
     monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(main, "_CONFIG_DIR", None)
 
     path = tmp_path / ".env"
 
@@ -1931,6 +1943,36 @@ def test_sg_atomic_configuration_file(tmp_path, monkeypatch):
     assert path.read_bytes() == invalid_file
 
 
+def test_sg_gui_pytest_uses_isolated_state(monkeypatch, sg_operator_headers):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-private-key")
+    monkeypatch.setenv("SG_GROQ_TEST", "1")
+    monkeypatch.setenv("SENTINELGATE_CONFIG_DIR", "production-state")
+    monkeypatch.setenv("AUDIT_LOG_DIR", "production-audit")
+    observed = []
+
+    def fake_run(args, **kwargs):
+        env = kwargs["env"]
+        assert "LLM_API_KEY" not in env
+        assert "SG_GROQ_TEST" not in env
+        assert "SENTINELGATE_OPERATOR_TOKEN" not in env
+        assert env["LLM_PROVIDER_MODE"] == "mock"
+        state = Path(env["SENTINELGATE_CONFIG_DIR"])
+        assert state.is_dir() and state.name.startswith("sg-diagnostics-")
+        assert Path(env["AUDIT_LOG_DIR"]) == state / "audit_logs"
+        assert "no:cacheprovider" in args
+        observed.append(state)
+        return SimpleNamespace(returncode=0, stdout="synthetic", stderr="")
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    response = TestClient(main.app).post("/api/v1/gui/pytest", headers=sg_operator_headers)
+    assert response.status_code == 200 and response.json()["passed"] is True
+    assert len(observed) == 1 and not observed[0].exists()
+
+
 def test_sg_separate_configuration_directory(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -1990,6 +2032,7 @@ def test_sg_atomic_configuration_failure_preserves_runtime(
     from fastapi.testclient import TestClient
 
     monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(main, "_CONFIG_DIR", None)
 
     path = tmp_path / ".env"
 
@@ -2216,6 +2259,7 @@ def test_sg_explicit_provider_persistence(
 
     monkeypatch.setattr(main, "_PROVIDER_CONFIG_TEXT", None)
     monkeypatch.setattr(main, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(main, "_CONFIG_DIR", None)
 
     for name in (
         "active_profile",
@@ -2434,6 +2478,19 @@ def test_sg_live_docker_network_isolation():
             "docker.sock" in str(mount).lower()
             for mount in info["Mounts"]
         )
+
+    host = core["HostConfig"]
+    assert host["ReadonlyRootfs"] is True
+    assert host["Memory"] == 1024 ** 3
+    assert host["NanoCpus"] == 2_000_000_000
+    assert host["PidsLimit"] == 128
+    assert docker("exec", core["Id"], "python", "-c",
+                  "import os; print(os.getuid(), os.getgid())") == "10001 10001"
+    mounts = {item["Destination"]: item for item in core["Mounts"]}
+    assert mounts["/var/lib/sentinelgate/config"]["Type"] == "volume"
+    assert mounts["/var/lib/sentinelgate/config"]["RW"]
+    assert mounts["/app/audit_logs"]["RW"]
+    assert "/tmp" in host["Tmpfs"]
 
     target_ip = target["NetworkSettings"]["Networks"][
         assessment["Name"]

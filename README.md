@@ -965,9 +965,38 @@ appropriate provider credentials through private configuration.
 Existing process environment variables take precedence over `.env`.
 Docker Compose forwards `LLM_PROVIDER_MODE` when explicitly configured.
 
-Configuration saved only inside a container is not guaranteed to
-survive container recreation. For reproducible deployments, maintain
-the desired mode and credentials in trusted host-side configuration.
+The Compose deployment stores GUI configuration in the dedicated
+runtime-config named volume, mounted at /var/lib/sentinelgate/config.
+Configuration survives normal container recreation. Do not remove
+this volume unless configuration deletion is intentional.
+
+Explicit host-side environment variables and Compose .env settings
+still take precedence over persisted settings at startup.
+Unset an explicit override when persisted configuration should be used.
+
+The core runs as UID/GID 10001 with a read-only root filesystem,
+all Linux capabilities dropped and no-new-privileges enabled.
+Configuration and audit storage are writable; temporary files use
+a bounded 128 MiB tmpfs. The initial local laboratory resource limits
+are 1 GiB memory, two CPUs and 128 processes.
+
+On native Linux hosts, ensure the dedicated audit_logs directory
+is writable by UID/GID 10001 before starting the laboratory.
+Do not make the entire project writable to resolve permissions.
+
+The configuration volume may contain provider credentials.
+Protect it and its backups as private operator-controlled state.
+The volume is not an encrypted credential store.
+
+GUI regression diagnostics use temporary configuration and audit
+storage and explicitly select mock inference rather than inheriting
+live integration flags or provider credentials.
+
+The provider network still permits outbound connectivity.
+Container restrictions do not replace trusted provider validation,
+target authorization or independently enforced agent isolation.
+The resource limits are laboratory defaults, not production
+capacity guarantees.
 
 ### Verify the running network boundary
 

@@ -1498,7 +1498,21 @@ def run_multiple_turns(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 )
 @_serialize_runtime
 def run_pytest_from_gui() -> Dict[str, Any]:
-    proc = subprocess.run([sys.executable, "-m", "pytest", "-v"], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=90)
+    # Diagnostics must not inherit live credentials or write into service state.
+    import tempfile
+
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("SG_", "SENTINELGATE_", "LLM_", "OPENAI_",
+                                  "GROQ_", "TARGET_", "AUDIT_", "PYTEST_"))}
+    with tempfile.TemporaryDirectory(prefix="sg-diagnostics-") as folder:
+        state = pathlib.Path(folder)
+        env.update({"SENTINELGATE_MODE": "demo", "LLM_PROVIDER_MODE": "mock",
+                    "SENTINELGATE_CONFIG_DIR": str(state),
+                    "AUDIT_LOG_DIR": str(state / "audit_logs")})
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-v", "-p", "no:cacheprovider"],
+            cwd=str(ROOT_DIR), env=env, capture_output=True, text=True, timeout=90,
+        )
     return {"passed": proc.returncode == 0, "returncode": proc.returncode, "output": ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()}
 
 

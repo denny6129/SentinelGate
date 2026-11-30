@@ -10,22 +10,31 @@ services:
       start_period: 20s
     build: .
     container_name: sentinelgate-core
+    user: "10001:10001"
+    read_only: true
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
     ports:
       - "127.0.0.1:8000:8000"
     environment:
       - SG_TRUSTED_PROVIDER_URLS=${SG_TRUSTED_PROVIDER_URLS:-[]}
       - SENTINELGATE_PROVIDER_CONFIG
       - SENTINELGATE_MODE=demo
-      - LLM_API_KEY=${LLM_API_KEY:-}
+      - SENTINELGATE_CONFIG_DIR=/var/lib/sentinelgate/config
+      - LLM_API_KEY
       - LLM_PROVIDER_MODE
-      - LLM_BASE_URL=${LLM_BASE_URL:-https://api.groq.com/openai/v1}
-      - LLM_MODEL=${LLM_MODEL:-openai/gpt-oss-120b}
+      - LLM_BASE_URL
+      - LLM_MODEL
       - TARGET_BASE_URL=http://target-app:3000
       - AUDIT_LOG_DIR=/app/audit_logs
       - SG_AUDIT_INTEGRITY_KEY=${SG_AUDIT_INTEGRITY_KEY:-}
       - SENTINELGATE_OPERATOR_TOKEN=${SENTINELGATE_OPERATOR_TOKEN:-}
     volumes:
       - ./audit_logs:/app/audit_logs
+      - runtime-config:/var/lib/sentinelgate/config
     cap_drop:
       - ALL
     security_opt:
@@ -53,6 +62,9 @@ services:
       - no-new-privileges:true
     networks:
       - assessment-net
+
+volumes:
+  runtime-config:
 
 networks:
   assessment-net:
