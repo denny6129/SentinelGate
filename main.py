@@ -4133,6 +4133,26 @@ def _mount_offline_run_routes(application, *, max_runs=64, audit_root=None):
                     proposal_fingerprint=proposal.fingerprint())
             return result
 
+    @application.post(root + "/{run_id}/response")
+    def evaluate_response_text(run_id: str, body: Any = Body(...)):
+        """Normalize external model text using the same contract as the reference client."""
+        from reasoning.llm_adapter import normalize_scenario_response
+
+        with lock:
+            lookup(run_id)
+            if (not isinstance(body, dict) or set(body) != {"text"}
+                    or not isinstance(body["text"], str)):
+                raise HTTPException(400, detail={"code": "INVALID_RESPONSE_ENVELOPE"})
+            result = normalize_scenario_response(body["text"])
+            proposal = result.pop("proposal")
+            result.update(decision_result=None, execution_authorized=False)
+            if proposal is not None:
+                result["decision_result"] = evaluate_run(
+                    run_id, {"proposal": proposal.to_external_dict()}
+                )
+                result["status"] = "GATE_DECISION"
+            return result
+
 
 def _offline_health():
     return {
@@ -4149,6 +4169,10 @@ if RUNTIME_MODE == "offline":
         title="SentinelGate Offline Evaluator",
         version="1.0.0",
     )
+
+    from sentinelgate.workbench import mount_workbench
+
+    mount_workbench(app, _preview_profiles)
 
     app.add_api_route(
         "/health", _offline_health, methods=["GET"]

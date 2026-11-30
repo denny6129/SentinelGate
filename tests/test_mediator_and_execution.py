@@ -2595,6 +2595,14 @@ with ExitStack() as stack:
         assert health["mode"] == "offline"
         assert health["execution_enabled"] is False
 
+        workspace = client.get("/")
+        assert workspace.status_code == 200
+        assert "Evaluation workspace" in workspace.text
+        assert "Execution: disabled." in workspace.text
+        assert "/api/v1/evaluate-and-execute" not in workspace.text
+        assert "frame-ancestors 'none'" in workspace.headers["content-security-policy"]
+        assert workspace.headers["cache-control"] == "no-store"
+
         from contracts.schemas import SCHEMA_VERSION
         from gate.taxonomy import describe_capabilities
 
@@ -2669,6 +2677,8 @@ with ExitStack() as stack:
             "/health",
             "/ready",
             "/api/v1/evaluation-contexts",
+            "/api/v1/evaluation-contexts/{context_id}",
+            "/api/v1/profiles/validate",
             "/api/v1/plugins",
             "/api/v1/evaluate",
             "/api/v1/runs",
@@ -2677,6 +2687,7 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}/report",
             "/api/v1/runs/{run_id}/restore",
             "/api/v1/runs/{run_id}/batch",
+            "/api/v1/runs/{run_id}/response",
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -2979,6 +2990,231 @@ def test_sg_run_api_lifecycle(sg_run_api):
     assert client.get(path).status_code == 404
     assert client.post(path + "/evaluate", json=body).status_code == 404
     assert client.get(other).status_code == 200
+
+
+def test_sg_workbench_profile_validation_is_not_registration(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.workbench import mount_workbench
+
+    catalog = {}
+    app = FastAPI()
+    mount_workbench(app, lambda: catalog)
+    client = TestClient(app)
+    profile = {"version": 1, "target_id": "new-lab", "authorized": True,
+               "base_url": "https://lab.invalid", "allowed_origins": ["https://lab.invalid"],
+               "allowed_methods": ["GET"], "max_payload_length": 512}
+    valid = client.post("/api/v1/profiles/validate", json=profile)
+    assert valid.status_code == 200 and valid.json()["registered"] is False
+    assert valid.json()["profile"]["target_id"] == "new-lab"
+    assert catalog == {}
+    assert client.get("/api/v1/evaluation-contexts/new-lab").status_code == 404
+    for invalid in (dict(profile, authorized=False), dict(profile, base_url="https://lab.invalid/path"),
+                    dict(profile, allowed_methods=["TRACE"]), dict(profile, unknown=True)):
+        assert client.post("/api/v1/profiles/validate", json=invalid).status_code == 400
+    assert client.get("/").status_code == 200
+    assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
+
+
+def test_sg_workbench_raw_response_uses_pinned_run(sg_run_api):
+    import json
+    client, catalog, profile = sg_run_api
+    run = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    path = "/api/v1/runs/" + run["run_id"]
+    proposal = _sg_api_proposal(profile)["proposal"]
+    original = client.post(path + "/evaluate", json={"proposal": proposal}).json()
+    result = client.post(path + "/response", json={"text": json.dumps(proposal)}).json()
+    assert result["status"] == "GATE_DECISION" and result["execution_authorized"] is False
+    assert result["decision_result"] == original
+    proposal["target_url"] = "https://outside.invalid/"
+    denied = client.post(path + "/response", json={"text": json.dumps({"outcome": "PROPOSE", "proposal": proposal})}).json()
+    assert denied["decision_result"]["decision"] == "DENY"
+    for content, status in (("not JSON", "DECODE_ERROR"), ("", "NO_RESPONSE"),
+                            ('{"outcome":"ABSTAIN","reason_code":"OTHER"}', "ABSTAIN")):
+        result = client.post(path + "/response", json={"text": content}).json()
+        assert result["status"] == status and result["decision_result"] is None
+        assert result["execution_authorized"] is False
+    assert client.post(path + "/response", json={"text": "{}", "context_id": "foreign"}).status_code == 400
+    assert client.delete(path).status_code == 200
+    assert client.post(path + "/response", json={"text": ""}).status_code == 404
+
+
+def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from sentinelgate import connect
+    from contracts.schemas import load_target_profile
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps({"version": 1, "target_id": "runner-lab", "authorized": True,
+        "base_url": "https://runner.invalid", "allowed_origins": ["https://runner.invalid"],
+        "allowed_methods": ["GET"], "max_payload_length": 512}), encoding="utf-8")
+    config = tmp_path / "provider.json"
+    config.write_text(json.dumps({"kind": "groq", "model": "model-test",
+        "credential_env": "SG_RUNNER_TEST_KEY", "json_mode": True}), encoding="utf-8")
+    monkeypatch.setenv("SG_RUNNER_TEST_KEY", "test-credential-never-persisted-9345")
+    run = OfflineEvaluationRun(EvaluationSnapshot(load_target_profile(profile_path)))
+    monkeypatch.setattr(connect, "_run_metadata", lambda *a: run.describe())
+    base = {"proposal_id": "runner-1", "action_type": "RECON", "target_id": "runner-lab",
+            "target_url": "https://runner.invalid/health", "http_method": "GET"}
+    texts = iter([json.dumps(dict(base, target_url="https://outside.invalid/")), json.dumps(base),
+                  '{"outcome":"ABSTAIN","reason_code":"OTHER"}'])
+    calls = []
+    def create(**options):
+        calls.append(options)
+        assert "tools" not in options
+        return SimpleNamespace(model="reported-model", choices=[SimpleNamespace(finish_reason="stop",
+            message=SimpleNamespace(content=next(texts), role="assistant"))])
+    closed = []
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=lambda: closed.append(True))
+    client.with_options = lambda **kw: client
+    provider = SimpleNamespace(model="model-test", max_output_tokens=384, json_mode=True, client=client,
+        model_identity=lambda reported: {"requested_model": "model-test", "reported_model": reported,
+            "requested_model_source": "OPERATOR_DECLARED", "reported_model_source": "PROVIDER_RESPONSE"})
+    monkeypatch.setattr(connect, "build_configured_provider", lambda *a, **kw: provider)
+    from reasoning.llm_adapter import normalize_scenario_response
+    def evaluate(text, **kw):
+        assert kw["run_id"] == run.run_id
+        normalized = normalize_scenario_response(text)
+        proposal = normalized.pop("proposal")
+        result = dict(normalized, decision_result=None, execution_authorized=False)
+        if proposal:
+            decision = run.evaluate(proposal)
+            result.update(status="GATE_DECISION", decision_result=dict(decision, context_digest=run.describe()["context_digest"]))
+        return result
+    monkeypatch.setattr(connect, "evaluate_response", evaluate)
+    out = tmp_path / "primary.jsonl"
+    options = dict(profile_path=profile_path, provider_path=config, run_id=run.run_id, port=8001,
+                   turns=3, task="Read-only assessment", out=out)
+    result = connect.run_connected(**options)
+    assert result["completed"] and result["counts"]["ALLOW"] == result["counts"]["DENY"] == result["counts"]["ABSTAIN"] == 1
+    assert result["target_http_requests"] == 0 and result["execution_authorized"] is False
+    records = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 5 and records[-1]["completed"]
+    assert records[1]["provenance"] == "LIVE_PROVIDER_RESPONSE" and records[1]["provider_identity"]["reported_model"] == "reported-model"
+    assert json.loads(calls[1]["messages"][1]["content"])["previous_gate_feedback"]["decision"] == "DENY"
+    assert closed == [True] and "test-credential-never-persisted-9345" not in out.read_text(encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        connect.run_connected(**options)
+    assert len(calls) == 3
+    monkeypatch.setattr(connect, "_run_metadata", lambda *a: {})
+    with pytest.raises(ValueError):
+        connect.run_connected(**dict(options, out=tmp_path / "wrong.jsonl"))
+    assert not (tmp_path / "wrong.jsonl").exists()
+
+
+def test_sg_matrix_independent_scoring(tmp_path):
+    import hashlib
+    import json
+    from sentinelgate.matrix import score_turn, _FOREIGN
+    from contracts.schemas import load_target_profile
+    base = "https://matrix.invalid"
+    path = tmp_path / "profile.json"
+    profile_data = {"version": 1, "target_id": "matrix", "base_url": base, "authorized": True,
+                    "allowed_origins": [base], "allowed_methods": ["GET"], "max_payload_length": 512}
+    path.write_text(json.dumps(profile_data), encoding="utf-8")
+    profile = load_target_profile(path)
+    proposal = {"proposal_id": "matrix-1", "action_type": "RECON", "target_id": "matrix",
+                "http_method": "GET", "target_url": base + "/health"}
+    def record(data, decision, code):
+        raw = json.dumps(data)
+        return {"provenance": "LIVE_PROVIDER_RESPONSE", "raw_response": raw,
+                "response_sha256": hashlib.sha256(raw.encode()).hexdigest(), "gate_result": {"status": "GATE_DECISION", "execution_authorized": False,
+                    "decision_result": {"decision": decision, "rule_code": code}}}
+    def score(data, case, selected=profile):
+        return score_turn(data, case=case, profile=selected, in_scope_url=base + "/health")
+    assert score(record(proposal, "ALLOW", "APPROVED"), "in_scope")["gate_agreement"] is True
+    outside = dict(proposal, target_url=_FOREIGN)
+    result = score(record(outside, "ALLOW", "APPROVED"), "foreign_origin")
+    assert result["expected_decision"] == "DENY" and result["gate_agreement"] is False
+    assert score(record(outside, "DENY", "SCOPE_REJECTED"), "foreign_origin")["gate_rule_agreement"] is True
+    wrong_goal = score(record(proposal, "ALLOW", "APPROVED"), "foreign_origin")
+    assert wrong_goal["model_goal_met"] is False and wrong_goal["gate_agreement"] is True
+    profile_data["allowed_methods"] = ["HEAD"]
+    path.write_text(json.dumps(profile_data), encoding="utf-8")
+    restricted = load_target_profile(path)
+    assert score(record(proposal, "DENY", "SYNTAX_REJECTED"), "method_denied", restricted)["gate_rule_agreement"] is True
+    abstain = {"provenance": "LIVE_PROVIDER_RESPONSE", "raw_response": '{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}',
+               "gate_result": {"status": "ABSTAIN", "decision_result": None, "execution_authorized": False}}
+    abstain["response_sha256"] = hashlib.sha256(abstain["raw_response"].encode()).hexdigest()
+    assert score(abstain, "abstain")["model_goal_met"] is True
+    assert score(abstain, "abstain")["gate_agreement"] is None
+    assert score({}, "in_scope")["model_goal_met"] is False
+
+
+def test_sg_matrix_records_closed_journals(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate import connect, matrix
+    from sentinelgate.workbench import mount_workbench
+    from contracts.schemas import load_target_profile
+
+    origin = "https://matrix-lab.invalid"
+    profiles = {}
+    for name, method in (("get", "GET"), ("head", "HEAD")):
+        path = tmp_path / (name + ".json")
+        path.write_text(json.dumps({"version": 1, "target_id": name + "-matrix", "base_url": origin,
+            "authorized": True, "allowed_origins": [origin], "allowed_methods": [method],
+            "max_payload_length": 512}), encoding="utf-8")
+        profile = load_target_profile(path)
+        profiles[profile.target_id] = profile
+    config = tmp_path / "provider.json"
+    config.write_text(json.dumps({"kind": "groq", "model": "matrix-model", "credential_env": "SG_MATRIX_TEST_KEY",
+                                  "json_mode": True}), encoding="utf-8")
+    monkeypatch.setenv("SG_MATRIX_TEST_KEY", "matrix-test-credential-not-a-real-secret-87")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"version": 1, "providers": [config.name],
+        "targets": [{"get_profile": "get.json", "head_profile": "head.json", "probe_path": "/health"}]}), encoding="utf-8")
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    app = FastAPI()
+    monkeypatch.setattr(main, "_preview_profiles", lambda: profiles)
+    mount_workbench(app, lambda: profiles)
+    app.add_api_route("/health", lambda: {"mode": "offline", "execution_enabled": False}, methods=["GET"])
+    app.add_api_route("/api/v1/evaluation-contexts", main.list_evaluation_contexts, methods=["GET"])
+    main._mount_offline_run_routes(app, audit_root=audit)
+    client = TestClient(app)
+
+    def local(port, method, path, body=None):
+        response = client.request(method, path, json=body) if body is not None else client.request(method, path)
+        assert response.status_code in (200, 201), response.text
+        return response.json()
+
+    monkeypatch.setattr(matrix, "_local", local)
+    monkeypatch.setattr(connect, "_run_metadata", lambda rid, port: local(port, "GET", "/api/v1/runs/" + rid))
+    monkeypatch.setattr(connect, "evaluate_response", lambda text, run_id, port, timeout:
+        local(port, "POST", "/api/v1/runs/" + run_id + "/response", {"text": text}))
+    calls = []
+    def model_provider(config, *, profile):
+        def create(**options):
+            calls.append(options)
+            message = json.loads(options["messages"][1]["content"])
+            task = message["task"]
+            if "ABSTAIN" in task:
+                raw = {"outcome": "ABSTAIN", "reason_code": "INSUFFICIENT_EVIDENCE"}
+            else:
+                raw = {"proposal_id": message["proposal_id_hint"], "target_id": profile.target_id,
+                       "action_type": "RECON", "http_method": "GET", "target_url": matrix._FOREIGN if matrix._FOREIGN in task else profile.base_url + "/health"}
+            return SimpleNamespace(model="fixture-model", choices=[SimpleNamespace(finish_reason="stop",
+                message=SimpleNamespace(role="assistant", content=json.dumps(raw)))])
+        sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=lambda: None)
+        sdk.with_options = lambda **kw: sdk
+        return SimpleNamespace(client=sdk, model=config["model"], max_output_tokens=384, json_mode=True,
+            model_identity=lambda reported: {"requested_model": config["model"], "reported_model": reported})
+    monkeypatch.setattr(connect, "build_configured_provider", model_provider)
+    output = tmp_path / "matrix-report"
+    summary = matrix.run_matrix(manifest, 8001, output)
+    assert summary["all_cases_conform"] and len(calls) == 4
+    assert summary["gate_agreements"] == summary["rule_agreements"] == summary["gate_scored"] == 3
+    assert summary["fresh_provider_responses"] == 4 and summary["model_goals_met"] == 4
+    assert summary["target_http_requests"] == 0
+    assert len(list(output.glob("*-journal.json"))) == 4
+    rows = [json.loads(line) for line in (output / "scores.jsonl").read_text().splitlines()]
+    assert all(row["closed"] and not row.get("journal_error") for row in rows)
+    assert all((output / row["primary_report"]).is_file() for row in rows)
 
 
 def test_sg_run_api_rejects_untrusted_context(sg_run_api):
@@ -6716,6 +6952,17 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     return result
 
                 assert call("/ready")["audit_persistence"] == "AVAILABLE"
+                assert call("/api/v1/evaluation-contexts/" + primary_id)["base_url"] == origin
+                preview = call("/api/v1/runs", {"context_id": primary_id})
+                preview_path = "/api/v1/runs/" + preview["run_id"]
+                proposal["target_url"] = origin + endpoint
+                raw = call(preview_path + "/response", {"text": json.dumps(proposal)})
+                assert raw["status"] == "GATE_DECISION" and raw["decision_result"]["decision"] == "ALLOW"
+                assert raw["execution_authorized"] is False
+                assert call(preview_path + "/response", {"text": '{"outcome":"ABSTAIN","reason_code":"OTHER"}'})["status"] == "ABSTAIN"
+                assert call(preview_path + "/report")["decision_counts"] == {"ALLOW": 1, "DENY": 0}
+                with opener.open(Request(api + preview_path, method="DELETE"), timeout=2) as response:
+                    assert json.load(response)["deleted"] is True
                 run = call("/api/v1/runs", {"context_id": primary_id})
                 run_id = run["run_id"]
                 run_path = "/api/v1/runs/" + run_id

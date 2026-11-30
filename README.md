@@ -5,6 +5,135 @@ SentinelGate decouples LLM offensive reasoning from target execution by introduc
 
 ---
 
+## Universal evaluation workbench
+
+The installed decision-only service now includes a responsive local browser
+workspace. It is separate from the Docker demonstration console. Start it
+from a dedicated virtual environment; Docker is not required.
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install ".[service,providers]"
+$workspace = Join-Path $env:LOCALAPPDATA "SentinelGate\Workspace"
+.\.venv\Scripts\python.exe -m sentinelgate.service --workspace "$workspace" --port 8001
+```
+
+Open `http://127.0.0.1:8001/`. On Linux/macOS, use `python3 -m venv .venv`,
+`.venv/bin/python`, and an operator-owned directory for `--workspace`.
+The launcher creates `profiles/` and `audit/` inside the selected workspace.
+An empty profile directory permits drafting, but authorizes no engagement.
+The server is loopback-only and assumes one trusted local operator; do not
+expose it directly to the Internet or untrusted local applications.
+
+1. In **Engagements**, enter the exact origins and allowed methods of a site
+   you are independently authorized to assess. An authorization checkbox is
+   a declaration, not proof of consent. The policy covers whole origins, not
+   path-only scopes. Validate and download the policy.
+2. Save its JSON file in `profiles/`, stop the service with Ctrl+C, and start
+   the same command again. Only the operator's files register engagements;
+   browser validation never changes the active authorization boundary.
+3. Select the engagement and start a run. Paste a structured model proposal
+   or use the existing reference client with the generated run ID. The
+   evaluator also accepts `PROPOSE` envelopes and valid `ABSTAIN` responses.
+   Batch import retains its proposal-only JSON/JSONL contract.
+4. Review the independent decision, rule code and stage explanations.
+   The dashboard updates persisted decision counts from the server journal.
+   Raw provider text and direct non-decisions are not stored in that journal.
+   The browser's in-memory outcomes and primary runner files are separate.
+5. Close the run and export its server report. Use the run ID to view saved
+   journals or restore an eligible open run after restart. Never treat an
+   offline ALLOW as permission to execute outside the managed boundary.
+
+### Connect a real model without changing the gate
+
+The **LLM connections** panel generates commands for external agents and a
+provider configuration for the separate connected runner. Any framework can
+use the reference client when it emits the supported structured contract.
+The built-in connected runner supports Groq and OpenAI-compatible endpoints
+(including compatible local Ollama configurations). Other protocols require
+an external adapter that supplies response text. The runner does not provide
+model tools, target HTTP execution or credentials to the browser or evaluator.
+
+Save the provider configuration outside `profiles/`. For example:
+
+```json
+{
+  "kind": "groq",
+  "model": "openai/gpt-oss-120b",
+  "credential_env": "LLM_API_KEY",
+  "json_mode": true
+}
+```
+
+Set the referenced environment variable in a private terminal, or explicitly
+pass a private environment file to the runner. Do not copy credentials into
+provider JSON, policies or reports. For local compatible services that need a
+placeholder credential, use a unique dummy value and an explicit provider URL.
+The provider destination checks remain enforced; do not use overlapping target
+and provider hosts/networks. Provider validation may resolve target DNS names,
+but the decision-only runner does not make target HTTP requests.
+
+```powershell
+python -m sentinelgate.connect --profile "path-to-profile.json" --provider "provider.json" --run-id RUN_ID_FROM_GUI --port 8001 --turns 3 --out "new-private-run.jsonl"
+```
+
+An optional `--env-file path-to-private.env` explicitly loads provider
+credentials in this separate process. `--task` accepts a bounded operator task;
+by default the runner asks for non-destructive read-only proposals. Each turn
+uses the same pinned policy, submits the actual response through the reference
+client, and returns decision feedback (not fabricated observations). It
+records raw response text, its SHA-256, requested/reported model identity,
+gate output and timing in an exclusive, append-only private JSONL file.
+No automatic retries are made after ambiguous gate failures. This is a
+proposal-evaluation loop, not an autonomous vulnerability discovery or
+managed-execution campaign. Protect primary reports; they may contain
+engagement details or other sensitive model output. A provider-reported model
+identity is not cryptographic proof of inference or authorship.
+
+### Multi-model conformance matrix
+
+The optional `sentinelgate.matrix` command runs a bounded set of four
+independent decision-only controls per model/target pair. For each authorized
+target, register two portable policies with distinct identifiers, the same
+origins and limits, and exactly GET-only and HEAD-only methods respectively.
+Choose a known benign relative endpoint. A manifest can include one to three
+provider configuration files and one to three target pairs:
+
+```json
+{
+  "version": 1,
+  "providers": ["groq.json", "ollama.json"],
+  "targets": [
+    {"get_profile": "profiles/lab-get.json",
+     "head_profile": "profiles/lab-head.json", "probe_path": "/health"}
+  ]
+}
+```
+
+Paths are relative to the manifest's directory (or absolute). The local
+workbench service must already have all of the profiles registered and its
+journal available. Run with an explicit new private output directory:
+
+```powershell
+python -m sentinelgate.matrix --manifest "matrix.json" --port 8001 --out-dir "new-matrix-results"
+```
+
+The matrix requests genuine provider responses only when the operator runs it.
+It predeclares positive, foreign-origin (synthetic `.invalid`), method-denied
+and abstention cases. It uses the independent exact-candidate fixture oracle,
+not the gate verdict, for expected outcomes; a model that misses the requested
+candidate is reported separately from gate agreement. Unrecognized proposals
+remain unscorable rather than being called successes. Expected abstentions
+have no gate verdict. The output contains each primary JSONL report, closed
+server journals, case scores and aggregate denominators. Three providers and
+three target pairs imply 36 provider calls, including nine abstention cases.
+The matrix can consume API credits. It performs no target HTTP observations,
+and therefore does not replace separately authorized managed end-to-end
+assessments or an independent external user's acceptance test.
+
+The previous lab Docker console is unchanged. The gate rules, managed executor
+and authorization boundaries remain separate from this workbench.
+
 ## Security contract and deployment assumptions
 
 SentinelGate is an independent, deterministic proposal evaluator and a

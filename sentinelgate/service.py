@@ -9,11 +9,34 @@ from pathlib import Path
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--workspace", type=Path,
+                        help="Local operator workspace (profiles/ and audit/)")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
     if os.environ.get("SENTINELGATE_MODE", "offline").strip().lower() != "offline":
         parser.error("sentinelgate-api requires offline mode")
+
+    if args.workspace is not None:
+        # An empty workspace permits drafting, but authorizes no engagement.
+        try:
+            workspace = args.workspace.resolve()
+            workspace.mkdir(parents=True, exist_ok=True)
+            profiles = workspace / "profiles"
+            audit = workspace / "audit"
+            for directory in (profiles, audit):
+                directory.mkdir(exist_ok=True)
+                if directory.is_symlink() or directory.resolve() != directory:
+                    raise ValueError("Linked workspace subdirectory")
+            if any(profiles.glob("*.json")):
+                os.environ["SENTINELGATE_PREVIEW_PROFILE_DIR"] = str(profiles)
+            else:
+                os.environ.pop("SENTINELGATE_PREVIEW_PROFILE_DIR", None)
+            os.environ["SENTINELGATE_RUN_AUDIT_DIR"] = str(audit)
+        except (OSError, ValueError, RuntimeError):
+            parser.error("Cannot initialize the specified workspace")
+        print(f"Workspace: {workspace}", flush=True)
+        print(f"Open http://127.0.0.1:{args.port}/", flush=True)
 
     try:
         import uvicorn
