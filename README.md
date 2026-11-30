@@ -134,6 +134,33 @@ assessments or an independent external user's acceptance test.
 The previous lab Docker console is unchanged. The gate rules, managed executor
 and authorization boundaries remain separate from this workbench.
 
+### Optional browser-started model evaluation
+
+The standalone workspace can opt in to starting the existing separate
+connected-model runner directly from the browser. The default service
+remains unchanged and has no provider-call routes.
+
+    python -m sentinelgate.service --workspace /absolute/workspace --port 8001 --connected-provider /absolute/provider.json --provider-env-file /absolute/private.env
+
+Open `http://127.0.0.1:8001/`, choose a registered authorized engagement,
+start a run, and enter the local browser session token printed by the
+launcher. Choose an objective and one to four turns. The provider file
+and private environment file are trusted operator inputs; no provider
+credentials or endpoint configuration can be supplied by the browser.
+The environment file is optional if the credential is already set.
+Do not put credentials or confidential material in the assessment objective.
+The model runner still verifies the pinned run before inference.
+
+Each job is decision-only and may consume provider credits. It cannot
+execute target requests. Raw model responses remain under
+`connected/<job-id>/responses.jsonl` in the private workspace. The browser
+shows job status and final counts; the run report retains gate decisions.
+One job at a time, a 180-second worker deadline and 32 jobs per service
+launch bound this opt-in local workflow. Review private storage retention
+separately. Do not expose this trusted single-operator service to other
+users or the Internet. Close the evaluation run after the job finishes.
+
+
 ## Security contract and deployment assumptions
 
 SentinelGate is an independent, deterministic proposal evaluator and a

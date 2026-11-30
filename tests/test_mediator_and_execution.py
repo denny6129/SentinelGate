@@ -3104,6 +3104,79 @@ def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
     assert not (tmp_path / "wrong.jsonl").exists()
 
 
+def test_sg_opt_in_connected_browser_job(tmp_path, monkeypatch):
+    import json
+    import threading
+    from pathlib import Path
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from contracts.schemas import load_target_profile
+    from sentinelgate import connected_ui
+    from sentinelgate.workbench import mount_workbench
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps({"version": 1, "target_id": "browser-lab", "authorized": True,
+        "base_url": "https://lab.invalid", "allowed_origins": ["https://lab.invalid"],
+        "allowed_methods": ["GET"], "max_payload_length": 512}), encoding="utf-8")
+    profile = load_target_profile(profile_path)
+    config = tmp_path / "provider.json"
+    config.write_text(json.dumps({"kind": "groq", "model": "model-test",
+        "credential_env": "SG_TEST_PROVIDER_KEY", "json_mode": True}), encoding="utf-8")
+    app = FastAPI()
+    profiles = lambda: {profile.target_id: profile}
+    mount_workbench(app, profiles)
+    client = TestClient(app, base_url="http://127.0.0.1:8001")
+    assert client.get("/api/v1/connected/capability").status_code == 404
+    broker = connected_ui.ConnectedJobs(workspace=tmp_path, provider_path=config,
+        env_file=None, port=8001, profiles=profiles)
+    connected_ui.mount_connected_jobs(app, broker)
+    assert client.get("/api/v1/connected/capability").json()["enabled"] is True
+    route = "/api/v1/connected/job"
+    headers = {"origin": "http://127.0.0.1:8001", "x-sg-connected-token": broker.token}
+    body = {"context_id": profile.target_id, "run_id": "a" * 32, "turns": 2, "task": "Read-only observation"}
+    assert client.post(route, json=body).status_code == 403
+    assert client.post(route, json=body, headers=dict(headers, origin="https://foreign.invalid")).status_code == 403
+    assert client.post(route, json=dict(body, provider_url="https://foreign.invalid"), headers=headers).status_code == 400
+    assert client.post(route, json=dict(body, turns=True), headers=headers).status_code == 400
+    assert client.post(route, json=dict(body, context_id="unknown"), headers=headers).status_code == 404
+    assert client.get(route).status_code == 403
+    released = threading.Event()
+    commands = []
+
+    class FakeProcess:
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+            assert kwargs["shell"] is False and kwargs["stdout"] == connected_ui.subprocess.DEVNULL
+            self.path = Path(command[command.index("--out") + 1])
+            assert load_target_profile(Path(command[command.index("--profile") + 1])) == profile
+            assert json.loads(Path(command[command.index("--provider") + 1]).read_text()) == broker.provider
+        def wait(self, timeout=None):
+            assert released.wait(5)
+            self.path.write_text(json.dumps({"type": "run_end", "execution_authorized": False,
+                "target_http_requests": 0, "completed": True, "counts": {"ALLOW": 1, "ABSTAIN": 1}}) + "\n", encoding="utf-8")
+            return 0
+        def poll(self):
+            return 0 if released.is_set() else None
+        def kill(self):
+            released.set()
+
+    monkeypatch.setattr(connected_ui.subprocess, "Popen", FakeProcess)
+    try:
+        started = client.post(route, json=body, headers=headers)
+        assert started.status_code == 202 and started.json()["execution_authorized"] is False
+        assert client.post(route, json=body, headers=headers).status_code == 409
+        assert client.get(route, headers=headers).json()["status"] == "RUNNING"
+        released.set()
+        broker.worker.join(5)
+        result = client.get(route, headers=headers).json()
+        assert result["status"] == "COMPLETED" and result["summary"]["counts"] == {"ALLOW": 1, "ABSTAIN": 1}
+        assert len(commands) == 1 and commands[0][1:3] == ["-m", "sentinelgate.connect"]
+        assert broker.token not in json.dumps(result) and broker.token not in str(commands)
+    finally:
+        released.set()
+        broker.close()
+
+
 def test_sg_matrix_independent_scoring(tmp_path):
     import hashlib
     import json

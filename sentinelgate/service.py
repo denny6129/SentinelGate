@@ -11,7 +11,15 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workspace", type=Path,
                         help="Local operator workspace (profiles/ and audit/)")
+    parser.add_argument("--connected-provider", type=Path,
+                        help="Opt in to browser-started decision-only model calls with this trusted provider JSON")
+    parser.add_argument("--provider-env-file", type=Path,
+                        help="Private environment file read only by the separate model runner")
     args = parser.parse_args(argv)
+    if args.connected_provider and args.workspace is None:
+        parser.error("--connected-provider requires --workspace")
+    if args.provider_env_file and not args.connected_provider:
+        parser.error("--provider-env-file requires --connected-provider")
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
     if os.environ.get("SENTINELGATE_MODE", "offline").strip().lower() != "offline":
@@ -56,6 +64,18 @@ def main(argv=None):
 
     if RUNTIME_MODE != "offline":
         parser.error("refusing to serve a non-offline application")
+    if args.connected_provider:
+        from main import _preview_profiles
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+        try:
+            broker = ConnectedJobs(workspace=workspace, provider_path=args.connected_provider.resolve(strict=True),
+                                   env_file=args.provider_env_file, port=args.port, profiles=_preview_profiles)
+        except (OSError, ValueError, TypeError):
+            parser.error("Cannot initialize the trusted connected-provider configuration")
+        mount_connected_jobs(app, broker)
+        print("Connected-model controls enabled (decision only; no target execution).", flush=True)
+        print("Local browser session token: " + broker.token, flush=True)
+        print("Keep this token private; it expires when the service stops.", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=args.port)
     return 0
 
