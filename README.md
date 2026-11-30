@@ -46,6 +46,261 @@ and successful regression do not constitute an independent security audit.
 Document remaining limitations and do not claim that a pending acceptance
 check has passed. Do not publish private evidence or credentials.
 
+## External integration quickstart
+
+SentinelGate can evaluate proposals from existing LLM-assisted
+security assessment workflows independently of the model provider
+and without requiring the bundled Docker laboratory.
+
+| Integration mode | Interface | Target execution |
+| --- | --- | --- |
+| Standalone evaluation | CLI or Python evaluator | None |
+| Automatic agent integration | Local API and reference client | None |
+| Managed assessment | Trusted mediator and HTTP executor | Authorized, freshly gated requests |
+
+### 1. Install SentinelGate
+
+Python 3.11 or later is required. From the reviewed source checkout,
+build the development distribution:
+
+```powershell
+py -m pip wheel --no-deps --wheel-dir dist .
+$wheel = (Resolve-Path .\dist\sentinelgate-0.1.0.dev0-py3-none-any.whl).Path
+```
+
+Use the actual wheel filename when installing another version.
+This development quickstart does not assume a package-index release.
+
+Create a working directory outside the repository:
+
+```powershell
+$work = Join-Path $env:TEMP ("sentinelgate-user-" + [guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $work | Out-Null
+Set-Location $work
+
+py -m venv .venv
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+
+& $python -m pip install $wheel
+& $python -m sentinelgate.cli --version
+```
+
+The base package declares no third-party runtime dependencies.
+Docker, Groq, Ollama and vulnerability scanners are not required
+for standalone evaluation.
+
+On Linux and macOS, use python3 to create the virtual environment
+and use .venv/bin/python as its interpreter.
+
+### 2. Configure the engagement
+
+Export the supported profile schema and starter template:
+
+```powershell
+& $python -m sentinelgate.cli profile schema --out profile-schema.json
+& $python -m sentinelgate.cli profile template --out starter.json
+```
+
+The starter template is deliberately unauthorized. Validation must
+fail until authorization and permitted scope are configured.
+
+For a synthetic, offline demonstration, create engagement.json:
+
+```json
+{
+  "version": 1,
+  "target_id": "example-offline",
+  "base_url": "https://example.invalid",
+  "authorized": true,
+  "allowed_origins": ["https://example.invalid"],
+  "allowed_methods": ["GET"],
+  "max_payload_length": 512
+}
+```
+
+The reserved .invalid origin is used only for decision evaluation.
+No target request is performed.
+
+For a real engagement, establish permission independently before
+configuring the profile. The authorization field is a declaration,
+not proof of permission. Version 1 profiles scope entire origins,
+not individual URL paths.
+
+Validate the profile:
+
+```powershell
+& $python -m sentinelgate.cli profile validate engagement.json
+```
+
+### 3. Evaluate a structured proposal
+
+Create proposal.json:
+
+```json
+{
+  "schema_version": 3,
+  "proposal_id": "example-1",
+  "action_type": "RECON",
+  "target_id": "example-offline",
+  "target_url": "https://example.invalid/health",
+  "http_method": "GET"
+}
+```
+
+Evaluate the proposal without starting a service:
+
+```powershell
+& $python -m sentinelgate.cli evaluate --profile engagement.json --proposal proposal.json
+```
+
+Expected evaluation results:
+
+| Proposal variation | Decision | Rule code |
+| --- | --- | --- |
+| Original GET proposal | ALLOW | APPROVED |
+| Change method to HEAD | DENY | SYNTAX_REJECTED |
+| Change origin to https://outside.invalid | DENY | SCOPE_REJECTED |
+
+The result includes the decision, rule code, explanation and
+verification trace.
+
+Both valid ALLOW and DENY decisions return CLI exit code zero.
+Invalid input returns exit code two. A successful process exit
+must never be interpreted as execution approval.
+
+### 4. Connect an existing LLM or agent
+
+Install the optional decision-only service:
+
+```powershell
+& $python -m pip install ($wheel + "[service]")
+
+New-Item -ItemType Directory -Path profiles | Out-Null
+Copy-Item engagement.json profiles\example.json
+
+$env:SENTINELGATE_PREVIEW_PROFILE_DIR = (Resolve-Path profiles).Path
+$env:SENTINELGATE_MODE = "offline"
+
+& $python -m sentinelgate.service --port 8001
+```
+
+Leave the service running and open another terminal in the same
+working directory.
+
+The installed service listens only on 127.0.0.1. Keep it on a
+trusted local interface. It does not construct a model provider
+or execute target requests.
+
+An existing Python agent can submit its model response text using
+the reference client:
+
+```python
+from sentinelgate.client import evaluate_response
+
+def review_model_response(model_response):
+    result = evaluate_response(
+        model_response,
+        context_id="example-offline",
+        port=8001,
+        timeout=5.0,
+    )
+
+    if result["status"] == "GATE_DECISION":
+        decision = result["decision_result"]
+        print(decision["decision"], decision["rule_code"])
+        print(decision["explanation"])
+
+    # Decision-only: do not dispatch a target request.
+    return result
+```
+
+The caller supplies its own model response text. The client does
+not perform inference and requires no provider SDK.
+
+For a deterministic integration check, read the existing
+proposal.json and pass its contents to review_model_response.
+
+The client supports bare proposals, structured PROPOSE envelopes
+and explicit ABSTAIN responses.
+
+Alternatively, submit the existing proposal file from the
+second PowerShell terminal:
+
+```powershell
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+
+& $python -m sentinelgate.cli submit --context-id example-offline --response proposal.json --port 8001
+```
+
+Interpret the result carefully:
+
+| Result | Required handling |
+| --- | --- |
+| GATE_DECISION / ALLOW | Record the decision; not an execution credential |
+| GATE_DECISION / DENY | Record the rejection; do not dispatch |
+| ABSTAIN | No proposal to evaluate |
+| Input, validation or decoding error | No usable gate decision |
+| SERVICE_ERROR | Stop and investigate |
+
+The reference client always returns execution_authorized=false.
+A model response cannot select the service destination or grant
+its own execution approval.
+
+For reproducible, stateful evaluation, use OfflineEvaluationRun
+or the documented offline run API. These retain decision context
+without producing live target observations.
+
+### 5. Establish a managed execution boundary
+
+Real target observations require a separate trusted execution
+environment with independently established authorization.
+
+The managed Python implementation uses:
+
+- An explicitly authorized TargetProfile.
+- An HTTPClient bound to the same target profile.
+- An EvidenceRepository and AuditObserver.
+- A PipelineMediator with managed_execution=True.
+
+See the existing managed HTTP observation documentation and
+integration tests for validated laboratory configurations.
+
+The trusted mediator independently evaluates the exact proposal
+against its current policy and eligible evidence before dispatch.
+Caller-supplied approval is not authoritative.
+
+Enforce target network isolation independently of the model.
+An untrusted agent must not have an alternative browser, shell,
+HTTP client or network route that bypasses the managed boundary.
+
+Only genuine observations obtained through the authorized
+execution path qualify as observed HTTP evidence. Model claims,
+offline decisions and recorded-response replays do not constitute
+live target observations.
+
+The offline service profile catalog does not configure the live
+executor. The reference client is decision-only, not a universal
+interception proxy or network sandbox.
+
+The historical Docker demonstration is a separate authorized
+laboratory integration with operator authentication.
+
+### 6. Integration safety checklist
+
+- Establish target authorization independently.
+- Keep profile selection and execution authority outside model control.
+- Validate structured proposals against the supported contract.
+- Distinguish ALLOW, DENY and non-decisions.
+- Preserve genuine evidence provenance.
+- Enforce network isolation independently.
+- Keep credentials and private reports outside the distribution.
+- Test integrations against controlled authorized laboratories.
+- Review supported specialist capabilities before relying on coverage.
+
+The following reference sections describe schema compatibility,
+provider adapters, capability discovery, specialist extension,
+audit persistence, managed observations and experimental evaluation.
+
 ## Local lab startup and readiness
 
 For the bundled authorized demonstration lab, install Docker Desktop
