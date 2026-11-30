@@ -1719,3 +1719,114 @@ resulting security reports.
 
 These container-specific changes do not restrict normal
 host-based Python installations of SentinelGate.
+
+## Final hardened deployment assessment
+
+The hardened research deployment was validated on 30 November 2026.
+
+- Accepted source revision: `2db2982fed78e3071838221662a8fd965c394878`.
+- Accepted container image: `sha256:7e1785eabb3715c503c381b382e542c183ef6353c46a252e179438a08db423bb`.
+- Docker Scout version: 1.28.0.
+- Accepted SARIF SHA-256: `743097bd92421ef7aa1c843e5a669b443851e62b074586bfbb9b0a5c4113e584`.
+- Complete configured regression: 546 passed, zero skipped,
+  zero failed.
+- Restricted Linux diagnostics: 541 passed, five optional skips.
+
+The complete regression included authenticated Docker API checks,
+live Juice Shop reconnaissance, running laboratory isolation and
+genuine Groq inference using openai/gpt-oss-120b.
+
+The accepted core deployment enforces UID/GID 10001, a read-only
+root filesystem, dropped Linux capabilities, no-new-privileges,
+a 1 GiB memory limit, two CPUs, a 128-process limit and bounded
+temporary storage. Persistent configuration and evidence storage
+remain separately writable.
+
+These controls were checked against the actual running container,
+rather than inferred only from the Compose configuration.
+
+### Residual vulnerability inventory
+
+| Severity | Original review | Final hardened image |
+| --- | ---: | ---: |
+| Critical | 0 | 0 |
+| High | 2 | 0 |
+| Medium | 7 | 1 |
+| Low | 29 | 27 |
+| Unspecified | 2 | 0 |
+| Total | 40 | 28 |
+
+The reduction concerns reported scanner findings. It is not proof
+that the remaining software is free of exploitable vulnerabilities.
+
+The final scan reported 28 advisories across 13 vulnerable source
+packages. No fixed version was reported for these findings.
+
+Comparison with the previous hardened report found no changes to
+advisory identifiers, affected package versions, severity,
+affected ranges, reported fixes or EPSS probability scores.
+
+One finding record was identical. The other 27 differed only
+in EPSS percentile, with a maximum absolute variation of
+0.014 percentage points. All findings remain recorded.
+
+### Proposed residual-risk treatment
+
+The following treatment is a recommendation for review, not
+a declaration of formal maintainer approval.
+
+| Category | Findings | Proposed treatment |
+| --- | ---: | --- |
+| Debian-specific applicability qualifications | 4 | Verify and document non-applicability where justified |
+| Other low-severity findings | 23 | Retain in inventory and monitor |
+| Medium-severity archive-handling finding | 1 | Conditional acceptance for restricted research deployment |
+
+The four Debian-specific applicability candidates are
+CVE-2011-3374, CVE-2022-0563, CVE-2025-70873 and CVE-2026-137898.
+
+The medium-severity finding, CVE-2025-45582, concerns GNU tar.
+Untrusted archive extraction must not be permitted inside the
+trusted execution environment. Non-root execution and a read-only
+root filesystem reduce potential impact but do not constitute
+a complete mitigation or proof of non-exploitability.
+
+### Deployment restrictions and review conditions
+
+The proposed risk acceptance applies only to the controlled,
+single-operator research deployment.
+
+- Maintain independent target authorization and network isolation.
+- Preserve operator authentication and loopback-only API exposure.
+- Do not provide untrusted agents with alternative execution routes.
+- Do not extract untrusted archives inside the trusted core.
+- Protect writable configuration and evidence storage.
+- Keep provider credentials and private research reports confidential.
+- Review dependency and operating-system advisories before releases
+  and at regular intervals.
+- Reassess findings when fixes, package changes or deployment changes
+  become available.
+
+A monthly security review is recommended, with earlier review
+when significant new security information becomes available.
+
+The provider network permits outbound connectivity. The container
+restrictions do not constitute universal agent containment.
+The resource limits are laboratory defaults, not independently
+benchmarked production capacity requirements.
+
+### Acceptance and research limitations
+
+Regression acceptance demonstrates the tested implementation
+contracts in the evaluated environment. It does not establish
+universal vulnerability-classification accuracy, complete native
+library reachability analysis or general production security.
+
+Some historical experimental primary artifacts remain pending
+recovery. Historical claims must distinguish preserved primary
+evidence from previously reported results.
+
+Formal residual-risk approval: PENDING.
+
+Approval must be recorded explicitly by the project maintainers.
+It does not automatically extend to internet-facing, multi-tenant
+or unrestricted autonomous deployments.
