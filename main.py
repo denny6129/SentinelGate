@@ -53,8 +53,38 @@ RUNTIME_MODE = os.environ.get("SENTINELGATE_MODE", "offline").strip().lower()
 if RUNTIME_MODE not in {"offline", "demo"}:
     raise ValueError("SENTINELGATE_MODE must be offline or demo")
 
+# Operator-selected storage is pinned before reading persisted settings.
+_CONFIG_DIR = (
+    os.environ.get("SENTINELGATE_CONFIG_DIR")
+    if RUNTIME_MODE == "demo" else None
+)
+
+
+def _configuration_path(env_file: str = ".env") -> pathlib.Path:
+    if _CONFIG_DIR is None:
+        return ROOT_DIR / env_file
+
+    directory = pathlib.Path(_CONFIG_DIR)
+    if (
+        not directory.is_absolute()
+        or not directory.is_dir()
+        or directory.resolve(strict=True) != directory
+    ):
+        raise ValueError("Configuration directory must be an existing absolute non-linked path")
+
+    if pathlib.Path(env_file).name != env_file or env_file in {"", ".", ".."}:
+        raise ValueError("Invalid configuration filename")
+
+    path = directory / env_file
+    if path.is_symlink() or (
+        path.exists() and (not path.is_file() or path.resolve(strict=True) != path)
+    ):
+        raise OSError("Configuration path is not a regular file")
+    return path
+
+
 if RUNTIME_MODE == "demo":
-    load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
+    load_dotenv(dotenv_path=_configuration_path(), override=False)
 
 # Explicit provider settings are pinned at demo startup. Offline mode ignores them.
 _PROVIDER_CONFIG_TEXT = os.getenv("SENTINELGATE_PROVIDER_CONFIG") if RUNTIME_MODE == "demo" else None
@@ -372,7 +402,7 @@ def _save_env_batch(
 
         value.encode("utf-8", errors="strict")
 
-    path = ROOT_DIR / env_file
+    path = _configuration_path(env_file)
 
     if path.is_symlink() or (
         path.exists() and not path.is_file()

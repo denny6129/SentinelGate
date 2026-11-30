@@ -1931,6 +1931,58 @@ def test_sg_atomic_configuration_file(tmp_path, monkeypatch):
     assert path.read_bytes() == invalid_file
 
 
+def test_sg_separate_configuration_directory(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from dotenv import dotenv_values
+
+    source = Path(main.__file__).resolve().parent
+    application = tmp_path / "application"
+    application.mkdir()
+    state = tmp_path / "configuration"
+    state.mkdir()
+    legacy = application / ".env"
+    legacy.write_text("LLM_MODEL=legacy-model\n", encoding="utf-8")
+    monkeypatch.setattr(main, "ROOT_DIR", application)
+    monkeypatch.setattr(main, "_CONFIG_DIR", str(state))
+
+    settings = {"LLM_PROVIDER_MODE": "mock", "LLM_MODEL": "state-model"}
+    main._save_env_batch(settings)
+    assert dotenv_values(state / ".env") == settings
+    assert legacy.read_text(encoding="utf-8") == "LLM_MODEL=legacy-model\n"
+    assert list(state.iterdir()) == [state / ".env"]
+
+    for invalid in ("", "relative", str(tmp_path / "missing"), str(legacy)):
+        monkeypatch.setattr(main, "_CONFIG_DIR", invalid)
+        with pytest.raises(ValueError):
+            main._save_env_batch({"LLM_MODEL": "must-not-persist"})
+    assert dotenv_values(state / ".env") == settings
+    assert legacy.read_text(encoding="utf-8") == "LLM_MODEL=legacy-model\n"
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith((
+        "SENTINELGATE_", "SG_", "LLM_", "OPENAI_", "GROQ_", "TARGET_", "AUDIT_"
+    ))}
+    env.update({"PYTHONPATH": str(source), "SENTINELGATE_MODE": "demo",
+                "SENTINELGATE_CONFIG_DIR": str(state),
+                "AUDIT_LOG_DIR": str(tmp_path / "audit")})
+
+    def child(code):
+        result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
+                                env=env, capture_output=True, text=True, timeout=45)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    child("import main, os; assert os.environ['LLM_MODEL'] == 'state-model'; "
+          "assert main.get_gui_status()['provider_mode'] == 'mock'")
+    env["LLM_MODEL"] = "operator-model"
+    child("import main, os; assert os.environ['LLM_MODEL'] == 'operator-model'")
+    env.update({"SENTINELGATE_MODE": "offline", "SENTINELGATE_CONFIG_DIR": "invalid"})
+    env.pop("LLM_MODEL")
+    child("import main, os; assert main.RUNTIME_MODE == 'offline'; "
+          "assert 'LLM_MODEL' not in os.environ; assert main.mediator is None")
+
+
 def test_sg_atomic_configuration_failure_preserves_runtime(
     tmp_path, monkeypatch, sg_operator_headers
 ):
