@@ -2140,3 +2140,15 @@ A consistent failed provider job is still a valid record of a failure; check
 `completed` separately from `internally_consistent`. This is not a digital
 signature, provider attestation, independent network measurement, or proof
 of historical rule correctness. No model or target calls are made.
+
+### Review separately managed audit files in the workspace
+
+In **Managed evidence**, select individual JSON audit records produced by the
+managed mediator (for example the `evidence_*.json` files in a private local
+acceptance run). The browser displays a bounded metadata-only preview for
+executed, rejected and failed execution records. Imports are unverified, are
+not deduplicated, do not change run metrics, and are not registered or persisted.
+No file contents are uploaded; no network execution or authorization is added.
+Response bodies, payloads, endpoints and rejection explanations are omitted.
+A malformed or oversized selection is rejected as a whole; the previous
+preview is cleared. Clear the preview or close the tab when finished.

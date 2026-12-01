@@ -7752,3 +7752,34 @@ def test_sg_connected_journal_verification(tmp_path, capsys):
     save(rows)
     with pytest.raises(ValueError):
         verify_connected_report(path)
+
+
+def test_sg_managed_evidence_review_is_separate_from_offline_run_api():
+    from html.parser import HTMLParser
+    from sentinelgate.workbench import serve_workbench, SCRIPT
+
+    class Controls(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.ids = {}
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if attrs.get("id", "").startswith("managed-"):
+                assert attrs["id"] not in self.ids
+                self.ids[attrs["id"]] = (tag, attrs)
+
+    response = serve_workbench()
+    parser = Controls()
+    parser.feed(response.body.decode("utf-8"))
+    assert set(parser.ids) == {"managed-evidence", "managed-files", "managed-import",
+                               "managed-clear", "managed-status", "managed-result"}
+    assert parser.ids["managed-files"][1]["type"] == "file"
+    assert parser.ids["managed-import"][1]["type"] == "button"
+    assert parser.ids["managed-clear"][1]["type"] == "button"
+    assert "Imported · unverified" in response.body.decode("utf-8")
+    assert "IMPORTED_UNVERIFIED" in SCRIPT
+    import base64
+    import hashlib
+    digest = base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode()
+    assert f"script-src 'sha256-{digest}'" in response.headers["content-security-policy"]

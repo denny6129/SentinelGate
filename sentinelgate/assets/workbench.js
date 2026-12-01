@@ -4,6 +4,20 @@ const $=id=>document.getElementById(id);
 
 // Display preferences only: no credentials, user input, or report data are persisted or translated.
 const italian={
+  "Managed evidence": "Evidenze gestite",
+  "05 / Managed evidence": "05 / Evidenze gestite",
+  "Review managed observations": "Esamina osservazioni gestite",
+  "Imported · unverified": "Importato · non verificato",
+  "Choose individual managed audit JSON files from a separately authorized assessment. Files stay in this browser tab; nothing is uploaded, executed, or registered as evidence.": "Seleziona singoli file JSON di audit gestito da una valutazione autorizzata separatamente. I file restano in questa scheda; nulla viene caricato, eseguito o registrato come evidenza.",
+  "Managed audit files (JSON)": "File di audit gestito (JSON)",
+  "Review selected files": "Esamina file selezionati",
+  "Clear imported review": "Cancella revisione importata",
+  "No imported records.": "Nessun record importato.",
+  "Imported records are not verified observations. Review does not establish authenticity, scope compliance, or permission to execute. The live run metrics remain unchanged.": "I record importati non sono osservazioni verificate. La revisione non attesta autenticità, conformità all’ambito o permesso di eseguire. Le metriche della sessione rimangono invariate.",
+  "Only record metadata is displayed. Response bodies, payloads, endpoints and rejection explanations are omitted. Limit: 24 files, 2 MiB each, 8 MiB total.": "Sono visualizzati solo i metadati dei record. Corpi delle risposte, payload, endpoint e motivi dei rifiuti sono omessi. Limite: 24 file, 2 MiB ciascuno, 8 MiB totali.",
+  "Imported record metadata (unverified).": "Metadati dei record importati (non verificati).",
+  "Import rejected. Select supported managed audit JSON files within the stated limits.": "Importazione rifiutata. Seleziona file JSON di audit gestito supportati entro i limiti indicati.",
+
   "Unlock workspace": "Sblocca area di lavoro",
   "This local session protects engagement policies, model jobs and evaluation reports.": "Questa sessione locale protegge le politiche di autorizzazione, le attività del modello e i rapporti.",
   "Session token from the service terminal": "Token di sessione dal terminale del servizio",
@@ -420,6 +434,55 @@ async function revealWorkspace(){$('login-screen').hidden=true;$('workspace-navi
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();$('login-submit').disabled=true;workspaceToken=$('connected-token').value.trim();try{const result=loginRequired?await request('/api/v1/workspace/session'):await connectedRequest('GET',undefined,'/api/v1/connected/providers');if(loginRequired&&result.authenticated!==true)throw new Error('Authentication failed');$('connected-token').value='';await revealWorkspace();}catch(e){workspaceToken='';$('connected-token').value='';text('login-status','Unable to unlock: '+e.message);$('connected-token').focus();}finally{$('login-submit').disabled=false;}});
 $('signout').addEventListener('click',()=>{workspaceToken='';location.reload();});
 async function discover(){try{const a=await fetch('/api/v1/workspace/capability',{cache:'no-store'});if(a.ok){const cap=await a.json();loginRequired=cap.login_required===true;}else if(a.status!==404)throw new Error('Workspace discovery unavailable');const r=await fetch('/api/v1/connected/capability',{cache:'no-store'});if(r.ok){const cap=await r.json();if(cap.enabled===true){connectedEnabled=true;registrationEnabled=cap.registration_enabled===true;$('register-profile').hidden=!registrationEnabled;$('connected-panel').hidden=false;}}else if(r.status!==404)throw new Error('Provider discovery unavailable');if(loginRequired||connectedEnabled){$('login-form').hidden=false;text('login-status','Enter the current terminal token to begin.');$('connected-token').focus();}else await revealWorkspace();}catch(e){text('login-status',e.message+' · Reload this page to retry.');}}
+// Browser-only review of existing managed audit records. Never authorize or dispatch.
+function managedMetadata(record){
+  const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+  const label=value=>typeof value==='string'&&value.length>0&&value.length<=256&&!/[\u0000-\u001f\u007f]/.test(value);
+  const reject=()=>{throw new Error('Unsupported managed audit record');};
+  if(!object(record)||!['EXECUTED','REJECTED','EXECUTION_FAILED'].includes(record.status)||
+     ![record.action_id,record.proposal_id,record.target_id,record.timestamp].every(label)||
+     !Number.isFinite(Date.parse(record.timestamp)))reject();
+  const summary={status:record.status,target_id:record.target_id,proposal_id:record.proposal_id,
+    timestamp:record.timestamp,provenance:'IMPORTED_UNVERIFIED'};
+  if(record.status==='EXECUTED'){
+    const result=record.execution_result;
+    if(record.observed_http_response!==true||record.evidence_provenance!=='HTTP_RESPONSE'||
+       !label(record.evidence_id)||!label(record.http_method)||!object(result)||
+       !Number.isInteger(result.status_code)||result.status_code<100||result.status_code>599||
+       !Number.isSafeInteger(record.response_length)||record.response_length<0||
+       result.response_length!==record.response_length)reject();
+    return {...summary,evidence_id:record.evidence_id,http_method:record.http_method,
+      reported_status_code:result.status_code,reported_response_length:record.response_length};
+  }
+  if(!label(record.failed_stage)||Object.hasOwn(record,'evidence_id')||Object.hasOwn(record,'execution_result')||
+     (Object.hasOwn(record,'observed_http_response')&&record.observed_http_response!==false)||
+     (Object.hasOwn(record,'evidence_provenance')&&record.evidence_provenance!=='NONE'))reject();
+  if(record.status==='EXECUTION_FAILED'&&(record.observed_http_response!==false||record.evidence_provenance!=='NONE'))reject();
+  return {...summary,failed_stage:record.failed_stage};
+}
+async function readManagedMetadata(files){
+  const selected=Array.from(files);
+  if(!selected.length||selected.length>24||selected.some(f=>!Number.isSafeInteger(f.size)||f.size<1||f.size>2097152)||
+     selected.reduce((total,f)=>total+f.size,0)>8388608)throw new Error('Import limit');
+  const summaries=[];
+  for(const file of selected)summaries.push(managedMetadata(JSON.parse(await file.text())));
+  return summaries;
+}
+$('managed-import').addEventListener('click',async()=>{
+  const input=$('managed-files'),button=$('managed-import'),clear=$('managed-clear');
+  input.disabled=button.disabled=clear.disabled=true;
+  text('managed-result','No imported records.');text('managed-status','No imported records.');
+  try{
+    const rows=await readManagedMetadata(input.files);
+    text('managed-result',pretty({provenance:'IMPORTED_UNVERIFIED',record_count:rows.length,records:rows}));
+    text('managed-status','Imported record metadata (unverified).');
+  }catch(e){text('managed-status','Import rejected. Select supported managed audit JSON files within the stated limits.');}
+  finally{input.value='';input.disabled=button.disabled=clear.disabled=false;}
+});
+$('managed-clear').addEventListener('click',()=>{
+  $('managed-files').value='';text('managed-status','No imported records.');text('managed-result','No imported records.');
+});
+
 initPreferences();
 discover();
 setInterval(()=>{connectedControls();if(connectedRunning)connectedRefresh();},2000);
