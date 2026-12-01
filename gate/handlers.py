@@ -631,6 +631,61 @@ def _policy_digest(policy: GatePolicyConfig) -> str:
     return _digest(canonical)
 
 
+def describe_assessment_contract(profile: TargetProfile) -> dict:
+    """Describe configured assessment boundaries; never grant execution authority.
+
+    This is an operator-facing snapshot, not an action verdict or a network
+    readiness check. The selected profile and normal gate remain authoritative.
+    """
+    from contracts.schemas import target_profile_schema
+    from gate.passive_verification import PASSIVE_VERSION, list_passive_checks
+    from gate.taxonomy import describe_capabilities
+
+    if type(profile) is not TargetProfile or type(profile.authorized) is not bool:
+        raise ValueError("Explicit target profile required")
+    config = GatePolicyConfig.from_profile(profile)
+    base = TargetProfile._scope_origin(profile.base_url)
+    origins = {TargetProfile._scope_origin(value) for value in config.allowed_origins}
+    if base is None or None in origins or base not in origins:
+        raise ValueError("Assessment requires exact origin scope, including the base origin")
+    for origin in origins:
+        parts = urlsplit(origin)
+        if (parts.hostname not in config.allowed_hosts
+                or parts.scheme not in config.allowed_schemes
+                or parts.port not in config.allowed_ports):
+            raise ValueError("Assessment origin contradicts the gate policy")
+    methods = target_profile_schema()["properties"]["allowed_methods"]["items"]["enum"]
+    if (not config.allowed_methods or not config.allowed_methods <= set(methods)
+            or type(config.max_payload_length) is not int or config.max_payload_length <= 0):
+        raise ValueError("Invalid assessment method or payload boundary")
+
+    return {
+        "format_version": 1,
+        "proposal_schema_version": SCHEMA_VERSION,
+        "target_id": config.target_id,
+        "authorization_declared": profile.authorized,
+        "execution_authorized": False,
+        "scope": {
+            "kind": "exact_origin",
+            "base_origin": base,
+            "allowed_origins": sorted(origins),
+            "allowed_methods": sorted(config.allowed_methods),
+            "allowed_header_names": sorted(config.allowed_header_names),
+            "max_payload_length": config.max_payload_length,
+            "allowed_ip_cidrs": sorted(profile.allowed_ip_cidrs),
+        },
+        "gate_policy_digest": _policy_digest(config),
+        "capabilities": describe_capabilities(StrategyRegistry.list_plugin_ids()),
+        "passive_checks": {
+            "version": PASSIVE_VERSION,
+            "checks": [asdict(check) for check in list_passive_checks()],
+        },
+        "offline_target_requests": False,
+        "per_action_gate_required": True,
+        "separate_execution_authorization_required": True,
+    }
+
+
 _STAGE_CODES = {
     "SyntacticSanityFilter": "SYNTAX_REJECTED",
     "NetworkScopeBoundaryFilter": "SCOPE_REJECTED",

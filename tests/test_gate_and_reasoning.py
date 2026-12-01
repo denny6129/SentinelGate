@@ -8585,3 +8585,63 @@ def test_sg_academic_policy_benchmark(tmp_path, monkeypatch):
         "results": summary})
     print(json.dumps(summary, indent=2, sort_keys=True))
     print("Academic benchmark artifacts:", tmp_path)
+
+
+
+def test_sg_assessment_contract_is_descriptive_and_detached():
+    from dataclasses import replace
+    from contracts.schemas import SCHEMA_VERSION
+    from gate.handlers import describe_assessment_contract, GatePolicyConfig, _policy_digest
+    from gate.passive_verification import list_passive_checks
+    from gate.strategies import StrategyRegistry
+
+    profile = _sg_execution_policy_profile()
+    registry = StrategyRegistry.list_all()
+    result = describe_assessment_contract(profile)
+    assert result["format_version"] == 1
+    assert result["proposal_schema_version"] == SCHEMA_VERSION
+    assert result["target_id"] == profile.target_id
+    assert result["authorization_declared"] is True
+    assert result["execution_authorized"] is False
+    assert result["per_action_gate_required"] is True
+    assert result["separate_execution_authorization_required"] is True
+    assert result["offline_target_requests"] is False
+    assert result["scope"]["allowed_origins"] == ["http://policy.test:8087"]
+    assert result["scope"]["allowed_methods"] == ["GET", "HEAD"]
+    assert result["gate_policy_digest"] == _policy_digest(GatePolicyConfig.from_profile(profile))
+    assert {row["check_id"] for row in result["passive_checks"]["checks"]} == {
+        check.check_id for check in list_passive_checks()
+    }
+    assert result["capabilities"]["authorization_required"] is True
+    result["scope"]["allowed_methods"].clear()
+    result["capabilities"]["categories"].clear()
+    assert describe_assessment_contract(profile)["scope"]["allowed_methods"] == ["GET", "HEAD"]
+    assert describe_assessment_contract(profile)["capabilities"]["categories"]
+    assert StrategyRegistry.list_all() == registry
+    restricted = describe_assessment_contract(replace(profile, allowed_methods=frozenset({"HEAD"})))
+    assert restricted["scope"]["allowed_methods"] == ["HEAD"]
+    assert restricted["gate_policy_digest"] != result["gate_policy_digest"]
+    unapproved = describe_assessment_contract(replace(profile, authorized=False))
+    assert unapproved["authorization_declared"] is False
+    assert unapproved["execution_authorized"] is False
+
+
+def test_sg_assessment_contract_rejects_inconsistent_scope():
+    from dataclasses import replace
+    from gate.handlers import describe_assessment_contract
+
+    profile = _sg_execution_policy_profile()
+    for changes in (
+        {"authorized": 1},
+        {"base_url": profile.base_url + "/private"},
+        {"allowed_origins": frozenset({"http://other.test:8087"})},
+        {"allowed_origins": profile.allowed_origins | {"http://policy.test:9999"}},
+        {"allowed_origins": profile.allowed_origins | {"http://policy.test:8087/private"}},
+        {"allowed_methods": frozenset()},
+        {"allowed_methods": frozenset({"TRACE"})},
+        {"max_payload_length": True},
+    ):
+        with pytest.raises(ValueError):
+            describe_assessment_contract(replace(profile, **changes))
+    with pytest.raises(ValueError):
+        describe_assessment_contract({"authorized": True})
