@@ -2152,3 +2152,12 @@ No file contents are uploaded; no network execution or authorization is added.
 Response bodies, payloads, endpoints and rejection explanations are omitted.
 A malformed or oversized selection is rejected as a whole; the previous
 preview is cleared. Clear the preview or close the tab when finished.
+
+New managed audit records also retain the proposal fingerprint, managed execution
+context fingerprint and gate decision. Load an offline server report before
+importing the records to compare exact proposal fingerprints and decisions within
+the same target ID. Association is a snapshot comparison, not proof of authenticity,
+policy equivalence, or execution; the two context fingerprints use distinct
+formats. Legacy records without bindings remain unbound. Conflicting journal
+decisions and unavailable or inconsistent reports are not treated as matches.
+No imported records are registered, uploaded or used for authorization.

@@ -13,7 +13,7 @@ const italian={
   "Review selected files": "Esamina file selezionati",
   "Clear imported review": "Cancella revisione importata",
   "No imported records.": "Nessun record importato.",
-  "Imported records are not verified observations. Review does not establish authenticity, scope compliance, or permission to execute. The live run metrics remain unchanged.": "I record importati non sono osservazioni verificate. La revisione non attesta autenticità, conformità all’ambito o permesso di eseguire. Le metriche della sessione rimangono invariate.",
+  "Imported records are not verified observations. Review does not establish authenticity, scope compliance, or permission to execute. The live run metrics remain unchanged. If a server report is loaded, import compares proposal digests and recorded decisions against that report snapshot. A match does not establish execution, policy equivalence, or record authenticity.": "I record importati non sono osservazioni verificate. La revisione non attesta autenticità, conformità all’ambito o permesso di eseguire. Le metriche della sessione rimangono invariate. Se un rapporto server e caricato, il confronto riguarda le impronte delle proposte e le decisioni registrate nel rapporto. Una corrispondenza non dimostra esecuzione, equivalenza delle politiche o autenticita.",
   "Only record metadata is displayed. Response bodies, payloads, endpoints and rejection explanations are omitted. Limit: 24 files, 2 MiB each, 8 MiB total.": "Sono visualizzati solo i metadati dei record. Corpi delle risposte, payload, endpoint e motivi dei rifiuti sono omessi. Limite: 24 file, 2 MiB ciascuno, 8 MiB totali.",
   "Imported record metadata (unverified).": "Metadati dei record importati (non verificati).",
   "Import rejected. Select supported managed audit JSON files within the stated limits.": "Importazione rifiutata. Seleziona file JSON di audit gestito supportati entro i limiti indicati.",
@@ -435,6 +435,28 @@ $('login-form').addEventListener('submit',async e=>{e.preventDefault();$('login-
 $('signout').addEventListener('click',()=>{workspaceToken='';location.reload();});
 async function discover(){try{const a=await fetch('/api/v1/workspace/capability',{cache:'no-store'});if(a.ok){const cap=await a.json();loginRequired=cap.login_required===true;}else if(a.status!==404)throw new Error('Workspace discovery unavailable');const r=await fetch('/api/v1/connected/capability',{cache:'no-store'});if(r.ok){const cap=await r.json();if(cap.enabled===true){connectedEnabled=true;registrationEnabled=cap.registration_enabled===true;$('register-profile').hidden=!registrationEnabled;$('connected-panel').hidden=false;}}else if(r.status!==404)throw new Error('Provider discovery unavailable');if(loginRequired||connectedEnabled){$('login-form').hidden=false;text('login-status','Enter the current terminal token to begin.');$('connected-token').focus();}else await revealWorkspace();}catch(e){text('login-status',e.message+' · Reload this page to retry.');}}
 // Browser-only review of existing managed audit records. Never authorize or dispatch.
+const managedDigest=value=>typeof value==='string'&&value.length===64&&/^[0-9a-f]{64}$/.test(value);
+function managedAssociation(row,report){
+  if(!row.managed_decision_binding)return 'UNBOUND_RECORD';
+  if(!report)return 'NO_REPORT';
+  if(report.target_id!==row.target_id)return 'TARGET_MISMATCH';
+  const binding=row.managed_decision_binding;
+  const matches=report.direct_decision_bindings.filter(item=>item.proposal_digest===binding.proposal_digest);
+  if(!matches.length)return 'NO_MATCHING_PROPOSAL';
+  const decisions=new Set(matches.map(item=>item.decision));
+  if(decisions.size!==1)return 'CONFLICTING_JOURNAL_DECISIONS';
+  return decisions.has(binding.decision)?'MATCHING_RECORDED_DECISION':'DECISION_MISMATCH';
+}
+function managedReportSnapshot(report,runId){
+  if(!report||report.mode!=='offline'||report.run_id!==runId||typeof runId!=='string'||runId.length!==32||!(/^[0-9a-f]{32}$/).test(runId)||
+     !managedDigest(report.context_digest)||typeof report.target_id!=='string'||
+     !['UNSEALED','VERIFIED'].includes(report.integrity_state)||
+     (report.integrity_state==='VERIFIED'&&report.signature_valid!==true)||
+     !Array.isArray(report.direct_decision_bindings)||
+     !report.direct_decision_bindings.every(item=>item&&managedDigest(item.proposal_digest)&&['ALLOW','DENY'].includes(item.decision)))return null;
+  return {run_id:runId,target_id:report.target_id,context_digest:report.context_digest,
+    integrity_state:report.integrity_state,direct_decision_bindings:report.direct_decision_bindings.map(item=>({proposal_digest:item.proposal_digest,decision:item.decision}))};
+}
 function managedMetadata(record){
   const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
   const label=value=>typeof value==='string'&&value.length>0&&value.length<=256&&!/[\u0000-\u001f\u007f]/.test(value);
@@ -444,6 +466,14 @@ function managedMetadata(record){
      !Number.isFinite(Date.parse(record.timestamp)))reject();
   const summary={status:record.status,target_id:record.target_id,proposal_id:record.proposal_id,
     timestamp:record.timestamp,provenance:'IMPORTED_UNVERIFIED'};
+  if(Object.hasOwn(record,'managed_decision_binding')){
+    const binding=record.managed_decision_binding;
+    if(!object(binding)||binding.version!==1||!managedDigest(binding.proposal_digest)||
+       !managedDigest(binding.execution_context_digest)||
+       binding.decision!==(record.status==='REJECTED'?'DENY':'ALLOW'))reject();
+    summary.managed_decision_binding={version:1,proposal_digest:binding.proposal_digest,
+      execution_context_digest:binding.execution_context_digest,decision:binding.decision};
+  }
   if(record.status==='EXECUTED'){
     const result=record.execution_result;
     if(record.observed_http_response!==true||record.evidence_provenance!=='HTTP_RESPONSE'||
@@ -473,8 +503,11 @@ $('managed-import').addEventListener('click',async()=>{
   input.disabled=button.disabled=clear.disabled=true;
   text('managed-result','No imported records.');text('managed-status','No imported records.');
   try{
+    const snapshot=managedReportSnapshot(reportData,reportRun);
     const rows=await readManagedMetadata(input.files);
-    text('managed-result',pretty({provenance:'IMPORTED_UNVERIFIED',record_count:rows.length,records:rows}));
+    text('managed-result',pretty({provenance:'IMPORTED_UNVERIFIED',record_count:rows.length,
+      compared_report:snapshot?{run_id:snapshot.run_id,context_digest:snapshot.context_digest,integrity_state:snapshot.integrity_state}:null,
+      records:rows.map(row=>({...row,association:managedAssociation(row,snapshot)}))}));
     text('managed-status','Imported record metadata (unverified).');
   }catch(e){text('managed-status','Import rejected. Select supported managed audit JSON files within the stated limits.');}
   finally{input.value='';input.disabled=button.disabled=clear.disabled=false;}

@@ -7783,3 +7783,37 @@ def test_sg_managed_evidence_review_is_separate_from_offline_run_api():
     import hashlib
     digest = base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode()
     assert f"script-src 'sha256-{digest}'" in response.headers["content-security-policy"]
+
+
+
+def test_sg_managed_decision_binding_matches_offline_journal(sg_run_journal, monkeypatch):
+    client, profile, root = sg_run_journal
+    mediator, executor, session, repo = _sg_bound_mediator(root / "managed", profile)
+    base = "/api/v1/runs"
+    run = client.post(base, json={"context_id": profile.target_id}).json()
+    path = base + "/" + run["run_id"]
+    approved = _sg_bound_proposal(profile)
+    denied = _sg_bound_proposal(profile, proposal_id="denied", http_method="POST")
+    failure = _sg_bound_proposal(profile, proposal_id="failure", target_url=profile.base_url + "/status")
+    for proposal in (approved, denied, failure):
+        response = client.post(path + "/evaluate", json={"proposal": proposal.to_external_dict()})
+        assert response.status_code == 200, response.text
+    assert not session.calls
+    assert mediator.evaluate_and_execute(approved)["result"] == "success"
+    assert mediator.evaluate_and_execute(denied)["result"] == "rejected"
+    monkeypatch.setattr(mediator, "_prepare_execution_target", lambda p: ("/different", {}))
+    assert mediator.evaluate_and_execute(failure)["result"] == "execution_failed"
+    assert len(session.calls) == 1
+    report = client.get(path + "/report").json()
+    assert report["http_observed"] == 0
+    bindings = {r["proposal_digest"]: r["decision"] for r in report["direct_decision_bindings"]}
+    events = repo.get_all_evidences()
+    assert len(events) == 3
+    assert {e["status"] for e in events} == {"EXECUTED", "REJECTED", "EXECUTION_FAILED"}
+    for event in events:
+        binding = event["managed_decision_binding"]
+        assert binding["version"] == 1
+        assert binding["decision"] == bindings[binding["proposal_digest"]]
+        assert binding["execution_context_digest"] != report["context_digest"]
+    assert len({e["managed_decision_binding"]["execution_context_digest"] for e in events}) == 1
+    assert EvidenceRepository(storage_dir=str(root / "managed")).get_all_evidences() == events

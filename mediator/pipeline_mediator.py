@@ -170,6 +170,7 @@ class PipelineMediator:
         same_target_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
         managed = self._managed_execution
 
+        audit_binding = {}
         if managed is None:
             verdict = self.gate_pipeline.evaluate_proposal(
                 proposal, same_target_records
@@ -181,6 +182,12 @@ class PipelineMediator:
                     proposal, same_target_records, binding
                 )
             )
+            audit_binding = {"managed_decision_binding": {
+                "version": 1,
+                "proposal_digest": proposal_digest,
+                "execution_context_digest": context_digest,
+                "decision": "ALLOW" if verdict.approved else "DENY",
+            }}
         # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
         self.audit_observer.notify(
             "PROPOSAL_RECEIVED",
@@ -211,6 +218,7 @@ class PipelineMediator:
             self.rejection_history.append(enriched_verdict)
             reason = verdict.reason or "Blocked by the Security Verification Gate."
             rejection_entry = {
+                **audit_binding,
                 "action_id": proposal.action_id,
                 "proposal_id": proposal.proposal_id,
                 "status": "REJECTED",
@@ -344,6 +352,7 @@ class PipelineMediator:
             )[:600]
 
             failure_entry = {
+                **audit_binding,
                 "action_id": proposal.action_id,
                 "proposal_id": proposal.proposal_id,
                 "target_id": self.profile.target_id,
@@ -420,6 +429,7 @@ class PipelineMediator:
         # The audit trail keeps the longer execution result and decision context for inspection by the team.
         # Both refer back to the same evidence ID.
         audit_record = {
+            **audit_binding,
             "evidence_id": evidence_id,
             "action_id": proposal.action_id,
             "proposal_id": proposal.proposal_id,
