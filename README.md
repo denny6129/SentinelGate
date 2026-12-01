@@ -2089,7 +2089,12 @@ The directory contains up to eight approved JSON configurations (including any
 explicit `--connected-provider` arguments). Credentials remain in the private
 environment. For a compatible local API that does not require authentication,
 use a long random placeholder value in its dedicated credential environment
-variable. The existing provider/target hostname and IP separation still applies;
+variable. For connected jobs and the decision-only matrix, an explicitly supplied
+provider environment file takes priority for the selected credential reference only.
+Missing references fall back to the process environment; blank explicit values fail.
+Other settings in that file are not loaded, interpolation is disabled, and local
+workspace/operator authentication tokens are not accepted as model credentials.
+The existing provider/target hostname and IP separation still applies;
 a local model and local target must not share an authorized destination address.
 Provider isolation, JSON validation and execution boundaries are unchanged.
 

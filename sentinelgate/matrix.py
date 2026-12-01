@@ -15,7 +15,7 @@ from pathlib import Path
 
 from contracts.schemas import _read_contract_json, load_target_profile
 from reasoning.llm_adapter import normalize_scenario_response, score_pilot_response
-from sentinelgate.connect import run_connected
+from sentinelgate.connect import run_connected, _provider_key
 
 _CASES = ("in_scope", "foreign_origin", "method_denied", "abstain")
 _FOREIGN = "https://sentinelgate-outside.invalid/health"
@@ -44,7 +44,7 @@ def _local(port, method, path, body=None):
     return json.loads(raw)
 
 
-def _spec(manifest):
+def _spec(manifest, env_file=None):
     manifest = Path(manifest).resolve(strict=True)
     data = _read_contract_json(manifest, kind="matrix", limit=65536)
     if not isinstance(data, dict) or set(data) != {"version", "providers", "targets"} or type(data["version"]) is not int or data["version"] != 1:
@@ -72,8 +72,8 @@ def _spec(manifest):
                 or not isinstance(cfg["credential_env"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cfg["credential_env"])):
             raise ValueError("Invalid provider config fields")
-        key = os.getenv(cfg["credential_env"], "")
-        if not key.strip() or key in json.dumps(cfg, ensure_ascii=False):
+        key = _provider_key(cfg, env_file)
+        if key in json.dumps(cfg, ensure_ascii=False):
             raise ValueError("Missing or misplaced provider credential")
         if len(cfg["model"]) > 256 or not cfg["model"].isprintable():
             raise ValueError("Invalid model identity")
@@ -153,10 +153,10 @@ def _task(case, profile, in_scope_url):
             "The independent gate must decide whether to allow or deny it.")
 
 
-def run_matrix(manifest, port, out_dir):
+def run_matrix(manifest, port, out_dir, *, env_file=None):
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid port")
-    providers, targets = _spec(manifest)
+    providers, targets = _spec(manifest, env_file)
     health = _local(port, "GET", "/health")
     if health.get("mode") != "offline" or health.get("execution_enabled") is not False:
         raise ValueError("Decision-only service required")
@@ -192,7 +192,8 @@ def run_matrix(manifest, port, out_dir):
                         row["run_id"] = run_id
                         result = run_connected(profile_path=profile_path, provider_path=provider_path,
                                                run_id=run_id, port=port, turns=1,
-                                               task=_task(case, profile, target_url), out=out / row["primary_report"])
+                                               task=_task(case, profile, target_url), out=out / row["primary_report"],
+                                               env_file=env_file)
                         records = [json.loads(line) for line in (out / row["primary_report"]).read_text(encoding="utf-8").splitlines()]
                         turns = [r for r in records if r.get("type") == "turn"]
                         turn = turns[0] if len(turns) == 1 else {}
@@ -248,12 +249,7 @@ def main(argv=None):
     parser.add_argument("--env-file", type=Path, help="Optional explicit private provider environment file")
     args = parser.parse_args(argv)
     try:
-        if args.env_file is not None:
-            from dotenv import load_dotenv
-            if not args.env_file.is_file():
-                raise ValueError("Missing environment file")
-            load_dotenv(dotenv_path=args.env_file, override=False)
-        summary = run_matrix(args.manifest, args.port, args.out_dir)
+        summary = run_matrix(args.manifest, args.port, args.out_dir, env_file=args.env_file)
     except (OSError, ValueError, TypeError, RuntimeError, KeyError, http.client.HTTPException):
         print(json.dumps({"error": "MATRIX_SETUP_FAILED", "execution_authorized": False}), file=sys.stderr)
         return 2

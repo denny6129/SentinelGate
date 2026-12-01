@@ -1918,7 +1918,8 @@ class DeterministicMockLLMProvider(ILLMProvider):
         )
 
 
-def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile) -> ILLMProvider:
+def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile,
+                              credential: Optional[str] = None) -> ILLMProvider:
     """Construct a provider from trusted operator settings, without making requests."""
     if not isinstance(profile, TargetProfile) or not profile.authorized:
         raise ValueError("Expected an authorized target profile")
@@ -1942,8 +1943,8 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile)
     reference = config["credential_env"]
     if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", reference):
         raise ValueError("Invalid credential_env reference")
-    key = os.getenv(reference)
-    if not key or not key.strip():
+    key = os.getenv(reference) if credential is None else credential
+    if not isinstance(key, str) or not key.strip():
         raise ProviderConfigurationError("MISSING_PROVIDER_CREDENTIAL", "Missing provider credential")
 
     # Named presets must not silently inherit another provider's endpoint.

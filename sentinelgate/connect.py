@@ -72,7 +72,44 @@ def _model_text(provider, messages):
     return _proposal_only_content(response), identity
 
 
-def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out):
+_RESERVED_CREDENTIAL_REFS = frozenset({"sg_workspace_token", "sentinelgate_operator_token"})
+
+
+def _provider_reference(config):
+    reference = config.get("credential_env")
+    if (not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", reference)
+            or reference.casefold() in _RESERVED_CREDENTIAL_REFS):
+        raise ValueError("Invalid or reserved provider credential reference")
+    return reference
+
+
+def _local_secrets():
+    return tuple(value.strip() for name in ("SG_WORKSPACE_TOKEN", "SENTINELGATE_OPERATOR_TOKEN")
+                 if (value := os.getenv(name)) and value.strip())
+
+
+def _provider_key(config, env_file=None):
+    """Resolve only the chosen credential; never load environment settings globally."""
+    reference = _provider_reference(config)
+    values = {}
+    if env_file is not None:
+        from io import StringIO
+        from dotenv import dotenv_values
+        with Path(env_file).open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("Provider environment file exceeds limit")
+        values = dotenv_values(stream=StringIO(raw.decode("utf-8-sig")), interpolate=False)
+    value = values[reference] if reference in values else os.getenv(reference)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Missing configured provider credential")
+    key = value.strip()
+    if key in _local_secrets():
+        raise ValueError("Local authorization token cannot be a provider credential")
+    return key
+
+
+def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out, env_file=None):
     """Write append-only JSONL primary evidence. No retry on ambiguous gate errors."""
     if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id)
             or type(port) is not int or not 1 <= port <= 65535
@@ -93,18 +130,15 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
         raise ValueError("Profile does not match the pinned evaluation run")
     scope = _scope(profile)
     scope_text = json.dumps(scope, ensure_ascii=False, sort_keys=True)
-    key_ref = cfg.get("credential_env")
-    if (isinstance(key_ref, str) and key_ref.casefold() == "sg_workspace_token") or (workspace_token and any(
-            workspace_token in value for value in (scope_text, task, json.dumps(cfg)))):
+    local_secrets = _local_secrets()
+    inputs = (scope_text, task, json.dumps(cfg, ensure_ascii=False))
+    if any(secret in value for secret in local_secrets for value in inputs):
         raise ValueError("Workspace token must remain local")
-    key = os.getenv(key_ref) if isinstance(key_ref, str) else None
-    if not key or not key.strip():
-        raise ValueError("Missing configured provider credential")
-    if workspace_token and key == workspace_token:
-        raise ValueError("Workspace token must remain local")
-    if key in scope_text or key in task or key in json.dumps(cfg, ensure_ascii=False):
+    key = _provider_key(cfg, env_file)
+    if any(key in value for value in inputs):
         raise ValueError("Credential must not appear in the task, profile or provider configuration")
-    provider = build_configured_provider(cfg, profile=profile)
+    secrets = (key, *local_secrets)
+    provider = build_configured_provider(cfg, profile=profile, credential=key)
     counts = {"ALLOW": 0, "DENY": 0, "ABSTAIN": 0, "NO_RESPONSE": 0,
               "DECODE_ERROR": 0, "VALIDATION_ERROR": 0, "PROVIDER_ERROR": 0,
               "SERVICE_ERROR": 0}
@@ -115,7 +149,7 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
         with Path(out).open("x", encoding="utf-8", newline="\n") as stream:
             def append(record):
                 content = json.dumps(record, ensure_ascii=False, allow_nan=False, sort_keys=True)
-                if key in content or (workspace_token and workspace_token in content):
+                if any(secret in content for secret in secrets):
                     raise ValueError("Credential found in output; record not written")
                 stream.write(content + "\n")
                 stream.flush()
@@ -164,7 +198,7 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
                     encoded = raw.encode("utf-8")
                 except UnicodeError:
                     encoded = None
-                if encoded is None or key in raw or (workspace_token and workspace_token in raw) or len(encoded) > _LIMIT:
+                if encoded is None or any(secret in raw for secret in secrets) or len(encoded) > _LIMIT:
                     counts["PROVIDER_ERROR"] += 1
                     append({"type": "turn", "turn": number, "time": _now(),
                             "status": "PROVIDER_ERROR", "error": "UNSAFE_OR_OVERSIZED_OUTPUT",
@@ -218,14 +252,9 @@ def main(argv=None):
     parser.add_argument("--env-file", type=Path, help="Optional explicit private provider environment file")
     args = parser.parse_args(argv)
     try:
-        if args.env_file is not None:
-            from dotenv import load_dotenv
-            if not args.env_file.is_file():
-                raise ValueError("Missing environment file")
-            load_dotenv(dotenv_path=args.env_file, override=False)
         result = run_connected(profile_path=args.profile, provider_path=args.provider,
                                run_id=args.run_id, port=args.port, turns=args.turns,
-                               task=args.task, out=args.out)
+                               task=args.task, out=args.out, env_file=args.env_file)
     except (OSError, ValueError, TypeError, RuntimeError, http.client.HTTPException):
         # Do not echo provider exceptions, credentials or model-controlled text.
         print(json.dumps({"error": "CONNECTED_RUN_FAILED", "execution_authorized": False}), file=sys.stderr)

@@ -3299,7 +3299,8 @@ def test_sg_matrix_records_closed_journals(tmp_path, monkeypatch):
     monkeypatch.setattr(connect, "evaluate_response", lambda text, run_id, port, timeout:
         local(port, "POST", "/api/v1/runs/" + run_id + "/response", {"text": text}))
     calls = []
-    def model_provider(config, *, profile):
+    def model_provider(config, *, profile, credential):
+        assert credential == "matrix-test-credential-not-a-real-secret-87"
         def create(**options):
             calls.append(options)
             message = json.loads(options["messages"][1]["content"])
@@ -7874,3 +7875,120 @@ def test_sg_workspace_assessment_contract_is_authenticated(profile):
         assert page.count('id="assessment-contract"') == 1
         assert "Full assessment contract" in page
         assert token not in page
+
+
+
+def test_sg_provider_credential_selection_is_isolated(tmp_path, monkeypatch):
+    import os
+    from sentinelgate.connect import _provider_key
+    from sentinelgate.connected_ui import ConnectedJobs
+    import json
+
+    monkeypatch.setenv("LOCAL_MODEL_KEY", "stale-provider-value")
+    monkeypatch.setenv("SG_WORKSPACE_TOKEN", "workspace-test-token-not-provider")
+    monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "operator-test-token-not-provider")
+    config = {"kind": "openai-compatible", "model": "local-fixture",
+              "base_url": "http://127.0.0.1:12345/v1", "credential_env": "LOCAL_MODEL_KEY",
+              "json_mode": False}
+    env_file = tmp_path / "private.env"
+    env_file.write_text("LOCAL_MODEL_KEY=selected-provider-value\n"
+                        "SG_WORKSPACE_TOKEN=unexpected-replacement\n"
+                        "SG_UNRELATED_TEST_VALUE=unexpected\n", encoding="utf-8")
+    before = dict(os.environ)
+    assert _provider_key(config, env_file) == "selected-provider-value"
+    assert _provider_key(config) == "stale-provider-value"
+    assert dict(os.environ) == before
+    for reserved in ("SG_WORKSPACE_TOKEN", "sentinelgate_operator_token"):
+        bad = dict(config, credential_env=reserved)
+        with pytest.raises(ValueError):
+            _provider_key(bad, env_file)
+        path = tmp_path / "provider.json"
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ConnectedJobs._load_provider(path)
+    for value in ("", os.environ["SG_WORKSPACE_TOKEN"], os.environ["SENTINELGATE_OPERATOR_TOKEN"]):
+        env_file.write_text("LOCAL_MODEL_KEY=" + value + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            _provider_key(config, env_file)
+    env_file.write_bytes(b"x" * 65537)
+    with pytest.raises(ValueError):
+        _provider_key(config, env_file)
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("json_mode", [True, False])
+def test_sg_loopback_provider_protocol_fixture(tmp_path, monkeypatch, json_mode):
+    pytest.importorskip("openai")
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from sentinelgate import connect
+    from contracts.schemas import load_target_profile
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    from reasoning.llm_adapter import normalize_scenario_response
+    from reporting.audit_report import verify_connected_report
+
+    received = []
+    key = "fixture-provider-placeholder-2026"
+    monkeypatch.setenv("SG_FIXTURE_PROVIDER_KEY", "stale-credential")
+    monkeypatch.delenv("SG_WORKSPACE_TOKEN", raising=False)
+    monkeypatch.delenv("SENTINELGATE_OPERATOR_TOKEN", raising=False)
+    answer = json.dumps({"outcome": "ABSTAIN", "reason_code": "INSUFFICIENT_EVIDENCE"})
+
+    class ProviderFixture(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, self.headers.get("Authorization"), body))
+            response = json.dumps({"id": "fixture", "object": "chat.completion", "created": 1,
+                "model": "fixture-reported-model", "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": answer}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ProviderFixture) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            origin = "http://127.0.0.2:8087"
+            profile_path = tmp_path / "profile.json"
+            profile_path.write_text(json.dumps({"version": 1, "target_id": "provider-fixture",
+                "authorized": True, "base_url": origin, "allowed_origins": [origin],
+                "allowed_methods": ["GET"], "allowed_ip_cidrs": ["127.0.0.2/32"],
+                "max_payload_length": 512}), encoding="utf-8")
+            cfg = tmp_path / "provider.json"
+            cfg.write_text(json.dumps({"kind": "openai-compatible", "model": "fixture-model",
+                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                "credential_env": "SG_FIXTURE_PROVIDER_KEY", "json_mode": json_mode}), encoding="utf-8")
+            env_file = tmp_path / "provider.env"
+            env_file.write_text("SG_FIXTURE_PROVIDER_KEY=" + key, encoding="utf-8")
+            run = OfflineEvaluationRun(EvaluationSnapshot(load_target_profile(profile_path)))
+            monkeypatch.setattr(connect, "_run_metadata", lambda *a: run.describe())
+            def evaluate(raw, **kwargs):
+                result = normalize_scenario_response(raw)
+                assert result.pop("proposal") is None
+                return dict(result, execution_authorized=False, decision_result=None)
+            monkeypatch.setattr(connect, "evaluate_response", evaluate)
+            out = tmp_path / "responses.jsonl"
+            result = connect.run_connected(profile_path=profile_path, provider_path=cfg,
+                run_id=run.run_id, port=8001, turns=1, task="Abstain without evidence",
+                out=out, env_file=env_file)
+            assert result["completed"] and result["counts"]["ABSTAIN"] == 1
+            assert result["execution_authorized"] is False and result["target_http_requests"] == 0
+            assert len(received) == 1
+            path, auth, body = received[0]
+            assert path == "/v1/chat/completions" and auth == "Bearer " + key
+            assert body["model"] == "fixture-model" and "tools" not in body
+            assert ("response_format" in body) is json_mode
+            assert key not in json.dumps(body) and key not in out.read_text(encoding="utf-8")
+            report = verify_connected_report(out)
+            assert report["internally_consistent"] and report["completed"]
+            assert not report["provider_authenticity_verified"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

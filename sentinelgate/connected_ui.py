@@ -115,7 +115,7 @@ class ConnectedJobs:
                 or not isinstance(provider["credential_env"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", provider["credential_env"])):
             raise ValueError("Invalid provider configuration")
-        if provider["credential_env"].casefold() == "sg_workspace_token":
+        if provider["credential_env"].casefold() in {"sg_workspace_token", "sentinelgate_operator_token"}:
             raise ValueError("Reserved credential reference")
         if len(provider["model"]) > 256 or any(ord(c) < 32 for c in provider["model"]):
             raise ValueError("Invalid model identifier")
