@@ -196,7 +196,19 @@ def main(argv=None):
     submit.add_argument("--port", type=int, default=8000)
     submit.add_argument("--timeout", type=float, default=5.0)
     _add_experiment_commands(commands)
+    verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
+    verify.add_argument("path", help="Private responses.jsonl file")
+    verify.add_argument("--out", help="Write a new summary JSON file")
     args = parser.parse_args(argv)
+
+    if args.command == "verify-connected":
+        from reporting.audit_report import verify_connected_report
+        try:
+            report = verify_connected_report(args.path)
+        except (OSError, ValueError, TypeError, RecursionError):
+            _emit({"error": "INVALID_CONNECTED_JOURNAL"}, sys.stderr)
+            return 2
+        return _report_output(report, args.out)
 
     if args.command == "submit":
         return _submit_response(args)

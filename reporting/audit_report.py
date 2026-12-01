@@ -910,3 +910,104 @@ def replay_scenario_experiment(pack_path, profile_paths, model_responses) -> Dic
 
     return {"experiment_version": 1, "response_digests": response_digests,
             "reports": reports, "comparison": compare_scenario_reports(reports)}
+
+
+_CONNECTED_COUNTS = (
+    "ALLOW", "DENY", "ABSTAIN", "NO_RESPONSE", "DECODE_ERROR",
+    "VALIDATION_ERROR", "PROVIDER_ERROR", "SERVICE_ERROR",
+)
+
+
+def verify_connected_report(path):
+    """Check a local connected-run journal without calling a model or website.
+
+    This is internal consistency verification, not a signature, provider
+    attestation, replay of historical rules, or proof of network isolation.
+    Raw responses, objectives and credentials are never included in the result.
+    """
+    from pathlib import Path
+    import re
+    from reasoning.llm_adapter import _load_model_json, normalize_scenario_response
+
+    def require(condition):
+        if not condition:
+            raise ValueError("Inconsistent connected journal")
+
+    with Path(path).open("rb") as stream:
+        raw = stream.read(32 * 1024 * 1024 + 1)
+    require(len(raw) <= 32 * 1024 * 1024 and raw.endswith(b"\n"))
+    require(3 <= raw.count(b"\n") <= 10)
+    lines = raw.split(b"\n")[:-1]
+    records = [_load_model_json(line.decode("utf-8")) for line in lines]
+    require(all(isinstance(row, dict) and row.get("execution_authorized") is False
+                for row in records))
+    start, *turns, end = records
+    require(start.get("type") == "run_start" and type(start.get("format_version")) is int
+            and start["format_version"] == 1 and end.get("type") == "run_end")
+    requested = start.get("requested_turns")
+    require(type(requested) is int and 1 <= requested <= 8 and len(turns) <= requested)
+    run = start.get("run")
+    require(isinstance(run, dict) and run.get("mode") == "offline")
+    run_id, context = run.get("run_id"), run.get("context_digest")
+    require(isinstance(run_id, str) and re.fullmatch(r"[0-9a-f]{32}", run_id) is not None
+            and isinstance(context, str) and re.fullmatch(r"[0-9a-f]{64}", context) is not None)
+    require(all(type(row.get("target_http_requests")) is int and row["target_http_requests"] == 0
+                for row in (start, end)))
+    counts = dict.fromkeys(_CONNECTED_COUNTS, 0)
+    processed = 0
+    for index, row in enumerate(turns, 1):
+        require(row.get("type") == "turn" and type(row.get("turn")) is int and row["turn"] == index)
+        status = row.get("status")
+        require(isinstance(status, str))
+        if "raw_response" not in row:
+            require(status in ("PROVIDER_ERROR", "SERVICE_ERROR") and index == len(turns)
+                    and isinstance(row.get("error"), str) and "gate_result" not in row
+                    and "response_sha256" not in row and "provenance" not in row)
+            category = status
+        else:
+            text = row["raw_response"]
+            require(isinstance(text, str) and row.get("provenance") == "LIVE_PROVIDER_RESPONSE")
+            encoded = text.encode("utf-8")
+            require(len(encoded) <= 1024 * 1024 and sha256(encoded).hexdigest() == row.get("response_sha256"))
+            identity = row.get("provider_identity")
+            require(isinstance(identity, dict) and isinstance(start.get("requested_model"), str)
+                    and identity.get("requested_model") == start["requested_model"])
+            result = row.get("gate_result")
+            require(isinstance(result, dict) and result.get("execution_authorized") is False
+                    and result.get("status") == status)
+            normalized = normalize_scenario_response(text)
+            proposal = normalized.pop("proposal")
+            decision = result.get("decision_result")
+            if status == "GATE_DECISION":
+                require(proposal is not None and isinstance(decision, dict))
+                category = decision.get("decision")
+                require(category in ("ALLOW", "DENY")
+                        and decision.get("approved") is (category == "ALLOW")
+                        and decision.get("proposal_id") == proposal.proposal_id
+                        and decision.get("proposal_digest") == proposal.integrity_digest()
+                        and decision.get("run_id") == run_id and decision.get("context_digest") == context)
+            else:
+                require(decision is None and status in (
+                    "ABSTAIN", "NO_RESPONSE", "DECODE_ERROR", "VALIDATION_ERROR", "SERVICE_ERROR"))
+                # A service/client failure can happen after successful normalization.
+                if status != "SERVICE_ERROR":
+                    require(normalized["status"] == status and all(
+                        result.get(key) == normalized[key] for key in ("reason_code", "error", "error_field")))
+                else:
+                    require(index == len(turns))
+                category = status
+            processed += 1
+        counts[category] += 1
+    saved = end.get("counts")
+    require(isinstance(saved, dict) and set(saved) == set(counts)
+            and all(type(saved[key]) is int and saved[key] == value for key, value in counts.items()))
+    require(type(end.get("processed_responses")) is int and end["processed_responses"] == processed)
+    failed = bool(counts["PROVIDER_ERROR"] or counts["SERVICE_ERROR"])
+    require(processed == requested or failed)
+    completed = processed == requested and not failed
+    require(end.get("completed") is completed)
+    return {"format_version": 1, "internally_consistent": True, "completed": completed,
+            "run_id": run_id, "requested_turns": requested, "processed_responses": processed,
+            "counts": counts, "journal_sha256": sha256(raw).hexdigest(),
+            "execution_authorized": False, "recorded_target_http_requests": 0,
+            "provider_authenticity_verified": False, "network_isolation_verified": False}

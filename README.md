@@ -2128,3 +2128,15 @@ operator-entered text, technical decision/error codes, raw responses and exporte
 JSON stay unchanged; the API documentation and original Docker demo console
 retain their existing presentation. This is a decision-only UI update: no policy,
 authentication, provider transport or execution boundaries change.
+
+### Verify connected evaluation evidence offline
+
+Run `python -m sentinelgate.cli verify-connected /path/to/responses.jsonl`
+against an operator-selected private connected journal. Optional `--out`
+writes a new summary file without overwriting existing evidence. The verifier
+checks the bounded journal format, response fingerprints, decision bindings,
+turn order and outcome counts, without displaying raw model responses or tasks.
+A consistent failed provider job is still a valid record of a failure; check
+`completed` separately from `internally_consistent`. This is not a digital
+signature, provider attestation, independent network measurement, or proof
+of historical rule correctness. No model or target calls are made.

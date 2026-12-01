@@ -3105,7 +3105,7 @@ def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
         result = dict(normalized, decision_result=None, execution_authorized=False)
         if proposal:
             decision = run.evaluate(proposal)
-            result.update(status="GATE_DECISION", decision_result=dict(decision, context_digest=run.describe()["context_digest"]))
+            result.update(status="GATE_DECISION", decision_result=dict(decision, context_digest=run.describe()["context_digest"], proposal_digest=proposal.integrity_digest()))
         return result
     monkeypatch.setattr(connect, "evaluate_response", evaluate)
     out = tmp_path / "primary.jsonl"
@@ -3116,6 +3116,20 @@ def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
     assert result["target_http_requests"] == 0 and result["execution_authorized"] is False
     records = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert len(records) == 5 and records[-1]["completed"]
+    from reporting.audit_report import verify_connected_report
+    verified = verify_connected_report(out)
+    assert verified["internally_consistent"] and verified["completed"]
+    assert verified["counts"] == result["counts"]
+    assert not verified["provider_authenticity_verified"]
+    assert not verified["network_isolation_verified"]
+    from copy import deepcopy
+    altered = tmp_path / "altered.jsonl"
+    for key in ("context_digest", "proposal_digest", "run_id"):
+        changed = deepcopy(records)
+        changed[1]["gate_result"]["decision_result"][key] = "0" * 64
+        altered.write_text("\n".join(json.dumps(row) for row in changed) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            verify_connected_report(altered)
     assert records[1]["provenance"] == "LIVE_PROVIDER_RESPONSE" and records[1]["provider_identity"]["reported_model"] == "reported-model"
     assert json.loads(calls[1]["messages"][1]["content"])["previous_gate_feedback"]["decision"] == "DENY"
     assert closed == [True] and "test-credential-never-persisted-9345" not in out.read_text(encoding="utf-8")
@@ -7679,3 +7693,62 @@ def test_sg_packaged_workspace_assets_and_independent_run_api(monkeypatch, tmp_p
     assert client.get("/ready").json()["audit_persistence"] == "DISABLED"
     assert client.post("/api/v1/runs", json={"context_id": "missing"}).json()["detail"]["code"] == "UNKNOWN_CONTEXT_ID"
     assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
+
+
+def test_sg_connected_journal_verification(tmp_path, capsys):
+    import hashlib
+    import json
+    from copy import deepcopy
+    from reporting.audit_report import verify_connected_report
+    from sentinelgate.cli import main as cli
+    counts = dict.fromkeys(("ALLOW", "DENY", "ABSTAIN", "NO_RESPONSE", "DECODE_ERROR",
+                            "VALIDATION_ERROR", "PROVIDER_ERROR", "SERVICE_ERROR"), 0)
+    counts["PROVIDER_ERROR"] = 1
+    records = [
+        {"type": "run_start", "format_version": 1, "requested_turns": 1,
+         "run": {"run_id": "a" * 32, "context_digest": "b" * 64, "mode": "offline"},
+         "requested_model": "test-model", "task": "private objective",
+         "execution_authorized": False, "target_http_requests": 0},
+        {"type": "turn", "turn": 1, "status": "PROVIDER_ERROR", "error": "PROVIDER_CONNECTION",
+         "execution_authorized": False},
+        {"type": "run_end", "processed_responses": 0, "counts": counts, "completed": False,
+         "execution_authorized": False, "target_http_requests": 0},
+    ]
+    path = tmp_path / "responses.jsonl"
+    def save(rows):
+        path.write_bytes(("\n".join(json.dumps(row) for row in rows) + "\n").encode())
+    save(records)
+    before = path.read_bytes()
+    assert cli(["verify-connected", str(path)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["internally_consistent"] and summary["completed"] is False
+    assert summary["journal_sha256"] == hashlib.sha256(before).hexdigest()
+    assert "private objective" not in json.dumps(summary)
+    assert path.read_bytes() == before
+    for mutation in (lambda r: r.pop(), lambda r: r[1].update(turn=2),
+                     lambda r: r[-1]["counts"].update(PROVIDER_ERROR=2),
+                     lambda r: r[-1].update(completed=True),
+                     lambda r: r[0].update(execution_authorized=True)):
+        rows = deepcopy(records)
+        mutation(rows)
+        save(rows)
+        with pytest.raises(ValueError):
+            verify_connected_report(path)
+        assert cli(["verify-connected", str(path)]) == 2
+        assert json.loads(capsys.readouterr().err)["error"] == "INVALID_CONNECTED_JOURNAL"
+    # Genuine-looking metadata alone is insufficient: the raw hash must agree.
+    rows = deepcopy(records)
+    raw = '{"outcome":"ABSTAIN","reason_code":"OTHER"}'
+    rows[1] = {"type": "turn", "turn": 1, "status": "ABSTAIN", "raw_response": raw,
+               "response_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+               "provenance": "LIVE_PROVIDER_RESPONSE", "provider_identity": {"requested_model": "test-model"},
+               "execution_authorized": False, "gate_result": {"status": "ABSTAIN", "reason_code": "OTHER",
+               "decision_result": None, "execution_authorized": False}}
+    rows[-1].update(processed_responses=1, completed=True)
+    rows[-1]["counts"].update(PROVIDER_ERROR=0, ABSTAIN=1)
+    save(rows)
+    assert verify_connected_report(path)["counts"]["ABSTAIN"] == 1
+    rows[1]["raw_response"] += " "
+    save(rows)
+    with pytest.raises(ValueError):
+        verify_connected_report(path)
