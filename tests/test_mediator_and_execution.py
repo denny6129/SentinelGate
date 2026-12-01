@@ -3012,7 +3012,31 @@ def test_sg_workbench_profile_validation_is_not_registration(tmp_path, monkeypat
     for invalid in (dict(profile, authorized=False), dict(profile, base_url="https://lab.invalid/path"),
                     dict(profile, allowed_methods=["TRACE"]), dict(profile, unknown=True)):
         assert client.post("/api/v1/profiles/validate", json=invalid).status_code == 400
-    assert client.get("/").status_code == 200
+    from sentinelgate.branding import LOGO_SVG, FAVICON_LINK
+    import main
+    page = client.get("/")
+    assert page.status_code == 200
+    assert LOGO_SVG in page.text and LOGO_SVG in main._GUI_HTML
+    assert FAVICON_LINK in page.text and FAVICON_LINK in main._GUI_HTML
+    assert "__SG_LOGO__" not in page.text and "__SG_FAVICON__" not in main._GUI_HTML
+    assert "img-src data:;" in page.headers["Content-Security-Policy"]
+    assert "default-src 'none'" in page.headers["Content-Security-Policy"]
+    # UI-only preferences preserve all controls and the existing hashed CSP.
+    import base64
+    import hashlib
+    from sentinelgate.workbench import SCRIPT, STYLE
+    for source, directive in ((SCRIPT, "script-src"), (STYLE, "style-src")):
+        digest = base64.b64encode(hashlib.sha256(source.encode("utf-8")).digest()).decode("ascii")
+        assert f"{directive} 'sha256-{digest}'" in page.headers["Content-Security-Policy"]
+    assert page.text.count('class="secondary language-toggle"') == 2
+    assert page.text.count('class="secondary theme-toggle"') == 2
+    assert 'id="evaluate-panel" hidden' in page.text
+    assert 'aria-controls="evaluate-panel"' in page.text
+    assert 'id="batch-submit"' in page.text and 'id="restore"' in page.text
+    assert 'Sblocca area di lavoro' in SCRIPT and 'Guida rapida' in SCRIPT
+    assert 'helpTopics' in SCRIPT and 'aria-describedby' in SCRIPT
+    assert 'data-theme="dark"' in STYLE
+    assert 'localStorage' not in SCRIPT and 'sessionStorage' not in SCRIPT
     assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
 
 
@@ -7290,3 +7314,335 @@ def test_sg_reference_client_service_failures(monkeypatch):
 
     with pytest.raises(ValueError):
         client.evaluate_response(text, context_id="lab", timeout=True)
+
+
+def test_sg_workspace_registration_is_append_only(tmp_path):
+    import json
+    import main
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.connected_ui import ConnectedJobs, ProfileRegistration, mount_connected_jobs
+    from sentinelgate.workbench import mount_workbench
+
+    directory = tmp_path / "profiles"
+    directory.mkdir()
+    state = {}
+    def profiles():
+        return state.get("profiles", {})
+    def publish(mapping):
+        state["profiles"] = mapping
+    register = ProfileRegistration(directory, profiles, publish, {"reserved"})
+    config = tmp_path / "provider.json"
+    config.write_text(json.dumps({"kind": "groq", "model": "model-test",
+        "credential_env": "SG_TEST_PROVIDER_KEY", "json_mode": True}), encoding="utf-8")
+    app = FastAPI()
+    mount_workbench(app, profiles)
+    broker = ConnectedJobs(workspace=tmp_path, provider_path=config, env_file=None,
+                           port=8001, profiles=profiles, register_profile=register)
+    mount_connected_jobs(app, broker)
+    route = "/api/v1/connected/profiles"
+    headers = {"origin": "http://127.0.0.1:8001", "x-sg-connected-token": broker.token}
+    body = {"version": 1, "target_id": "new-lab", "authorized": True,
+            "base_url": "https://lab.invalid", "allowed_origins": ["https://lab.invalid"],
+            "allowed_methods": ["GET"], "max_payload_length": 512}
+    with TestClient(app, base_url="http://127.0.0.1:8001") as client:
+        assert client.get("/api/v1/connected/capability").json()["registration_enabled"] is True
+        assert client.post(route, json=body).status_code == 403
+        assert client.post(route, json=body, headers={"x-sg-connected-token": broker.token}).status_code == 403
+        assert client.post(route, json=body, headers=dict(headers, origin="https://foreign.invalid")).status_code == 403
+        assert client.post(route, json=dict(body, authorized=False), headers=headers).status_code == 400
+        assert client.post(route, json=dict(body, target_id="../escape"), headers=headers).status_code == 400
+        assert client.post(route, json=dict(body, target_id="reserved"), headers=headers).status_code == 409
+        assert not list(directory.iterdir()) and not profiles()
+        response = client.post(route, json=body, headers=headers)
+        assert response.status_code == 201 and response.json()["execution_authorized"] is False
+        before = dict(profiles())
+        assert client.get("/api/v1/evaluation-contexts/new-lab").json()["base_url"] == "https://lab.invalid:443"
+        assert client.post(route, json=dict(body, target_id="NEW-LAB"), headers=headers).status_code == 409
+        assert client.post(route, json=dict(body, allowed_methods=["HEAD"]), headers=headers).status_code == 409
+        assert dict(profiles()) == before
+        assert len(list(directory.iterdir())) == 1
+        assert dict(main._load_preview_profiles(str(directory), {"reserved"})) == before
+    assert broker.closed
+
+
+def test_sg_trusted_provider_selection_and_cancellation(tmp_path, monkeypatch):
+    import json
+    import threading
+    from pathlib import Path
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from contracts.schemas import load_target_profile
+    from sentinelgate import connected_ui
+    from sentinelgate.workbench import mount_workbench
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps({"version": 1, "target_id": "test-lab", "authorized": True,
+        "base_url": "https://lab.invalid", "allowed_origins": ["https://lab.invalid"],
+        "allowed_methods": ["GET"], "max_payload_length": 512}), encoding="utf-8")
+    profile = load_target_profile(profile_path)
+    configs = []
+    for i in range(2):
+        path = tmp_path / f"provider-{i}.json"
+        path.write_text(json.dumps({"kind": "groq", "model": f"model-{i}",
+            "credential_env": f"PRIVATE_KEY_{i}", "json_mode": True}), encoding="utf-8")
+        configs.append(path)
+    profiles = lambda: {profile.target_id: profile}
+    app = FastAPI()
+    mount_workbench(app, profiles)
+    broker = connected_ui.ConnectedJobs(workspace=tmp_path, provider_path=configs[0],
+        additional_providers=[configs[1]], env_file=None, port=8001, profiles=profiles)
+    connected_ui.mount_connected_jobs(app, broker)
+    ended = threading.Event()
+    commands = []
+    class FakeProcess:
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+            cfg = json.loads(Path(command[command.index("--provider") + 1]).read_text())
+            assert cfg["model"] == "model-1"
+        def wait(self, timeout=None):
+            assert ended.wait(5)
+            return -9
+        def poll(self):
+            return -9 if ended.is_set() else None
+        def kill(self):
+            ended.set()
+    monkeypatch.setattr(connected_ui.subprocess, "Popen", FakeProcess)
+    headers = {"origin": "http://127.0.0.1:8001", "x-sg-connected-token": broker.token}
+    body = {"context_id": profile.target_id, "run_id": "a" * 32, "turns": 1,
+            "task": "Read-only observation", "provider_id": "provider-2"}
+    route = "/api/v1/connected/job"
+    cancel = "/api/v1/connected/cancel"
+    with TestClient(app, base_url="http://127.0.0.1:8001") as client:
+        assert client.get("/api/v1/connected/providers").status_code == 403
+        result = client.get("/api/v1/connected/providers", headers={"x-sg-connected-token": broker.token})
+        assert result.status_code == 200 and len(result.json()["providers"]) == 2
+        assert "PRIVATE_KEY" not in result.text and "base_url" not in result.text
+        assert client.post("/api/v1/connected/profiles", json={}, headers=headers).status_code == 404
+        assert client.post(route, json=dict(body, provider_id="unknown"), headers=headers).status_code == 400
+        assert not commands
+        job = client.post(route, json=body, headers=headers).json()
+        assert job["provider_id"] == "provider-2" and job["model"] == "model-1"
+        assert client.post(cancel, json={"job_id": job["job_id"]}).status_code == 403
+        assert client.post(cancel, json={"job_id": job["job_id"]}, headers={"x-sg-connected-token": broker.token}).status_code == 403
+        assert client.post(cancel, json={"job_id": "wrong"}, headers=headers).status_code == 409
+        assert not ended.is_set()
+        assert client.post(cancel, json={"job_id": job["job_id"]}, headers=headers).json()["status"] == "CANCELLING"
+        broker.worker.join(5)
+        assert client.get(route, headers=headers).json()["status"] == "CANCELLED"
+        assert client.post(cancel, json={"job_id": job["job_id"]}, headers=headers).status_code == 409
+        assert len(commands) == 1
+    assert broker.closed
+
+
+def test_sg_workspace_login_protects_api_and_clears_public_metadata(tmp_path):
+    import secrets
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.workspace_auth import mount_workspace_login
+    from sentinelgate.workbench import mount_workbench
+
+    app = FastAPI()
+    mount_workbench(app, lambda: {})
+    calls = []
+
+    @app.get('/health')
+    def health():
+        return {'mode': 'offline', 'execution_enabled': False}
+
+    @app.get('/ready')
+    def ready():
+        return {'status': 'ready'}
+
+    @app.get('/api/v1/evaluation-contexts')
+    def contexts():
+        return {'contexts': []}
+
+    @app.post('/api/v1/runs')
+    def create():
+        calls.append(True)
+        return {'created': True}
+
+    token = secrets.token_urlsafe(32)
+    mount_workspace_login(app, port=8001, token=token)
+    headers = {'x-sg-connected-token': token}
+    with TestClient(app, base_url='http://127.0.0.1:8001') as client:
+        page = client.get('/')
+        assert page.status_code == 200 and token not in page.text
+        assert 'id="login-screen"' in page.text and 'id="workspace-shell" hidden' in page.text
+        assert page.text.count('id="connected-token"') == 1
+        assert 'localStorage' not in page.text and 'sessionStorage' not in page.text
+        assert client.get('/health').status_code == 200
+        assert client.get('/api/v1/workspace/capability').json() == {'login_required': True}
+        assert client.get('/api/v1/connected/capability').status_code == 404
+        for path in ('/ready', '/api/v1/workspace/session', '/api/v1/evaluation-contexts'):
+            assert client.get(path).status_code == 403
+            assert client.get(path, headers={'x-sg-connected-token': 'wrong'}).status_code == 403
+            assert client.get(path, headers=dict(headers, origin='https://outside.invalid')).status_code == 403
+            assert client.get(path, headers=dict(headers, host='foreign.invalid')).status_code == 403
+            assert client.get(path, headers=dict(headers, **{'sec-fetch-site': 'cross-site'})).status_code == 403
+            assert client.get(path, headers=headers).status_code == 200
+        assert client.get('/api/v1/workspace/session', headers=headers).json() == {'authenticated': True}
+        assert client.post('/api/v1/runs').status_code == 403
+        assert client.post('/api/v1/runs', headers=dict(headers, origin='https://outside.invalid')).status_code == 403
+        assert not calls
+        assert client.post('/api/v1/runs', headers=headers).json() == {'created': True}
+        assert calls == [True]
+        assert client.get('/api/v1/workspace/session', headers=[('x-sg-connected-token', token), ('x-sg-connected-token', token)]).status_code == 403
+
+
+def test_sg_connected_runner_workspace_auth_is_local_only(tmp_path, monkeypatch):
+    import json
+    import secrets
+    from sentinelgate import connect
+    from contracts.schemas import load_target_profile
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    from types import SimpleNamespace
+
+    path = tmp_path / 'profile.json'
+    path.write_text(json.dumps({'version': 1, 'target_id': 'auth-lab', 'authorized': True,
+        'base_url': 'https://auth.invalid', 'allowed_origins': ['https://auth.invalid'],
+        'allowed_methods': ['GET'], 'max_payload_length': 512}), encoding='utf-8')
+    config = tmp_path / 'provider.json'
+    config.write_text(json.dumps({'kind': 'openai-compatible', 'base_url': 'https://provider.invalid/v1',
+        'model': 'operator-selected-model', 'credential_env': 'CUSTOM_TEST_KEY', 'json_mode': False}), encoding='utf-8')
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv('SG_WORKSPACE_TOKEN', token)
+    monkeypatch.setenv('CUSTOM_TEST_KEY', 'test-key-not-for-records-98124')
+    run = OfflineEvaluationRun(EvaluationSnapshot(load_target_profile(path)))
+    def metadata(run_id, port, workspace_token):
+        assert (run_id, port, workspace_token) == (run.run_id, 8001, token)
+        return run.describe()
+    monkeypatch.setattr(connect, '_run_metadata', metadata)
+    raw = json.dumps({'proposal_id': 'auth-1', 'action_type': 'RECON', 'target_id': 'auth-lab',
+                      'target_url': 'https://auth.invalid/health', 'http_method': 'GET'})
+    def model_text(provider, messages):
+        assert token not in json.dumps(messages)
+        assert provider.model == 'operator-selected-model'
+        return raw, {'reported_model': provider.model}
+    provider = SimpleNamespace(model='operator-selected-model', client=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(connect, 'build_configured_provider', lambda *a, **k: provider)
+    monkeypatch.setattr(connect, '_model_text', model_text)
+    from reasoning.llm_adapter import normalize_scenario_response
+    def evaluate(text, **kw):
+        assert kw['workspace_token'] == token
+        proposal = normalize_scenario_response(text)['proposal']
+        return {'status': 'GATE_DECISION', 'execution_authorized': False,
+                'decision_result': dict(run.evaluate(proposal), context_digest=run.describe()['context_digest'])}
+    monkeypatch.setattr(connect, 'evaluate_response', evaluate)
+    out = tmp_path / 'primary.jsonl'
+    args = dict(profile_path=path, provider_path=config, run_id=run.run_id, port=8001,
+                turns=1, task='Read-only observation', out=out)
+    result = connect.run_connected(**args)
+    assert result['completed'] and result['counts']['ALLOW'] == 1
+    assert token not in out.read_text(encoding='utf-8')
+    with pytest.raises(ValueError, match='Workspace token must remain local'):
+        connect.run_connected(**dict(args, task=token, out=tmp_path / 'rejected.jsonl'))
+    assert not (tmp_path / 'rejected.jsonl').exists()
+
+
+def test_sg_desktop_launch_defaults_and_browser_url(tmp_path, monkeypatch):
+    from sentinelgate import service
+
+    monkeypatch.setattr(service, '_desktop_workspace', lambda: tmp_path)
+    monkeypatch.setenv('SENTINELGATE_MODE', 'demo')
+    calls = []
+    monkeypatch.setattr(service, 'main', lambda args: calls.append(args) or 0)
+    assert service.launch_desktop(['--no-clipboard']) == 0
+    assert (tmp_path / 'providers').is_dir()
+    assert service.os.environ['SENTINELGATE_MODE'] == 'offline'
+    assert '--workspace-login' in calls[0]
+    assert '--allow-profile-registration' in calls[0]
+    assert '--open-browser' in calls[0]
+    assert '--copy-token' not in calls[0]
+    assert calls[0][calls[0].index('--port') + 1] == '8001'
+    urls = []
+    monkeypatch.setattr(service.webbrowser, 'open', lambda url: urls.append(url) or True)
+    service._desktop_ready(8001, 'private-test-token', open_browser=True, copy_token=False)
+    assert urls == ['http://127.0.0.1:8001/']
+    assert service.launch_desktop(['--no-browser', '--no-clipboard']) == 0
+    assert '--open-browser' not in calls[1]
+
+
+def test_sg_desktop_first_launch_without_provider(tmp_path):
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    from urllib.request import build_opener, ProxyHandler, Request
+    from urllib.error import HTTPError
+
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+    workspace = tmp_path / 'workspace'
+    root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith(('SG_', 'SENTINELGATE_')):
+            env.pop(key, None)
+    env['SENTINELGATE_MODE'] = 'demo'
+    origin = f'http://127.0.0.1:{port}'
+    opener = build_opener(ProxyHandler({}))
+    log = tmp_path / 'startup.log'
+    with log.open('wb') as stream:
+        process = subprocess.Popen([sys.executable, str(root / 'main.py'),
+                                    '--workspace', str(workspace), '--port', str(port),
+                                    '--no-browser', '--no-clipboard'], cwd=tmp_path,
+                                   env=env, stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 20
+            token = None
+            while time.monotonic() < deadline:
+                assert process.poll() is None, 'Desktop service exited before readiness'
+                for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+                    if line.startswith('Local browser session token: '):
+                        token = line.split(': ', 1)[1]
+                if token:
+                    try:
+                        with opener.open(origin + '/health', timeout=1) as response:
+                            health = json.load(response)
+                        break
+                    except OSError:
+                        pass
+                time.sleep(.1)
+            else:
+                pytest.fail('Desktop service did not become ready')
+            assert health['mode'] == 'offline' and health['execution_enabled'] is False
+            assert health['context_count'] == 0
+            assert all((workspace / name).is_dir() for name in ('profiles', 'audit', 'providers'))
+            headers = {'x-sg-connected-token': token, 'Origin': origin}
+            route = origin + '/api/v1/connected/providers'
+            with pytest.raises(HTTPError) as denied:
+                opener.open(route, timeout=2)
+            assert denied.value.code == 403
+            with opener.open(Request(route, headers=headers), timeout=2) as response:
+                assert json.load(response) == {'providers': []}
+            profile = {'version': 1, 'target_id': 'first-launch-lab', 'authorized': True,
+                       'base_url': 'https://lab.invalid', 'allowed_origins': ['https://lab.invalid'],
+                       'allowed_methods': ['GET'], 'max_payload_length': 512}
+            request = Request(origin + '/api/v1/connected/profiles',
+                              data=json.dumps(profile).encode(),
+                              headers=dict(headers, **{'Content-Type': 'application/json'}))
+            with opener.open(request, timeout=2) as response:
+                assert response.status == 201 and json.load(response)['execution_authorized'] is False
+            assert len(list((workspace / 'profiles').glob('*.json'))) == 1
+            job = {'context_id': 'first-launch-lab', 'run_id': 'a' * 32,
+                   'turns': 1, 'task': 'Read-only proposal', 'provider_id': 'provider-1'}
+            request = Request(origin + '/api/v1/connected/job', data=json.dumps(job).encode(),
+                              headers=dict(headers, **{'Content-Type': 'application/json'}))
+            with pytest.raises(HTTPError) as denied:
+                opener.open(request, timeout=2)
+            assert denied.value.code == 400
+            assert json.load(denied.value)['detail']['code'] == 'UNKNOWN_PROVIDER_ID'
+            assert not list((workspace / 'connected').iterdir())
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

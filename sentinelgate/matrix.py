@@ -26,7 +26,13 @@ def _local(port, method, path, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
         data = None if body is None else json.dumps(body).encode("utf-8")
-        conn.request(method, path, data, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        workspace_token = os.getenv("SG_WORKSPACE_TOKEN")
+        if workspace_token:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{43}", workspace_token):
+                raise ValueError("Invalid local workspace token")
+            headers["X-SG-Connected-Token"] = workspace_token
+        conn.request(method, path, data, headers)
         with conn.getresponse() as response:
             if response.status not in (200, 201):
                 raise ValueError(f"Local service rejected request ({response.status})")

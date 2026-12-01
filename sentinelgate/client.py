@@ -9,7 +9,7 @@ from reasoning.llm_adapter import _load_model_json, normalize_scenario_response
 _LIMIT = 1024 * 1024
 
 
-def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0):
+def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0, workspace_token=None):
     """Submit text to one operator-selected context or run; never execute it."""
     if (context_id is None) == (run_id is None):
         raise ValueError("Select exactly one context_id or run_id")
@@ -26,6 +26,9 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
     if type(timeout) not in (int, float) or not 0 < timeout <= 60:
         raise ValueError("Timeout must be within (0, 60] seconds")
 
+    if workspace_token is not None and (not isinstance(workspace_token, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", workspace_token)):
+        raise ValueError("Invalid local workspace token")
     result = normalize_scenario_response(text)
     proposal = result.pop("proposal")
     result.update(decision_result=None, execution_authorized=False)
@@ -45,8 +48,10 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
     # Direct loopback only: no proxy, redirect, or model-selected destination.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.request("POST", route, body,
-                           {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if workspace_token is not None:
+            headers["X-SG-Connected-Token"] = workspace_token
+        connection.request("POST", route, body, headers)
         with connection.getresponse() as response:
             if response.status != 200:
                 return dict(result, status="SERVICE_ERROR", error="HTTP_ERROR",

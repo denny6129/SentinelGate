@@ -123,6 +123,7 @@ def _add_experiment_commands(commands):
 
 
 def _submit_response(args):
+    import os
     from pathlib import Path
     from sentinelgate.client import evaluate_response
 
@@ -144,7 +145,8 @@ def _submit_response(args):
                 try:
                     result = evaluate_response(text, context_id=args.context_id,
                                                run_id=args.run_id, port=args.port,
-                                               timeout=args.timeout)
+                                               timeout=args.timeout,
+                                               workspace_token=os.getenv("SG_WORKSPACE_TOKEN") or None)
                 except ValueError:
                     result = {"status": "INPUT_ERROR", "error": "INVALID_CLIENT_OPTIONS"}
     result.setdefault("decision_result", None)

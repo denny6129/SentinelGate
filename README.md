@@ -5,6 +5,34 @@ SentinelGate decouples LLM offensive reasoning from target execution by introduc
 
 ---
 
+## Quick desktop launch
+
+After installing the requirements once (`python -m pip install -r requirements.txt`),
+run `python main.py` (or `py main.py` on Windows). The standalone, decision-only
+workspace starts on `http://127.0.0.1:8001/` and opens the default browser only
+after the listener has started. On Windows the temporary session token is copied
+to the clipboard when possible; paste it into Unlock workspace, then clear the
+clipboard. The terminal prints the token as a fallback. Clipboard history and sync
+may retain copied values, so use `--no-clipboard` on shared devices. The token is
+not included in the browser URL or sent to the model provider.
+
+The default Windows workspace is `%LOCALAPPDATA%/SentinelGate/Workspace` (an
+existing `Phase21Workspace` is reused). Other systems use
+`~/.local/share/SentinelGate/Workspace`. The launcher creates the provider,
+profile and audit directories. It never supplies a default API key or authorizes
+a website. On the first launch, register your authorized policy in the GUI;
+manual evaluation works without a configured provider. Save a reviewed provider
+JSON from LLM connections in the printed `providers/` directory, set its credential
+in the private `.env` next to `main.py` or in your environment, then restart.
+Existing provider configurations load automatically. Use `--workspace PATH`,
+`--port PORT`, `--no-browser` or `--no-clipboard` to override desktop defaults.
+Stop with Ctrl+C. A port conflict fails without opening the browser.
+
+Docker (`uvicorn main:app`) and the explicit `python -m sentinelgate.service`
+API entry point retain their separate startup behaviour. Direct `main.py`
+execution always selects the offline desktop workspace, even if a demo-mode
+variable was inherited from a previous terminal command.
+
 ## Universal evaluation workbench
 
 The installed decision-only service now includes a responsive local browser
@@ -142,9 +170,10 @@ remains unchanged and has no provider-call routes.
 
     python -m sentinelgate.service --workspace /absolute/workspace --port 8001 --connected-provider /absolute/provider.json --provider-env-file /absolute/private.env
 
-Open `http://127.0.0.1:8001/`, choose a registered authorized engagement,
-start a run, and enter the local browser session token printed by the
-launcher. Choose an objective and one to four turns. The provider file
+Open `http://127.0.0.1:8001/` and unlock the workspace using the local
+session token printed by the launcher. The token field clears after login;
+select a registered authorized engagement, start a run, choose a provider,
+and enter an objective and one to four turns. The provider file
 and private environment file are trusted operator inputs; no provider
 credentials or endpoint configuration can be supplied by the browser.
 The environment file is optional if the credential is already set.
@@ -1986,3 +2015,99 @@ Formal residual-risk approval: PENDING.
 Approval must be recorded explicitly by the project maintainers.
 It does not automatically extend to internet-facing, multi-tenant
 or unrestricted autonomous deployments.
+
+### Operator-managed connected workspace
+
+The loopback-only decision service supports an explicitly enabled, append-only
+profile registry and up to eight operator-selected provider configuration files:
+
+```powershell
+py -m sentinelgate.service --workspace "$workspace" --port 8001 `
+    --connected-provider "$provider1" --connected-provider "$provider2" `
+    --provider-env-file ".env" --allow-profile-registration
+```
+
+Unlock the workspace using the private session token shown in the service
+terminal. Trusted providers load automatically. Select a startup-loaded provider;
+the browser cannot activate an unreviewed endpoint or supply a credential.
+With registration enabled, the existing engagement
+form can register a validated policy without restarting the service. Registration
+is append-only, requires explicit authorization, refuses duplicate and reserved
+IDs, and persists the profile before exposing it as an offline evaluation context.
+Existing runs retain their pinned policies. Use a private, operator-controlled
+workspace on a filesystem that supports hard links. Do not edit the profile files
+while the service is running. To change a policy, register a new ID or stop the
+service and manage the files manually.
+
+The connected job controls include cancellation of the local runner and download
+of the terminal job summary. Cancellation may not retract a provider request
+already sent or prevent charges; partial evidence remains on disk. A downloaded
+summary is not the raw model evidence or an independent accuracy assessment.
+Use the existing saved journal export and private JSONL records for that purpose.
+The default offline service still mounts no connected job or registration routes.
+Neither registration nor connected evaluation authorizes target execution.
+
+
+### Provider-independent setup and local workspace login
+
+A model is not a provider protocol. The gate accepts the same structured proposal
+contract regardless of which model, API, or external agent produces it. The direct
+connected runner supports the OpenAI-compatible chat-completions protocol and
+an optional Groq preset. Select any compatible model identifier and base URL;
+Ollama and other compatible local runtimes can be used without hardcoding model
+names. APIs with a different native protocol require a trusted adapter or an
+external application that submits the standardized response. This is not a claim
+of direct compatibility with every native API, model, or output format.
+
+Use the LLM connections form to draft a configuration. Review the JSON and put it
+in an operator-managed provider directory; restart to load the approved catalog:
+
+```powershell
+py -m sentinelgate.service --workspace "$workspace" --port 8001 `
+    --provider-directory "$providers" --provider-env-file ".env" `
+    --allow-profile-registration
+```
+
+The directory contains up to eight approved JSON configurations (including any
+explicit `--connected-provider` arguments). Credentials remain in the private
+environment. For a compatible local API that does not require authentication,
+use a long random placeholder value in its dedicated credential environment
+variable. The existing provider/target hostname and IP separation still applies;
+a local model and local target must not share an authorized destination address.
+Provider isolation, JSON validation and execution boundaries are unchanged.
+
+Connected services automatically require the temporary token for the workspace
+API, including engagement, run, evaluation, report and readiness requests.
+Only public service health, capability discovery and static UI/API documentation
+remain accessible without the token. Use `--workspace-login` to enable the same
+protection on a standalone workspace without a connected provider. The default
+local decision-only API without either option remains compatible with existing
+unauthenticated integrations. None of these modes is a multi-user authentication
+system or suitable for direct exposure to the internet.
+
+The browser requests the token at startup, verifies it against the service,
+automatically loads trusted providers, and retains the token only in JavaScript
+memory for that tab. Refresh and sign out clear the browser's session; they do
+not revoke the server-wide token or cancel running jobs. Restarting the service
+rotates the token. The registration control explains missing prerequisites.
+
+For authenticated CLI submission, connected-runner and matrix commands, set
+`SG_WORKSPACE_TOKEN` privately in the client process environment. The reference
+Python client accepts `workspace_token=`. Do not put this token in a provider
+configuration, prompt, report or source control. The separate browser-started
+runner receives it through its child environment for local gate calls only. It
+is not the model API credential, and is never included in the provider prompt.
+
+
+### Guided workspace display
+
+The standalone workspace includes a four-step quick guide, contextual `?` help
+(open by hovering, focusing, or clicking), and English/Italian and light/dark
+switches on both the unlock screen and the workspace. The manual gate evaluator
+and batch tools are available through **Show manual gate tools** or the sidebar;
+existing and saved run controls are grouped in an expandable section. Language
+and theme are tab-memory preferences and reset on reload. Model identifiers,
+operator-entered text, technical decision/error codes, raw responses and exported
+JSON stay unchanged; the API documentation and original Docker demo console
+retain their existing presentation. This is a decision-only UI update: no policy,
+authentication, provider transport or execution boundaries change.

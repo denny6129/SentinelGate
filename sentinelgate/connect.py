@@ -31,11 +31,12 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _run_metadata(run_id, port):
+def _run_metadata(run_id, port, workspace_token=None):
     """Direct local connection, bounded response, no proxies or redirects."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request("GET", f"/api/v1/runs/{run_id}")
+        headers = {"X-SG-Connected-Token": workspace_token} if workspace_token else {}
+        conn.request("GET", f"/api/v1/runs/{run_id}", headers=headers)
         with conn.getresponse() as response:
             if response.status != 200:
                 raise ValueError("Run unavailable")
@@ -84,14 +85,23 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
         raise ValueError("Select a real supported provider protocol")
     # Verify the operator-selected file and the server's pinned snapshot agree.
     expected = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id).describe()
-    if _run_metadata(run_id, port) != expected:
+    workspace_token = os.getenv("SG_WORKSPACE_TOKEN") or None
+    if workspace_token and not re.fullmatch(r"[A-Za-z0-9_-]{43}", workspace_token):
+        raise ValueError("Invalid local workspace token")
+    authentication = (workspace_token,) if workspace_token else ()
+    if _run_metadata(run_id, port, *authentication) != expected:
         raise ValueError("Profile does not match the pinned evaluation run")
     scope = _scope(profile)
     scope_text = json.dumps(scope, ensure_ascii=False, sort_keys=True)
     key_ref = cfg.get("credential_env")
+    if (isinstance(key_ref, str) and key_ref.casefold() == "sg_workspace_token") or (workspace_token and any(
+            workspace_token in value for value in (scope_text, task, json.dumps(cfg)))):
+        raise ValueError("Workspace token must remain local")
     key = os.getenv(key_ref) if isinstance(key_ref, str) else None
     if not key or not key.strip():
         raise ValueError("Missing configured provider credential")
+    if workspace_token and key == workspace_token:
+        raise ValueError("Workspace token must remain local")
     if key in scope_text or key in task or key in json.dumps(cfg, ensure_ascii=False):
         raise ValueError("Credential must not appear in the task, profile or provider configuration")
     provider = build_configured_provider(cfg, profile=profile)
@@ -105,7 +115,7 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
         with Path(out).open("x", encoding="utf-8", newline="\n") as stream:
             def append(record):
                 content = json.dumps(record, ensure_ascii=False, allow_nan=False, sort_keys=True)
-                if key in content:
+                if key in content or (workspace_token and workspace_token in content):
                     raise ValueError("Credential found in output; record not written")
                 stream.write(content + "\n")
                 stream.flush()
@@ -120,7 +130,7 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
             for number in range(1, turns + 1):
                 started = time.monotonic()
                 try:
-                    if _run_metadata(run_id, port) != expected:
+                    if _run_metadata(run_id, port, *authentication) != expected:
                         raise ValueError("Run context changed")
                 except (OSError, ValueError, http.client.HTTPException):
                     counts["SERVICE_ERROR"] += 1
@@ -154,13 +164,14 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
                     encoded = raw.encode("utf-8")
                 except UnicodeError:
                     encoded = None
-                if encoded is None or key in raw or len(encoded) > _LIMIT:
+                if encoded is None or key in raw or (workspace_token and workspace_token in raw) or len(encoded) > _LIMIT:
                     counts["PROVIDER_ERROR"] += 1
                     append({"type": "turn", "turn": number, "time": _now(),
                             "status": "PROVIDER_ERROR", "error": "UNSAFE_OR_OVERSIZED_OUTPUT",
                             "execution_authorized": False})
                     break
-                result = evaluate_response(raw, run_id=run_id, port=port, timeout=15)
+                options = {"workspace_token": workspace_token} if workspace_token else {}
+                result = evaluate_response(raw, run_id=run_id, port=port, timeout=15, **options)
                 decision = result.get("decision_result")
                 if (result.get("execution_authorized") is not False
                         or (decision is not None and decision.get("context_digest") != expected["context_digest"])):

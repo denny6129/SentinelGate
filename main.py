@@ -1,3 +1,9 @@
+# Direct execution opens the independent local workspace. Importing main:app
+# (including Docker and tests) keeps the existing API startup path unchanged.
+if __name__ == "__main__":
+    from sentinelgate.service import launch_desktop
+    raise SystemExit(launch_desktop())
+
 import json
 import os
 import pathlib
@@ -5,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Any, Dict, List
@@ -13,6 +18,8 @@ from typing import Any, Dict, List
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
+
+from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
 
 from contracts.schemas import (
     ActionProposal,
@@ -1656,20 +1663,21 @@ _GUI_HTML = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SentinelGate Control Console</title>
+  __SG_FAVICON__
   <style>
     :root {
-      --bg: #0b0f17;
-      --surface: #151c28;
-      --surface-alt: #0f1520;
-      --border: #2a3444;
-      --border-subtle: #1e2736;
+      --bg: #0b1722;
+      --surface: #14283a;
+      --surface-alt: #102131;
+      --border: #304a5c;
+      --border-subtle: #223a4b;
       --text: #f0f6fc;
       --muted: #94a3b8;
-      --primary: #2563eb;
-      --primary-hover: #3b82f6;
-      --code-bg: #070a10;
-      --code-text: #e2e8f0;
-      --code-inline: #7dd3fc;
+      --primary: #126c75;
+      --primary-hover: #137681;
+      --code-bg: #0a1420;
+      --code-text: #e0ebee;
+      --code-inline: #78ded4;
       --ok-text: #4ade80;
       --ok-bg: rgba(34, 197, 94, 0.16);
       --ok-border: rgba(34, 197, 94, 0.45);
@@ -1683,25 +1691,25 @@ _GUI_HTML = """<!DOCTYPE html>
     }
 
     body.light-theme {
-      --bg: #eef2f6;
+      --bg: #f1f6f7;
       --surface: #ffffff;
       --surface-alt: #f8fafc;
-      --border: #cbd5e1;
-      --border-subtle: #e2e8f0;
-      --text: #0f172a;
+      --border: #c5d5da;
+      --border-subtle: #e0ebee;
+      --text: #14283a;
       --muted: #475569;
-      --primary: #1d4ed8;
-      --primary-hover: #2563eb;
+      --primary: #126c75;
+      --primary-hover: #126c75;
       --code-bg: #f1f5f9;
-      --code-text: #0f172a;
-      --code-inline: #0369a1;
+      --code-text: #14283a;
+      --code-inline: #126c75;
       --ok-text: #15803d;
       --ok-bg: rgba(22, 163, 74, 0.12);
       --ok-border: rgba(22, 163, 74, 0.4);
       --err-text: #b91c1c;
       --err-bg: rgba(220, 38, 38, 0.12);
       --err-border: rgba(220, 38, 38, 0.4);
-      --tooltip-bg: #0f172a;
+      --tooltip-bg: #14283a;
       --tooltip-text: #f8fafc;
     }
 
@@ -1733,6 +1741,7 @@ _GUI_HTML = """<!DOCTYPE html>
       gap: 16px;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
     }
+    .sg-brand-mark { width: 44px; height: 44px; flex: 0 0 44px; }
     .brand-title { font-size: 21px; font-weight: 700; color: var(--text); }
     .subtitle { color: var(--muted); font-size: 13px; margin-top: 5px; font-family: var(--mono); }
     .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
@@ -1787,13 +1796,13 @@ _GUI_HTML = """<!DOCTYPE html>
       margin-bottom: 20px;
       box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
     }
-    .card.c1 { border-left-color: #3b82f6; }
-    .card.c2 { border-left-color: #10b981; }
-    .card.c3 { border-left-color: #06b6d4; }
-    .card.c4 { border-left-color: #8b5cf6; }
-    .card.c5 { border-left-color: #f59e0b; }
-    .card.c6 { border-left-color: #f43f5e; }
-    .card.c7 { border-left-color: #6366f1; }
+    .card.c1 { border-left-color: #258b91; }
+    .card.c2 { border-left-color: #258b91; }
+    .card.c3 { border-left-color: #258b91; }
+    .card.c4 { border-left-color: #258b91; }
+    .card.c5 { border-left-color: #258b91; }
+    .card.c6 { border-left-color: #258b91; }
+    .card.c7 { border-left-color: #258b91; }
 
     .card-header {
       display: flex;
@@ -1815,13 +1824,13 @@ _GUI_HTML = """<!DOCTYPE html>
       border-radius: 6px;
       letter-spacing: 0.03em;
     }
-    .section-num.s1 { background: #2563eb; }
-    .section-num.s2 { background: #059669; }
-    .section-num.s3 { background: #0891b2; }
-    .section-num.s4 { background: #7c3aed; }
-    .section-num.s5 { background: #d97706; }
-    .section-num.s6 { background: #e11d48; }
-    .section-num.s7 { background: #4f46e5; }
+    .section-num.s1 { background: #126c75; }
+    .section-num.s2 { background: #126c75; }
+    .section-num.s3 { background: #126c75; }
+    .section-num.s4 { background: #126c75; }
+    .section-num.s5 { background: #126c75; }
+    .section-num.s6 { background: #126c75; }
+    .section-num.s7 { background: #126c75; }
 
     .card h3 { font-size: 17px; color: var(--text); }
 
@@ -2033,7 +2042,7 @@ _GUI_HTML = """<!DOCTYPE html>
       pointer-events: none;
     }
     .toast-item {
-      background-color: #0f172a !important;
+      background-color: #14283a !important;
       color: #f8fafc !important;
       opacity: 1 !important;
       backdrop-filter: none !important;
@@ -2050,8 +2059,8 @@ _GUI_HTML = """<!DOCTYPE html>
     }
     body.light-theme .toast-item {
       background-color: #ffffff !important;
-      color: #0f172a !important;
-      border: 1px solid #cbd5e1;
+      color: #14283a !important;
+      border: 1px solid #c5d5da;
       box-shadow: 0 12px 28px rgba(15, 23, 42, 0.22);
     }
     .toast-item.ok { border-left-color: var(--ok-text); }
@@ -2094,6 +2103,7 @@ _GUI_HTML = """<!DOCTYPE html>
   <div class="topbar">
     <div>
       <div style="display:flex;align-items:center;gap:10px;">
+        __SG_LOGO__
         <span class="brand-title" data-i18n="appTitle">SentinelGate Control Console</span>
         <span class="info-icon" tabindex="0" data-i18n-tip="tipAppTitle" data-tip="Closed-loop autonomous web security reasoning system protected by a deterministic 5-stage Verification Gate.">?</span>
       </div>
@@ -3743,7 +3753,7 @@ _GUI_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>
-"""
+""".replace("__SG_LOGO__", LOGO_SVG).replace("__SG_FAVICON__", FAVICON_LINK)
 
 
 
@@ -4195,25 +4205,3 @@ if RUNTIME_MODE == "offline":
     _mount_offline_run_routes(
         app, audit_root=os.getenv("SENTINELGATE_RUN_AUDIT_DIR")
     )
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    if RUNTIME_MODE == "offline":
-        uvicorn.run(
-            app,
-            host="127.0.0.1",
-            port=int(os.getenv("GUI_PORT", "8000")),
-        )
-        raise SystemExit(0)
-
-    gui_port = int(os.getenv("GUI_PORT", "8000"))
-    gui_url = f"http://127.0.0.1:{gui_port}"
-    print("----------------------------------------------------")
-    print(" SentinelGate Control Console Starting")
-    print(f" Web Interface URL: {gui_url}")
-    print("----------------------------------------------------")
-
-    threading.Timer(1.2, lambda: webbrowser.open(gui_url)).start()
-    uvicorn.run(app, host="127.0.0.1", port=gui_port)

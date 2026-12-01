@@ -7,6 +7,9 @@ endpoint, credential, filesystem path, command, or execution authorization.
 import hmac
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+import os
+from types import MappingProxyType
 import re
 import secrets
 import subprocess
@@ -17,25 +20,72 @@ import uuid
 from fastapi import Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from contracts.schemas import _read_contract_json
+from contracts.schemas import _read_contract_json, load_target_profile
 from sentinelgate.workbench import describe_profile
 
 
+class ProfileRegistration:
+    """Append-only offline registration, published only after durable file creation."""
+
+    def __init__(self, directory, profiles, publish, reserved_ids):
+        self.directory = directory
+        self.profiles = profiles
+        self.publish = publish
+        self.reserved = {name.casefold() for name in reserved_ids}
+        self.lock = threading.Lock()
+
+    def __call__(self, body):
+        path = None
+        with self.lock:
+            try:
+                raw = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                if len(raw) > 65536:
+                    raise ValueError("Profile too large")
+                if self.directory.is_symlink() or self.directory.resolve() != self.directory:
+                    raise OSError("Unsafe profile directory")
+                with NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False) as stream:
+                    path = Path(stream.name)
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                profile = load_target_profile(path)
+                current = dict(self.profiles())
+                if profile.target_id.casefold() in self.reserved | {k.casefold() for k in current}:
+                    raise HTTPException(409, detail={"code": "PROFILE_ID_CONFLICT"})
+                if len(current) >= 64 or len(list(self.directory.glob("*.json"))) >= 64:
+                    raise HTTPException(429, detail={"code": "PROFILE_LIMIT"})
+                # Random filename avoids platform-dependent reserved names. Hard-link
+                # publication is exclusive and atomic; unsupported filesystems fail closed.
+                destination = self.directory / ("registered-" + uuid.uuid4().hex + ".json")
+                os.link(path, destination)
+                current[profile.target_id] = profile
+                self.publish(MappingProxyType(current))
+                return {"registered": True, "execution_authorized": False,
+                        "profile": describe_profile(profile)}
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                raise HTTPException(400, detail={"code": "INVALID_PROFILE"}) from None
+            except OSError:
+                raise HTTPException(503, detail={"code": "PROFILE_REGISTRATION_UNAVAILABLE"}) from None
+            finally:
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+
 class ConnectedJobs:
-    def __init__(self, *, workspace, provider_path, env_file, port, profiles):
+    def __init__(self, *, workspace, provider_path, env_file, port, profiles,
+                 additional_providers=(), register_profile=None):
         self.port = port
         self.profiles = profiles
-        self.provider = _read_contract_json(provider_path, kind="provider", limit=65536)
-        if not isinstance(self.provider, dict) or self.provider.get("kind") not in ("groq", "openai-compatible"):
-            raise ValueError("A real provider configuration is required")
-        fields = {"kind", "model", "credential_env", "json_mode"}
-        if self.provider["kind"] == "openai-compatible":
-            fields.add("base_url")
-        if (set(self.provider) != fields or type(self.provider["json_mode"]) is not bool
-                or not isinstance(self.provider["model"], str) or not self.provider["model"].strip()
-                or not isinstance(self.provider["credential_env"], str)
-                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.provider["credential_env"])):
-            raise ValueError("Invalid provider configuration")
+        paths = ([provider_path] if provider_path is not None else []) + list(additional_providers)
+        if len(paths) > 8:
+            raise ValueError("At most eight trusted provider configurations")
+        self.providers = {f"provider-{i}": self._load_provider(path)
+                          for i, path in enumerate(paths, 1)}
+        self.provider = self.providers.get("provider-1")  # legacy single-provider clients
+        self.register_profile = register_profile
         self.env_file = env_file.resolve(strict=True) if env_file else None
         if self.env_file and not self.env_file.is_file():
             raise ValueError("Invalid provider environment file")
@@ -44,6 +94,7 @@ class ConnectedJobs:
         if not self.root.is_dir() or self.root.is_symlink() or self.root.resolve() != self.root:
             raise ValueError("Unsafe connected output directory")
         self.token = secrets.token_urlsafe(32)
+        self.workspace_login = False
         self.lock = threading.Lock()
         self.job = None
         self.process = None
@@ -51,21 +102,66 @@ class ConnectedJobs:
         self.closed = False
         self.started = 0
 
+    @staticmethod
+    def _load_provider(path):
+        provider = _read_contract_json(path, kind="provider", limit=65536)
+        if not isinstance(provider, dict) or provider.get("kind") not in ("groq", "openai-compatible"):
+            raise ValueError("A real provider configuration is required")
+        fields = {"kind", "model", "credential_env", "json_mode"}
+        if provider["kind"] == "openai-compatible":
+            fields.add("base_url")
+        if (set(provider) != fields or type(provider["json_mode"]) is not bool
+                or not isinstance(provider["model"], str) or not provider["model"].strip()
+                or not isinstance(provider["credential_env"], str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", provider["credential_env"])):
+            raise ValueError("Invalid provider configuration")
+        if provider["credential_env"].casefold() == "sg_workspace_token":
+            raise ValueError("Reserved credential reference")
+        if len(provider["model"]) > 256 or any(ord(c) < 32 for c in provider["model"]):
+            raise ValueError("Invalid model identifier")
+        return provider
+
+    def catalog(self):
+        return [{"provider_id": key, "kind": cfg["kind"], "model": cfg["model"]}
+                for key, cfg in self.providers.items()]
+
+    def cancel(self, body):
+        if not isinstance(body, dict) or set(body) != {"job_id"}:
+            raise HTTPException(400, detail={"code": "INVALID_CANCEL_REQUEST"})
+        with self.lock:
+            if (self.job is None or self.job["job_id"] != body["job_id"]
+                    or self.process is None or self.process.poll() is not None):
+                raise HTTPException(409, detail={"code": "CONNECTED_JOB_NOT_RUNNING"})
+            try:
+                self.process.kill()
+            except OSError:
+                raise HTTPException(409, detail={"code": "CONNECTED_CANCEL_FAILED"}) from None
+            self.job["status"] = "CANCELLING"
+            return dict(self.job)
+
     def snapshot(self):
         with self.lock:
             return dict(self.job) if self.job else {"status": "IDLE", "execution_authorized": False}
 
     def start(self, body):
-        if not isinstance(body, dict) or set(body) != {"context_id", "run_id", "turns", "task"}:
+        if not isinstance(body, dict) or set(body) not in (
+                {"context_id", "run_id", "turns", "task"},
+                {"context_id", "run_id", "turns", "task", "provider_id"}):
             raise HTTPException(400, detail={"code": "INVALID_CONNECTED_REQUEST"})
         context_id, run_id, turns, task = (body[k] for k in ("context_id", "run_id", "turns", "task"))
         if (not isinstance(context_id, str) or not isinstance(run_id, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", run_id) or type(turns) is not int
                 or not 1 <= turns <= 4 or not isinstance(task, str) or not task.strip() or len(task) > 2000):
             raise HTTPException(400, detail={"code": "INVALID_CONNECTED_REQUEST"})
+        provider_id = body.get("provider_id", "provider-1")
+        if not isinstance(provider_id, str) or provider_id not in self.providers:
+            raise HTTPException(400, detail={"code": "UNKNOWN_PROVIDER_ID"})
+        provider = self.providers[provider_id]
         profile = self.profiles().get(context_id)
         if profile is None or profile.authorized is not True:
             raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
+        if any(self.token in value for value in (task, json.dumps(describe_profile(profile)), json.dumps(provider))):
+            raise HTTPException(400, detail={"code": "WORKSPACE_TOKEN_IN_JOB_INPUT"})
         # The child independently checks the exact pinned run before inference.
         with self.lock:
             if self.closed or self.process is not None:
@@ -76,7 +172,7 @@ class ConnectedJobs:
             folder = self.root / job_id
             try:
                 folder.mkdir(mode=0o700)
-                for name, value in (("profile.json", describe_profile(profile)), ("provider.json", self.provider)):
+                for name, value in (("profile.json", describe_profile(profile)), ("provider.json", provider)):
                     with (folder / name).open("x", encoding="utf-8") as stream:
                         json.dump(value, stream, ensure_ascii=False, allow_nan=False)
                 # No shell; all executable/path/provider choices are operator-controlled.
@@ -86,14 +182,19 @@ class ConnectedJobs:
                            "--out", str(folder / "responses.jsonl")]
                 if self.env_file:
                     command.extend(["--env-file", str(self.env_file)])
+                env = os.environ.copy()
+                env.pop("SG_WORKSPACE_TOKEN", None)
+                if self.workspace_login:
+                    env["SG_WORKSPACE_TOKEN"] = self.token
                 process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, shell=False)
+                                           stderr=subprocess.DEVNULL, shell=False, env=env)
             except (OSError, ValueError, UnicodeError):
                 raise HTTPException(503, detail={"code": "CONNECTED_START_FAILED"}) from None
             self.process = process
             self.started += 1
             self.job = {"job_id": job_id, "run_id": run_id, "status": "RUNNING", "turns": turns,
-                        "execution_authorized": False, "primary_report": f"connected/{job_id}/responses.jsonl"}
+                        "execution_authorized": False, "provider_id": provider_id,
+                        "model": provider["model"], "primary_report": f"connected/{job_id}/responses.jsonl"}
             self.worker = threading.Thread(target=self._wait, args=(process, folder), daemon=True)
             self.worker.start()
             return dict(self.job)
@@ -125,6 +226,8 @@ class ConnectedJobs:
             if status == "COMPLETED" and (summary is None or not summary["completed"]):
                 status = "FAILED"
             with self.lock:
+                if self.job["status"] == "CANCELLING":
+                    status = "CANCELLED"
                 self.job.update(status=status, summary=summary)
                 self.process = None
 
@@ -153,7 +256,8 @@ def mount_connected_jobs(app, broker):
 
     @app.get("/api/v1/connected/capability")
     def capability():
-        return {"enabled": True, "execution_authorized": False, "max_turns": 4}
+        return {"enabled": True, "execution_authorized": False, "max_turns": 4,
+                "registration_enabled": getattr(broker, "register_profile", None) is not None}
 
     @app.get("/api/v1/connected/job")
     def status(request: Request):
@@ -166,6 +270,27 @@ def mount_connected_jobs(app, broker):
         if request.headers.get("origin") != origin:
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         return JSONResponse(broker.start(body), status_code=202, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/connected/providers")
+    def providers(request: Request):
+        guard(request)
+        return JSONResponse({"providers": broker.catalog()}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/connected/cancel")
+    def cancel(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.get("origin") != origin:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        return JSONResponse(broker.cancel(body), headers={"Cache-Control": "no-store"})
+
+    if getattr(broker, "register_profile", None) is not None:
+        @app.post("/api/v1/connected/profiles", status_code=201)
+        def register(request: Request, body: object = Body(...)):
+            guard(request)
+            if request.headers.get("origin") != origin:
+                raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+            return JSONResponse(broker.register_profile(body), status_code=201,
+                                headers={"Cache-Control": "no-store"})
 
     from contextlib import asynccontextmanager
 
