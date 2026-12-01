@@ -134,7 +134,14 @@ class GateFilterHandler(ABC):
     ) -> GateVerdict:
         # Time every check, including the ones that reject early.
         start_ns = time.perf_counter_ns()
-        passed, message = self._inspect(envelope)
+        result = self._inspect(envelope)
+        # Only an explicit Boolean result can advance the chain.
+        if (type(result) is not tuple or len(result) != 2
+                or type(result[0]) is not bool
+                or type(result[1]) is not str or not result[1].strip()):
+            passed, message = False, "Invalid filter result; evaluation denied."
+        else:
+            passed, message = result
         elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
 
         filter_name = self.__class__.__name__
@@ -237,7 +244,7 @@ class NetworkScopeBoundaryFilter(GateFilterHandler):
 
         # Scope must be selected by the operator, never inferred from what the model asks to probe.
         # If this flag is unset, no later filter can override the denial.
-        if not self.config.authorized:
+        if self.config.authorized is not True:
             return False, "No authorized target profile is active; execution is disabled."
 
         # Cross-target proposals are rejected before we look at the URL itself.
@@ -696,7 +703,7 @@ _STAGE_CODES = {
 
 
 # Bump when built-in decision semantics change, even if identifiers do not.
-GATE_RULE_REVISION = 2
+GATE_RULE_REVISION = 3
 
 
 def _rule_manifest(strategies) -> dict:

@@ -8703,3 +8703,56 @@ def test_sg_external_contract_preserves_valid_payload_and_audit_roundtrip():
         ActionProposal.from_external_dict({**base, "reasoning_note": chr(0xd800)})
     assert caught.value.code == "INVALID_PROPOSAL_ENCODING"
     assert ActionProposal.from_dict({**base, "http_method": None}).http_method == "GET"
+
+
+
+def test_sg_gate_security_requires_explicit_boolean_authorization(monkeypatch):
+    from gate.handlers import GatePolicyConfig, VerificationGatePipeline, OfflineEvaluationRun
+    from contracts.schemas import register_target_profile, TARGET_PROFILES
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Security controls must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    before = dict(TARGET_PROFILES)
+    for flag in (False, None, 0, 1, "false", "true", [], {}):
+        invalid = replace(profile, authorized=flag)
+        assert not invalid.is_url_allowed(proposal.target_url)
+        with pytest.raises(ValueError):
+            register_target_profile(invalid)
+        with pytest.raises(ValueError):
+            OfflineEvaluationRun(EvaluationSnapshot(invalid))
+        result = evaluate_preview(proposal, EvaluationSnapshot(invalid))
+        assert result["decision"] == "DENY"
+        assert result["rule_code"] == "SCOPE_REJECTED"
+        assert len(result["trace"]) == 2
+        gate = VerificationGatePipeline(GatePolicyConfig.from_profile(invalid))
+        assert gate.evaluate_proposal(proposal, []).approved is False
+        assert not gate._executed_fingerprints
+    assert TARGET_PROFILES == before
+    assert profile.is_url_allowed(proposal.target_url)
+    assert evaluate_preview(proposal, EvaluationSnapshot(profile))["decision"] == "ALLOW"
+
+
+def test_sg_gate_security_rejects_non_boolean_filter_results(monkeypatch):
+    from gate.handlers import GatePolicyConfig, VerificationGatePipeline, SyntacticSanityFilter
+
+    profile, proposal = _sg_preview_profile(), _sg_preview_proposal()
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Invalid filter result must halt the chain")
+
+    for invalid in (None, True, ("false", "bad"), (1, "bad"),
+                    [True, "bad"], (True, None), (True, "")):
+        with monkeypatch.context() as patch:
+            patch.setattr(SyntacticSanityFilter, "_inspect", lambda *_: invalid)
+            gate = VerificationGatePipeline(GatePolicyConfig.from_profile(profile))
+            patch.setattr(gate._head_filter._successor, "_inspect", forbidden)
+            verdict = gate.evaluate_proposal(proposal, [])
+            assert verdict.approved is False
+            assert verdict.failed_stage == "SyntacticSanityFilter"
+            assert verdict.reason == "Invalid filter result; evaluation denied."
+            assert len(verdict.filter_traces) == 1
+            assert not gate._executed_fingerprints
+    assert evaluate_preview(proposal, EvaluationSnapshot(profile))["decision"] == "ALLOW"

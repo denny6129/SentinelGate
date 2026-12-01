@@ -532,7 +532,7 @@ class TargetProfile:
     def is_url_allowed(self, url: str) -> bool:
         """Require authorization and exact origin, never a Cartesian host/port match."""
         # Missing authorization is a hard stop, even when the URL happens to match the base address.
-        if not self.authorized:
+        if self.authorized is not True:
             return False
         origin = self._origin(url)
         if origin is None:
@@ -957,7 +957,7 @@ def register_target_profile(profile: TargetProfile) -> TargetProfile:
     """Register an explicit target scope for an embedding application."""
     if not profile.target_id.strip():
         raise ValueError("Target profile ID cannot be empty.")
-    if not profile.authorized:
+    if profile.authorized is not True:
         raise ValueError("Refusing to register a target without explicit authorization.")
     if not profile.is_url_allowed(profile.base_url):
         raise ValueError("Target profile base URL is not inside its exact allowed scope.")
@@ -1665,7 +1665,7 @@ def bind_scenario_profiles(pack: ScenarioPack, profiles) -> Tuple[BoundScenarioC
     for case in pack.cases:
         profile = profiles.get(case.profile_id)
         if (not isinstance(profile, TargetProfile) or profile.target_id != case.profile_id
-                or not profile.authorized or not profile.is_url_allowed(profile.base_url)):
+                or profile.authorized is not True or not profile.is_url_allowed(profile.base_url)):
             raise ValueError("Missing or unauthorized scenario profile: " + case.profile_id)
 
         parts = urlsplit(profile.base_url)
