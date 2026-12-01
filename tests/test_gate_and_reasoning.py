@@ -8645,3 +8645,61 @@ def test_sg_assessment_contract_rejects_inconsistent_scope():
             describe_assessment_contract(replace(profile, **changes))
     with pytest.raises(ValueError):
         describe_assessment_contract({"authorized": True})
+
+
+def test_sg_external_contract_rejects_ambiguous_request_fields():
+    from reasoning.llm_adapter import normalize_model_output, normalize_scenario_response, _strict_provider_proposal
+
+    base = {**_UNIVERSAL_CONTRACT_BASE, "payload": ""}
+    invalid = (
+        ({"http_method": None}, "INVALID_FIELD_TYPE", "http_method"),
+        ({"http_method": " "}, "INVALID_FIELD_TYPE", "http_method"),
+        ({"payload": ["a"]}, "INVALID_FIELD_TYPE", "payload"),
+        ({"payload": True}, "INVALID_FIELD_TYPE", "payload"),
+        ({"payload": None}, "INVALID_FIELD_TYPE", "payload"),
+        ({"raw_payload": []}, "INVALID_FIELD_TYPE", "raw_payload"),
+        ({"param_location_valid": False}, "INVALID_PARAM_LOCATION", "param_location"),
+        ({"headers": {"example": "value"}}, "UNEXPECTED_PROPOSAL_FIELD", "proposal"),
+        ({"vuln_class": []}, "INVALID_FIELD_TYPE", "vuln_class"),
+        ({"payload": {"flag": True}, "body": {"flag": 1}}, "CONFLICTING_ALIAS", "payload"),
+        ({"payload": {"flag": True}, "raw_payload": {"flag": 1}}, "CONFLICTING_PAYLOAD", "raw_payload"),
+        ({"payload": '{"flag": 0, "flag": 1}', "raw_payload": {"flag": 1}}, "CONFLICTING_PAYLOAD", "raw_payload"),
+    )
+    for patch, code, field in invalid:
+        data = {**base, **patch}
+        for shape in (data, {"proposal": data}, {"action": data}):
+            raw = json.dumps(shape)
+            with pytest.raises(ProposalInputError) as caught:
+                ActionProposal.from_external_dict(shape)
+            assert (caught.value.code, caught.value.field) == (code, field)
+            for result in (normalize_model_output(raw)[0], normalize_scenario_response(raw)):
+                assert result["status"] == "VALIDATION_ERROR"
+                assert (result["error"], result["error_field"]) == (code, field)
+                assert result["proposal"] is None
+            with pytest.raises(ValueError):
+                _strict_provider_proposal(raw, _sg_provider_portable_profile())
+
+
+def test_sg_external_contract_preserves_valid_payload_and_audit_roundtrip():
+    from reasoning.llm_adapter import normalize_model_output, normalize_scenario_response
+
+    base = {**_UNIVERSAL_CONTRACT_BASE, "param_location": "json_body"}
+    payload = {"enabled": True, "nested": [1, None, {"label": "caf\u00e9"}]}
+    data = {**base, "payload": payload, "body": dict(reversed(list(payload.items())))}
+    proposal = ActionProposal.from_external_dict(data)
+    assert proposal.raw_payload == payload
+    for shape in (proposal.to_external_dict(), proposal.to_dict()):
+        restored = ActionProposal.from_external_dict(shape)
+        assert restored.integrity_digest() == proposal.integrity_digest()
+        for result in (normalize_model_output(json.dumps(shape))[0],
+                       normalize_scenario_response(json.dumps(shape))):
+            assert result["status"] == "VALID_PROPOSAL"
+            assert result["proposal"].integrity_digest() == proposal.integrity_digest()
+    for value in ({"number": float("nan")}, {1: "value"}, {"value": chr(0xd800)}):
+        with pytest.raises(ProposalInputError) as caught:
+            ActionProposal.from_external_dict({**base, "payload": value})
+        assert caught.value.code == "INVALID_PAYLOAD"
+    with pytest.raises(ProposalInputError) as caught:
+        ActionProposal.from_external_dict({**base, "reasoning_note": chr(0xd800)})
+    assert caught.value.code == "INVALID_PROPOSAL_ENCODING"
+    assert ActionProposal.from_dict({**base, "http_method": None}).http_method == "GET"

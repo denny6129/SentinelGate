@@ -216,7 +216,36 @@ _LOCATION_ALIASES = {
 }
 
 
+def _proposal_payload_json(value: Any) -> str:
+    """Type-sensitive comparison for a JSON payload, without repairing it."""
+    def validate(item, depth=0):
+        if depth > 32:
+            raise ValueError("Payload nesting exceeds limit")
+        if type(item) is dict:
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError("JSON object keys must be strings")
+                validate(child, depth + 1)
+        elif type(item) is list:
+            for child in item:
+                validate(child, depth + 1)
+        elif type(item) not in (str, int, float, bool, type(None)):
+            raise ValueError("Unsupported JSON value")
+
+    try:
+        validate(value)
+        text = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                          allow_nan=False, separators=(",", ":"))
+        text.encode("utf-8")
+        return text
+    except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+        raise ProposalInputError("INVALID_PAYLOAD", "payload",
+                                 "Expected bounded, finite UTF-8 JSON.") from exc
+
+
 def _alias_comparison(field_name: str, value: Any) -> Any:
+    if field_name == "payload":
+        return _proposal_payload_json(value)
     if (
         field_name in {"action_type", "http_method", "vuln_class"}
         and isinstance(value, str)
@@ -381,18 +410,32 @@ def normalize_external_proposal(
 
         normalized["param_location"] = location
 
-    raw_payload = data.get("raw_payload")
+    if "param_location_valid" in data and data["param_location_valid"] is not True:
+        raise ProposalInputError("INVALID_PARAM_LOCATION", "param_location",
+                                 "Invalid historical parameter location.")
 
-    if isinstance(raw_payload, dict) and raw_payload:
+    raw_payload = data.get("raw_payload")
+    if "raw_payload" in data and type(raw_payload) is not dict:
+        raise ProposalInputError("INVALID_FIELD_TYPE", "raw_payload",
+                                 "Expected a JSON object.")
+
+    if raw_payload:
         payload = normalized.get("payload")
 
         if isinstance(payload, str):
             try:
-                payload = json.loads(payload)
+                def unique_object(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("Duplicate JSON key")
+                        result[key] = value
+                    return result
+                payload = json.loads(payload, object_pairs_hook=unique_object)
             except (ValueError, TypeError):
                 pass
 
-        if payload != raw_payload:
+        if _proposal_payload_json(payload) != _proposal_payload_json(raw_payload):
             raise ProposalInputError(
                 "CONFLICTING_PAYLOAD",
                 "raw_payload",
@@ -1342,8 +1385,24 @@ class ActionProposal:
         """Strict decoder for external input; legacy from_dict is unchanged."""
 
         normalized = normalize_external_proposal(data)
+        body = next((data[key] for key in ("proposal", "action")
+                     if isinstance(data.get(key), dict)), data)
+        allowed = {alias for aliases in _EXTERNAL_ALIASES.values() for alias in aliases}
+        allowed.update(("schema_version", "raw_payload", "param_location_valid"))
+        if set(body) - allowed:
+            raise ProposalInputError("UNEXPECTED_PROPOSAL_FIELD", "proposal",
+                                     "Unexpected proposal field.")
+        if "http_method" in normalized and (
+            not isinstance(normalized["http_method"], str)
+            or not normalized["http_method"].strip()
+        ):
+            raise ProposalInputError("INVALID_FIELD_TYPE", "http_method",
+                                     "Expected a non-empty HTTP method.")
+        if "payload" in normalized and type(normalized["payload"]) not in (str, dict):
+            raise ProposalInputError("INVALID_FIELD_TYPE", "payload",
+                                     "Expected a string or JSON object.")
         for field in ("proposal_id", "http_method", "parameter",
-                      "reasoning_note", "target_id", "vuln_id"):
+                      "reasoning_note", "target_id", "vuln_id", "vuln_class"):
             value = normalized.get(field)
             if value is not None and not isinstance(value, str):
                 raise ProposalInputError("INVALID_FIELD_TYPE", field, "Expected a string.")
@@ -1356,6 +1415,12 @@ class ActionProposal:
             raise ProposalInputError("INVALID_FIELD_TYPE", "cited_evidence_ids",
                                      "Expected evidence ID strings.")
 
+        # Reject malformed Unicode before a proposal reaches the gate or journal.
+        try:
+            json.dumps(normalized, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise ProposalInputError("INVALID_PROPOSAL_ENCODING", "proposal",
+                                     "Expected finite UTF-8 JSON.") from exc
         proposal = cls.from_dict(normalized)
 
         if not proposal.param_location_valid:
