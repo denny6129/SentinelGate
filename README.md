@@ -2221,3 +2221,16 @@ matching review and 2 otherwise. The optional report path must not already
 exist. Review reports are unsealed point-in-time comparisons, not signatures or
 execution credentials. No target requests, journal changes or execution are
 performed by this operation.
+
+
+### Rule identity across assessment boundaries
+
+The descriptive assessment contract exposes `rules_digest`, matching the rule
+manifest fingerprint used by offline evaluation runs. Managed execution policy
+bindings now use format 2 and include that fingerprint as well as the complete
+profile, gate configuration and filter/strategy identities. A change to a
+registered rule revision or declared rule metadata invalidates a live binding;
+create a new assessment instead of reusing its authority. Historical format-1
+execution context fingerprints remain historical evidence, not current approvals.
+The digest is not a signature, a code attestation or a plugin sandbox. A matching
+rule digest does not replace a fresh gate decision or transport authorization.

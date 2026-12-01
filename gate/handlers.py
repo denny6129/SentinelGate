@@ -481,8 +481,9 @@ class VerificationGatePipeline:
 
         def digest():
             state = {
-                "binding_version": 1,
+                "binding_version": 2,
                 "schema_version": SCHEMA_VERSION,
+                "rules_digest": _digest(_rule_manifest(StrategyRegistry.list_all()), allow_nan=False),
                 "profile": asdict(profile),
                 "config": asdict(config),
                 "filters": [
@@ -682,6 +683,7 @@ def describe_assessment_contract(profile: TargetProfile) -> dict:
             "allowed_ip_cidrs": sorted(profile.allowed_ip_cidrs),
         },
         "gate_policy_digest": _policy_digest(config),
+        "rules_digest": _digest(_rule_manifest(StrategyRegistry.list_all()), allow_nan=False),
         "capabilities": describe_capabilities(StrategyRegistry.list_plugin_ids()),
         "passive_checks": {
             "version": PASSIVE_VERSION,

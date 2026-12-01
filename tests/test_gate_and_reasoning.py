@@ -6053,7 +6053,7 @@ def test_sg_execution_policy_digest():
     import hashlib
     from dataclasses import asdict, replace
     from contracts.schemas import SCHEMA_VERSION
-    from gate.handlers import _digest
+    from gate.handlers import _digest, _rule_manifest
     from gate.strategies import StrategyRegistry
 
     profile = _sg_execution_policy_profile()
@@ -6070,7 +6070,7 @@ def test_sg_execution_policy_digest():
     assert all(c in "0123456789abcdef" for c in first)
     assert first == second
 
-    # Keep version-1 live policy binding bytes compatible with prior releases.
+    # Version 2 binds the same rule manifest as decision-only evaluation.
     gate = _sg_execution_policy_gate(profile)
     filters = []
     node = gate._head_filter
@@ -6079,7 +6079,8 @@ def test_sg_execution_policy_digest():
         filters.append(cls.__module__ + "." + cls.__qualname__)
         node = node._successor
     state = {
-        "binding_version": 1, "schema_version": SCHEMA_VERSION,
+        "binding_version": 2, "schema_version": SCHEMA_VERSION,
+        "rules_digest": _digest(_rule_manifest(StrategyRegistry.list_all()), allow_nan=False),
         "profile": asdict(profile), "config": asdict(gate.config),
         "filters": filters,
         "strategies": {key: type(strategy).__module__ + "." + type(strategy).__qualname__
@@ -8756,3 +8757,60 @@ def test_sg_gate_security_rejects_non_boolean_filter_results(monkeypatch):
             assert len(verdict.filter_traces) == 1
             assert not gate._executed_fingerprints
     assert evaluate_preview(proposal, EvaluationSnapshot(profile))["decision"] == "ALLOW"
+
+
+
+def test_sg_execution_rule_identity_matches_offline_and_rejects_drift(monkeypatch):
+    from gate import handlers
+    from gate.strategies import StrategyRegistry
+
+    profile = _sg_execution_policy_profile()
+    snapshot = handlers.EvaluationSnapshot(profile)
+    run = handlers.OfflineEvaluationRun(snapshot)
+    contract = handlers.describe_assessment_contract(profile)
+    assert contract["rules_digest"] == run.describe()["rules_digest"]
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+    original = binding()
+    registry = StrategyRegistry.list_all()
+    strategy = next(iter(registry.values()))
+    for obj, attr, value in (
+        (handlers, "GATE_RULE_REVISION", handlers.GATE_RULE_REVISION + 1),
+        (strategy, "rule_revision", "changed-test-revision"),
+        (strategy, "allowed_locations", frozenset()),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, attr, value, raising=False)
+            with pytest.raises(ValueError):
+                binding()
+            new = _sg_execution_policy_gate(profile).bind_execution_policy(profile)()
+            assert new != original
+            current = handlers.describe_assessment_contract(profile)
+            assert current["rules_digest"] != contract["rules_digest"]
+            assert current["gate_policy_digest"] == contract["gate_policy_digest"]
+    assert binding() == original
+    with monkeypatch.context() as patch:
+        patch.setattr(StrategyRegistry, "_strategies", dict(reversed(list(registry.items()))))
+        assert binding() == original
+        assert handlers.describe_assessment_contract(profile) == contract
+
+
+def test_sg_execution_rule_identity_rejects_changes_during_gate(monkeypatch):
+    from gate import handlers
+
+    profile = _sg_execution_policy_profile()
+    gate = _sg_execution_policy_gate(profile)
+    binding = gate.bind_execution_policy(profile)
+    proposal = ActionProposal(proposal_id="rule-drift-health", target_id=profile.target_id,
+                              target_url=profile.base_url + "/health", http_method="GET")
+    evaluate = gate.evaluate_proposal
+
+    def changed(proposal, records):
+        verdict = evaluate(proposal, records)
+        assert verdict.approved is True
+        monkeypatch.setattr(handlers, "GATE_RULE_REVISION", handlers.GATE_RULE_REVISION + 1)
+        return verdict
+
+    monkeypatch.setattr(gate, "evaluate_proposal", changed)
+    with pytest.raises(ValueError, match="Execution policy changed"):
+        gate.evaluate_for_execution(proposal, [], binding)
