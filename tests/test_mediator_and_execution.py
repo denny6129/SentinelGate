@@ -2688,6 +2688,7 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}/restore",
             "/api/v1/runs/{run_id}/batch",
             "/api/v1/runs/{run_id}/response",
+            "/api/v1/runs/{run_id}/review",
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -7991,4 +7992,152 @@ def test_sg_loopback_provider_protocol_fixture(tmp_path, monkeypatch, json_mode)
             assert not report["provider_authenticity_verified"]
         finally:
             server.shutdown()
+            worker.join(timeout=5)
+
+
+
+def test_sg_recorded_review_rechecks_current_policy_without_mutation(sg_run_journal, monkeypatch):
+    import json
+    import main
+    from dataclasses import replace
+
+    client, profile, root = sg_run_journal
+    base = "/api/v1/runs"
+    run = client.post(base, json={"context_id": profile.target_id}).json()
+    path = base + "/" + run["run_id"]
+    body = _sg_api_proposal(profile)["proposal"]
+    text = {"text": json.dumps(body)}
+    review = lambda value: client.post(path + "/review", json=value)
+    assert review(text).json()["status"] == "NO_MATCHING_PROPOSAL"
+    decision = client.post(path + "/response", json=text).json()["decision_result"]
+    folder = root / run["run_id"]
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    result = review(text).json()
+    assert result["status"] == "MATCHING_RECORDED_DECISION"
+    assert result["decision"] == "ALLOW"
+    assert result["proposal_digest"] == decision["proposal_digest"]
+    assert result["context_digest"] == run["context_digest"]
+    assert result["execution_authorized"] is False
+    assert result["observed_http_response"] is False
+    changed = {"text": json.dumps(dict(body, target_url=profile.base_url + "/other"))}
+    assert review(changed).json()["status"] == "NO_MATCHING_PROPOSAL"
+    assert review({"text": "not JSON"}).status_code == 400
+    assert review({"text": '{"outcome":"ABSTAIN","reason_code":"INSUFFICIENT_EVIDENCE"}'}).status_code == 400
+    assert review(dict(text, approved=True)).status_code == 400
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    for current in (replace(profile, authorized=False), replace(profile, allowed_methods=frozenset({"HEAD"}))):
+        monkeypatch.setattr(main, "_preview_profiles", lambda: {profile.target_id: current})
+        assert review(text).status_code == 409
+    monkeypatch.setattr(main, "_preview_profiles", lambda: {profile.target_id: profile})
+    assert client.delete(path).status_code == 200
+    assert review(text).status_code == 404
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["deterministic", "groq"])
+def test_sg_reviewed_fixture_workflow(tmp_path, live):
+    import json
+    import os
+    import secrets
+    import threading
+    from http.server import ThreadingHTTPServer
+    import requests
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.evaluation_api import mount_offline_run_routes
+    from sentinelgate.workspace_auth import mount_workspace_login
+    from reasoning.llm_adapter import _health_case_input, build_configured_provider
+    from execution.authorization import ExecutionAuthorizationError
+
+    if live and os.getenv("SG_GROQ_TEST") != "1":
+        pytest.skip("Set SG_GROQ_TEST=1 for genuine fixture proposal")
+    handler, _, _, payload, _, _, _ = _sg_acceptance_application("health")
+    with ThreadingHTTPServer(("127.0.0.2", 0), handler) as target:
+        target.hits = 0
+        worker = threading.Thread(target=target.serve_forever, daemon=True)
+        worker.start()
+        try:
+            origin = f"http://127.0.0.2:{target.server_port}"
+            profile = TargetProfile(target_id="reviewed-health", base_url=origin, authorized=True,
+                allowed_hosts=frozenset({"127.0.0.2"}), allowed_schemes=frozenset({"http"}),
+                allowed_ports=frozenset({target.server_port}), allowed_origins=frozenset({origin}),
+                allowed_methods=frozenset({"GET"}), allowed_ip_cidrs=frozenset({"127.0.0.2/32"}))
+            reference = ActionProposal.from_external_dict(_health_case_input(profile))
+            # Exercise distinct metadata even in the deterministic case.
+            proposal = ActionProposal.from_external_dict(dict(
+                reference.to_external_dict(), proposal_id="health-fixture-model",
+                reasoning_note="Describe the fixed health observation."))
+            if live:
+                key = os.getenv("LLM_API_KEY")
+                assert key, "Missing live fixture credential"
+                provider = build_configured_provider({"kind": "groq", "model": "openai/gpt-oss-120b",
+                    "credential_env": "LLM_API_KEY", "json_mode": True}, profile=profile, credential=key)
+                try:
+                    proposal, _ = provider.generate_fixed_health_proposal()
+                finally:
+                    provider.client.close()
+            # Goal scoring excludes only non-operational metadata. All target,
+            # request, classification and evidence fields must match exactly.
+            actual, expected = proposal.to_dict(), reference.to_dict()
+            differing = {key for key in expected if actual[key] != expected[key]}
+            unexpected = differing - {"proposal_id", "reasoning_note"}
+            assert not unexpected, "Model missed fixed fixture fields: " + ", ".join(sorted(unexpected))
+            if not live:
+                assert differing == {"proposal_id", "reasoning_note"}
+                assert proposal.integrity_digest() != reference.integrity_digest()
+            root = tmp_path / "journal"
+            root.mkdir()
+            app = FastAPI()
+            mount_offline_run_routes(app, profiles=lambda: {profile.target_id: profile},
+                parse_proposal=ActionProposal.from_external_dict, journal_file_limit=lambda: 64,
+                journal_factory=EvidenceRepository, audit_root=root)
+            token = secrets.token_urlsafe(32)
+            mount_workspace_login(app, port=8001, token=token)
+            headers = {"x-sg-connected-token": token}
+            with TestClient(app, base_url="http://127.0.0.1:8001", headers=headers) as client:
+                run = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+                path = "/api/v1/runs/" + run["run_id"]
+                body = {"text": json.dumps(proposal.to_external_dict())}
+                decision = client.post(path + "/response", json=body).json()
+                assert decision["decision_result"]["decision"] == "ALLOW"
+                assert decision["execution_authorized"] is False
+                assert client.post(path + "/review", json=body, headers={"origin": "https://outside.invalid"}).status_code == 403
+                assert client.post(path + "/review", json=body, headers={"x-sg-connected-token": "wrong"}).status_code == 403
+                review = client.post(path + "/review", json=body).json()
+                assert review["status"] == "MATCHING_RECORDED_DECISION"
+                assert review["proposal_digest"] == proposal.integrity_digest()
+                assert review["execution_authorized"] is False and target.hits == 0
+                assert client.get(path + "/report").json()["decision_events"] == 1
+                # The model's exact reviewed record remains intact. Independently
+                # record and review the fixed operator request in a fresh run.
+                fixed_body = {"text": json.dumps(reference.to_external_dict())}
+                if proposal.integrity_digest() != reference.integrity_digest():
+                    assert client.post(path + "/review", json=fixed_body).json()["status"] == "NO_MATCHING_PROPOSAL"
+                fixed_run = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+                fixed_path = "/api/v1/runs/" + fixed_run["run_id"]
+                fixed_decision = client.post(fixed_path + "/response", json=fixed_body).json()
+                assert fixed_decision["decision_result"]["decision"] == "ALLOW"
+                assert fixed_decision["execution_authorized"] is False
+                fixed_review = client.post(fixed_path + "/review", json=fixed_body).json()
+                assert fixed_review["status"] == "MATCHING_RECORDED_DECISION"
+                assert fixed_review["proposal_digest"] == reference.integrity_digest()
+                assert fixed_review["execution_authorized"] is False and target.hits == 0
+                repo = EvidenceRepository(storage_dir=str(tmp_path / "managed"))
+                with requests.Session() as session:
+                    executor = HTTPClient(profile=profile, session=session, timeout_seconds=2)
+                    mediator = PipelineMediator(executor, repo, AuditObserver(), profile=profile, managed_execution=True)
+                    with pytest.raises(ExecutionAuthorizationError):
+                        executor.send_request(endpoint=reference.target_url, method="GET")
+                    assert target.hits == 0
+                    # Explicit test-operator action: separate managed gate evaluation.
+                    result = mediator.evaluate_and_execute(reference)
+                    assert result["result"] == "success" and target.hits == 1
+                    assert result["execution"]["response_data"] == payload.decode("ascii")
+                record = repo.get_all_evidences()[0]
+                assert record["managed_decision_binding"]["proposal_digest"] == fixed_review["proposal_digest"]
+                assert record["managed_decision_binding"]["decision"] == fixed_review["decision"]
+                for reviewed_path in (path, fixed_path):
+                    report = client.get(reviewed_path + "/report").json()
+                    assert report["http_observed"] == 0 and report["decision_events"] == 1
+        finally:
+            target.shutdown()
             worker.join(timeout=5)

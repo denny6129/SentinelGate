@@ -396,6 +396,49 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
                     proposal_fingerprint=proposal.fingerprint())
             return result
 
+    @application.post(root + "/{run_id}/review")
+    def review_recorded_response(run_id: str, body: Any = Body(...)):
+        """Recheck an exact recorded proposal without granting execution authority."""
+        from reasoning.llm_adapter import normalize_scenario_response
+        from reporting.session_catalog import read_offline_run_report
+
+        with lock:
+            run, journal = lookup(run_id)
+            if journal is None or audit_root is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            normalized = normalize_scenario_response(field(body, "text", str))
+            proposal = normalized["proposal"]
+            if proposal is None:
+                raise HTTPException(400, detail={"code": "REVIEW_REQUIRES_PROPOSAL"})
+            metadata = run.describe()
+            profile = profiles().get(metadata["target_id"])
+            try:
+                if profile is None or profile.authorized is not True:
+                    raise ValueError("Current authorization unavailable")
+                current = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id)
+                if current.describe() != metadata or current.export_context() != run.export_context():
+                    raise ValueError("Current policy differs from pinned context")
+                report = read_offline_run_report(audit_root, run_id)
+                if (report["closed"] or report["integrity_state"] != "UNSEALED"
+                        or any(report.get(k) != metadata[k] for k in
+                               ("run_id", "target_id", "schema_version", "policy_digest", "context_digest"))):
+                    raise ValueError("Current journal differs from pinned context")
+                decision = current.evaluate(proposal)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                raise HTTPException(409, detail={"code": "REVIEW_CONTEXT_UNAVAILABLE"}) from exc
+            digest = proposal.integrity_digest()
+            matches = {row["decision"] for row in report["direct_decision_bindings"]
+                       if row["proposal_digest"] == digest}
+            status = ("NO_MATCHING_PROPOSAL" if not matches else
+                      "CONFLICTING_JOURNAL_DECISIONS" if len(matches) != 1 else
+                      "MATCHING_RECORDED_DECISION" if decision["decision"] in matches else
+                      "DECISION_MISMATCH")
+            return {"status": status, "run_id": run_id, "target_id": metadata["target_id"],
+                    "context_digest": metadata["context_digest"], "proposal_digest": digest,
+                    "policy_digest": metadata["policy_digest"], "decision": decision["decision"],
+                    "rule_code": decision["rule_code"], "integrity_state": report["integrity_state"],
+                    "execution_authorized": False, "observed_http_response": False}
+
     @application.post(root + "/{run_id}/response")
     def evaluate_response_text(run_id: str, body: Any = Body(...)):
         """Normalize external model text using the same contract as the reference client."""

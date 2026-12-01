@@ -2177,3 +2177,25 @@ fingerprint. The existing context-details GET response now includes this
 snapshot as `assessment_contract`; portable profile files are unchanged.
 Classification and registered validators are not action permissions. The
 workspace is decision-only and still requires separate execution authorization.
+
+
+### Review an exact recorded action before a separate managed assessment
+
+In the manual gate tools, evaluate a proposal, then select **Review recorded
+decision** with the same response text. The authenticated run review endpoint
+compares its normalized fingerprint with the active journal and re-evaluates
+against the current authorized context. Policy drift, closed runs, missing
+journals and malformed responses cannot produce a matching review. A review
+never authorizes execution, changes counters, persists evidence, or contacts a
+target. It is a point-in-time comparison of an unsealed local journal, not a
+signature or a reusable execution token. Managed execution remains separate
+and requires a fresh independent gate decision.
+
+The `test_sg_reviewed_fixture_workflow` regression exercises the authenticated
+review and the existing managed mediator using a fixed local health fixture.
+`SG_GROQ_TEST=1` additionally requests one genuine fixed health proposal; model
+output must match all operational and policy-relevant fixture fields; proposal
+ID and reasoning note may differ. The exact model proposal is reviewed offline,
+then the fixed operator request is independently recorded and reviewed in a
+separate run before it is sent. No arbitrary model-selected operations are
+executed by this test.
