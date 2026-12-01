@@ -2161,3 +2161,14 @@ policy equivalence, or execution; the two context fingerprints use distinct
 formats. Legacy records without bindings remain unbound. Conflicting journal
 decisions and unavailable or inconsistent reports are not treated as matches.
 No imported records are registered, uploaded or used for authorization.
+
+
+### Inspect assessment capabilities before starting a run
+
+Select a registered engagement to view exact origins, methods, request limits,
+classification and registered validator counts. Expand **Full assessment
+contract** for the complete read-only snapshot, including the gate-policy
+fingerprint. The existing context-details GET response now includes this
+snapshot as `assessment_contract`; portable profile files are unchanged.
+Classification and registered validators are not action permissions. The
+workspace is decision-only and still requires separate execution authorization.

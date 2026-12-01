@@ -38,7 +38,15 @@ def mount_workbench(app, profiles):
         profile = profiles().get(context_id)
         if profile is None or profile.authorized is not True:
             raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
-        return describe_profile(profile)
+        from gate.handlers import describe_assessment_contract
+
+        try:
+            contract = describe_assessment_contract(profile)
+        except (ValueError, TypeError):
+            raise HTTPException(409, detail={"code": "INVALID_ASSESSMENT_POLICY"}) from None
+        # Keep the portable profile serializer unchanged: model runners and
+        # profile registration consume that schema directly.
+        return {**describe_profile(profile), "assessment_contract": contract}
 
     @app.post("/api/v1/profiles/validate")
     def validate_profile(body: object = Body(...)):

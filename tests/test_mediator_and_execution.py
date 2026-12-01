@@ -7817,3 +7817,60 @@ def test_sg_managed_decision_binding_matches_offline_journal(sg_run_journal, mon
         assert binding["execution_context_digest"] != report["context_digest"]
     assert len({e["managed_decision_binding"]["execution_context_digest"] for e in events}) == 1
     assert EvidenceRepository(storage_dir=str(root / "managed")).get_all_evidences() == events
+
+
+
+def test_sg_workspace_assessment_contract_matches_gate(sg_run_journal):
+    from dataclasses import replace
+    from gate.handlers import describe_assessment_contract
+    from sentinelgate.workbench import mount_workbench, describe_profile
+
+    client, profile, root = sg_run_journal
+    profiles = {profile.target_id: profile}
+    mount_workbench(client.app, lambda: profiles)
+    url = "/api/v1/evaluation-contexts/" + profile.target_id
+    assert client.get(url).status_code == 200
+    value = client.get(url).json()
+    contract = value.pop("assessment_contract")
+    assert value == describe_profile(profile)
+    assert contract == describe_assessment_contract(profile)
+    assert contract["execution_authorized"] is False
+    assert not list(root.iterdir())
+    run = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    response = client.post("/api/v1/runs/" + run["run_id"] + "/evaluate",
+                           json=_sg_api_proposal(profile))
+    assert response.status_code == 200, response.text
+    assert response.json()["policy_digest"] == contract["gate_policy_digest"]
+    profiles[profile.target_id] = replace(profile, allowed_methods=frozenset({"HEAD"}))
+    restricted = client.get(url).json()["assessment_contract"]
+    assert restricted["scope"]["allowed_methods"] == ["HEAD"]
+    assert restricted["gate_policy_digest"] != contract["gate_policy_digest"]
+    profiles[profile.target_id] = replace(profile, allowed_methods=frozenset({"TRACE"}))
+    assert client.get(url).json()["detail"]["code"] == "INVALID_ASSESSMENT_POLICY"
+    assert client.get(url).status_code == 409
+    profiles[profile.target_id] = replace(profile, authorized=False)
+    assert client.get(url).status_code == 404
+    assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
+
+
+def test_sg_workspace_assessment_contract_is_authenticated(profile):
+    import secrets
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.workspace_auth import mount_workspace_login
+    from sentinelgate.workbench import mount_workbench
+
+    app = FastAPI()
+    mount_workbench(app, lambda: {profile.target_id: profile})
+    token = secrets.token_urlsafe(32)
+    mount_workspace_login(app, port=8001, token=token)
+    url = "/api/v1/evaluation-contexts/" + profile.target_id
+    headers = {"x-sg-connected-token": token}
+    with TestClient(app, base_url="http://127.0.0.1:8001") as client:
+        assert client.get(url).status_code == 403
+        assert client.get(url, headers=dict(headers, origin="https://outside.invalid")).status_code == 403
+        assert client.get(url, headers=headers).json()["assessment_contract"]["execution_authorized"] is False
+        page = client.get("/").text
+        assert page.count('id="assessment-contract"') == 1
+        assert "Full assessment contract" in page
+        assert token not in page
