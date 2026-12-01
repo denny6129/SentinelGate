@@ -33,6 +33,23 @@ API entry point retain their separate startup behaviour. Direct `main.py`
 execution always selects the offline desktop workspace, even if a demo-mode
 variable was inherited from a previous terminal command.
 
+## Application architecture
+
+`main.py` remains the desktop entry point and the compatibility API for the
+explicit laboratory demo. The decision-only run registry, request limits and
+journal lifecycle live in `sentinelgate/evaluation_api.py`; they receive the
+profile catalog and proposal parser from the application instead of importing
+the demo runtime. `sentinelgate/workbench.py` owns presentation and profile
+validation routes. Its HTML, CSS and JavaScript are packaged resources under
+`sentinelgate/assets/`, alongside the existing laboratory console template.
+The resources are loaded from the installed package, not the current working
+directory. Inline workspace script/style hashes are calculated from the exact
+loaded content; no remote frontend resources or new dependencies are needed.
+
+The legacy laboratory console remains available for existing Docker/API tests
+and integrations. It is not the default desktop interface. This refactoring
+does not change execution permissions or the provider protocol contract.
+
 ## Universal evaluation workbench
 
 The installed decision-only service now includes a responsive local browser

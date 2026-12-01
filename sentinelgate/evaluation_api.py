@@ -1,0 +1,417 @@
+"""Bounded decision-only HTTP sessions, independent of the lab demo runtime."""
+
+import json
+import os
+import pathlib
+import threading
+from typing import Any
+
+from fastapi import Body, HTTPException
+
+_OFFLINE_MAX_BODY_BYTES = 8 * 1024 * 1024
+_OFFLINE_MAX_CONCURRENT_REQUESTS = 16
+
+
+class _OfflineRequestBodyLimit:
+    """Bound HTTP request bytes before FastAPI decodes JSON or calls a route."""
+
+    def __init__(self, app, *, max_bytes=_OFFLINE_MAX_BODY_BYTES,
+                 max_concurrent=_OFFLINE_MAX_CONCURRENT_REQUESTS):
+        if type(max_concurrent) is not int or max_concurrent <= 0:
+            raise ValueError("max_concurrent must be a positive integer")
+        self._slots = threading.BoundedSemaphore(max_concurrent)
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if not self._slots.acquire(blocking=False):
+            from fastapi.responses import JSONResponse
+            response = JSONResponse({"detail": {"code": "REQUEST_CAPACITY_REACHED"}},
+                                    status_code=503, headers={"Retry-After": "1"})
+            await response(scope, receive, send)
+            return
+        try:
+            await self._serve_http(scope, receive, send)
+        finally:
+            self._slots.release()
+
+    async def _serve_http(self, scope, receive, send):
+        from fastapi.responses import JSONResponse
+
+        async def reject(status, code):
+            response = JSONResponse({"detail": {"code": code}}, status_code=status)
+            await response(scope, receive, send)
+
+        lengths = [value for name, value in scope.get("headers", ())
+                   if name.lower() == b"content-length"]
+        declared = None
+        if lengths:
+            if len(lengths) != 1 or not lengths[0].isdigit():
+                await reject(400, "INVALID_CONTENT_LENGTH")
+                return
+            digits = lengths[0].lstrip(b"0") or b"0"
+            if len(digits) > len(str(self.max_bytes)) or int(digits) > self.max_bytes:
+                await reject(413, "REQUEST_BODY_TOO_LARGE")
+                return
+            declared = int(digits)
+
+        # Count actual chunks even when Content-Length is absent or incorrect.
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(chunk) > self.max_bytes - len(body):
+                await reject(413, "REQUEST_BODY_TOO_LARGE")
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+        if declared is not None and declared != len(body):
+            await reject(400, "INVALID_CONTENT_LENGTH")
+            return
+
+        async def buffered_receive():
+            if body is not None:
+                return consume_body()
+            return await receive()
+
+        def consume_body():
+            nonlocal body
+            data = bytes(body)
+            body = None
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        await self.app(scope, buffered_receive, send)
+
+
+_OFFLINE_MAX_JOURNAL_FILES = 4096
+
+
+def _offline_audit_decision(result):
+    # Persist decision identity and stage outcomes, not proposal-controlled text.
+    keys = ("run_id", "target_id", "schema_version", "decision", "approved",
+            "rule_code", "failed_stage", "policy_digest", "context_digest", "proposal_digest")
+    return {**{key: result[key] for key in keys if key in result},
+            "trace": [{"stage": step["stage"], "passed": step["passed"]}
+                      for step in result["trace"]]}
+
+def _offline_audit_batch(result):
+    rows = []
+    for row in result["rows"]:
+        decision = row["decision_result"]
+        rows.append({"row": row["row"], "status": row["status"], "error": row["error"],
+                     "decision_result": _offline_audit_decision(decision) if decision is not None else None})
+    return {**{key: result[key] for key in ("run", "counts", "identity", "provenance")},
+            "rows": rows}
+
+def mount_offline_run_routes(application, *, profiles, parse_proposal,
+                             journal_file_limit, journal_factory,
+                             max_runs=64, audit_root=None):
+    """Bounded local registry of decision-only runs."""
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    from contracts.schemas import ProposalInputError
+
+    if audit_root is not None:
+        audit_root = pathlib.Path(audit_root)
+        if not audit_root.is_absolute() or not audit_root.is_dir():
+            raise ValueError("Run audit root must be an existing absolute directory")
+        audit_root = audit_root.resolve(strict=True)
+
+    runs = {}
+    lock = threading.RLock()
+    root = "/api/v1/runs"
+
+    def persist(journal, run, status, **fields):
+        if journal is None:
+            return
+        from evidence_store.repository import AuditSizeLimitError
+        from reporting.session_catalog import OFFLINE_EVENT_MAX_BYTES, OFFLINE_JOURNAL_MAX_BYTES
+        from reporting.integrity_manifest import MANIFEST_NAME
+
+        # All callers hold the run registry lock. Count committed files on disk,
+        # including after restoration, and reserve one event and its bytes for closure.
+        reserve = 0 if status == "RUN_CLOSED" else OFFLINE_EVENT_MAX_BYTES
+        file_limit = journal_file_limit() - (status != "RUN_CLOSED")
+        available = OFFLINE_JOURNAL_MAX_BYTES - reserve
+        count = 0
+        try:
+            if available <= 0 or file_limit <= 0:
+                raise AuditSizeLimitError("Journal budget exhausted")
+            with os.scandir(journal.storage_dir) as entries:
+                for entry in entries:
+                    if not (entry.name.endswith(".json") or entry.name == MANIFEST_NAME):
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise OSError("Unsafe journal entry")
+                    size = entry.stat(follow_symlinks=False).st_size
+                    available -= size
+                    count += 1
+                    if size > OFFLINE_EVENT_MAX_BYTES or available <= 0 or count >= file_limit:
+                        raise AuditSizeLimitError("Journal budget exhausted")
+            journal.save_evidence({
+                "status": status, "mode": "offline", "run_id": run.run_id,
+                "target_id": run.describe()["target_id"],
+                "observed_http_response": False, **fields,
+            }, max_serialized_bytes=min(available, OFFLINE_EVENT_MAX_BYTES))
+        except AuditSizeLimitError as exc:
+            raise HTTPException(507, detail={"code": "RUN_JOURNAL_LIMIT_REACHED"}) from exc
+        except OSError as exc:
+            raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
+
+    def field(body, name, kind):
+        if not isinstance(body, dict) or set(body) != {name}:
+            raise HTTPException(400, detail={"code": "INVALID_RUN_ENVELOPE"})
+        value = body[name]
+        if not isinstance(value, kind) or (kind is str and not value.strip()):
+            raise HTTPException(400, detail={"code": "INVALID_" + name.upper()})
+        return value
+
+    def lookup(run_id, remove=False):
+        with lock:
+            entry = runs.get(run_id)
+            if entry is None:
+                raise HTTPException(404, detail={"code": "UNKNOWN_RUN_ID"})
+            if remove:
+                run, journal = entry
+                persist(journal, run, "RUN_CLOSED")
+                del runs[run_id]
+            return entry
+
+    def selected_profile(body):
+        context_id = field(body, "context_id", str)
+        profile = profiles().get(context_id)
+        if profile is None or profile.authorized is not True:
+            raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
+
+        return profile
+
+    def check_capacity():
+        if len(runs) >= max_runs:
+            raise HTTPException(409, detail={"code": "RUN_LIMIT_REACHED"})
+
+    @application.get("/ready")
+    def readiness():
+        from fastapi.responses import JSONResponse
+        from tempfile import TemporaryDirectory
+
+        if audit_root is None:
+            return {"status": "ready", "audit_persistence": "DISABLED"}
+        # Exercise creation, write, flush, publication and cleanup on the
+        # actual filesystem without producing journal events.
+        with lock:
+            try:
+                if audit_root.resolve(strict=True) != audit_root or not audit_root.is_dir():
+                    raise OSError("Unsafe audit root")
+                with TemporaryDirectory(prefix=".sg-readiness-", dir=audit_root) as directory:
+                    staged = pathlib.Path(directory) / "staged"
+                    with staged.open("xb") as stream:
+                        stream.write(b"sentinelgate-readiness")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(staged, staged.with_name("published"))
+            except (OSError, RuntimeError):
+                return JSONResponse({"status": "not_ready", "audit_persistence": "UNAVAILABLE"},
+                                    status_code=503)
+        return {"status": "ready", "audit_persistence": "AVAILABLE"}
+
+    @application.post(root, status_code=201)
+    def create_run(body: Any = Body(...)):
+        import re
+        from reporting.session_catalog import read_offline_run_report
+
+        request_id = None
+        if isinstance(body, dict) and "request_id" in body:
+            if set(body) != {"context_id", "request_id"}:
+                raise HTTPException(400, detail={"code": "INVALID_RUN_ENVELOPE"})
+            request_id = body["request_id"]
+            if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+                raise HTTPException(400, detail={"code": "INVALID_REQUEST_ID"})
+            if audit_root is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            body = {"context_id": body["context_id"]}
+        context_id = field(body, "context_id", str)
+        with lock:
+            if request_id is not None:
+                existing = runs.get(request_id)
+                if existing is not None:
+                    metadata = existing[0].describe()
+                    if metadata["target_id"] != context_id:
+                        raise HTTPException(409, detail={"code": "REQUEST_ID_CONFLICT"})
+                    return metadata
+                folder = audit_root / request_id
+                if folder.exists() or folder.is_symlink():
+                    try:
+                        report = read_offline_run_report(audit_root, request_id)
+                    except (OSError, ValueError, RecursionError) as exc:
+                        raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+                    if report["target_id"] != context_id:
+                        raise HTTPException(409, detail={"code": "REQUEST_ID_CONFLICT"})
+                    if report["closed"]:
+                        code = "RUN_ALREADY_CLOSED"
+                    elif report["integrity_state"] != "UNSEALED":
+                        code = "RUN_REPORT_ONLY"
+                    else:
+                        code = "RUN_RESTORE_REQUIRED"
+                    raise HTTPException(409, detail={"code": code, "run_id": request_id})
+            profile = selected_profile(body)
+            check_capacity()
+            run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=request_id)
+            journal = None
+            if audit_root is not None:
+                folder = audit_root / run.run_id
+                try:
+                    folder.mkdir(exist_ok=False)
+                except OSError as exc:
+                    raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
+                try:
+                    journal = journal_factory(storage_dir=str(folder))
+                    persist(journal, run, "RUN_CREATED", metadata=run.describe(),
+                            context=run.export_context())
+                except (OSError, HTTPException) as exc:
+                    # Only remove our newly created folder, and only if empty.
+                    # Preserve partial or ambiguous records for operator inspection.
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+                    if isinstance(exc, HTTPException):
+                        raise
+                    raise HTTPException(503, detail={"code": "RUN_AUDIT_WRITE_FAILED"}) from exc
+            runs[run.run_id] = (run, journal)
+
+        return run.describe()
+
+    @application.post(root + "/{run_id}/restore")
+    def restore_run(run_id: str, body: Any = Body(...)):
+        from reporting.session_catalog import restore_offline_run
+
+        if audit_root is None:
+            raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"})
+
+        profile = selected_profile(body)
+        with lock:
+            if run_id in runs:
+                raise HTTPException(409, detail={"code": "RUN_ALREADY_ACTIVE"})
+            check_capacity()
+
+            try:
+                run = restore_offline_run(audit_root, run_id, profile)
+                journal = journal_factory(storage_dir=str(audit_root / run_id))
+                if journal.get_evidence_records():
+                    raise ValueError("Unexpected citable evidence")
+            except FileNotFoundError as exc:
+                raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"}) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+
+            runs[run_id] = (run, journal)
+        return run.describe()
+
+    @application.get(root + "/{run_id}/report")
+    def get_run_report(run_id: str):
+        from reporting.session_catalog import read_offline_run_report
+
+        if audit_root is None:
+            raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"})
+
+        with lock:
+            try:
+                return read_offline_run_report(audit_root, run_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"}) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+
+    @application.get(root + "/{run_id}")
+    def get_run(run_id: str):
+        return lookup(run_id)[0].describe()
+
+    @application.delete(root + "/{run_id}")
+    def delete_run(run_id: str):
+        lookup(run_id, remove=True)
+        return {"run_id": run_id, "deleted": True}
+
+    @application.post(root + "/{run_id}/batch")
+    def evaluate_batch(run_id: str, body: Any = Body(...)):
+        from reasoning.llm_adapter import evaluate_model_output
+
+        with lock:
+            run, journal = lookup(run_id)
+            if (not isinstance(body, dict)
+                    or set(body) not in ({"text", "format"}, {"text", "format", "model_id"})):
+                raise HTTPException(400, detail={"code": "INVALID_BATCH_ENVELOPE"})
+            if (not isinstance(body["text"], str)
+                    or body["format"] not in ("json", "jsonl")):
+                raise HTTPException(400, detail={"code": "INVALID_BATCH_INPUT"})
+            try:
+                result = evaluate_model_output(
+                    run, body["text"], format=body["format"], model_id=body.get("model_id")
+                )
+            except ValueError as exc:
+                raise HTTPException(400, detail={"code": "INVALID_BATCH_INPUT"}) from exc
+            except RuntimeError as exc:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_CHANGED"}) from exc
+
+            if journal is not None:
+                encoded = json.dumps(result, indent=2, ensure_ascii=False).encode("utf-8")
+                if len(encoded) > 512 * 1024:
+                    raise HTTPException(413, detail={"code": "BATCH_RESULT_TOO_LARGE"})
+                persist(journal, run, "RUN_BATCH", audit_detail="STRUCTURED_V1",
+                        batch_result=_offline_audit_batch(result))
+            return result
+
+    @application.post(root + "/{run_id}/evaluate")
+    def evaluate_run(run_id: str, body: Any = Body(...)):
+        with lock:
+            run, journal = lookup(run_id)
+            try:
+                proposal = parse_proposal(field(body, "proposal", dict))
+            except ProposalInputError as exc:
+                raise HTTPException(400, detail={
+                    "code": exc.code,
+                    "field": exc.field,
+                    "message": str(exc),
+                }) from exc
+
+            try:
+                result = run.evaluate(proposal)
+            except RuntimeError as exc:
+                raise HTTPException(
+                    409, detail={"code": "RUN_CONTEXT_CHANGED"}
+                ) from exc
+
+            # Bind the direct decision to all normalized proposal fields and pinned inputs.
+            result = {**result, "context_digest": run.describe()["context_digest"],
+                      "proposal_digest": proposal.integrity_digest()}
+            persist(journal, run, "RUN_DECISION", audit_detail="STRUCTURED_V1",
+                    decision_result=_offline_audit_decision(result),
+                    proposal_fingerprint=proposal.fingerprint())
+            return result
+
+    @application.post(root + "/{run_id}/response")
+    def evaluate_response_text(run_id: str, body: Any = Body(...)):
+        """Normalize external model text using the same contract as the reference client."""
+        from reasoning.llm_adapter import normalize_scenario_response
+
+        with lock:
+            lookup(run_id)
+            if (not isinstance(body, dict) or set(body) != {"text"}
+                    or not isinstance(body["text"], str)):
+                raise HTTPException(400, detail={"code": "INVALID_RESPONSE_ENVELOPE"})
+            result = normalize_scenario_response(body["text"])
+            proposal = result.pop("proposal")
+            result.update(decision_result=None, execution_authorized=False)
+            if proposal is not None:
+                result["decision_result"] = evaluate_run(
+                    run_id, {"proposal": proposal.to_external_dict()}
+                )
+                result["status"] = "GATE_DECISION"
+            return result

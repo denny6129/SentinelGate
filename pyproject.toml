@@ -23,3 +23,6 @@ sentinelgate-api = "sentinelgate.service:main"
 py-modules = ["main"]
 packages = ["sentinelgate", "contracts", "gate", "reasoning", "reporting", "evidence_store", "execution", "mediator"]
 include-package-data = false
+
+[tool.setuptools.package-data]
+sentinelgate = ["assets/*.html", "assets/*.css", "assets/*.js"]

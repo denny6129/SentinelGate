@@ -7646,3 +7646,36 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def test_sg_packaged_workspace_assets_and_independent_run_api(monkeypatch, tmp_path):
+    """The web UI is package-owned, not dependent on the current directory."""
+    from importlib.resources import files
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate import evaluation_api, workbench
+    import main
+
+    monkeypatch.chdir(tmp_path)
+    assets = files("sentinelgate").joinpath("assets")
+    for name, value in (("workbench.css", workbench.STYLE),
+                        ("workbench.html", workbench.MARKUP),
+                        ("workbench.js", workbench.SCRIPT)):
+        assert assets.joinpath(name).read_text(encoding="utf-8") == value
+    legacy = assets.joinpath("legacy-console.html").read_text(encoding="utf-8")
+    from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
+    assert legacy.replace("__SG_LOGO__", LOGO_SVG).replace(
+        "__SG_FAVICON__", FAVICON_LINK) == main.serve_gui_dashboard()
+    app = FastAPI()
+    workbench.mount_workbench(app, lambda: {})
+    evaluation_api.mount_offline_run_routes(
+        app, profiles=lambda: {},
+        parse_proposal=lambda _: pytest.fail("No context must not parse a proposal"),
+        journal_file_limit=lambda: evaluation_api._OFFLINE_MAX_JOURNAL_FILES,
+        journal_factory=EvidenceRepository,
+    )
+    client = TestClient(app)
+    assert client.get("/").status_code == 200
+    assert client.get("/ready").json()["audit_persistence"] == "DISABLED"
+    assert client.post("/api/v1/runs", json={"context_id": "missing"}).json()["detail"]["code"] == "UNKNOWN_CONTEXT_ID"
+    assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
