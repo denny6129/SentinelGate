@@ -122,10 +122,10 @@ def _add_experiment_commands(commands):
         command.add_argument("--out", help="Write a new JSON report instead of printing it")
 
 
-def _submit_response(args):
+def _response_command(args):
     import os
     from pathlib import Path
-    from sentinelgate.client import evaluate_response
+    from sentinelgate.client import evaluate_response, review_response
 
     # Bound the input before decoding, including files supplied by a model runner.
     try:
@@ -143,14 +143,21 @@ def _submit_response(args):
                 result = {"status": "DECODE_ERROR", "error": "INVALID_UTF8"}
             else:
                 try:
-                    result = evaluate_response(text, context_id=args.context_id,
-                                               run_id=args.run_id, port=args.port,
-                                               timeout=args.timeout,
-                                               workspace_token=os.getenv("SG_WORKSPACE_TOKEN") or None)
+                    options = dict(run_id=args.run_id, port=args.port, timeout=args.timeout,
+                                   workspace_token=os.getenv("SG_WORKSPACE_TOKEN") or None)
+                    if args.command == "review":
+                        result = review_response(text, context_digest=args.context_digest, **options)
+                    else:
+                        result = evaluate_response(text, context_id=args.context_id, **options)
                 except ValueError:
                     result = {"status": "INPUT_ERROR", "error": "INVALID_CLIENT_OPTIONS"}
-    result.setdefault("decision_result", None)
     result["execution_authorized"] = False
+    if args.command == "review":
+        result.setdefault("review_result", None)
+        if _report_output(result, args.out):
+            return 2
+        return 0 if result["status"] == "MATCHING_RECORDED_DECISION" else 2
+    result.setdefault("decision_result", None)
     _emit(result)
     return 0 if result["status"] in ("GATE_DECISION", "ABSTAIN") else 2
 
@@ -195,6 +202,13 @@ def main(argv=None):
     submit.add_argument("--response", required=True, help="UTF-8 model response file")
     submit.add_argument("--port", type=int, default=8000)
     submit.add_argument("--timeout", type=float, default=5.0)
+    review = commands.add_parser("review", help="Review an exact recorded proposal, without execution")
+    review.add_argument("--run-id", required=True)
+    review.add_argument("--context-digest", required=True, help="Pinned digest from the recorded decision")
+    review.add_argument("--response", required=True, help="Original UTF-8 model response file")
+    review.add_argument("--port", type=int, default=8000)
+    review.add_argument("--timeout", type=float, default=5.0)
+    review.add_argument("--out", help="Write a new private review JSON file")
     _add_experiment_commands(commands)
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
     verify.add_argument("path", help="Private responses.jsonl file")
@@ -210,8 +224,8 @@ def main(argv=None):
             return 2
         return _report_output(report, args.out)
 
-    if args.command == "submit":
-        return _submit_response(args)
+    if args.command in ("submit", "review"):
+        return _response_command(args)
 
     if args.command in ("replay", "experiment", "compare"):
         return _run_experiment_command(args)

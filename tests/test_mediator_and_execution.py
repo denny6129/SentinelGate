@@ -8141,3 +8141,100 @@ def test_sg_reviewed_fixture_workflow(tmp_path, live):
         finally:
             target.shutdown()
             worker.join(timeout=5)
+
+
+def test_sg_cli_review_recorded_response(sg_run_journal, tmp_path, monkeypatch, capsys):
+    import json
+    from unittest.mock import MagicMock
+    from sentinelgate import client as reference_client
+    from sentinelgate.cli import main
+
+    service, profile, root = sg_run_journal
+    run = service.post('/api/v1/runs', json={'context_id': profile.target_id}).json()
+    route = '/api/v1/runs/' + run['run_id']
+    text = json.dumps(_sg_api_proposal(profile)['proposal'])
+    source = tmp_path / 'response.json'
+    source.write_text(text, encoding='utf-8-sig')
+    report_path = tmp_path / 'review.json'
+    token = 'a' * 43
+    monkeypatch.setenv('SG_WORKSPACE_TOKEN', token)
+    connection = MagicMock()
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(reference_client.http.client, 'HTTPConnection', factory)
+    response = connection.getresponse.return_value.__enter__.return_value
+
+    def forward(method, path, body, headers):
+        assert method == 'POST' and path == route + '/review'
+        assert headers['X-SG-Connected-Token'] == token
+        assert json.loads(body) == {'text': source.read_text(encoding='utf-8-sig')}
+        result = service.post(path, content=body, headers={'Content-Type': 'application/json'})
+        response.status = result.status_code
+        response.read.return_value = result.content
+
+    connection.request.side_effect = forward
+    options = ['review', '--run-id', run['run_id'], '--context-digest', run['context_digest'],
+               '--response', str(source), '--port', '8001']
+    assert main(options) == 2
+    assert json.loads(capsys.readouterr().out)['status'] == 'NO_MATCHING_PROPOSAL'
+    decision = service.post(route + '/response', json={'text': text}).json()['decision_result']
+    journal = root / run['run_id']
+    before = {p.name: p.read_bytes() for p in journal.iterdir()}
+    assert main(options + ['--out', str(report_path)]) == 0
+    saved = report_path.read_bytes()
+    result = json.loads(saved)
+    assert result['status'] == 'MATCHING_RECORDED_DECISION'
+    assert result['review_result']['proposal_digest'] == decision['proposal_digest']
+    assert result['execution_authorized'] is False
+    assert result['review_result']['observed_http_response'] is False
+    assert token.encode() not in saved
+    assert main(options + ['--out', str(report_path)]) == 2
+    assert report_path.read_bytes() == saved
+    assert {p.name: p.read_bytes() for p in journal.iterdir()} == before
+    factory.assert_called_with('127.0.0.1', 8001, timeout=5.0)
+    assert connection.close.call_count == 3
+
+
+def test_sg_review_client_rejects_invalid_bindings(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+    from sentinelgate import client
+
+    text = json.dumps({'proposal_id': 'review-test', 'target_id': 'lab', 'action_type': 'RECON',
+                       'http_method': 'GET', 'target_url': 'https://lab.invalid/health'})
+    proposal = ActionProposal.from_external_dict(json.loads(text))
+    options = {'run_id': 'a' * 32, 'context_digest': 'b' * 64}
+    valid = dict(options, status='MATCHING_RECORDED_DECISION', target_id='lab',
+                 proposal_digest=proposal.integrity_digest(), policy_digest='c' * 64,
+                 decision='DENY', rule_code='SCOPE_REJECTED', integrity_state='UNSEALED',
+                 execution_authorized=False, observed_http_response=False)
+    connection = MagicMock()
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(client.http.client, 'HTTPConnection', factory)
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(valid).encode()
+    result = client.review_response(text, **options)
+    assert result['review_result'] == valid and result['execution_authorized'] is False
+    for change in ({'run_id': '0' * 32}, {'context_digest': '0' * 64},
+                   {'proposal_digest': '0' * 64}, {'policy_digest': 'bad'},
+                   {'execution_authorized': True}, {'execution_authorized': 0},
+                   {'observed_http_response': True}, {'integrity_state': 'SEALED'},
+                   {'decision': 'APPROVE'}, {'status': []}, {'extra': True}):
+        response.read.return_value = json.dumps(dict(valid, **change)).encode()
+        result = client.review_response(text, **options)
+        assert result['error'] == 'INVALID_GATE_RESPONSE'
+        assert result['review_result'] is None and result['execution_authorized'] is False
+    response.status = 302
+    assert client.review_response(text, **options)['error'] == 'HTTP_ERROR'
+    response.status = 200
+    for raw in (b'{', b'\xff', b'x' * (client._LIMIT + 1)):
+        response.read.return_value = raw
+        assert client.review_response(text, **options)['error'] == 'INVALID_GATE_RESPONSE'
+    before = factory.call_count
+    for invalid in ('{', '{"outcome":"ABSTAIN","reason_code":"OTHER"}'):
+        assert client.review_response(invalid, **options)['review_result'] is None
+    for change in ({'run_id': '../outside'}, {'context_digest': 'bad'}, {'port': True},
+                   {'timeout': float('nan')}, {'workspace_token': 'bad'}):
+        with pytest.raises(ValueError):
+            client.review_response(text, **dict(options, **change))
+    assert factory.call_count == before

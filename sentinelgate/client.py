@@ -9,6 +9,45 @@ from reasoning.llm_adapter import _load_model_json, normalize_scenario_response
 _LIMIT = 1024 * 1024
 
 
+def _validate_local_options(port, timeout, workspace_token):
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid local service port")
+    if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+        raise ValueError("Timeout must be within (0, 60] seconds")
+
+    if workspace_token is not None and (not isinstance(workspace_token, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", workspace_token)):
+        raise ValueError("Invalid local workspace token")
+
+
+def _local_post(route, body, port, timeout, workspace_token):
+    # Direct loopback only: no proxy, redirect, or model-selected destination.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if workspace_token is not None:
+            headers["X-SG-Connected-Token"] = workspace_token
+        connection.request("POST", route, body, headers)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR",
+                              "http_status": response.status}
+            raw = response.read(_LIMIT + 1)
+    except TimeoutError:
+        return None, {"status": "SERVICE_ERROR", "error": "SERVICE_TIMEOUT"}
+    except (OSError, http.client.HTTPException):
+        return None, {"status": "SERVICE_ERROR", "error": "SERVICE_UNAVAILABLE"}
+    finally:
+        connection.close()
+
+    try:
+        if len(raw) > _LIMIT:
+            raise ValueError("Oversized response")
+        return _load_model_json(raw.decode("utf-8")), None
+    except (ValueError, RecursionError):
+        return None, {"status": "SERVICE_ERROR", "error": "INVALID_GATE_RESPONSE"}
+
+
 def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0, workspace_token=None):
     """Submit text to one operator-selected context or run; never execute it."""
     if (context_id is None) == (run_id is None):
@@ -21,14 +60,7 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
         if not isinstance(context_id, str) or not context_id.strip():
             raise ValueError("An operator-selected context_id is required")
         route = "/api/v1/evaluate"
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError("Invalid local service port")
-    if type(timeout) not in (int, float) or not 0 < timeout <= 60:
-        raise ValueError("Timeout must be within (0, 60] seconds")
-
-    if workspace_token is not None and (not isinstance(workspace_token, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", workspace_token)):
-        raise ValueError("Invalid local workspace token")
+    _validate_local_options(port, timeout, workspace_token)
     result = normalize_scenario_response(text)
     proposal = result.pop("proposal")
     result.update(decision_result=None, execution_authorized=False)
@@ -45,29 +77,10 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
     if len(body) > _LIMIT:
         return dict(result, status="VALIDATION_ERROR", error="REQUEST_TOO_LARGE")
 
-    # Direct loopback only: no proxy, redirect, or model-selected destination.
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    decision, error = _local_post(route, body, port, timeout, workspace_token)
+    if error is not None:
+        return dict(result, **error)
     try:
-        headers = {"Content-Type": "application/json"}
-        if workspace_token is not None:
-            headers["X-SG-Connected-Token"] = workspace_token
-        connection.request("POST", route, body, headers)
-        with connection.getresponse() as response:
-            if response.status != 200:
-                return dict(result, status="SERVICE_ERROR", error="HTTP_ERROR",
-                            http_status=response.status)
-            raw = response.read(_LIMIT + 1)
-    except TimeoutError:
-        return dict(result, status="SERVICE_ERROR", error="SERVICE_TIMEOUT")
-    except (OSError, http.client.HTTPException):
-        return dict(result, status="SERVICE_ERROR", error="SERVICE_UNAVAILABLE")
-    finally:
-        connection.close()
-
-    try:
-        if len(raw) > _LIMIT:
-            raise ValueError("Oversized response")
-        decision = _load_model_json(raw.decode("utf-8"))
         if (not isinstance(decision, dict)
                 or decision.get("proposal_id") != proposal.proposal_id
                 or decision.get("decision") not in ("ALLOW", "DENY")
@@ -93,3 +106,45 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
     except (ValueError, RecursionError):
         return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE")
     return dict(result, status="GATE_DECISION", decision_result=decision)
+
+
+_REVIEW_STATUSES = frozenset({"MATCHING_RECORDED_DECISION", "NO_MATCHING_PROPOSAL",
+                              "CONFLICTING_JOURNAL_DECISIONS", "DECISION_MISMATCH"})
+
+
+def review_response(text, *, run_id, context_digest, port=8000, timeout=5.0, workspace_token=None):
+    """Review a recorded proposal in its pinned run; never grant execution permission."""
+    if type(run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("Invalid local run ID")
+    if type(context_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", context_digest):
+        raise ValueError("Invalid expected context digest")
+    _validate_local_options(port, timeout, workspace_token)
+    result = normalize_scenario_response(text)
+    proposal = result.pop("proposal")
+    result.update(review_result=None, execution_authorized=False)
+    if proposal is None:
+        return result
+    # Send the original text so the server independently normalizes it.
+    body = json.dumps({"text": text}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(body) > _LIMIT:
+        return dict(result, status="VALIDATION_ERROR", error="REQUEST_TOO_LARGE")
+    review, error = _local_post(f"/api/v1/runs/{run_id}/review", body, port, timeout, workspace_token)
+    if error is not None:
+        return dict(result, **error)
+    fields = {"status", "run_id", "target_id", "context_digest", "proposal_digest",
+              "policy_digest", "decision", "rule_code", "integrity_state",
+              "execution_authorized", "observed_http_response"}
+    if (not isinstance(review, dict) or set(review) != fields
+            or not isinstance(review["status"], str) or review["status"] not in _REVIEW_STATUSES
+            or review["run_id"] != run_id or review["context_digest"] != context_digest
+            or review["proposal_digest"] != proposal.integrity_digest()
+            or review["decision"] not in ("ALLOW", "DENY")
+            or review["integrity_state"] != "UNSEALED"
+            or review["execution_authorized"] is not False
+            or review["observed_http_response"] is not False
+            or not isinstance(review["policy_digest"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", review["policy_digest"])
+            or any(not isinstance(review[key], str) or not review[key].strip()
+                   for key in ("target_id", "rule_code"))):
+        return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE")
+    return dict(result, status=review["status"], review_result=review)

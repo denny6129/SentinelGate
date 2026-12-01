@@ -2199,3 +2199,25 @@ ID and reasoning note may differ. The exact model proposal is reviewed offline,
 then the fixed operator request is independently recorded and reviewed in a
 separate run before it is sent. No arbitrary model-selected operations are
 executed by this test.
+
+### Review a recorded decision from the reference CLI or Python client
+
+After `sentinelgate submit --run-id RUN_ID --response response.json --port 8000`,
+retain the returned `decision_result.context_digest` and the original response.
+Use the actual run ID and digest (replace the uppercase placeholders):
+
+```powershell
+python -m sentinelgate.cli review --run-id RUN_ID --context-digest CONTEXT_DIGEST --response response.json --port 8000 --out review.json
+```
+
+Use the port of the running decision-only service and, for an authenticated
+workspace, its existing private `SG_WORKSPACE_TOKEN` environment variable.
+The Python equivalent is `sentinelgate.client.review_response(text, run_id=...,
+context_digest=..., port=..., workspace_token=...)`. Both clients use the same
+bounded loopback-only transport as submission, and validate the run, proposal
+and context fingerprints before exposing a review result. A matching DENY is a
+successful review, not permission to execute. The CLI returns 0 only for a
+matching review and 2 otherwise. The optional report path must not already
+exist. Review reports are unsealed point-in-time comparisons, not signatures or
+execution credentials. No target requests, journal changes or execution are
+performed by this operation.
