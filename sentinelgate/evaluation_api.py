@@ -372,6 +372,13 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
     def evaluate_run(run_id: str, body: Any = Body(...)):
         with lock:
             run, journal = lookup(run_id)
+            if isinstance(body, dict) and set(body) == {"proposal", "context_digest"}:
+                expected = body["context_digest"]
+                if type(expected) is not str or expected != run.describe()["context_digest"]:
+                    raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+                if journal is None or audit_root is None:
+                    raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+                body = {"proposal": body["proposal"]}
             try:
                 proposal = parse_proposal(field(body, "proposal", dict))
             except ProposalInputError as exc:

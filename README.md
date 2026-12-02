@@ -2234,3 +2234,22 @@ create a new assessment instead of reusing its authority. Historical format-1
 execution context fingerprints remain historical evidence, not current approvals.
 The digest is not a signature, a code attestation or a plugin sandbox. A matching
 rule digest does not replace a fresh gate decision or transport authorization.
+
+
+### Record and review in one reference-client operation
+
+With an existing operator-created, journaled offline run, use
+`sentinelgate assess --run-id RUN_ID --context-digest CONTEXT_DIGEST --response response.json --out assessment.json`.
+The run ID and context digest come from the operator's run creation response,
+not model text. The pinned submission envelope is checked under the run lock
+before a decision can be recorded. The client then independently reviews the
+exact response and checks the run, target, proposal, policy, decision and rule
+bindings. `ASSESSMENT_REVIEWED` means a matching recorded ALLOW **or** DENY;
+`ABSTAIN` creates no decision. Neither is execution authority. The corresponding
+Python entry point is `sentinelgate.client.assess_response`.
+
+A failed review can leave a successfully recorded decision. Submission is not
+retried automatically; inspect the run journal and use `review` instead of
+blindly repeating an uncertain submission. Report export is exclusive; a
+report-write failure does not roll back a journal event. This workflow uses
+only the decision-only service and does not send target HTTP requests.

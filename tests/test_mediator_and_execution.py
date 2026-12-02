@@ -8238,3 +8238,118 @@ def test_sg_review_client_rejects_invalid_bindings(monkeypatch):
         with pytest.raises(ValueError):
             client.review_response(text, **dict(options, **change))
     assert factory.call_count == before
+
+
+
+def test_sg_pinned_assessment_cli_workflow(sg_run_journal, tmp_path, monkeypatch, capsys):
+    import json
+    from unittest.mock import MagicMock
+    from sentinelgate import client
+    from sentinelgate.cli import main
+
+    service, profile, root = sg_run_journal
+    run = service.post('/api/v1/runs', json={'context_id': profile.target_id}).json()
+    route = '/api/v1/runs/' + run['run_id']
+    journal = root / run['run_id']
+    data = _sg_api_proposal(profile)['proposal']
+    source = tmp_path / 'model-response.json'
+    source.write_text(json.dumps(data), encoding='utf-8')
+    report = tmp_path / 'assessment.json'
+    token = 'a' * 43
+    monkeypatch.setenv('SG_WORKSPACE_TOKEN', token)
+    connection = MagicMock()
+    monkeypatch.setattr(client.http.client, 'HTTPConnection', MagicMock(return_value=connection))
+    response = connection.getresponse.return_value.__enter__.return_value
+    calls = []
+
+    def forward(method, path, body, headers):
+        assert method == 'POST' and path in (route + '/evaluate', route + '/review')
+        assert headers['X-SG-Connected-Token'] == token
+        calls.append(path)
+        result = service.post(path, content=body, headers={'Content-Type': 'application/json'})
+        response.status = result.status_code
+        response.read.return_value = result.content
+
+    connection.request.side_effect = forward
+    args = ['assess', '--run-id', run['run_id'], '--response', str(source), '--port', '8001']
+    before = {p.name: p.read_bytes() for p in journal.iterdir()}
+    assert main(args + ['--context-digest', '0' * 64]) == 2
+    assert json.loads(capsys.readouterr().out)['http_status'] == 409
+    assert calls == [route + '/evaluate']
+    assert {p.name: p.read_bytes() for p in journal.iterdir()} == before
+    for bad in (None, True, [], 'invalid'):
+        invalid = service.post(route + '/evaluate', json={'proposal': data, 'context_digest': bad})
+        assert invalid.status_code == 409
+    assert {p.name: p.read_bytes() for p in journal.iterdir()} == before
+    args += ['--context-digest', run['context_digest']]
+    calls.clear()
+    assert main(args + ['--out', str(report)]) == 0
+    saved = report.read_bytes()
+    result = json.loads(saved)
+    assert result['status'] == 'ASSESSMENT_REVIEWED'
+    assert result['decision_result']['decision'] == 'ALLOW'
+    assert result['review_result']['proposal_digest'] == result['decision_result']['proposal_digest']
+    assert result['execution_authorized'] is False and token.encode() not in saved
+    assert calls == [route + '/evaluate', route + '/review']
+    assert main(args + ['--out', str(report)]) == 2
+    assert report.read_bytes() == saved and len(calls) == 2
+    data['target_url'] = 'https://outside.invalid/health'
+    source.write_text(json.dumps(data), encoding='utf-8')
+    capsys.readouterr()
+    assert main(args) == 0
+    denied = json.loads(capsys.readouterr().out)
+    assert denied['status'] == 'ASSESSMENT_REVIEWED' and denied['decision_result']['decision'] == 'DENY'
+    assert denied['execution_authorized'] is False
+    saved_report = service.get(route + '/report').json()
+    assert saved_report['decision_events'] == 2 and saved_report['http_observed'] == 0
+    source.write_text('{"outcome":"ABSTAIN","reason_code":"OTHER"}', encoding='utf-8')
+    assert main(args) == 0 and len(calls) == 4
+    assert json.loads(capsys.readouterr().out)['status'] == 'ABSTAIN'
+
+
+def test_sg_pinned_assessment_rejects_review_drift(monkeypatch):
+    import json
+    from sentinelgate import client
+
+    data = {'proposal_id': 'assess-health', 'action_type': 'RECON', 'target_id': 'lab',
+            'http_method': 'GET', 'target_url': 'https://lab.invalid/health'}
+    proposal = ActionProposal.from_external_dict(data)
+    text = json.dumps(data)
+    options = {'run_id': 'a' * 32, 'context_digest': 'b' * 64}
+    decision = dict(options, target_id='lab', proposal_id=proposal.proposal_id,
+                    proposal_digest=proposal.integrity_digest(), policy_digest='c' * 64,
+                    decision='DENY', approved=False, rule_code='SCOPE_REJECTED', explanation='Denied',
+                    trace=[{'stage': 'scope', 'passed': False, 'explanation': 'Denied'}])
+    review = {k: decision[k] for k in ('run_id', 'target_id', 'context_digest', 'proposal_digest',
+                                        'policy_digest', 'decision', 'rule_code')}
+    review.update(status='MATCHING_RECORDED_DECISION', integrity_state='UNSEALED',
+                  execution_authorized=False, observed_http_response=False)
+    calls = []
+    def run(first, second):
+        def post(route, body, *args):
+            calls.append(route)
+            return first if route.endswith('/evaluate') else second
+        calls.clear()
+        monkeypatch.setattr(client, '_local_post', post)
+        result = client.assess_response(text, **options)
+        assert result['execution_authorized'] is False
+        return result
+    assert run((decision, None), (review, None))['status'] == 'ASSESSMENT_REVIEWED'
+    for change in ({'target_id': 'other'}, {'policy_digest': 'd' * 64},
+                   {'rule_code': 'OTHER'}, {'decision': 'ALLOW'}):
+        result = run((decision, None), (dict(review, **change), None))
+        assert result['status'] == 'REVIEW_INCOMPLETE' and result['review_status'] == 'BINDING_MISMATCH'
+        assert result['decision_result'] == decision and result['review_result'] is None
+        assert len(calls) == 2
+    result = run((decision, None), (None, {'status': 'SERVICE_ERROR', 'error': 'SERVICE_TIMEOUT'}))
+    assert result['status'] == 'REVIEW_INCOMPLETE' and result['decision_result'] == decision
+    assert len(calls) == 2
+    for change in ({'context_digest': '0' * 64}, {'execution_authorized': True},
+                   {'observed_http_response': True}, {'policy_digest': None}):
+        result = run((dict(decision, **change), None), (review, None))
+        assert result['status'] == 'SERVICE_ERROR' and result['decision_result'] is None
+        assert len(calls) == 1
+    assert run((None, {'status': 'SERVICE_ERROR', 'error': 'SERVICE_TIMEOUT'}), (review, None))['status'] == 'SERVICE_ERROR'
+    assert len(calls) == 1
+    with pytest.raises(ValueError):
+        client.assess_response(text, run_id=options['run_id'], context_digest=None)

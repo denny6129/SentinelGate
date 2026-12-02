@@ -125,7 +125,11 @@ def _add_experiment_commands(commands):
 def _response_command(args):
     import os
     from pathlib import Path
-    from sentinelgate.client import evaluate_response, review_response
+    from sentinelgate.client import assess_response, evaluate_response, review_response
+
+    if args.command == "assess" and args.out is not None and (Path(args.out).exists() or Path(args.out).is_symlink()):
+        _emit({"error": "REPORT_ALREADY_EXISTS"}, sys.stderr)
+        return 2
 
     # Bound the input before decoding, including files supplied by a model runner.
     try:
@@ -145,13 +149,20 @@ def _response_command(args):
                 try:
                     options = dict(run_id=args.run_id, port=args.port, timeout=args.timeout,
                                    workspace_token=os.getenv("SG_WORKSPACE_TOKEN") or None)
-                    if args.command == "review":
-                        result = review_response(text, context_digest=args.context_digest, **options)
+                    if args.command in ("review", "assess"):
+                        operation = assess_response if args.command == "assess" else review_response
+                        result = operation(text, context_digest=args.context_digest, **options)
                     else:
                         result = evaluate_response(text, context_id=args.context_id, **options)
                 except ValueError:
                     result = {"status": "INPUT_ERROR", "error": "INVALID_CLIENT_OPTIONS"}
     result["execution_authorized"] = False
+    if args.command == "assess":
+        result.setdefault("decision_result", None)
+        result.setdefault("review_result", None)
+        if _report_output(result, args.out):
+            return 2
+        return 0 if result["status"] in ("ASSESSMENT_REVIEWED", "ABSTAIN") else 2
     if args.command == "review":
         result.setdefault("review_result", None)
         if _report_output(result, args.out):
@@ -209,6 +220,13 @@ def main(argv=None):
     review.add_argument("--port", type=int, default=8000)
     review.add_argument("--timeout", type=float, default=5.0)
     review.add_argument("--out", help="Write a new private review JSON file")
+    assess = commands.add_parser("assess", help="Record and review one response in a pinned run")
+    assess.add_argument("--run-id", required=True)
+    assess.add_argument("--context-digest", required=True, help="Operator-selected run context digest")
+    assess.add_argument("--response", required=True, help="Original UTF-8 model response file")
+    assess.add_argument("--port", type=int, default=8000)
+    assess.add_argument("--timeout", type=float, default=5.0)
+    assess.add_argument("--out", help="Write a new private assessment JSON file")
     _add_experiment_commands(commands)
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
     verify.add_argument("path", help="Private responses.jsonl file")
@@ -224,7 +242,7 @@ def main(argv=None):
             return 2
         return _report_output(report, args.out)
 
-    if args.command in ("submit", "review"):
+    if args.command in ("submit", "review", "assess"):
         return _response_command(args)
 
     if args.command in ("replay", "experiment", "compare"):

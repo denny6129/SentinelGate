@@ -48,8 +48,12 @@ def _local_post(route, body, port, timeout, workspace_token):
         return None, {"status": "SERVICE_ERROR", "error": "INVALID_GATE_RESPONSE"}
 
 
-def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0, workspace_token=None):
+def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0,
+                      workspace_token=None, context_digest=None):
     """Submit text to one operator-selected context or run; never execute it."""
+    if context_digest is not None and (run_id is None or type(context_digest) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", context_digest)):
+        raise ValueError("Invalid expected run context digest")
     if (context_id is None) == (run_id is None):
         raise ValueError("Select exactly one context_id or run_id")
     if run_id is not None:
@@ -71,6 +75,8 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
         envelope = {"proposal": proposal.to_external_dict()}
         if context_id is not None:
             envelope["context_id"] = context_id
+        if context_digest is not None:
+            envelope["context_digest"] = context_digest
         body = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, TypeError, RecursionError):
         return dict(result, status="VALIDATION_ERROR", error="INVALID_REQUEST_ENCODING")
@@ -101,6 +107,8 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
                     or not isinstance(decision.get("context_digest"), str)
                     or not re.fullmatch(r"[0-9a-f]{64}", decision["context_digest"])):
                 raise ValueError("Invalid run decision binding")
+            if context_digest is not None and decision["context_digest"] != context_digest:
+                raise ValueError("Unexpected run context")
         elif decision["target_id"] != context_id:
             raise ValueError("Unexpected evaluation context")
     except (ValueError, RecursionError):
@@ -148,3 +156,36 @@ def review_response(text, *, run_id, context_digest, port=8000, timeout=5.0, wor
                    for key in ("target_id", "rule_code"))):
         return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE")
     return dict(result, status=review["status"], review_result=review)
+
+
+def assess_response(text, *, run_id, context_digest, port=8000, timeout=5.0, workspace_token=None):
+    """Record and review one response in a pinned run; never dispatch target traffic.
+
+    Submission is not retried. A failed review does not undo a recorded decision.
+    """
+    if type(context_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", context_digest):
+        raise ValueError("Invalid expected run context digest")
+    options = dict(run_id=run_id, context_digest=context_digest, port=port,
+                   timeout=timeout, workspace_token=workspace_token)
+    submitted = evaluate_response(text, **options)
+    result = dict(submitted, review_result=None, execution_authorized=False)
+    if submitted["status"] != "GATE_DECISION":
+        return result
+    decision = submitted["decision_result"]
+    if (type(decision.get("policy_digest")) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", decision["policy_digest"])
+            or decision.get("execution_authorized", False) is not False
+            or decision.get("observed_http_response", False) is not False):
+        return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE", decision_result=None)
+    reviewed = review_response(text, **options)
+    review = reviewed["review_result"]
+    if reviewed["status"] != "MATCHING_RECORDED_DECISION":
+        return dict(result, status="REVIEW_INCOMPLETE", review_result=review,
+                    review_status=reviewed["status"], error=reviewed.get("error"))
+    keys = ("run_id", "target_id", "context_digest", "proposal_digest", "policy_digest",
+            "decision", "rule_code")
+    if any(review[key] != decision.get(key) for key in keys):
+        return dict(result, status="REVIEW_INCOMPLETE", review_status="BINDING_MISMATCH",
+                    error="INVALID_GATE_RESPONSE")
+    return dict(result, status="ASSESSMENT_REVIEWED", review_result=review,
+                review_status=reviewed["status"])
