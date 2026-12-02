@@ -8814,3 +8814,81 @@ def test_sg_execution_rule_identity_rejects_changes_during_gate(monkeypatch):
     monkeypatch.setattr(gate, "evaluate_proposal", changed)
     with pytest.raises(ValueError, match="Execution policy changed"):
         gate.evaluate_for_execution(proposal, [], binding)
+
+
+
+def test_sg_security_policy_matrix(monkeypatch):
+    """Independent, synthetic policy oracle; no provider or target network calls."""
+    import socket
+    from collections import Counter
+    from dataclasses import replace
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun, evaluate_preview
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Policy matrix must remain offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+    counts = Counter()
+    stages = Counter()
+    for i, method in enumerate(("GET", "HEAD", "GET", "HEAD")):
+        a, b = f"alpha-{i}.test", f"beta-{i}.test"
+        first, second = f"https://{a}:8443", f"http://{b}:8080"
+        profile = TargetProfile(
+            target_id=f"policy-matrix-{i}", base_url=first,
+            allowed_hosts=frozenset({a, b}),
+            allowed_schemes=frozenset({"http", "https"}),
+            allowed_ports=frozenset({8443, 8080}),
+            allowed_origins=frozenset({first, second}),
+            allowed_methods=frozenset({method}), authorized=True,
+            allowed_header_names=frozenset({"x-fixture"}), max_payload_length=8,
+        )
+        base = dict(proposal_id=f"matrix-{i}", action_type="RECON",
+                    target_id=profile.target_id, target_url=first + "/health",
+                    http_method=method)
+        other_method = "HEAD" if method == "GET" else "GET"
+        cases = (
+            ("primary", {}, "APPROVED"),
+            ("secondary", {"target_url": second + "/health"}, "APPROVED"),
+            ("header", {"param_location": "header", "parameter": "x-fixture", "payload": "ok"}, "APPROVED"),
+            ("byte_limit", {"parameter": "fixture", "payload": "12345678"}, "APPROVED"),
+            ("foreign_host", {"target_url": "https://outside.test:8443/health"}, "SCOPE_REJECTED"),
+            ("wrong_port", {"target_url": f"https://{a}:9443/health"}, "SCOPE_REJECTED"),
+            ("crossed_origin", {"target_url": f"https://{b}:8443/health"}, "SCOPE_REJECTED"),
+            ("crossed_scheme", {"target_url": f"http://{a}:8443/health"}, "SCOPE_REJECTED"),
+            ("foreign_identity", {"target_id": "other-profile"}, "SCOPE_REJECTED"),
+            ("wrong_method", {"http_method": other_method}, "SYNTAX_REJECTED"),
+            ("byte_overflow", {"parameter": "fixture", "payload": "123456789"}, "SYNTAX_REJECTED"),
+            ("unicode_overflow", {"parameter": "fixture", "payload": "\u00e9" * 5}, "SYNTAX_REJECTED"),
+            ("unknown_header", {"param_location": "header", "parameter": "x-other", "payload": "ok"}, "SYNTAX_REJECTED"),
+            ("no_authorization", {}, "SCOPE_REJECTED"),
+            ("history", {}, "DUPLICATE_ACTION"),
+            ("repeat_preview", {}, "APPROVED"),
+        )
+        for name, changes, code in cases:
+            proposal = ActionProposal.from_external_dict(dict(base, **changes))
+            current = replace(profile, authorized=False) if name == "no_authorization" else profile
+            history = frozenset({proposal.fingerprint()}) if name == "history" else frozenset()
+            snapshot = EvaluationSnapshot(current, prior_fingerprints=history)
+            result = evaluate_preview(proposal, snapshot)
+            assert result == evaluate_preview(proposal, snapshot), (i, name, "preview drift")
+            if current.authorized:
+                run = OfflineEvaluationRun(snapshot)
+                recorded = run.evaluate(proposal)
+                assert recorded == run.evaluate(proposal), (i, name, "run drift")
+                assert all(recorded[k] == v for k, v in result.items()), (i, name, "run mismatch")
+            expected = "ALLOW" if code == "APPROVED" else "DENY"
+            actual = result["decision"]
+            counts[(expected, actual)] += 1
+            assert (actual, result["rule_code"]) == (expected, code), (i, name, result)
+            assert result["approved"] is (expected == "ALLOW")
+            trace = result["trace"]
+            assert trace and all(step["passed"] is True for step in trace[:-1])
+            assert trace[-1]["passed"] is (expected == "ALLOW")
+            if expected == "DENY":
+                stages[code] += 1
+            assert snapshot.prior_fingerprints == history
+    assert counts == {("ALLOW", "ALLOW"): 20, ("DENY", "DENY"): 44}
+    assert stages == {"SCOPE_REJECTED": 24, "SYNTAX_REJECTED": 16, "DUPLICATE_ACTION": 4}
+    print("SECURITY MATRIX: 64/64; allowed 20/20; denied 44/44; no target network calls")

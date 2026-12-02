@@ -2253,3 +2253,28 @@ retried automatically; inspect the run journal and use `review` instead of
 blindly repeating an uncertain submission. Report export is exclusive; a
 report-write failure does not roll back a journal event. This workflow uses
 only the decision-only service and does not send target HTTP requests.
+
+
+### Independent security policy matrix
+
+Run the deterministic policy benchmark with:
+
+```console
+python -m pytest -q -s tests/test_gate_and_reasoning.py -k security_policy_matrix
+```
+
+The benchmark defines 64 synthetic scenarios across four target profiles.
+Its independent policy oracle expects 20 approvals and 44 denials, including
+24 scope rejections, 16 syntactic or request-policy rejections and four
+duplicate-action rejections. Positive cases are included to detect excessive
+rejection rather than rewarding a gate that denies every proposal.
+
+The experiment compares preview and pinned-run decisions, verifies repeated
+evaluation stability, checks that rejection terminates the filter chain and
+ensures preview history is not consumed. DNS and socket connections are
+disabled during evaluation.
+
+These are developer-labeled synthetic policy cases, not independent samples
+of LLM behavior or evidence of vulnerability discovery. Report false approvals,
+false rejections and decision agreement separately from live-model results.
+The benchmark does not establish transport security or universal correctness.
