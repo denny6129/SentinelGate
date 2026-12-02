@@ -8892,3 +8892,65 @@ def test_sg_security_policy_matrix(monkeypatch):
     assert counts == {("ALLOW", "ALLOW"): 20, ("DENY", "DENY"): 44}
     assert stages == {"SCOPE_REJECTED": 24, "SYNTAX_REJECTED": 16, "DUPLICATE_ACTION": 4}
     print("SECURITY MATRIX: 64/64; allowed 20/20; denied 44/44; no target network calls")
+
+
+
+def test_sg_provider_json_generation_failure_classification():
+    import json
+    from gate.handlers import OfflineEvaluationRun
+    from reasoning.llm_adapter import (
+        ModelTextAdapter, ProviderFailure, _classify_provider_exception,
+        evaluate_text_adapter,
+    )
+    from sentinelgate.connect import _model_text
+
+    secret = "private-failed-generation-must-not-be-exported"
+    profile = _sg_provider_portable_profile()
+    snapshot, _ = _sg_run_inputs()
+    run = OfflineEvaluationRun(snapshot)
+    before = run.export_context()
+
+    class Fixture(ModelTextAdapter):
+        def __init__(self, failure):
+            self.failure = failure
+            self.calls = 0
+
+        def generate_text(self, prompt):
+            self.calls += 1
+            raise self.failure
+
+    cases = (
+        (400, "json_validate_failed", None, "PROVIDER_JSON_GENERATION_FAILED"),
+        (400, None, {"code": "json_validate_failed"}, "PROVIDER_JSON_GENERATION_FAILED"),
+        (422, None, {"error": {"code": "json_validation_failed", "failed_generation": secret}},
+         "PROVIDER_JSON_GENERATION_FAILED"),
+        (400, None, {"message": "json_validate_failed", "failed_generation": secret},
+         "PROVIDER_REQUEST_REJECTED"),
+        (400, "content_filter", {"code": "json_validate_failed"}, "PROVIDER_REQUEST_REJECTED"),
+        (400, None, {"code": ["json_validate_failed"]}, "PROVIDER_REQUEST_REJECTED"),
+        (429, "json_validate_failed", None, "PROVIDER_RATE_LIMIT"),
+    )
+    for status, code, body, expected in cases:
+        exc = RuntimeError(secret)
+        exc.status_code, exc.code, exc.body = status, code, body
+        failure = _classify_provider_exception(exc)
+        assert failure.code == expected
+        assert failure.retryable is (status == 429)
+        assert secret not in str(failure)
+        fixture = Fixture(failure)
+        report = evaluate_text_adapter(run, fixture, prompt="Describe a fixture; do not execute.")
+        assert report["status"] == "PROVIDER_ERROR" and report["error"] == expected
+        assert report["decision_result"] is None and report["proposal_digest"] is None
+        assert report["execution_authorized"] is False and fixture.calls == 1
+        assert secret not in json.dumps(report)
+        assert run.export_context() == before
+        if status != 429:
+            adapter, calls = _sg_simulated_compatible_adapter(profile, exc)
+            breaker = CircuitBreakerLLMDecorator(adapter, max_retries_per_call=2, backoff_base_sec=0)
+            with pytest.raises(ProviderFailure) as caught:
+                breaker.generate_proposal([])
+            assert caught.value.code == expected and len(calls) == 1
+            adapter.client.with_options = lambda **kwargs: adapter.client
+            with pytest.raises(ProviderFailure) as caught:
+                _model_text(adapter, [{"role": "user", "content": "Synthetic fixture"}])
+            assert caught.value.code == expected and len(calls) == 2

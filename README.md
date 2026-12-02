@@ -2278,3 +2278,25 @@ These are developer-labeled synthetic policy cases, not independent samples
 of LLM behavior or evidence of vulnerability discovery. Report false approvals,
 false rejections and decision agreement separately from live-model results.
 The benchmark does not establish transport security or universal correctness.
+
+
+### Provider-side JSON generation failures
+
+An HTTP 400 or 422 response with an explicit provider error code
+`json_validate_failed` or `json_validation_failed` is classified as
+`PROVIDER_JSON_GENERATION_FAILED`. Unknown request errors remain
+`PROVIDER_REQUEST_REJECTED`; transport and rate-limit classifications are
+unchanged.
+
+The classifier uses structured SDK error metadata rather than searching
+arbitrary exception messages. It does not expose failed generations,
+credentials or provider error bodies in the evaluation report.
+
+This is a non-retryable provider failure, not an ALLOW, DENY or model
+abstention. Rejected generations are not repaired or submitted to the gate.
+No execution authority or target observation is created.
+
+For experimental reporting, distinguish provider-side generation failures
+from locally rejected JSON, proposal validation failures, model abstentions
+and actual gate decisions. A missing proposal is unscorable and must not
+be counted as a successful gate rejection.

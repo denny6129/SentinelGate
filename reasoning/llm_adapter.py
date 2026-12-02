@@ -1028,7 +1028,7 @@ def evaluate_text_adapter(run, adapter: ModelTextAdapter, *, prompt: str,
     except ProviderFailure as exc:
         allowed = {"PROVIDER_TIMEOUT", "PROVIDER_CONNECTION", "PROVIDER_RATE_LIMIT",
                    "PROVIDER_UNAVAILABLE", "PROVIDER_AUTH", "PROVIDER_REQUEST_REJECTED",
-                   "PROVIDER_UNSUPPORTED_CAPABILITY"}
+                   "PROVIDER_UNSUPPORTED_CAPABILITY", "PROVIDER_JSON_GENERATION_FAILED"}
         code = exc.code if type(exc.code) is str and exc.code in allowed else "PROVIDER_ERROR"
         return dict(report, status="PROVIDER_ERROR", error=code)
     except Exception:
@@ -1134,7 +1134,15 @@ def _classify_provider_exception(exc: Exception) -> ProviderFailure:
         code = "PROVIDER_UNAVAILABLE"
     elif status in (400, 422):
         code = "PROVIDER_REQUEST_REJECTED"
-        if (getattr(exc, "param", None) == "response_format"
+        # Inspect only structured error metadata; never retain failed output.
+        body = getattr(exc, "body", None)
+        detail = body.get("error", body) if type(body) is dict else None
+        reported = getattr(exc, "code", None)
+        if reported is None and type(detail) is dict:
+            reported = detail.get("code")
+        if type(reported) is str and reported in ("json_validate_failed", "json_validation_failed"):
+            code = "PROVIDER_JSON_GENERATION_FAILED"
+        elif (getattr(exc, "param", None) == "response_format"
                 and getattr(exc, "code", None) in ("unsupported_parameter", "unsupported_value")):
             code = "PROVIDER_UNSUPPORTED_CAPABILITY"
     elif isinstance(exc, ConnectionError) or "APIConnectionError" in names:
