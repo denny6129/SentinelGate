@@ -2689,6 +2689,7 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}/batch",
             "/api/v1/runs/{run_id}/response",
             "/api/v1/runs/{run_id}/review",
+            "/api/v1/runs/{run_id}/close",
         }
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
@@ -8353,3 +8354,202 @@ def test_sg_pinned_assessment_rejects_review_drift(monkeypatch):
     assert len(calls) == 1
     with pytest.raises(ValueError):
         client.assess_response(text, run_id=options['run_id'], context_digest=None)
+
+
+def test_sg_assessment_session_atomic_context_preconditions(sg_run_journal):
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    service, profile, root = sg_run_journal
+    run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id="d" * 32)
+    meta = run.describe()
+    body = {"context_id": profile.target_id, "request_id": run.run_id,
+            "context_digest": meta["context_digest"]}
+    route = "/api/v1/runs/" + run.run_id
+    for wrong in (False, None, "invalid", "0" * 64):
+        result = service.post("/api/v1/runs", json=dict(body, context_digest=wrong))
+        assert result.status_code in (400, 409)
+        assert not list(root.iterdir())
+    assert service.post("/api/v1/runs", json=body).json() == meta
+    before = {p.name: p.read_bytes() for p in (root / run.run_id).iterdir()}
+    assert service.post("/api/v1/runs", json=dict(body, context_digest="0" * 64)).status_code == 409
+    assert service.post(route + "/close", json={"context_digest": "0" * 64}).status_code == 409
+    assert service.post(route + "/close", json={"context_digest": meta["context_digest"], "approved": True}).status_code == 400
+    assert before == {p.name: p.read_bytes() for p in (root / run.run_id).iterdir()}
+    assert service.get(route).json() == meta
+    closed = service.post(route + "/close", json={"context_digest": meta["context_digest"]})
+    assert closed.json() == {"run_id": run.run_id, "context_digest": meta["context_digest"],
+                             "closed": True, "execution_authorized": False}
+    assert service.get(route + "/report").json()["closed"] is True
+    assert service.post(route + "/close", json={"context_digest": meta["context_digest"]}).status_code == 404
+
+
+def test_sg_assessment_session_public_lifecycle(sg_run_journal, monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+    from sentinelgate import client
+
+    service, profile, root = sg_run_journal
+    connection = MagicMock()
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(client.http.client, "HTTPConnection", factory)
+    response = connection.getresponse.return_value.__enter__.return_value
+    calls = []
+    token = "a" * 43
+
+    def forward(method, path, body, headers):
+        assert headers["X-SG-Connected-Token"] == token
+        calls.append((method, path))
+        result = service.request(method, path, content=body, headers={"Content-Type": "application/json"})
+        response.status = result.status_code
+        response.read.return_value = result.content
+
+    connection.request.side_effect = forward
+    session = client.AssessmentSession(profile, run_id="a" * 32, port=8001, workspace_token=token)
+    route = "/api/v1/runs/" + session.metadata["run_id"]
+    data = _sg_api_proposal(profile)["proposal"]
+    assert session.assess(json.dumps(data))["status"] == "SESSION_UNAVAILABLE"
+    assert not calls
+    opened = session.start()
+    assert opened["status"] == "SESSION_READY" and opened["metadata"] == session.metadata
+    assert session.attach()["status"] == "SESSION_READY"
+    count = len(calls)
+    for raw, status in (("not JSON", "DECODE_ERROR"), ("", "NO_RESPONSE"),
+                        ('{"outcome":"ABSTAIN","reason_code":"OTHER"}', "ABSTAIN")):
+        result = session.assess(raw)
+        assert result["status"] == status and result["execution_authorized"] is False
+    assert len(calls) == count
+    for candidate, decision in ((data, "ALLOW"), (dict(data, target_url="https://outside.invalid/health"), "DENY")):
+        result = session.assess(json.dumps(candidate))
+        assert result["status"] == "ASSESSMENT_REVIEWED" and result["locally_reproduced"] is True
+        assert result["decision_result"]["decision"] == decision
+        assert result["execution_authorized"] is False and result["observed_http_response"] is False
+        assert token not in json.dumps(result)
+    report = session.report()
+    assert report["status"] == "RUN_REPORT" and report["report"]["decision_counts"] == {"ALLOW": 1, "DENY": 1}
+    assert session.close()["status"] == "RUN_CLOSED"
+    assert session.report()["report"]["closed"] is True
+    assert session.assess(json.dumps(data))["status"] == "SESSION_UNAVAILABLE"
+    assert session.start()["status"] == "SESSION_UNAVAILABLE"
+    assert all(call.args[0:2] == ("127.0.0.1", 8001) for call in factory.call_args_list)
+    assert calls == [("POST", "/api/v1/runs"), ("GET", route), ("GET", route + "/report"),
+                     ("POST", route + "/evaluate"), ("POST", route + "/review"),
+                     ("POST", route + "/evaluate"), ("POST", route + "/review"),
+                     ("GET", route + "/report"), ("POST", route + "/close"),
+                     ("GET", route + "/report")]
+    assert not EvidenceRepository(storage_dir=str(root / session.metadata["run_id"])).get_evidence_records()
+
+
+def test_sg_assessment_session_fails_closed_on_uncertain_results(profile, monkeypatch):
+    import json
+    from sentinelgate import client
+
+    calls = []
+    session = client.AssessmentSession(profile, run_id="b" * 32)
+    def request(method, route, body, *args, **kwargs):
+        calls.append((method, route))
+        if route.endswith("/report"):
+            return {**session.metadata, "closed": False, "http_observed": 0,
+                    "decision_events": 0, "decision_counts": {"ALLOW": 0, "DENY": 0},
+                    "integrity_state": "UNSEALED"}, None
+        return session.metadata, None
+    monkeypatch.setattr(client, "_local_request", request)
+    assert session.start()["status"] == "SESSION_READY"
+    candidate = _sg_api_proposal(profile)["proposal"]
+    text = json.dumps(candidate)
+    # A plausible-looking reviewed result with a different trace must not be trusted.
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id="b" * 32)
+    decision = run.evaluate_bound(ActionProposal.from_external_dict(candidate))
+    decision["trace"][0]["explanation"] = "forged explanation"
+    monkeypatch.setattr(client, "assess_response", lambda *a, **k: {
+        "status": "ASSESSMENT_REVIEWED", "decision_result": decision, "review_result": {},
+        "execution_authorized": False})
+    result = session.assess(text)
+    assert result["status"] == "RECONCILIATION_REQUIRED" and result["decision_result"] is None
+    assert session.assess(text)["status"] == "SESSION_UNAVAILABLE"
+    assert session.attach()["status"] == "SESSION_UNAVAILABLE"
+    assert session.close()["status"] == "SESSION_UNAVAILABLE"
+    assert len(calls) == 1
+    # A transport failure also locks out subsequent submissions.
+    other = client.AssessmentSession(profile, run_id="b" * 32)
+    assert other.attach()["status"] == "SESSION_READY"
+    monkeypatch.setattr(client, "assess_response", lambda *a, **k: {
+        "status": "SERVICE_ERROR", "error": "SERVICE_TIMEOUT", "decision_result": None})
+    assert other.assess(text)["status"] == "SERVICE_ERROR"
+    assert other.assess(text)["status"] == "SESSION_UNAVAILABLE"
+
+
+def test_sg_assessment_session_cli_lifecycle(sg_run_journal, monkeypatch, tmp_path, capsys):
+    import json
+    from sentinelgate import client
+    from sentinelgate.cli import main
+
+    service, profile, _ = sg_run_journal
+    # The fixture has extra allowed hosts; use its actual profile object instead of serializing it.
+    import contracts.schemas
+    monkeypatch.setattr(contracts.schemas, "load_target_profile", lambda path: profile)
+    def request(method, route, body, *args, expected_status=200):
+        result = service.request(method, route, content=body, headers={"Content-Type": "application/json"})
+        if result.status_code != expected_status:
+            return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR", "http_status": result.status_code}
+        return result.json(), None
+    monkeypatch.setattr(client, "_local_request", request)
+    options = ["--profile", "operator-policy.json", "--run-id", "c" * 32]
+    source = tmp_path / "response.json"
+    source.write_text(json.dumps(_sg_api_proposal(profile)["proposal"]), encoding="utf-8")
+    def call(operation, *extra):
+        code = main(["assessment-session", operation, *options, *extra])
+        captured = capsys.readouterr()
+        assert code == 0, captured
+        return json.loads(captured.out)
+    assert call("start")["status"] == "SESSION_READY"
+    assert call("submit", "--response", str(source))["locally_reproduced"] is True
+    assert call("report")["report"]["decision_events"] == 1
+    assert call("close")["status"] == "RUN_CLOSED"
+    assert call("report")["report"]["closed"] is True
+
+
+
+def test_sg_assessment_session_refuses_memory_only_attach(sg_run_api, monkeypatch):
+    from sentinelgate import client
+
+    service, _, profile = sg_run_api
+    meta = service.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    session = client.AssessmentSession(profile, run_id=meta["run_id"])
+    def request(method, route, body, *args, expected_status=200):
+        result = service.request(method, route, content=body)
+        if result.status_code != expected_status:
+            return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR"}
+        return result.json(), None
+    monkeypatch.setattr(client, "_local_request", request)
+    assert session.attach()["error"] == "PERSISTENT_RUN_REQUIRED"
+    assert session.assess("{}")["status"] == "SESSION_UNAVAILABLE"
+
+
+def test_sg_recorded_review_detects_rule_and_trace_drift(sg_run_journal):
+    import json
+    from copy import deepcopy
+
+    service, profile, root = sg_run_journal
+    meta = service.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    route = "/api/v1/runs/" + meta["run_id"]
+    proposal = _sg_api_proposal(profile)["proposal"]
+    text = {"text": json.dumps(proposal)}
+    assert service.post(route + "/evaluate", json={"proposal": proposal}).status_code == 200
+    assert service.post(route + "/review", json=text).json()["status"] == "MATCHING_RECORDED_DECISION"
+    folder = root / meta["run_id"]
+    event_path = next(p for p in folder.glob("*.json") if json.loads(p.read_bytes())["status"] == "RUN_DECISION")
+    original = json.loads(event_path.read_bytes())
+    for field in ("rule_code", "trace", "failed_stage"):
+        tampered = deepcopy(original)
+        row = tampered["decision_result"]
+        if field == "trace":
+            row[field][0]["passed"] = not row[field][0]["passed"]
+        else:
+            row[field] = "OTHER"
+        event_path.write_text(json.dumps(tampered), encoding="utf-8")
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        reviewed = service.post(route + "/review", json=text).json()
+        assert reviewed["status"] == "DECISION_MISMATCH"
+        assert reviewed["execution_authorized"] is False
+        assert before == {p.name: p.read_bytes() for p in folder.iterdir()}

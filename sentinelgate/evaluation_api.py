@@ -228,12 +228,18 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
         from reporting.session_catalog import read_offline_run_report
 
         request_id = None
+        expected_context = None
         if isinstance(body, dict) and "request_id" in body:
-            if set(body) != {"context_id", "request_id"}:
+            if set(body) not in ({"context_id", "request_id"},
+                                 {"context_id", "request_id", "context_digest"}):
                 raise HTTPException(400, detail={"code": "INVALID_RUN_ENVELOPE"})
             request_id = body["request_id"]
             if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
                 raise HTTPException(400, detail={"code": "INVALID_REQUEST_ID"})
+            if "context_digest" in body:
+                expected_context = body["context_digest"]
+                if type(expected_context) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected_context):
+                    raise HTTPException(400, detail={"code": "INVALID_CONTEXT_DIGEST"})
             if audit_root is None:
                 raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
             body = {"context_id": body["context_id"]}
@@ -245,6 +251,8 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
                     metadata = existing[0].describe()
                     if metadata["target_id"] != context_id:
                         raise HTTPException(409, detail={"code": "REQUEST_ID_CONFLICT"})
+                    if expected_context is not None and metadata["context_digest"] != expected_context:
+                        raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
                     return metadata
                 folder = audit_root / request_id
                 if folder.exists() or folder.is_symlink():
@@ -264,6 +272,8 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
             profile = selected_profile(body)
             check_capacity()
             run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=request_id)
+            if expected_context is not None and run.describe()["context_digest"] != expected_context:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
             journal = None
             if audit_root is not None:
                 folder = audit_root / run.run_id
@@ -339,6 +349,19 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
         lookup(run_id, remove=True)
         return {"run_id": run_id, "deleted": True}
 
+    @application.post(root + "/{run_id}/close")
+    def close_pinned_run(run_id: str, body: Any = Body(...)):
+        """Close only the operator-pinned persistent run, without retrying."""
+        with lock:
+            run, journal = lookup(run_id)
+            if field(body, "context_digest", str) != run.describe()["context_digest"]:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+            if journal is None or audit_root is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            lookup(run_id, remove=True)
+            return {"run_id": run_id, "context_digest": run.describe()["context_digest"],
+                    "closed": True, "execution_authorized": False}
+
     @application.post(root + "/{run_id}/batch")
     def evaluate_batch(run_id: str, body: Any = Body(...)):
         from reasoning.llm_adapter import evaluate_model_output
@@ -389,15 +412,12 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
                 }) from exc
 
             try:
-                result = run.evaluate(proposal)
+                result = run.evaluate_bound(proposal)
             except RuntimeError as exc:
                 raise HTTPException(
                     409, detail={"code": "RUN_CONTEXT_CHANGED"}
                 ) from exc
 
-            # Bind the direct decision to all normalized proposal fields and pinned inputs.
-            result = {**result, "context_digest": run.describe()["context_digest"],
-                      "proposal_digest": proposal.integrity_digest()}
             persist(journal, run, "RUN_DECISION", audit_detail="STRUCTURED_V1",
                     decision_result=_offline_audit_decision(result),
                     proposal_fingerprint=proposal.fingerprint())
@@ -407,7 +427,7 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
     def review_recorded_response(run_id: str, body: Any = Body(...)):
         """Recheck an exact recorded proposal without granting execution authority."""
         from reasoning.llm_adapter import normalize_scenario_response
-        from reporting.session_catalog import read_offline_run_report
+        from reporting.session_catalog import read_offline_run_review
 
         with lock:
             run, journal = lookup(run_id)
@@ -425,20 +445,23 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
                 current = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id)
                 if current.describe() != metadata or current.export_context() != run.export_context():
                     raise ValueError("Current policy differs from pinned context")
-                report = read_offline_run_report(audit_root, run_id)
+                digest = proposal.integrity_digest()
+                report, matches = read_offline_run_review(audit_root, run_id, digest)
                 if (report["closed"] or report["integrity_state"] != "UNSEALED"
                         or any(report.get(k) != metadata[k] for k in
                                ("run_id", "target_id", "schema_version", "policy_digest", "context_digest"))):
                     raise ValueError("Current journal differs from pinned context")
-                decision = current.evaluate(proposal)
-            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                decision = current.evaluate_bound(proposal)
+                # Compare the persisted rule identity and stage outcomes, not only
+                # the ALLOW/DENY label. The public report format remains unchanged.
+                expected = json.dumps(_offline_audit_decision(decision), sort_keys=True, allow_nan=False)
+                recorded = {json.dumps(_offline_audit_decision(row), sort_keys=True, allow_nan=False)
+                            for row in matches}
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError, RecursionError) as exc:
                 raise HTTPException(409, detail={"code": "REVIEW_CONTEXT_UNAVAILABLE"}) from exc
-            digest = proposal.integrity_digest()
-            matches = {row["decision"] for row in report["direct_decision_bindings"]
-                       if row["proposal_digest"] == digest}
-            status = ("NO_MATCHING_PROPOSAL" if not matches else
-                      "CONFLICTING_JOURNAL_DECISIONS" if len(matches) != 1 else
-                      "MATCHING_RECORDED_DECISION" if decision["decision"] in matches else
+            status = ("NO_MATCHING_PROPOSAL" if not recorded else
+                      "CONFLICTING_JOURNAL_DECISIONS" if len(recorded) != 1 else
+                      "MATCHING_RECORDED_DECISION" if expected in recorded else
                       "DECISION_MISMATCH")
             return {"status": status, "run_id": run_id, "target_id": metadata["target_id"],
                     "context_digest": metadata["context_digest"], "proposal_digest": digest,

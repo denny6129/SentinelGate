@@ -2255,6 +2255,77 @@ report-write failure does not roll back a journal event. This workflow uses
 only the decision-only service and does not send target HTTP requests.
 
 
+### Operator-pinned assessment sessions
+
+For an external LLM application, `sentinelgate.client.AssessmentSession`
+provides a single decision-only interface for starting or attaching to an
+existing run, submitting response text, reading its journal and closing it.
+The caller selects the authorized profile and run ID independently of the
+model. The local gate computes the context fingerprint; creation checks that
+fingerprint under the server's run lock before writing the journal. Both
+client and service use the same normalized proposal and pinned policy rules.
+
+Start the existing authenticated offline workspace service first, with the
+operator's profile registered in that workspace and audit persistence enabled.
+Keep `SG_WORKSPACE_TOKEN` private and local. For example, from PowerShell:
+
+```powershell
+$run = [guid]::NewGuid().ToString("N")
+python -m sentinelgate.cli assessment-session start --profile policy.json --run-id $run
+python -m sentinelgate.cli assessment-session submit --profile policy.json --run-id $run --response response.json --out assessment.json
+python -m sentinelgate.cli assessment-session report --profile policy.json --run-id $run
+python -m sentinelgate.cli assessment-session close --profile policy.json --run-id $run
+```
+
+The `response.json` file is the original model response, not an authorization
+record. Select the local service port with `--port` if it is not 8000. Use the
+same profile and run ID throughout. The output path, when specified, must not
+already exist. The Python interface follows the same lifecycle:
+
+```python
+import os
+from uuid import uuid4
+from contracts.schemas import load_target_profile
+from sentinelgate.client import AssessmentSession
+
+session = AssessmentSession(
+    load_target_profile("policy.json"), run_id=uuid4().hex,
+    workspace_token=os.environ.get("SG_WORKSPACE_TOKEN"),
+)
+opened = session.start()
+# Submit only after SESSION_READY; the text is supplied by the external application.
+if opened["status"] == "SESSION_READY":
+    with open("response.json", encoding="utf-8") as source:
+        result = session.assess(source.read(1024 * 1024 + 1))
+    # Inspect the assessment result. Closure is an explicit operator action.
+    print(result["status"])
+```
+
+`ASSESSMENT_REVIEWED` with `locally_reproduced: true` means the recorded
+proposal decision and full returned trace agree with an independent local
+reproduction. The journal review also compares the recorded rule, failed
+stage and filter outcomes, rather than only the ALLOW/DENY label. A matching
+DENY is a successful assessment. Malformed input, missing responses and
+abstentions are not gate decisions and are returned locally without creating
+an HTTP observation or decision event. The session interface has no model
+provider, target transport, tool dispatch or execution capability.
+
+The client never retries a submission, creates a replacement run, restores an
+interrupted run or closes a run implicitly. A transport or review failure can
+leave a committed journal event. A session instance refuses further
+submissions after such a failure; read its report and reconcile the existing
+record before deliberately continuing. Separate CLI invocations do not share
+that in-memory lockout; the operator must inspect the previous result rather
+than replay an uncertain submission. Closing a pinned run checks its context
+again under the server lock. A failed export does not roll back a server event.
+
+These are offline, fixed-snapshot decisions, not managed execution approvals.
+A separate trusted execution boundary must independently enforce the current
+engagement policy and evidence context. No ALLOW is an execution token or a
+confirmed vulnerability. Digests and unsealed reviews show consistency, not
+cryptographic service identity or authenticity of the original evidence.
+
+
 ### Independent security policy matrix
 
 Run the deterministic policy benchmark with:

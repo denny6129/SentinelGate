@@ -20,16 +20,16 @@ def _validate_local_options(port, timeout, workspace_token):
         raise ValueError("Invalid local workspace token")
 
 
-def _local_post(route, body, port, timeout, workspace_token):
+def _local_request(method, route, body, port, timeout, workspace_token, *, expected_status=200):
     # Direct loopback only: no proxy, redirect, or model-selected destination.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         headers = {"Content-Type": "application/json"}
         if workspace_token is not None:
             headers["X-SG-Connected-Token"] = workspace_token
-        connection.request("POST", route, body, headers)
+        connection.request(method, route, body, headers)
         with connection.getresponse() as response:
-            if response.status != 200:
+            if response.status != expected_status:
                 return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR",
                               "http_status": response.status}
             raw = response.read(_LIMIT + 1)
@@ -46,6 +46,10 @@ def _local_post(route, body, port, timeout, workspace_token):
         return _load_model_json(raw.decode("utf-8")), None
     except (ValueError, RecursionError):
         return None, {"status": "SERVICE_ERROR", "error": "INVALID_GATE_RESPONSE"}
+
+
+def _local_post(route, body, port, timeout, workspace_token):
+    return _local_request("POST", route, body, port, timeout, workspace_token)
 
 
 def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=5.0,
@@ -189,3 +193,155 @@ def assess_response(text, *, run_id, context_digest, port=8000, timeout=5.0, wor
                     error="INVALID_GATE_RESPONSE")
     return dict(result, status="ASSESSMENT_REVIEWED", review_result=review,
                 review_status=reviewed["status"])
+
+
+class AssessmentSession:
+    """Operator-pinned decision-only session for external model applications.
+
+    No provider, target transport, or execution credentials are required. The
+    caller supplies response text, not a destination, policy or gate verdict.
+    After an ambiguous submission the instance stops accepting new proposals;
+    inspect its journal before explicitly starting another session instance.
+    """
+
+    def __init__(self, profile, *, run_id, port=8000, timeout=5.0, workspace_token=None):
+        from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+        _validate_local_options(port, timeout, workspace_token)
+        if type(run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ValueError("An operator-selected run ID is required")
+        self._run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id)
+        self._port = port
+        self._timeout = timeout
+        self._token = workspace_token
+        self._active = False
+        self._uncertain = False
+        self._closed = False
+
+    @property
+    def metadata(self):
+        """Detached local expectation, not a server status or authorization."""
+        return self._run.describe()
+
+    @property
+    def _route(self):
+        return f"/api/v1/runs/{self._run.run_id}"
+
+    def _request(self, method, route, body=None, *, status=200):
+        encoded = None if body is None else json.dumps(body, allow_nan=False).encode("utf-8")
+        return _local_request(method, route, encoded, self._port, self._timeout,
+                              self._token, expected_status=status)
+
+    @staticmethod
+    def _result(status, **fields):
+        return {"status": status, **fields, "execution_authorized": False,
+                "observed_http_response": False}
+
+    def _activate(self, *, create):
+        if self._closed or self._uncertain:
+            return self._result("SESSION_UNAVAILABLE", error="RECONCILIATION_REQUIRED")
+        if create:
+            meta = self.metadata
+            data, error = self._request("POST", "/api/v1/runs", {
+                "context_id": meta["target_id"], "request_id": meta["run_id"],
+                "context_digest": meta["context_digest"],
+            }, status=201)
+        else:
+            data, error = self._request("GET", self._route)
+        self._active = False
+        if error is not None:
+            # Never auto-create, restore or retry a run after an ambiguous result.
+            self._uncertain = True
+            return self._result(**error)
+        try:
+            self._run.verify_metadata(data)
+        except (ValueError, TypeError, RuntimeError, RecursionError):
+            self._uncertain = True
+            return self._result("SERVICE_ERROR", error="RUN_BINDING_MISMATCH")
+        # Attaching to a memory-only run is not sufficient for reviewed assessment.
+        if not create:
+            report = self.report()
+            if (report["status"] != "RUN_REPORT" or report["report"]["closed"]
+                    or report["report"].get("integrity_state") != "UNSEALED"):
+                self._uncertain = True
+                return self._result("SERVICE_ERROR", error="PERSISTENT_RUN_REQUIRED")
+        self._active = True
+        return self._result("SESSION_READY", metadata=self.metadata)
+
+    def start(self):
+        """Explicitly create a persistent run with the local context precondition."""
+        return self._activate(create=True)
+
+    def attach(self):
+        """Attach to an existing active run; never create or restore it."""
+        return self._activate(create=False)
+
+    def assess(self, text):
+        """Record, review and independently reproduce one model response."""
+        if not self._active or self._uncertain or self._closed:
+            return self._result("SESSION_UNAVAILABLE", error="RECONCILIATION_REQUIRED")
+        normalized = normalize_scenario_response(text)
+        proposal = normalized.pop("proposal")
+        if proposal is None:
+            return self._result(**normalized, decision_result=None, review_result=None,
+                                locally_reproduced=False)
+        # The local gate must be able to reproduce the pinned context before
+        # submission. A model never controls the chosen run or local options.
+        try:
+            self._run.evaluate_bound(proposal)
+        except (ValueError, TypeError, RuntimeError, RecursionError):
+            self._uncertain = True
+            return self._result("SESSION_UNAVAILABLE", error="LOCAL_CONTEXT_CHANGED")
+        result = assess_response(text, run_id=self._run.run_id,
+                                 context_digest=self.metadata["context_digest"],
+                                 port=self._port, timeout=self._timeout, workspace_token=self._token)
+        if result["status"] != "ASSESSMENT_REVIEWED":
+            self._uncertain = True
+            return self._result(**result, locally_reproduced=False)
+        try:
+            self._run.verify_bound_decision(proposal, result["decision_result"])
+        except (ValueError, TypeError, RuntimeError, RecursionError):
+            self._uncertain = True
+            # Do not expose a failed remote decision as an independently verified ALLOW.
+            return self._result("RECONCILIATION_REQUIRED", error="DECISION_REPRODUCTION_MISMATCH",
+                                decision_result=None, review_result=None, locally_reproduced=False)
+        return self._result(**result, locally_reproduced=True)
+
+    def report(self):
+        """Read the existing journal, including after closure or an ambiguous call."""
+        data, error = self._request("GET", self._route + "/report")
+        if error is not None:
+            return self._result(**error)
+        meta = self.metadata
+        keys = ("run_id", "target_id", "schema_version", "policy_digest", "context_digest", "mode")
+        if (type(data) is not dict or any(type(data.get(k)) is not type(meta[k]) or data[k] != meta[k]
+                                         for k in keys)
+                or type(data.get("closed")) is not bool
+                or type(data.get("http_observed")) is not int or data["http_observed"] != 0
+                or type(data.get("decision_events")) is not int or data["decision_events"] < 0
+                or not isinstance(data.get("decision_counts"), dict)
+                or set(data["decision_counts"]) != {"ALLOW", "DENY"}
+                or any(type(n) is not int or n < 0 for n in data["decision_counts"].values())
+                or sum(data["decision_counts"].values()) != data["decision_events"]
+                or data.get("execution_authorized", False) is not False
+                or data.get("observed_http_response", False) is not False):
+            return self._result("SERVICE_ERROR", error="INVALID_RUN_REPORT")
+        return self._result("RUN_REPORT", report=data)
+
+    def close(self):
+        """Explicitly close the pinned run; no automatic recovery on failure."""
+        if not self._active or self._uncertain or self._closed:
+            return self._result("SESSION_UNAVAILABLE", error="RECONCILIATION_REQUIRED")
+        digest = self.metadata["context_digest"]
+        data, error = self._request("POST", self._route + "/close", {"context_digest": digest})
+        self._active = False
+        if error is not None:
+            self._uncertain = True
+            return self._result(**error)
+        if (type(data) is not dict or set(data) != {"run_id", "context_digest", "closed", "execution_authorized"}
+                or data["run_id"] != self._run.run_id or data["context_digest"] != digest
+                or data["closed"] is not True or data["execution_authorized"] is not False):
+            self._uncertain = True
+            return self._result("SERVICE_ERROR", error="INVALID_CLOSE_RESPONSE")
+        self._closed = True
+        return self._result("RUN_CLOSED", run_id=self._run.run_id, context_digest=digest)

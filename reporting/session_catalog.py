@@ -129,7 +129,7 @@ def _offline_batch_attribution(batch):
     return {"provenance": "IMPORTED_RESPONSE", "identity": identity}
 
 
-def _read_offline_run_journal(audit_root, run_id):
+def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
     """Read an existing offline journal; never create or resume a run."""
     import json
     from reporting.integrity_manifest import MANIFEST_NAME
@@ -249,6 +249,8 @@ def _read_offline_run_journal(audit_root, run_id):
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise ValueError("Invalid direct decision binding")
         bindings.append({"proposal_digest": digest, "decision": outcome})
+        if bound_decisions is not None:
+            bound_decisions.append(result)
 
     bindings.sort(key=lambda item: (item["proposal_digest"], item["decision"]))
 
@@ -313,6 +315,16 @@ def _read_offline_run_journal(audit_root, run_id):
 
 def read_offline_run_report(audit_root, run_id):
     return _read_offline_run_journal(audit_root, run_id)[0]
+
+
+def read_offline_run_review(audit_root, run_id, proposal_digest):
+    """Return the report and matching bound decisions for independent review.
+
+    This is internal journal data, not a new public report or execution record.
+    """
+    records = []
+    report, _, _ = _read_offline_run_journal(audit_root, run_id, bound_decisions=records)
+    return report, [record for record in records if record["proposal_digest"] == proposal_digest]
 
 
 def inspect_offline_retention(audit_root, run_id, *, older_than_days, now=None):

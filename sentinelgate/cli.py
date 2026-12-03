@@ -173,6 +173,47 @@ def _response_command(args):
     return 0 if result["status"] in ("GATE_DECISION", "ABSTAIN") else 2
 
 
+def _assessment_session_command(args):
+    import os
+    from pathlib import Path
+    from contracts.schemas import load_target_profile
+    from sentinelgate.client import AssessmentSession
+
+    if args.out is not None and (Path(args.out).exists() or Path(args.out).is_symlink()):
+        _emit({"error": "REPORT_ALREADY_EXISTS"}, sys.stderr)
+        return 2
+    try:
+        profile = load_target_profile(args.profile)
+        session = AssessmentSession(profile, run_id=args.run_id, port=args.port,
+                                    timeout=args.timeout,
+                                    workspace_token=os.getenv("SG_WORKSPACE_TOKEN") or None)
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError):
+        _emit({"error": "INVALID_SESSION_OPTIONS"}, sys.stderr)
+        return 2
+    if args.operation == "start":
+        result = session.start()
+    elif args.operation == "report":
+        result = session.report()
+    else:
+        if args.operation == "submit":
+            try:
+                with Path(args.response).open("rb") as stream:
+                    raw = stream.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("Oversized input")
+                text = raw.decode("utf-8-sig")
+            except (OSError, ValueError):
+                _emit({"error": "INVALID_RESPONSE_FILE"}, sys.stderr)
+                return 2
+        result = session.attach()
+        if result["status"] == "SESSION_READY":
+            result = session.assess(text) if args.operation == "submit" else session.close()
+    if _report_output(result, args.out):
+        return 2
+    return 0 if result["status"] in ("SESSION_READY", "RUN_REPORT", "RUN_CLOSED",
+                                     "ASSESSMENT_REVIEWED", "ABSTAIN") else 2
+
+
 def main(argv=None):
     # Session operations retain their existing parser and safeguards.
     import sys
@@ -227,6 +268,18 @@ def main(argv=None):
     assess.add_argument("--port", type=int, default=8000)
     assess.add_argument("--timeout", type=float, default=5.0)
     assess.add_argument("--out", help="Write a new private assessment JSON file")
+    assessment_session = commands.add_parser(
+        "assessment-session", help="Manage a pinned, decision-only assessment session")
+    operations = assessment_session.add_subparsers(dest="operation", required=True)
+    for operation in ("start", "submit", "report", "close"):
+        command = operations.add_parser(operation)
+        command.add_argument("--profile", required=True, help="Operator-selected authorized profile")
+        command.add_argument("--run-id", required=True, help="Operator-selected 32-character hexadecimal ID")
+        command.add_argument("--port", type=int, default=8000)
+        command.add_argument("--timeout", type=float, default=5.0)
+        command.add_argument("--out", help="Write a new private JSON result file")
+        if operation == "submit":
+            command.add_argument("--response", required=True, help="Original UTF-8 response file")
     _add_experiment_commands(commands)
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
     verify.add_argument("path", help="Private responses.jsonl file")
@@ -241,6 +294,9 @@ def main(argv=None):
             _emit({"error": "INVALID_CONNECTED_JOURNAL"}, sys.stderr)
             return 2
         return _report_output(report, args.out)
+
+    if args.command == "assessment-session":
+        return _assessment_session_command(args)
 
     if args.command in ("submit", "review", "assess"):
         return _response_command(args)
