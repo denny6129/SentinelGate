@@ -8954,3 +8954,41 @@ def test_sg_provider_json_generation_failure_classification():
             with pytest.raises(ProviderFailure) as caught:
                 _model_text(adapter, [{"role": "user", "content": "Synthetic fixture"}])
             assert caught.value.code == expected and len(calls) == 2
+
+
+def test_sg_bound_decision_verification_is_context_sensitive():
+    from copy import deepcopy
+    from dataclasses import replace
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+
+    profile = resolve_profile("juice-shop-local")
+    candidate = ActionProposal.from_external_dict({
+        "proposal_id": "bound-preview", "target_id": profile.target_id,
+        "target_url": profile.base_url + "/", "action_type": "RECON", "http_method": "GET",
+    })
+    run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id="a" * 32)
+    meta = run.describe()
+    run.verify_metadata(meta)
+    decision = run.evaluate_bound(candidate)
+    assert decision["decision"] == "ALLOW"
+    assert decision["proposal_digest"] == candidate.integrity_digest()
+    assert decision["context_digest"] == meta["context_digest"]
+    run.verify_bound_decision(candidate, decision)
+    assert run.evaluate_bound(candidate) == decision
+    for change in ({"context_digest": "0" * 64}, {"mode": "managed"},
+                   {"snapshot_evidence_count": False}, {"unexpected": True}):
+        with pytest.raises(ValueError):
+            run.verify_metadata(dict(meta, **change))
+    for change in ({"approved": 1}, {"execution_authorized": True},
+                   {"rule_code": "OTHER"}, {"proposal_digest": "0" * 64}):
+        with pytest.raises(ValueError):
+            run.verify_bound_decision(candidate, dict(decision, **change))
+    tampered = deepcopy(decision)
+    tampered["trace"][0]["passed"] = False
+    with pytest.raises(ValueError):
+        run.verify_bound_decision(candidate, tampered)
+    denied = OfflineEvaluationRun(EvaluationSnapshot(replace(
+        profile, allowed_methods=frozenset({"HEAD"}))), run_id=run.run_id)
+    assert denied.evaluate_bound(candidate)["decision"] == "DENY"
+    with pytest.raises(ValueError):
+        denied.verify_bound_decision(candidate, decision)

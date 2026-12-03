@@ -905,6 +905,42 @@ class OfflineEvaluationRun:
         }
 
 
+    def evaluate_bound(self, proposal: ActionProposal) -> dict:
+        """Return a decision bound to the exact proposal and pinned context.
+
+        The copied proposal is shared by the digest and evaluation. This is
+        still an offline preview, not a capability to execute an HTTP request.
+        """
+        if not isinstance(proposal, ActionProposal):
+            raise TypeError("Expected validated ActionProposal")
+        candidate = deepcopy(proposal)
+        return {
+            **self.evaluate(candidate),
+            "context_digest": self._context_digest,
+            "proposal_digest": candidate.integrity_digest(),
+        }
+
+    def verify_metadata(self, metadata: dict) -> None:
+        """Reject any disagreement with the locally selected run context."""
+        self._check_registry()
+        if (type(metadata) is not dict
+                or _canonical_json(metadata, allow_nan=False)
+                != _canonical_json(self.describe(), allow_nan=False)):
+            raise ValueError("Run metadata differs from the selected context")
+
+    def verify_bound_decision(self, proposal: ActionProposal, decision: dict) -> None:
+        """Reproduce a remote preview locally, including trace and all bindings.
+
+        This checks semantic consistency, not service authenticity or evidence
+        of execution. A successful check never grants execution permission.
+        """
+        expected = self.evaluate_bound(proposal)
+        if (type(decision) is not dict
+                or _canonical_json(decision, allow_nan=False)
+                != _canonical_json(expected, allow_nan=False)):
+            raise ValueError("Decision differs from the selected context")
+
+
 @dataclass(frozen=True)
 class StrategyConformanceCase:
     case_id: str
