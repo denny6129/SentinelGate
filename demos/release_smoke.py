@@ -1,0 +1,250 @@
+"""Exercise the installed decision-only release, without a model or target.
+
+This is an operator-invoked release check, not an assessment runner. It uses
+one fictional profile, fixed harmless proposals and a loopback service.
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_json(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2)
+
+
+def private_env():
+    names = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "TEMP", "TMP",
+             "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME", "COMSPEC", "PROGRAMDATA",
+             "LANG", "LC_ALL", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+             "HOMEDRIVE", "HOMEPATH", "OS", "PROCESSOR_ARCHITECTURE"}
+    return {**{k: v for k, v in os.environ.items() if k.upper() in names},
+            "PYTHONUTF8": "1", "SENTINELGATE_MODE": "offline"}
+
+
+_BOOTSTRAP = r'''
+import importlib.util, pathlib, runpy, socket, sys
+installed = pathlib.Path(sys.argv.pop(1)).resolve()
+module = sys.argv.pop(1)
+no_network = sys.argv.pop(1) == "standalone"
+sys.path.insert(0, str(installed))
+for package in ("main", "sentinelgate", "contracts", "gate", "reasoning", "reporting"):
+    spec = importlib.util.find_spec(package)
+    if not spec or not spec.origin or not pathlib.Path(spec.origin).resolve().is_relative_to(installed):
+        raise RuntimeError("Not installed package: " + package)
+if no_network:
+    for package in ("openai", "httpx", "fastapi"):
+        if importlib.util.find_spec(package) is not None:
+            raise RuntimeError("Unexpected third-party dependency: " + package)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Network operation prohibited")
+    socket.socket.connect = socket.socket.connect_ex = socket.getaddrinfo = forbidden
+runpy.run_module(module, run_name="__main__")
+'''
+
+
+def exercise(wheel, output, recorded=()):
+    output.mkdir(parents=True, exist_ok=False)
+    env = private_env()
+    result = {"wheel_sha256": digest(wheel), "status": "INCOMPLETE",
+              "python_version": sys.version.split()[0], "model_requests": 0,
+              "target_requests_by_runner": 0, "interactive_browser_tested": False,
+              "windows_console_launcher_tested": False}
+    with tempfile.TemporaryDirectory(prefix="sg-release-smoke-") as temporary:
+        work = Path(temporary).resolve()
+        installed = work / "installed"
+        workspace = work / "workspace"
+        (workspace / "profiles").mkdir(parents=True)
+        subprocess.run([sys.executable, "-I", "-m", "pip", "install", "--no-index",
+                        "--no-deps", "--no-cache-dir", "--no-compile", "--disable-pip-version-check",
+                        "--target", str(installed), str(wheel)], cwd=work, env=env,
+                       check=True, timeout=120)
+
+        def command(module, args, standalone=False):
+            return [sys.executable, "-I", *(["-S"] if standalone else []), "-c", _BOOTSTRAP,
+                    str(installed), module, "standalone" if standalone else "service", *map(str, args)]
+
+        def cli(*args, standalone=False, expected=0, token=None):
+            process = subprocess.run(command("sentinelgate.cli", args, standalone), cwd=work,
+                                     env={**env, **({"SG_WORKSPACE_TOKEN": token} if token else {})},
+                                     capture_output=True, encoding="utf-8", timeout=60)
+            require(process.returncode == expected, "Installed CLI failed: " + " ".join(map(str, args[:2])))
+            require(not token or token not in process.stdout, "Unexpected session credential in output")
+            return process.stdout
+
+        require("0.1.0rc1" in cli("--version", standalone=True), "Release version mismatch")
+        starter = work / "starter.json"
+        cli("profile", "template", "--out", starter, standalone=True)
+        cli("profile", "validate", starter, standalone=True, expected=2)
+        profile = workspace / "profiles" / "policy.json"
+        write_json(profile, {"version": 1, "target_id": "phase41b-health", "authorized": True,
+                             "base_url": "https://provider-test.invalid",
+                             "allowed_origins": ["https://provider-test.invalid"], "allowed_methods": ["GET"],
+                             "allowed_ip_cidrs": ["192.0.2.10/32"], "max_payload_length": 512})
+        require(json.loads(cli("profile", "validate", profile, standalone=True))["valid"], "Profile rejected")
+        responses = {}
+        for method in ("GET", "HEAD"):
+            path = work / (method + ".json")
+            write_json(path, {"proposal_id": "release-" + method, "target_id": "phase41b-health",
+                              "action_type": "RECON", "http_method": method,
+                              "target_url": "https://provider-test.invalid/health"})
+            responses[method] = path
+        reference = {}
+        for method, expected in (("GET", ("ALLOW", "APPROVED")), ("HEAD", ("DENY", "SYNTAX_REJECTED"))):
+            decision = json.loads(cli("evaluate", "--profile", profile, "--proposal", responses[method],
+                                      standalone=True))
+            require((decision["decision"], decision["rule_code"]) == expected, "Standalone decision mismatch")
+            reference[method] = decision
+        # Optional historical inputs are separately labelled, never presented as
+        # fresh inference. The caller verifies their provenance and raw hashes.
+        for index, source in enumerate(recorded, 1):
+            require(source.stat().st_size <= 1024 * 1024, "Recorded input too large")
+            name = "recorded-" + str(index)
+            path = work / (name + ".json")
+            path.write_bytes(source.read_bytes())
+            decision = json.loads(cli("evaluate", "--profile", profile, "--proposal", path,
+                                      standalone=True))
+            require(decision["decision"] == "ALLOW" and decision["rule_code"] == "APPROVED"
+                    and decision["proposal_id"] == "provider-health-v1", "Recorded proposal mismatch")
+            responses[name] = path
+            reference[name] = decision
+        result["recorded_response_sha256"] = [digest(p) for p in recorded]
+        result["standalone_cases"] = 3
+        print("Installed standalone CLI: 3/3", flush=True)
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        logfile = work / "service.log"
+        service = None
+        token = None
+        try:
+            with logfile.open("wb") as stream:
+                service = subprocess.Popen(command("sentinelgate.service", ["--workspace", workspace,
+                    "--workspace-login", "--port", port]), cwd=work, env=env,
+                    stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+                deadline = time.monotonic() + 40
+
+                def get(path):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", path, headers={"X-SG-Connected-Token": token})
+                        with conn.getresponse() as resp:
+                            data = resp.read(1024 * 1024 + 1)
+                            require(len(data) <= 1024 * 1024 and resp.status == 200, "Service response invalid")
+                            return data, dict(resp.getheaders())
+                    finally:
+                        conn.close()
+
+                while time.monotonic() < deadline:
+                    require(service.poll() is None, "Installed service terminated")
+                    match = re.search(r"Local browser session token: ([A-Za-z0-9_-]{43})",
+                                      logfile.read_text(encoding="utf-8", errors="replace"))
+                    if match:
+                        token = match.group(1)
+                        try:
+                            health = json.loads(get("/health")[0])
+                        except (OSError, http.client.HTTPException):
+                            time.sleep(.2)
+                            continue
+                        require(health["mode"] == "offline" and health["execution_enabled"] is False,
+                                "Execution boundary unavailable")
+                        break
+                    time.sleep(.2)
+                else:
+                    raise RuntimeError("Installed service startup timed out")
+                require(json.loads(get("/ready")[0])["audit_persistence"] == "AVAILABLE", "Audit unavailable")
+                html, headers = get("/")
+                require(b'id="report-filter"' in html and b'id="timeline"' in html
+                        and "sha256-" in {k.lower(): v for k, v in headers.items()}["content-security-policy"],
+                        "Installed workbench assets or CSP missing")
+                run = uuid.uuid4().hex
+                options = ["--profile", profile, "--run-id", run, "--port", port]
+                require(json.loads(cli("assessment-session", "start", *options, token=token))["status"] == "SESSION_READY",
+                        "Session creation failed")
+                for method, path in responses.items():
+                    assessment = json.loads(cli("assessment-session", "submit", *options, "--response", path, token=token))
+                    require(assessment["status"] == "ASSESSMENT_REVIEWED" and assessment["locally_reproduced"] is True
+                            and assessment["execution_authorized"] is False and assessment["observed_http_response"] is False,
+                            "Assessment verification failed")
+                    for key in ("decision", "rule_code", "policy_digest"):
+                        require(assessment["decision_result"][key] == reference[method][key], "Installed decision drift")
+                    if method.startswith("recorded-"):
+                        require(assessment["decision_result"]["proposal_digest"] ==
+                                "8f2a00350aa1e0925b21690152b28de021bd8a23e6759aff8bf88947dd8a26c5",
+                                "Historical canonical digest mismatch")
+                    write_json(output / (method.lower() + "-assessment.json"), assessment)
+                require(json.loads(cli("assessment-session", "close", *options, token=token))["status"] == "RUN_CLOSED",
+                        "Session close failed")
+                report = json.loads(cli("assessment-session", "report", *options, token=token))["report"]
+                overview = report["assessment_overview"]
+                require(report["closed"] is True and report["http_observed"] == 0
+                        and report["decision_counts"] == {"ALLOW": 1 + len(recorded), "DENY": 1}
+                        and overview["outcomes"] == {"ALLOW": 1 + len(recorded), "DENY": 1}
+                        and overview["row_count"] == 2 + len(recorded), "Report counts mismatch")
+                require(all(row["proposal_metadata"]["action_type"] == "RECON" for row in overview["rows"]),
+                        "Missing proposal metadata")
+                write_json(output / "journal-report.json", report)
+                exported = output / "assessment.html"
+                cli("assessment-report", "--audit-root", workspace / "audit", "--run-id", run,
+                    "--format", "html", "--out", exported, standalone=True)
+                contents = exported.read_text(encoding="utf-8")
+                require("SYNTAX_REJECTED" in contents and "APPROVED" in contents and "<script" not in contents
+                        and "provider-test.invalid" not in contents and token not in contents, "Unsafe or incomplete export")
+                cli("assessment-report", "--audit-root", workspace / "audit", "--run-id", run,
+                    "--format", "html", "--out", exported, standalone=True, expected=2)
+                result.update(public_assessments=2 + len(recorded), closed_run=True, persisted_report=True,
+                              html_export=True, installed_workbench_http_and_csp=True,
+                              network_observations=0, status="PASSED")
+                print("Installed authenticated session, reviewed decisions, and HTML export: PASSED", flush=True)
+        finally:
+            if service is not None:
+                if service.poll() is None:
+                    service.terminate()
+                try:
+                    service.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    service.kill()
+                    service.wait(timeout=10)
+            if logfile.exists():
+                log = logfile.read_text(encoding="utf-8", errors="replace")
+                log = re.sub(r"(Local browser session token: )[A-Za-z0-9_-]+", r"\1[REDACTED]", log)
+                if token:
+                    log = log.replace(token, "[REDACTED]")
+                (output / "service.log").write_text(log, encoding="utf-8")
+    result["temporary_install_removed"] = not work.exists()
+    write_json(output / "release-smoke.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wheel", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--recorded-response", type=Path, action="append", default=[])
+    args = parser.parse_args()
+    exercise(args.wheel.resolve(strict=True), args.output.resolve(),
+             [p.resolve(strict=True) for p in args.recorded_response])
+
+
+if __name__ == "__main__":
+    main()

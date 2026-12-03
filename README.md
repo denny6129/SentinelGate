@@ -5,6 +5,12 @@ SentinelGate decouples LLM offensive reasoning from target execution by introduc
 
 ---
 
+## Start here
+
+For installation, an end-to-end decision-only assessment, report export, and
+the boundary between assessment and managed execution, see the
+[release candidate quickstart](docs/QUICKSTART.md).
+
 ## Quick desktop launch
 
 After installing the requirements once (`python -m pip install -r requirements.txt`),
@@ -267,7 +273,7 @@ build the development distribution:
 
 ```powershell
 py -m pip wheel --no-deps --wheel-dir dist .
-$wheel = (Resolve-Path .\dist\sentinelgate-0.1.0.dev0-py3-none-any.whl).Path
+$wheel = (Resolve-Path .\dist\sentinelgate-0.1.0rc1-py3-none-any.whl).Path
 ```
 
 Use the actual wheel filename when installing another version.
@@ -621,7 +627,7 @@ lightweight). For example, from a directory outside the checkout in PowerShell:
 ```powershell
 py -m venv .venv
 $python = (Resolve-Path .venv\Scripts\python.exe).Path
-& $python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0.dev0-py3-none-any.whl"
+& $python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc1-py3-none-any.whl"
 $env:SENTINELGATE_PREVIEW_PROFILE_DIR = (Resolve-Path .\profiles).Path
 Remove-Item Env:SENTINELGATE_MODE -ErrorAction SilentlyContinue
 & $python -m sentinelgate.service --port 8000
