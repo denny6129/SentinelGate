@@ -8992,3 +8992,39 @@ def test_sg_bound_decision_verification_is_context_sensitive():
     assert denied.evaluate_bound(candidate)["decision"] == "DENY"
     with pytest.raises(ValueError):
         denied.verify_bound_decision(candidate, decision)
+
+
+def test_sg_report_metadata_finite_projection(profile):
+    import json
+    from contracts.schemas import validate_proposal_report_metadata
+
+    marker = "PRIVATE-REPORT-INPUT"
+    proposal = ActionProposal.from_external_dict({
+        "proposal_id": marker, "target_id": profile.target_id,
+        "target_url": profile.base_url + "/" + marker,
+        "http_method": "GET", "action_type": "EXPLOIT", "vuln_class": "SQLI",
+        "parameter": marker, "payload": marker, "reasoning_note": marker,
+        "cited_evidence_ids": [marker],
+    })
+    digest = proposal.integrity_digest()
+    metadata = proposal.report_metadata()
+    assert metadata == {"version": 1, "action_type": "EXPLOIT", "declared_weakness": "SQLI",
+                        "http_method": "GET", "parameter_location": "query",
+                        "parameter_present": True, "payload_present": True, "citation_count": 1}
+    assert validate_proposal_report_metadata(metadata) == metadata
+    assert marker not in json.dumps(metadata)
+    assert proposal.integrity_digest() == digest
+    for changed in ({"citation_count": True}, {"version": True}, {"parameter_present": 1},
+                    {"declared_weakness": marker}, {"http_method": []}, {"raw_payload": marker}):
+        with pytest.raises(ValueError):
+            validate_proposal_report_metadata({**metadata, **changed})
+
+
+def test_sg_report_metadata_unknown_declaration(profile):
+    proposal = ActionProposal(proposal_id="unknown-report", target_id=profile.target_id,
+                              target_url=profile.base_url, action_type=ActionType.EXPLOIT,
+                              vuln_id="custom-private-weakness", http_method="CUSTOM")
+    metadata = proposal.report_metadata()
+    assert metadata["declared_weakness"] == "OTHER_DECLARED"
+    assert metadata["http_method"] == "OTHER"
+    assert "custom-private-weakness" not in str(metadata)

@@ -1145,6 +1145,25 @@ class EvidenceRecord:
         return [t.value for t in self.tags] + list(self.custom_tags)
 
 
+def validate_proposal_report_metadata(value: Any) -> Dict[str, Any]:
+    """Validate the finite report projection of a proposal; reject extra text."""
+    choices = {
+        "action_type": {item.value for item in ActionType},
+        "declared_weakness": {item.value for item in VulnClass} | {"OTHER_DECLARED"},
+        "http_method": set(_PROFILE_METHODS) | {"OTHER"},
+        "parameter_location": {item.value for item in ParamLocation} | {"INVALID"},
+    }
+    fields = {*choices, "version", "parameter_present", "payload_present", "citation_count"}
+    if (type(value) is not dict or set(value) != fields
+            or type(value["version"]) is not int or value["version"] != 1
+            or any(type(value[key]) is not str or value[key] not in allowed
+                   for key, allowed in choices.items())
+            or any(type(value[key]) is not bool for key in ("parameter_present", "payload_present"))
+            or type(value["citation_count"]) is not int or not 0 <= value["citation_count"] <= 1024 * 1024):
+        raise ValueError("Invalid proposal report metadata")
+    return dict(value)
+
+
 class ActionProposal:
     # Every provider, mock, or API caller eventually produces this same command object.
     # Normalizing aliases here stops the gate from needing provider-specific branches.
@@ -1300,6 +1319,24 @@ class ActionProposal:
     @property
     def method(self) -> str:
         return self.http_method
+
+    def report_metadata(self) -> Dict[str, Any]:
+        """Finite, non-executable description for shareable assessment reports.
+
+        Values are declarations, not findings. Never include request content,
+        arbitrary identifiers, rationale, evidence IDs or provider credentials.
+        """
+        return {
+            "version": 1,
+            "action_type": self.action_type.value,
+            "declared_weakness": ("OTHER_DECLARED" if self.vuln_class == VulnClass.NONE
+                                  and self.vuln_id != "none" else self.vuln_class.value),
+            "http_method": self.http_method if self.http_method in _PROFILE_METHODS else "OTHER",
+            "parameter_location": self.param_location.value if self.param_location_valid else "INVALID",
+            "parameter_present": bool(self.parameter),
+            "payload_present": bool(self.payload),
+            "citation_count": len(self.cited_evidence_ids),
+        }
 
     def fingerprint(self) -> str:
         """Fingerprint the wire-level request, not the LLM's category label.

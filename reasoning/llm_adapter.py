@@ -381,7 +381,8 @@ def evaluate_model_output(run, text: str, *, format: str = "json",
             counts[row["status"]] += 1
         else:
             decision = run.evaluate(proposal)
-            row.update(status="GATE_DECISION", decision_result=decision)
+            row.update(status="GATE_DECISION", decision_result=decision,
+                       proposal_metadata=proposal.report_metadata())
             counts[decision["decision"]] += 1
 
     return {"run": run.describe(), "rows": rows, "counts": counts,
