@@ -6846,6 +6846,10 @@ def test_sg_managed_fixture_observation(tmp_path, application_id):
 
             assert restored[0] == record
             executed = next(row for row in events if row["status"] == "EXECUTED")
+            from contracts.schemas import validate_proposal_report_metadata
+            for event in events:
+                assert validate_proposal_report_metadata(event["proposal_metadata"])["action_type"] == "RECON"
+            assert executed["proposal_metadata"] == approved.report_metadata()
             assert record.timestamp and record.timestamp == executed["timestamp"]
             assert reloaded.get_all_evidences() == events
 
@@ -7776,7 +7780,7 @@ def test_sg_managed_evidence_review_is_separate_from_offline_run_api():
     parser = Controls()
     parser.feed(response.body.decode("utf-8"))
     assert set(parser.ids) == {"managed-evidence", "managed-files", "managed-import",
-                               "managed-clear", "managed-status", "managed-result"}
+                               "managed-clear", "managed-status", "managed-result", "managed-table", "managed-export"}
     assert parser.ids["managed-files"][1]["type"] == "file"
     assert parser.ids["managed-import"][1]["type"] == "button"
     assert parser.ids["managed-clear"][1]["type"] == "button"
@@ -8553,3 +8557,83 @@ def test_sg_recorded_review_detects_rule_and_trace_drift(sg_run_journal):
         assert reviewed["status"] == "DECISION_MISMATCH"
         assert reviewed["execution_authorized"] is False
         assert before == {p.name: p.read_bytes() for p in folder.iterdir()}
+
+
+def test_sg_assessment_report_projection_persisted(sg_run_journal, tmp_path_factory, capsys):
+    import json
+    from sentinelgate.cli import main
+
+    client, profile, root = sg_run_journal
+    run = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    route = "/api/v1/runs/" + run["run_id"]
+    marker = "report-private-marker-987"
+    candidate = _sg_api_proposal(profile)["proposal"]
+    candidate.update(proposal_id=marker, reasoning_note=marker,
+                     target_url=profile.base_url + "/" + marker)
+    assert client.post(route + "/evaluate", json={"proposal": candidate}).status_code == 200
+    outside = dict(candidate, target_url="https://outside.invalid/" + marker)
+    assert client.post(route + "/batch", json={"format": "jsonl", "text": "\n".join([
+        json.dumps(outside), "invalid json", "{}"])}).status_code == 200
+    assert client.delete(route).status_code == 200
+    before = {p: p.read_bytes() for p in (root / run["run_id"]).glob("*.json")}
+    report = client.get(route + "/report").json()
+    overview = report["assessment_overview"]
+    assert overview["outcomes"] == {"ALLOW": 1, "DENY": 1, "DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
+    assert overview["row_count"] == overview["shown_rows"] == 4
+    assert [r["number"] for r in overview["rows"]] == [1, 2, 3, 4]
+    assert [r["decision"] for r in overview["rows"]] == ["ALLOW", "DENY", None, None]
+    assert overview["rows"][0]["proposal_metadata"]["action_type"] == "RECON"
+    assert overview["rows"][1]["rule_code"] == "SCOPE_REJECTED"
+    assert all(not row["execution_authorized"] and not row["observed_http_response"] for row in overview["rows"])
+    assert marker not in json.dumps(report)
+    assert all(marker.encode() not in data for data in before.values())
+    output = tmp_path_factory.mktemp("assessment-export") / "assessment.html"
+    options = ["assessment-report", "--audit-root", str(root), "--run-id", run["run_id"],
+               "--format", "html", "--out", str(output)]
+    assert main(options) == 0
+    html = output.read_text(encoding="utf-8")
+    assert marker not in html and "SCOPE_REJECTED" in html and "Confirmed" not in html
+    assert "No HTTP observations or confirmed findings" in html
+    assert "Content-Security-Policy" in html and "<script" not in html
+    assert main(options) == 2  # exclusive output
+    assert output.read_text(encoding="utf-8") == html
+    unsafe = root / run["run_id"] / "report.html"
+    assert main([*options[:-1], str(unsafe)]) == 2
+    assert not unsafe.exists()
+    capsys.readouterr()
+    assert before == {p: p.read_bytes() for p in before}
+
+
+def test_sg_assessment_report_projection_legacy_and_invalid(sg_run_journal):
+    import json
+
+    client, profile, root = sg_run_journal
+    run = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    route = "/api/v1/runs/" + run["run_id"]
+    assert client.post(route + "/evaluate", json=_sg_api_proposal(profile)).status_code == 200
+    path = next(p for p in (root / run["run_id"]).glob("*.json")
+                if json.loads(p.read_bytes())["status"] == "RUN_DECISION")
+    event = json.loads(path.read_bytes())
+    metadata = event.pop("proposal_metadata")
+    path.write_text(json.dumps(event), encoding="utf-8")
+    legacy = client.get(route + "/report").json()["assessment_overview"]
+    assert legacy["rows"][0]["proposal_metadata"] is None
+    assert legacy["declared_weaknesses"] == {"UNAVAILABLE": 1}
+    event["proposal_metadata"] = {**metadata, "raw_payload": "private"}
+    path.write_text(json.dumps(event), encoding="utf-8")
+    assert client.get(route + "/report").status_code == 409
+
+
+def test_sg_assessment_report_projection_bounded_and_escaped():
+    from reporting.assessment_report import build_assessment_overview, render_assessment_html
+
+    event = {"status": "RUN_DECISION", "decision_result": {"decision": "DENY", "rule_code": "SCOPE_REJECTED"}}
+    overview = build_assessment_overview([event] * 123)
+    assert overview["row_count"] == 123 and overview["shown_rows"] == 100
+    assert overview["truncated"] is True and overview["outcomes"] == {"DENY": 123}
+    assert overview["rows"][0]["number"] == 24
+    html = render_assessment_html({"assessment_overview": overview, "run_id": "0" * 32,
+                                  "target_id": "<img src=x>", "policy_digest": "x",
+                                  "context_digest": None, "integrity_state": "UNSEALED", "closed": True})
+    assert "<img" not in html and "&lt;img src=x&gt;" in html
+    assert "Showing 100 of 123" in html

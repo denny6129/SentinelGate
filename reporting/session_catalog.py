@@ -148,12 +148,12 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         raise ValueError("Unsafe run directory")
 
     metadata = context = None
-    decisions, batches = [], []
+    decisions, batches, report_events = [], [], []
     closed = 0
     targets = set()
     total_bytes = 0
 
-    for entry in folder.iterdir():
+    for entry in sorted(folder.iterdir(), key=lambda item: item.name):
         if entry.name != MANIFEST_NAME and entry.suffix != ".json":
             continue
 
@@ -195,8 +195,10 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
                 raise ValueError("Inconsistent target ID")
         elif status == "RUN_DECISION":
             decisions.append(event)
+            report_events.append(event)
         elif status == "RUN_BATCH":
             batches.append(event.get("batch_result"))
+            report_events.append(event)
         elif status == "RUN_CLOSED":
             closed += 1
         else:
@@ -310,6 +312,8 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         "integrity_state": integrity["state"],
         "signature_valid": integrity["signature_valid"],
     }
+    from reporting.assessment_report import build_assessment_overview
+    report["assessment_overview"] = build_assessment_overview(report_events)
     return report, metadata, context
 
 

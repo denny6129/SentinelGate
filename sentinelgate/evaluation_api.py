@@ -107,8 +107,11 @@ def _offline_audit_batch(result):
     rows = []
     for row in result["rows"]:
         decision = row["decision_result"]
-        rows.append({"row": row["row"], "status": row["status"], "error": row["error"],
-                     "decision_result": _offline_audit_decision(decision) if decision is not None else None})
+        saved = {"row": row["row"], "status": row["status"], "error": row["error"],
+                 "decision_result": _offline_audit_decision(decision) if decision is not None else None}
+        if "proposal_metadata" in row:
+            saved["proposal_metadata"] = row["proposal_metadata"]
+        rows.append(saved)
     return {**{key: result[key] for key in ("run", "counts", "identity", "provenance")},
             "rows": rows}
 
@@ -420,7 +423,8 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
 
             persist(journal, run, "RUN_DECISION", audit_detail="STRUCTURED_V1",
                     decision_result=_offline_audit_decision(result),
-                    proposal_fingerprint=proposal.fingerprint())
+                    proposal_fingerprint=proposal.fingerprint(),
+                    proposal_metadata=proposal.report_metadata())
             return result
 
     @application.post(root + "/{run_id}/review")

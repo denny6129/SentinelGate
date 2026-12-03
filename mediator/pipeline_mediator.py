@@ -170,7 +170,7 @@ class PipelineMediator:
         same_target_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
         managed = self._managed_execution
 
-        audit_binding = {}
+        audit_binding = {"proposal_metadata": proposal.report_metadata()}
         if managed is None:
             verdict = self.gate_pipeline.evaluate_proposal(
                 proposal, same_target_records
@@ -182,12 +182,12 @@ class PipelineMediator:
                     proposal, same_target_records, binding
                 )
             )
-            audit_binding = {"managed_decision_binding": {
+            audit_binding["managed_decision_binding"] = {
                 "version": 1,
                 "proposal_digest": proposal_digest,
                 "execution_context_digest": context_digest,
                 "decision": "ALLOW" if verdict.approved else "DENY",
-            }}
+            }
         # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
         self.audit_observer.notify(
             "PROPOSAL_RECEIVED",

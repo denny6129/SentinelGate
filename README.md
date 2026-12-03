@@ -2371,3 +2371,46 @@ For experimental reporting, distinguish provider-side generation failures
 from locally rejected JSON, proposal validation failures, model abstentions
 and actual gate decisions. A missing proposal is unscorable and must not
 be counted as a successful gate rejection.
+
+
+### Human-readable assessment reporting
+
+The decision-only workspace now presents a **recorded assessment timeline** in
+Reports & evidence. It shows the last 100 direct and batch outcomes in journal
+filename order, with filters for ALLOW, DENY and input errors. Counts cover all
+journal rows, not just the visible window. Each new decision records a versioned
+proposal metadata projection: action type (RECON or EXPLOIT), declared weakness
+category, method, parameter location, parameter/payload presence and citation
+count. Legacy records without this metadata remain readable and are marked
+unavailable. Unrecognized weakness declarations appear as `OTHER_DECLARED`.
+
+The projection is deliberately non-executable. It omits arbitrary proposal IDs,
+URLs, parameter names and values, raw payloads, cited IDs and model rationale.
+For exact request review, retain the original response privately and use the
+canonical proposal digest and recorded-decision review. The stored projection is
+a recorded declaration; it does not independently prove model intent or findings.
+Direct non-decisions (such as an abstention rejected locally before submission)
+are still not persisted by the decision journal.
+
+To export a saved run to a self-contained, static HTML report from an absolute
+trusted audit directory (prefer a closed run):
+
+```powershell
+python -m sentinelgate.cli assessment-report --audit-root C:\assessment\audit_logs --run-id RUN_ID --format html --out C:\assessment\report.html
+```
+
+Replace `RUN_ID` with the actual 32-character run ID. The command also supports
+`--format json` (the default). Output is exclusive and must be outside the audit
+root. Reports do not authorize actions or establish findings. Inspect reports
+before sharing: target IDs, digests, and existing operator-declared model labels
+can still be identifying. The HTML renderer does not execute scripts or load
+external assets.
+
+Managed terminal audit records now include the same finite proposal metadata.
+The workbench's separately imported managed review displays these declarations,
+reported execution status, response metadata, and the offline decision comparison
+in a table. Imported records remain `IMPORTED_UNVERIFIED`, do not become citable
+observations, and never change offline counts. The exported imported review retains
+its comparison snapshot; a matching digest or HTTP status is not proof of a
+vulnerability. The original managed audit store and execution authorization
+boundary are unchanged.

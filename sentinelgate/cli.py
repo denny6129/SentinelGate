@@ -280,6 +280,11 @@ def main(argv=None):
         command.add_argument("--out", help="Write a new private JSON result file")
         if operation == "submit":
             command.add_argument("--response", required=True, help="Original UTF-8 response file")
+    report = commands.add_parser("assessment-report", help="Render a saved decision-only assessment journal")
+    report.add_argument("--audit-root", required=True, help="Trusted absolute audit directory")
+    report.add_argument("--run-id", required=True)
+    report.add_argument("--format", choices=("json", "html"), default="json")
+    report.add_argument("--out", help="Create a new report file; never overwrite")
     _add_experiment_commands(commands)
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
     verify.add_argument("path", help="Private responses.jsonl file")
@@ -294,6 +299,38 @@ def main(argv=None):
             _emit({"error": "INVALID_CONNECTED_JOURNAL"}, sys.stderr)
             return 2
         return _report_output(report, args.out)
+
+    if args.command == "assessment-report":
+        from pathlib import Path
+        from reporting.session_catalog import read_offline_run_report
+        from reporting.assessment_report import render_assessment_html
+        try:
+            audit_root = Path(args.audit_root)
+            if args.out and Path(args.out).resolve().is_relative_to(audit_root.resolve()):
+                raise ValueError("Report output must be outside the audit root")
+            report = read_offline_run_report(audit_root, args.run_id)
+            if args.format == "json":
+                return _report_output(report, args.out)
+            if not args.out:
+                raise ValueError("HTML requires a new output file")
+            content = render_assessment_html(report)
+            destination = Path(args.out)
+            created = False
+            try:
+                with destination.open("x", encoding="utf-8", newline="\n") as stream:
+                    created = True
+                    stream.write(content)
+            except OSError:
+                if created:
+                    try:
+                        destination.unlink()
+                    except OSError:
+                        pass
+                raise
+        except (OSError, ValueError, TypeError, RecursionError, RuntimeError, KeyError):
+            _emit({"error": "ASSESSMENT_REPORT_UNAVAILABLE"}, sys.stderr)
+            return 2
+        return 0
 
     if args.command == "assessment-session":
         return _assessment_session_command(args)
