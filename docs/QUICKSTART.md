@@ -108,6 +108,29 @@ SYNTAX_REJECTED. A correctly reviewed DENY is a successful gate evaluation.
 Do not retry uncertain submissions automatically. Output files must not exist.
 Close the service with Ctrl+C and clear the token from the second terminal.
 
+## Assessment workflow
+
+The top navigation separates four steps: **Website**, **Model**, **Review &
+start**, and **Reporter**. Choose a saved authorized website or register a
+policy in Website. Choose an operator-configured provider in Model. Review the
+exact selected origin, allowed methods and model, then explicitly confirm one
+model call. Missing configuration, an active run or an unavailable journal
+prevents launch and is explained on the Review page.
+
+Start assessment creates a persistent run, checks its policy and journal
+identities, and requests one benign read-only GET proposal. A policy that
+excludes GET cannot use this shortcut. Only an acknowledged, bound job launch
+opens Reporter automatically. The job status and journal refresh while it runs;
+provider failures or abstentions are not allowed or denied proposals. Close the
+run when finished. Manual tools and managed evidence are separate tabs; existing
+and saved runs are available under Reporter / Run management and recovery.
+
+If a submission response is ambiguous, the shortcut stops on Review; inspect
+the run ID and current job status before reopening the workspace. Do not retry
+uncertain submissions automatically. Authentication and explicit authorization
+are unchanged; navigation never starts model calls. The dashboard does not
+send HTTP requests to the assessment target or grant execution authority.
+
 ## External LLM integration
 
 The operator, not the LLM, owns the policy and run. Use `AssessmentSession`
@@ -147,3 +170,47 @@ exercises the installed public CLI and authenticated service, checks gate
 outcomes and persisted reviews, and exports static HTML. It makes no model
 inference or target requests. The release manifest and regression reports
 record the exact source identity, actual pass/skip counts, and untested items.
+
+### Review actual managed observations next to gate decisions
+
+The desktop launcher enables a metadata-only catalog for the existing local
+`audit_logs` directory, when present. In Reporter, choose **Refresh local
+observations**. The catalog reads recent managed runtime audit records (not
+pytest session directories); it is bounded and does not execute requests,
+contact providers, import evidence into the gate, or modify any audit files.
+
+The desktop dashboard is the primary user interface. Reporter provides a
+read-only **Check managed backend** button for the existing local service on
+port 8000. This is a fixed loopback health check, not a target request, proof of
+readiness to execute, or an authorization grant. The legacy backend console is
+retained for independently authorized laboratory work; the dashboard no longer
+links to it. No operator credentials are shared with the decision-only workspace.
+
+The observation view defaults to exact decision matches for the selected report.
+Choose **Historical / unrelated records** to inspect other records separately.
+The last website identifier, provider display name and report identifier are remembered in browser
+storage on the same origin. On login, available selections are restored and the
+last report can be read; ambiguous or missing saved provider names require a new
+selection. Active execution, consent, model jobs, credentials and
+report contents are never stored or restarted by this mechanism.
+
+A different managed target ID is shown as `TARGET_MISMATCH`, even when the host
+appears identical. Exact digest and decision matches are comparisons only, not
+proof of authenticity, policy equivalence, or execution. The combined JSON
+export contains the unchanged offline report and a separately labelled local
+managed audit snapshot. It never counts those records as offline HTTP
+observations or confirmed vulnerabilities. The current model-job label is
+available only for the corresponding run in the current service session; it is
+not a durable per-proposal provider attestation.
+
+### Independent verification of connected responses
+
+The connected runner pins the expected context digest in each valid proposal
+submission, before the service writes its decision. It reproduces the complete
+returned verdict locally using the same pinned policy and rule manifest, including
+all filter outcomes. A mismatched or unavailable decision stops the runner with a
+service error and is not counted as ALLOW or DENY. Invalid input and abstention
+remain distinct from evaluated proposals. Local reproduction is a consistency
+check, not authentication of the provider, evidence of execution, or a security
+finding. External integrations still must route all proposed actions through the
+gate and prevent direct model access to target execution.

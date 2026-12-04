@@ -40,8 +40,11 @@ def launch_desktop(argv=None):
         parser.error("Cannot initialize the private provider directory")
     options = ["--workspace", str(workspace), "--port", str(args.port),
                "--provider-directory", str(providers), "--workspace-login",
-               "--allow-profile-registration"]
+               "--allow-profile-registration", "--managed-backend-status"]
     env_file = Path(__file__).resolve().parent.parent / ".env"
+    managed_audit = env_file.parent / "audit_logs"
+    if managed_audit.is_dir() and not managed_audit.is_symlink():
+        options.extend(["--managed-audit-directory", str(managed_audit)])
     if env_file.is_file():
         options.extend(["--provider-env-file", str(env_file)])
     if not args.no_browser:
@@ -84,6 +87,10 @@ def main(argv=None):
                         help="Load operator-approved provider JSON files from this local directory")
     parser.add_argument("--workspace-login", action="store_true",
                         help="Require local session authentication even without connected providers")
+    parser.add_argument("--managed-audit-directory", type=Path,
+                        help="Opt in to metadata-only review of existing local managed audit files")
+    parser.add_argument("--managed-backend-status", action="store_true",
+                        help="Opt in to a read-only health check of the local managed backend")
     parser.add_argument("--provider-env-file", type=Path,
                         help="Private environment file read only by the separate model runner")
     parser.add_argument("--allow-profile-registration", action="store_true",
@@ -102,6 +109,15 @@ def main(argv=None):
             args.connected_provider = [*(args.connected_provider or []), *entries]
         except (OSError, ValueError, RuntimeError):
             parser.error("Cannot load the operator-approved provider directory")
+    if args.managed_audit_directory is not None:
+        if not args.workspace_login:
+            parser.error("--managed-audit-directory requires --workspace-login")
+        path = args.managed_audit_directory.absolute()
+        if not path.is_dir() or path.is_symlink() or path.resolve() != path:
+            parser.error("Invalid managed audit directory")
+        args.managed_audit_directory = path
+    if args.managed_backend_status and not args.workspace_login:
+        parser.error("--managed-backend-status requires --workspace-login")
     if args.workspace_login and args.workspace is None:
         parser.error("--workspace-login requires --workspace")
     if args.allow_profile_registration and args.workspace is None:
@@ -186,6 +202,13 @@ def main(argv=None):
         mount_workspace_login(app, port=args.port, token=token)
         print("Local browser session token: " + token, flush=True)
         print("Keep this token private; it expires when the service stops.", flush=True)
+    if args.managed_audit_directory is not None:
+        from sentinelgate.workbench import mount_managed_observation_catalog
+        mount_managed_observation_catalog(app, args.managed_audit_directory)
+        print("Local managed audit review enabled (read only).", flush=True)
+    if args.managed_backend_status:
+        from sentinelgate.workbench import mount_managed_backend_status
+        mount_managed_backend_status(app)
     if args.open_browser or args.copy_token:
         # Uvicorn sets started only after binding the listening socket. Never
         # open a browser (or copy a token) for a failed or conflicting launch.

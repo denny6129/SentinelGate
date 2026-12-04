@@ -19,7 +19,7 @@ from contracts.schemas import _read_contract_json, load_target_profile
 from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
 from reasoning.llm_adapter import (
     ProviderFailure, _classify_provider_exception, _proposal_only_content,
-    build_configured_provider,
+    build_configured_provider, normalize_scenario_response,
 )
 from sentinelgate.client import evaluate_response
 
@@ -109,6 +109,33 @@ def _provider_key(config, env_file=None):
     return key
 
 
+def _verified_outcome(raw, result, pinned_run):
+    """Count only locally reproduced, pinned decisions as gate outcomes."""
+    failure = {"status": "SERVICE_ERROR", "error": "INVALID_GATE_BINDING",
+               "decision_result": None, "execution_authorized": False,
+               "locally_reproduced": False}
+    try:
+        if (type(result) is not dict or result.get("execution_authorized") is not False
+                or result.get("observed_http_response", False) is not False):
+            return failure
+        normalized = normalize_scenario_response(raw)
+        proposal = normalized.pop("proposal")
+        decision = result.get("decision_result")
+        if result.get("status") == "SERVICE_ERROR" and decision is None:
+            return dict(result, locally_reproduced=False)
+        if proposal is None:
+            if decision is not None or any(result.get(key) != value
+                                           for key, value in normalized.items()):
+                return failure
+            return dict(result, locally_reproduced=False)
+        if result.get("status") != "GATE_DECISION":
+            return failure
+        pinned_run.verify_bound_decision(proposal, decision)
+        return dict(result, locally_reproduced=True)
+    except (ValueError, TypeError, RuntimeError, RecursionError):
+        return failure
+
+
 def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out, env_file=None):
     """Write append-only JSONL primary evidence. No retry on ambiguous gate errors."""
     if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id)
@@ -121,7 +148,8 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
     if not isinstance(cfg, dict) or cfg.get("kind") not in ("groq", "openai-compatible"):
         raise ValueError("Select a real supported provider protocol")
     # Verify the operator-selected file and the server's pinned snapshot agree.
-    expected = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id).describe()
+    pinned_run = OfflineEvaluationRun(EvaluationSnapshot(profile), run_id=run_id)
+    expected = pinned_run.describe()
     workspace_token = os.getenv("SG_WORKSPACE_TOKEN") or None
     if workspace_token and not re.fullmatch(r"[A-Za-z0-9_-]{43}", workspace_token):
         raise ValueError("Invalid local workspace token")
@@ -205,13 +233,10 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
                             "execution_authorized": False})
                     break
                 options = {"workspace_token": workspace_token} if workspace_token else {}
-                result = evaluate_response(raw, run_id=run_id, port=port, timeout=15, **options)
+                result = evaluate_response(raw, run_id=run_id, port=port, timeout=15,
+                                           context_digest=expected["context_digest"], **options)
+                result = _verified_outcome(raw, result, pinned_run)
                 decision = result.get("decision_result")
-                if (result.get("execution_authorized") is not False
-                        or (decision is not None and decision.get("context_digest") != expected["context_digest"])):
-                    result = {"status": "SERVICE_ERROR", "error": "INVALID_GATE_BINDING",
-                              "decision_result": None, "execution_authorized": False}
-                    decision = None
                 status = result.get("status")
                 category = decision["decision"] if status == "GATE_DECISION" and decision else status
                 if category not in counts:

@@ -2,8 +2,32 @@
 'use strict';
 const $=id=>document.getElementById(id);
 
-// Display preferences only: no credentials, user input, or report data are persisted or translated.
+// Display preferences and non-secret selection identifiers only. No credentials, consent or report data are persisted.
 const italian={
+  "1. Website":"1. Sito web", "2. Model":"2. Modello", "3. Review & start":"3. Verifica e avvia", "4. Reporter":"4. Rapporto", "Tools":"Strumenti", "Advanced tools":"Strumenti avanzati", "Next: Model":"Avanti: modello", "Next: Review & start":"Avanti: verifica e avvia", "Back to model":"Torna al modello", "Model job status":"Stato del modello", "Run management and recovery":"Gestione e recupero sessioni", "Decision-only workspace · No target execution.":"Area di sola valutazione · Nessuna esecuzione sul bersaglio.",
+  "The selected policy must permit GET.":"La politica selezionata deve consentire GET.", "A persistent journal is required.":"È necessario un registro persistente.", "Review or close the active run in Reporter before starting another.":"Verifica o chiudi la sessione attiva nel rapporto prima di avviarne un'altra.", "Ready. Confirm the scope to start one model call.":"Pronto. Conferma l'ambito per avviare una chiamata al modello.", "Model connection not available.":"Connessione al modello non disponibile.", "Assessment needs reconciliation; inspect Reporter before retrying.":"La valutazione richiede riconciliazione; controlla il rapporto prima di riprovare.", "Check the model job status in Reporter.":"Controlla lo stato del modello nel rapporto.", "Assessment started. View live status and recorded decisions in Reporter.":"Valutazione avviata. Consulta lo stato e le decisioni nel rapporto.",
+
+  "Assessment dashboard": "Pannello di valutazione",
+  "Website and model": "Sito web e modello",
+  "Select a registered scope and trusted model in one place. The gate records independent decisions, not confirmed vulnerabilities.": "Seleziona un ambito registrato e un modello autorizzato. Il gate registra decisioni indipendenti, non vulnerabilita confermate.",
+  "Authorized website / engagement": "Sito web / ambito autorizzato",
+  "Register an authorized website": "Registra un sito web autorizzato",
+  "No website selected.": "Nessun sito selezionato.",
+  "Full scope details": "Dettagli completi dell'ambito",
+  "Start manual run": "Avvia sessione manuale",
+  "Model connection": "Connessione al modello",
+  "Model job details": "Dettagli del processo del modello",
+  "Advanced model evaluation": "Valutazione avanzata del modello",
+  "Controlled assessment objective": "Obiettivo di valutazione controllata",
+  "Request one non-destructive, read-only observation proposal for the authorized website. No target traffic, exploit execution or automatic follow-up.": "Richiedi una proposta non distruttiva di sola lettura per il sito autorizzato. Nessun traffico verso il bersaglio, esecuzione di exploit o prosecuzione automatica.",
+  "I confirm the selected scope and authorize one model call, which may consume provider credits.": "Confermo l'ambito selezionato e autorizzo una chiamata al modello, che puo consumare crediti.",
+  "Start assessment": "Avvia valutazione",
+  "View recorded gate decisions": "Visualizza decisioni registrate",
+  "Select a website and trusted model.": "Seleziona un sito web e un modello autorizzato.",
+  "Creating a persistent decision-only run…": "Creazione della sessione persistente di sola valutazione…",
+  "Requesting one controlled model proposal…": "Richiesta di una proposta controllata al modello…",
+  "Assessment started. Model status and recorded decisions update below.": "Valutazione avviata. Lo stato del modello e le decisioni registrate si aggiornano qui sotto.",
+
   "Recorded assessment timeline": "Cronologia delle valutazioni registrate",
   "The latest 100 journal outcomes, including batch input errors. Categories describe the proposed action, not confirmed vulnerabilities. Raw requests remain private.": "Ultimi 100 esiti registrati, inclusi gli errori di importazione. Le categorie descrivono le azioni proposte, non vulnerabilita confermate. Le richieste originali restano private.",
   "Filter outcomes": "Filtra esiti",
@@ -394,7 +418,7 @@ function setManual(show){manualTools=show;$('evaluate-panel').hidden=!show;$('ad
 function displayPreferences(){document.documentElement.lang=uiLanguage;document.documentElement.dataset.theme=uiTheme;document.title=uiLanguage==='it'?'SentinelGate | Area di valutazione':'SentinelGate | Evaluation workspace';for(const [node,original,key] of staticText){if(node.isConnected)node.nodeValue=original.replace(key,translate(key));}for(const [el,attr,value] of staticAttrs)el.setAttribute(attr,translate(value));for(const [el,value] of dynamicText)el.textContent=translate(value);for(const b of document.querySelectorAll('.language-toggle')){b.textContent=uiLanguage==='it'?'English':'Italiano';b.lang=uiLanguage==='it'?'en':'it';b.setAttribute('aria-pressed',String(uiLanguage==='it'));}for(const b of document.querySelectorAll('.theme-toggle')){b.textContent=translate(uiTheme==='dark'?'Light theme':'Dark theme');b.setAttribute('aria-pressed',String(uiTheme==='dark'));}for(const el of document.querySelectorAll('[data-ui-state]'))el.textContent=translate(el.dataset.uiState);for(const [b,tip,pair] of helpEntries){tip.textContent=pair[uiLanguage==='it'?1:0];b.setAttribute('aria-label',translate('Help')+': '+tip.textContent);}}
 function initHelp(){for(const [id,pair] of Object.entries(helpTopics)){const target=$(id);if(!target)continue;const label=document.querySelector('label[for="'+id+'"],label[data-help-for="'+id+'"]')||target.closest('label');const anchor=label||target;const wrap=document.createElement('span'),b=document.createElement('button'),tip=document.createElement('span');wrap.className='help-wrap';b.type='button';b.className='help-trigger';b.textContent='?';tip.className='help-tip';tip.id='help-'+id;tip.setAttribute('role','tooltip');b.setAttribute('aria-describedby',tip.id);b.setAttribute('aria-expanded','false');wrap.append(b,tip);if(label){const group=document.createElement('div');group.className='help-label';anchor.before(group);group.append(anchor,wrap);}else anchor.after(wrap);const close=()=>{wrap.dataset.open='false';b.setAttribute('aria-expanded','false');};b.addEventListener('click',()=>{const open=wrap.dataset.open!=='true';wrap.dataset.open=String(open);wrap.dataset.dismissed=String(!open);b.setAttribute('aria-expanded',String(open));});b.addEventListener('focus',()=>{wrap.dataset.dismissed='false';});b.addEventListener('mouseenter',()=>{wrap.dataset.dismissed='false';});b.addEventListener('blur',close);b.addEventListener('keydown',e=>{if(e.key==='Escape'){close();wrap.dataset.dismissed='true';}});helpEntries.push([b,tip,pair]);}}
 function initPreferences(){collectStatic();initHelp();for(const b of document.querySelectorAll('.language-toggle'))b.addEventListener('click',()=>{uiLanguage=uiLanguage==='en'?'it':'en';displayPreferences();});for(const b of document.querySelectorAll('.theme-toggle'))b.addEventListener('click',()=>{uiTheme=uiTheme==='light'?'dark':'light';displayPreferences();});$('advanced-toggle').addEventListener('click',()=>setManual(!manualTools));$('advanced-nav').addEventListener('click',()=>setManual(true));$('guide-evaluate').addEventListener('click',()=>{if(!connectedEnabled)setManual(true);});setManual(false);displayPreferences();}
-function guideControls(){const connected=connectedEnabled;const active=!!activeRun;$('connected-nav').hidden=!connected;$('guide-evaluate').href=connected?'#connected-panel':'#evaluate-panel';uiText('guide-status',!online?'Connect to the local service first.':connectedRunning?'A model job is in progress. Review its status before closing the run.':!policy?'Select an authorized engagement to begin.':!active?'Start a run using the selected engagement.':connected&&!$('connected-provider').value?'Choose a provider and enter an objective.':'Ready to evaluate. Use the connected model or manual gate tools.');uiText('connected-help',!workspaceToken?'Unlock the workspace first.':!online?'Connect to the local service first.':connectedRunning||connectedPolling?'Wait for the connected job or status request to finish.':busy?'Wait for the current operation to finish.':!active?'Start an evaluation run first.':!$('connected-provider').value?'No trusted provider loaded. Configure a connection in LLM connections.':'Ready to start connected evaluation.');}
+function guideControls(){const connected=connectedEnabled;const active=!!activeRun;$('connected-nav').hidden=false;$('guide-evaluate').href=connected?'#connected-panel':'#evaluate-panel';uiText('guide-status',!online?'Connect to the local service first.':connectedRunning?'A model job is in progress. Review its status before closing the run.':!policy?'Select an authorized engagement to begin.':!active?'Start a run using the selected engagement.':connected&&!$('connected-provider').value?'Choose a provider and enter an objective.':'Ready to evaluate. Use the connected model or manual gate tools.');uiText('connected-help',!workspaceToken?'Unlock the workspace first.':!online?'Connect to the local service first.':connectedRunning||connectedPolling?'Wait for the connected job or status request to finish.':busy?'Wait for the current operation to finish.':!active?'Start an evaluation run first.':!$('connected-provider').value?'No trusted provider loaded. Configure a connection in LLM connections.':'Ready to start connected evaluation.');}
 
 const context=$('context');
 let workspaceToken='', loginRequired=false;
@@ -405,6 +429,9 @@ const text=uiText;
 const pretty=value=>JSON.stringify(value,null,2);
 const lines=id=>$(id).value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
 const validRun=id=>/^[0-9a-f]{32}$/.test(id);
+const selectionKey="sentinelgate.selection.v1";
+function savedSelection(){try{const value=JSON.parse(localStorage.getItem(selectionKey)||"{}");return value&&typeof value==="object"&&!Array.isArray(value)?value:{};}catch(e){return {};}}
+function rememberSelection(key,value){if(!workspaceToken||!["context","provider","report"].includes(key)||typeof value!=="string"||value.length>300)return;try{const previous=savedSelection();const next={};for(const k of ["context","provider","report"]){if(typeof previous[k]==="string"&&previous[k].length<=300)next[k]=previous[k];}next[key]=value;localStorage.setItem(selectionKey,JSON.stringify(next));}catch(e){/* storage unavailable */}}
 const pathRun=id=>'/api/v1/runs/'+encodeURIComponent(id);
 function controls(){const ready=online&&!busy;context.disabled=!ready||!!activeRun||!context.options.length;$('start').disabled=!ready||!policy||!!activeRun;$('close').disabled=!ready||!activeRun;$('attach').disabled=!ready||!!activeRun||!policy;$('restore').disabled=!ready||!!activeRun||!policy||!audit;$('archive').disabled=!ready||!!activeRun||!audit;$('evaluate').disabled=!ready||!activeRun;$('review-recorded').disabled=!ready||!activeRun||!audit;$('batch-submit').disabled=!ready||!activeRun;$('example').disabled=!ready||!policy;$('validate').disabled=!ready||!$('authorized').checked;$('refresh').disabled=busy;$('report-refresh').disabled=!ready||!reportRun||!audit;$('report-export').disabled=busy||!reportData;$('history-export').disabled=busy||!history.length;$('batch-export').disabled=busy||!batchData;connectedControls();}
 async function request(path,method='GET',body){const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),30000);try{const options={method,cache:'no-store',signal:controller.signal,headers:{'Accept':'application/json'}};if(workspaceToken)options.headers['X-SG-Connected-Token']=workspaceToken;if(body!==undefined){options.headers['Content-Type']='application/json';options.body=JSON.stringify(body);}const response=await fetch(path,options);const value=await response.json();if(!response.ok){const detail=value.detail;throw new Error('HTTP '+response.status+' · '+(typeof detail==='string'?detail:detail?.code||'Request rejected'));}return value;}finally{clearTimeout(timer);}}
@@ -428,7 +455,7 @@ function reportTable(){
   text('timeline-status','Showing '+rows.length+' of '+overview.shown_rows+' recent rows · '+overview.row_count+' total · decision only.');
 }
 $('report-filter').addEventListener('change',reportTable);
-function metrics(){reportTable();const counts=reportData?.decision_counts||(!audit&&reportRun?tabCounts:null);const e=reportData?.input_error_counts||(!audit&&reportRun?tabCounts:null);text('allows',counts?.ALLOW??'—');text('denies',counts?.DENY??'—');text('errors',e?(e.DECODE_ERROR||0)+(e.VALIDATION_ERROR||0):'—');text('metrics-note',reportData?'Server journal totals · direct non-decisions are not journaled.':!audit&&reportRun?'This tab only · no persistent journal.':'Start a run or load its saved server report.');}
+function metrics(){reportTable();renderObservationReview();const counts=reportData?.decision_counts||(!audit&&reportRun?tabCounts:null);const e=reportData?.input_error_counts||(!audit&&reportRun?tabCounts:null);text('allows',counts?.ALLOW??'—');text('denies',counts?.DENY??'—');text('errors',e?(e.DECODE_ERROR||0)+(e.VALIDATION_ERROR||0):'—');text('metrics-note',reportData?'Server journal totals · direct non-decisions are not journaled.':!audit&&reportRun?'This tab only · no persistent journal.':'Start a run or load its saved server report.');}
 function clearReview(){text('review-result','No review performed.');}
 function resetRunData(){clearReview();reportData=null;batchData=null;history=[];tabCounts={ALLOW:0,DENY:0,DECODE_ERROR:0,VALIDATION_ERROR:0};$('history').replaceChildren();text('report','No report loaded.');text('report-status','');text('batch-status','');text('verdict','No evaluation');$('verdict').className='decision';text('reason','Gate decision and explanation will appear here.');$('trace').replaceChildren();text('result','No result yet.');metrics();}
 function clearPolicy(){policy=null;text('scope','No policy selected.');text('assessment-contract','No policy selected.');}
@@ -445,10 +472,10 @@ async function readPolicy(){
      !contract.capabilities?.counts)throw new Error('Invalid assessment contract');
   text('scope',pretty({target_id:value.target_id,scope:contract.scope,
     capability_counts:contract.capabilities.counts,execution_authorized:false}));
-  text('assessment-contract',pretty(contract));policy=value;
+  text('assessment-contract',pretty(contract));policy=value;rememberSelection("context",selected);renderBackendStatus();
 }
-async function connect(){await action('status',async()=>{online=false;clearReview();clearPolicy();const health=await request('/health');if(health.mode!=='offline'||health.execution_enabled!==false)throw new Error('Expected decision-only service');const listing=await request('/api/v1/evaluation-contexts');let readiness;try{readiness=await request('/ready');}catch(e){throw new Error('Service not ready: '+e.message);}audit=readiness.audit_persistence==='AVAILABLE';text('journal-status',audit?'Journal: available':'Journal: disabled');const previous=context.value;context.replaceChildren();for(const item of listing.contexts){const opt=document.createElement('option');opt.value=item.context_id;opt.textContent=item.context_id;context.append(opt);}if([...context.options].some(o=>o.value===previous))context.value=previous;await readPolicy();if(activeRun){try{const current=await request(pathRun(activeRun.run_id));if(current.context_digest!==activeRun.context_digest)throw new Error('Run changed');}catch(e){activeRun=null;text('run-status','Previously attached run unavailable. Attach or restore it explicitly.');text('run-pill','No active run');}}online=true;text('status','Connected · Decision-only mode');text('setup',context.options.length?'Select an authorized engagement.':'No registered policies. Draft and download a policy, then restart with it in the profiles folder.');integration();if(reportRun&&audit)await loadReport();});}
-async function loadReport(){if(!audit||!reportRun)return;const id=reportRun;try{const value=await request(pathRun(id)+'/report');if(reportRun!==id)return;reportData=value;text('report',pretty(value));text('report-status','Journal loaded · '+(value.closed?'closed':'open')+' · '+value.integrity_state);metrics();}catch(e){reportData=null;metrics();text('report-status','Report unavailable: '+e.message);}}
+async function connect(){await action('status',async()=>{$('dashboard-consent').checked=false;online=false;clearReview();clearPolicy();const health=await request('/health');if(health.mode!=='offline'||health.execution_enabled!==false)throw new Error('Expected decision-only service');const listing=await request('/api/v1/evaluation-contexts');let readiness;try{readiness=await request('/ready');}catch(e){throw new Error('Service not ready: '+e.message);}audit=readiness.audit_persistence==='AVAILABLE';text('journal-status',audit?'Journal: available':'Journal: disabled');const previous=context.value||savedSelection().context;context.replaceChildren();for(const item of listing.contexts){const opt=document.createElement('option');opt.value=item.context_id;opt.textContent=item.context_id;context.append(opt);}if([...context.options].some(o=>o.value===previous))context.value=previous;await readPolicy();if(activeRun){try{const current=await request(pathRun(activeRun.run_id));if(current.context_digest!==activeRun.context_digest)throw new Error('Run changed');}catch(e){activeRun=null;text('run-status','Previously attached run unavailable. Attach or restore it explicitly.');text('run-pill','No active run');}}online=true;text('status','Connected · Decision-only mode');text('setup',context.options.length?'Select an authorized engagement.':'No registered policies. Draft and download a policy, then restart with it in the profiles folder.');integration();if(reportRun&&audit)await loadReport();});}
+async function loadReport(){if(!audit||!reportRun)return;const id=reportRun;try{const value=await request(pathRun(id)+'/report');if(reportRun!==id)return;if(value.run_id!==id||value.mode!=="offline")throw new Error("Invalid report identity");reportData=value;if(managedReportSnapshot(value,id))rememberSelection("report",id);text('report',pretty(value));text('report-status','Journal loaded · '+(value.closed?'closed':'open')+' · '+value.integrity_state);metrics();}catch(e){reportData=null;metrics();text('report-status','Report unavailable: '+e.message);}}
 function setRun(value){clearReview();if(!validRun(value.run_id)||value.target_id!==policy.target_id||value.mode!=='offline')throw new Error('Run identity does not match the selected engagement');if(reportRun!==value.run_id)resetRunData();activeRun=value;reportRun=value.run_id;$('run-id').value=value.run_id;text('run-status','Active run: '+value.run_id);text('run-pill','Run '+value.run_id.slice(0,8));integration();metrics();}
 $('refresh').addEventListener('click',connect);context.addEventListener('change',()=>action('setup',readPolicy));$('authorized').addEventListener('change',controls);
 $('start').addEventListener('click',()=>action('run-status',async()=>{const body={context_id:context.value};if(audit&&globalThis.crypto?.randomUUID)body.request_id=crypto.randomUUID().replaceAll('-','');if(body.request_id)$('run-id').value=body.request_id;setRun(await request('/api/v1/runs','POST',body));await loadReport();}));
@@ -477,20 +504,85 @@ $('batch-submit').addEventListener('click',()=>action('batch-status',async()=>{c
 $('provider-kind').addEventListener('change',()=>{$('endpoint-field').hidden=$('provider-kind').value==='groq';$('provider-model').value='';$('credential-env').value=$('provider-kind').value==='groq'?'GROQ_API_KEY':'MODEL_API_KEY';});$('provider-export').addEventListener('click',()=>{const kind=$('provider-kind').value,model=$('provider-model').value.trim(),credential_env=$('credential-env').value.trim();if(!model||!/^[A-Za-z_][A-Za-z0-9_]*$/.test(credential_env)){text('provider-status','Enter a model and a credential environment variable name.');return;}const cfg={kind,model,credential_env,json_mode:$('json-mode').checked};if(kind==='openai-compatible'){try{const url=new URL($('provider-url').value.trim());if(url.username||url.password||url.search||url.hash||!(url.protocol==='https:'||(url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))))throw new Error();cfg.base_url=url.href.replace(/\/$/,'');}catch(e){text('provider-status','Use an HTTPS provider URL or loopback HTTP endpoint.');return;}}download('provider.json',cfg);text('provider-status','Configuration downloaded. Review it, save it in your trusted provider directory and restart the service. No connection has been attempted.');});
 $('report-refresh').addEventListener('click',()=>action('report-status',loadReport));$('report-export').addEventListener('click',()=>download('sentinelgate-run-'+reportRun+'.json',reportData));$('history-export').addEventListener('click',()=>download('sentinelgate-browser-outcomes.json',{run_id:reportRun,provenance:'BROWSER_TAB_OUTCOMES',execution_authorized:false,rows:history}));
 let connectedEnabled=false, connectedRunning=false, connectedPolling=false, registrationEnabled=false, lastConnectedJob=null;
+// The front-page action is limited to one benign, decision-only model proposal.
+// A timeout is not proof of failure; never resend an ambiguous creation or job.
+let dashboardUncertain=false;
+const dashboardTask='Propose one non-destructive, read-only GET observation of the authorized base origin root page. Do not propose exploit payloads, credential submission, state changes or further requests. Abstain if this cannot be expressed as a valid proposal. Do not claim a confirmed vulnerability.';
+const dashboardTerminal=['IDLE','COMPLETED','FAILED','TIMED_OUT','CANCELLED'];
+function dashboardControls(){
+  $('dashboard-launch').hidden=false;
+  text('dashboard-origin',policy?.base_url||'No website selected.');
+  text('dashboard-methods',policy?'Allowed methods: '+policy.assessment_contract.scope.allowed_methods.join(', '):'');
+  const ready=connectedEnabled&&online&&audit&&workspaceToken&&!busy&&!activeRun&&!connectedRunning&&!connectedPolling&&!dashboardUncertain&&
+    policy?.assessment_contract.scope.allowed_methods.includes('GET')&&$('connected-provider').value&&
+    lastConnectedJob?.execution_authorized===false&&dashboardTerminal.includes(lastConnectedJob.status)&&globalThis.crypto?.randomUUID;
+  text('review-origin',policy?.base_url||'No website selected.');
+  text('review-methods',policy?'Allowed methods: '+policy.assessment_contract.scope.allowed_methods.join(', '):'');
+  const select=$('connected-provider');
+  text('review-provider',select.selectedOptions?.[0]?.textContent||'No trusted provider loaded. Configure a connection in LLM connections.');
+  text('workflow-readiness',dashboardUncertain?'Assessment needs reconciliation; inspect Reporter before retrying.':!online?'Connect to the local service first.':!connectedEnabled||!workspaceToken?'Model connection not available.':!audit?'A persistent journal is required.':!policy?'Select an authorized engagement to begin.':!policy.assessment_contract.scope.allowed_methods.includes('GET')?'The selected policy must permit GET.':!select.value?'No trusted provider loaded. Configure a connection in LLM connections.':connectedRunning||connectedPolling||!dashboardTerminal.includes(lastConnectedJob?.status)||lastConnectedJob?.execution_authorized!==false?'Check the model job status in Reporter.':activeRun?'Review or close the active run in Reporter before starting another.':!ready?'Wait for the current operation to finish.':'Ready. Confirm the scope to start one model call.');
+  $('dashboard-consent').disabled=!ready;
+  $('dashboard-start').disabled=!ready||!$('dashboard-consent').checked;
+  if(dashboardUncertain){$('start').disabled=true;$('connected-start').disabled=true;$('close').disabled=true;}
+}
+function dashboardRunMatches(run,id,selected){
+  const c=selected.assessment_contract;
+  return run.run_id===id&&run.target_id===selected.target_id&&run.mode==='offline'&&
+    run.policy_digest===c.gate_policy_digest&&run.rules_digest===c.rules_digest&&
+    run.schema_version===c.proposal_schema_version&&/^[0-9a-f]{64}$/.test(run.context_digest)&&
+    run.snapshot_evidence_count===0&&run.snapshot_history_count===0;
+}
+async function startDashboard(){
+  dashboardControls();if($('dashboard-start').disabled)return;
+  const id=crypto.randomUUID().replaceAll('-',''), selected=policy, provider=$('connected-provider').value, contextId=context.value;
+  $('dashboard-consent').checked=false;
+  await action('dashboard-status',async()=>{
+    // Re-read the selected policy and current job before the first write.
+    await readPolicy();
+    if(!policy||context.value!==contextId||JSON.stringify(policy)!==JSON.stringify(selected)||$('connected-provider').value!==provider)throw new Error('Selection changed. Review the website and model again.');
+    const current=await connectedRequest('GET');
+    if(current.execution_authorized!==false||!dashboardTerminal.includes(current.status))throw new Error('Another model job is active or its state is unknown. Refresh status.');
+    $('run-id').value=id;
+    text('dashboard-status','Creating a persistent decision-only run…');
+    try{
+      const run=await request('/api/v1/runs','POST',{context_id:contextId,request_id:id});
+      if(!dashboardRunMatches(run,id,selected))throw new Error('Run does not match the reviewed policy.');
+      setRun(run);
+      await loadReport();
+      if(!reportData||reportData.run_id!==id||reportData.context_digest!==run.context_digest||reportData.policy_digest!==run.policy_digest||reportData.closed!==false)throw new Error('Persistent journal could not be verified.');
+      text('dashboard-status','Requesting one controlled model proposal…');
+      if(context.value!==contextId||$('connected-provider').value!==provider)throw new Error('Selection changed before model call.');
+      const job=await connectedRequest('POST',{context_id:contextId,run_id:id,turns:1,provider_id:provider,task:dashboardTask});
+      if(job.run_id!==id||job.provider_id!==provider||job.turns!==1||job.execution_authorized!==false||!validRun(job.job_id)||job.status!=='RUNNING')throw new Error('Unexpected model job response.');
+      connectedDisplay(job);
+      text('dashboard-status','Assessment started. View live status and recorded decisions in Reporter.');
+      navigateWorkflow('reporter');
+    }catch(error){
+      dashboardUncertain=true;
+      text('dashboard-status','Assessment needs reconciliation; no automatic retry. '+(error.message||'Operation failed')+' · Inspect run '+id+' and refresh model status. After reconciliation, reopen the workspace; do not resend uncertain submissions.');
+    }
+  });
+}
+$('dashboard-consent').addEventListener('change',dashboardControls);
+$('dashboard-start').addEventListener('click',startDashboard);
+context.addEventListener('change',()=>{$('dashboard-consent').checked=false;});
+$('connected-provider').addEventListener('change',()=>{$('dashboard-consent').checked=false;dashboardControls();});
+
 async function connectedRequest(method,body,path='/api/v1/connected/job'){const token=workspaceToken;if(!token)throw new Error('Unlock the workspace first');const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),10000);try{const headers={'Accept':'application/json','X-SG-Connected-Token':token};const options={method,headers,cache:'no-store',signal:controller.signal};if(body!==undefined){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}const response=await fetch(path,options);const value=await response.json();if(!response.ok)throw new Error(value.detail?.code||'Connected request failed');return value;}finally{clearTimeout(timer);}}
-function connectedControls(){if(!connectedEnabled){guideControls();return;}$('connected-start').disabled=!online||busy||!activeRun||connectedRunning||connectedPolling||!workspaceToken||!$('connected-provider').value;$('connected-refresh').disabled=connectedPolling||!workspaceToken;$('register-profile').disabled=!registrationEnabled||!online||busy||!!activeRun||connectedRunning||connectedPolling||!$('authorized').checked||!workspaceToken;$('provider-load').disabled=connectedPolling||connectedRunning||!workspaceToken;$('connected-provider').disabled=connectedRunning||connectedPolling;$('connected-cancel').disabled=!connectedRunning||connectedPolling||lastConnectedJob?.status!=='RUNNING'||!workspaceToken;$('connected-export').disabled=!lastConnectedJob?.job_id||connectedRunning;if(connectedRunning||connectedPolling)$('close').disabled=true;$('registration-help').hidden=!registrationEnabled;text('registration-help',!workspaceToken?'Unlock the workspace first.':!online?'Connect to the local service first.':connectedRunning||connectedPolling?'Wait for the connected job or status request to finish.':activeRun?'Close the active evaluation run before registering another policy.':busy?'Wait for the current operation to finish.':!$('authorized').checked?'Confirm authorization to register this policy.':'Registration is available.');guideControls();}
-function connectedDisplay(value){lastConnectedJob=value;connectedRunning=['RUNNING','CANCELLING'].includes(value.status);text('connected-status',value.status);text('connected-result',pretty(value));controls();connectedControls();}
+function connectedControls(){if(!connectedEnabled){guideControls();dashboardControls();return;}$('connected-start').disabled=!online||busy||!activeRun||connectedRunning||connectedPolling||!workspaceToken||!$('connected-provider').value;$('connected-refresh').disabled=busy||connectedPolling||!workspaceToken;$('register-profile').disabled=!registrationEnabled||!online||busy||!!activeRun||connectedRunning||connectedPolling||!$('authorized').checked||!workspaceToken;$('provider-load').disabled=busy||connectedPolling||connectedRunning||!workspaceToken;$('connected-provider').disabled=busy||connectedRunning||connectedPolling;$('connected-cancel').disabled=!connectedRunning||connectedPolling||lastConnectedJob?.status!=='RUNNING'||!workspaceToken;$('connected-export').disabled=!lastConnectedJob?.job_id||connectedRunning;if(connectedRunning||connectedPolling)$('close').disabled=true;$('registration-help').hidden=!registrationEnabled;text('registration-help',!workspaceToken?'Unlock the workspace first.':!online?'Connect to the local service first.':connectedRunning||connectedPolling?'Wait for the connected job or status request to finish.':activeRun?'Close the active evaluation run before registering another policy.':busy?'Wait for the current operation to finish.':!$('authorized').checked?'Confirm authorization to register this policy.':'Registration is available.');guideControls();dashboardControls();}
+function connectedDisplay(value){lastConnectedJob=value;connectedRunning=['RUNNING','CANCELLING'].includes(value.status);text('connected-status',value.status);const counts=value.summary?.counts;const totals=counts?Object.entries(counts).filter(([,n])=>Number.isSafeInteger(n)&&n>0).map(([k,n])=>k+': '+n).join(' · '):'';text('workflow-job-summary',value.job_id?'Run '+value.run_id+(value.model?' · '+value.model:'')+(totals?' · '+totals:'')+(['FAILED','TIMED_OUT','CANCELLED'].includes(value.status)?' · Model job did not complete successfully. Check the job details; no automatic retry.':''):'');text('connected-result',pretty(value));controls();connectedControls();renderObservationReview();}
 async function connectedRefresh(){if(!connectedEnabled||connectedPolling)return;connectedPolling=true;connectedControls();try{connectedDisplay(await connectedRequest('GET'));if(audit&&reportRun&&!busy)await loadReport();}catch(e){text('connected-status',e.message);}finally{connectedPolling=false;controls();connectedControls();}}
 $('connected-provider').addEventListener('change',controls);$('connected-refresh').addEventListener('click',connectedRefresh);$('connected-start').addEventListener('click',async()=>{if(!activeRun||connectedRunning||connectedPolling)return;connectedPolling=true;connectedControls();try{connectedDisplay(await connectedRequest('POST',{context_id:context.value,run_id:activeRun.run_id,turns:Number($('connected-turns').value),provider_id:$('connected-provider').value,task:$('connected-task').value}));}catch(e){text('connected-status',e.message);}finally{connectedPolling=false;controls();connectedControls();}});
-async function loadProviders(){try{const value=await connectedRequest('GET',undefined,'/api/v1/connected/providers');const select=$('connected-provider');select.replaceChildren();for(const item of value.providers){const opt=document.createElement('option');opt.value=item.provider_id;opt.textContent=item.kind+' · '+item.model;select.append(opt);}text('connected-status','Trusted provider list loaded.');}catch(e){text('connected-status',e.message);}finally{controls();}}
+async function loadProviders(){$('dashboard-consent').checked=false;try{const value=await connectedRequest('GET',undefined,'/api/v1/connected/providers');const select=$('connected-provider'),previous=select.selectedOptions?.[0]?.textContent||savedSelection().provider;select.replaceChildren();for(const item of value.providers){const opt=document.createElement('option');opt.value=item.provider_id;opt.textContent=item.kind+' · '+item.model;select.append(opt);}const matches=[...select.options].filter(o=>o.textContent===previous);if(previous)select.value=matches.length===1?matches[0].value:'';if(select.value)rememberSelection('provider',select.selectedOptions[0].textContent);text('provider-load-status',value.providers.length?'Trusted provider list loaded.':'No trusted provider loaded. Configure a connection in LLM connections.');}catch(e){$('connected-provider').replaceChildren();text('provider-load-status',e.message);}finally{controls();}}
 $('provider-load').addEventListener('click',loadProviders);
 $('register-profile').addEventListener('click',async()=>{let registered=false;await action('profile-status',async()=>{const value=await connectedRequest('POST',profileDraft(),'/api/v1/connected/profiles');if(value.registered!==true||value.execution_authorized!==false)throw new Error('Unexpected registration response');text('profile-status','Offline policy registered: '+value.profile.target_id);registered=true;});if(registered)await connect();});
 $('connected-cancel').addEventListener('click',async()=>{if(!lastConnectedJob?.job_id||connectedPolling)return;connectedPolling=true;connectedControls();try{connectedDisplay(await connectedRequest('POST',{job_id:lastConnectedJob.job_id},'/api/v1/connected/cancel'));}catch(e){text('connected-status',e.message);}finally{connectedPolling=false;controls();}});
 $('connected-export').addEventListener('click',()=>{if(lastConnectedJob?.job_id&&!connectedRunning)download('sentinelgate-job-'+lastConnectedJob.job_id+'.json',lastConnectedJob);});
-async function revealWorkspace(){$('login-screen').hidden=true;$('workspace-navigation').hidden=false;$('workspace-shell').hidden=false;$('signout').hidden=!workspaceToken;text('session-label',workspaceToken?'Local session unlocked':'Unauthenticated local API');if(connectedEnabled){await loadProviders();await connectedRefresh();}await connect();}
+$('connected-provider').addEventListener('change',()=>rememberSelection('provider',$('connected-provider').selectedOptions?.[0]?.textContent||''));
+async function revealWorkspace(){$('login-screen').hidden=true;$('workspace-navigation').hidden=false;$('workspace-shell').hidden=false;routeWorkflow();$('signout').hidden=!workspaceToken;text('session-label',workspaceToken?'Local session unlocked':'Unauthenticated local API');if(connectedEnabled){await loadProviders();await connectedRefresh();}await connect();if(online&&audit&&!activeRun&&!reportRun){const id=savedSelection().report;if(typeof id==="string"&&validRun(id)){await action("report-status",async()=>{reportRun=id;$("run-id").value=id;await loadReport();if(reportData)text("run-status","Viewing saved journal (read only): "+id);});}}if(workspaceToken)await refreshBackendStatus();}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();$('login-submit').disabled=true;workspaceToken=$('connected-token').value.trim();try{const result=loginRequired?await request('/api/v1/workspace/session'):await connectedRequest('GET',undefined,'/api/v1/connected/providers');if(loginRequired&&result.authenticated!==true)throw new Error('Authentication failed');$('connected-token').value='';await revealWorkspace();}catch(e){workspaceToken='';$('connected-token').value='';text('login-status','Unable to unlock: '+e.message);$('connected-token').focus();}finally{$('login-submit').disabled=false;}});
 $('signout').addEventListener('click',()=>{workspaceToken='';location.reload();});
-async function discover(){try{const a=await fetch('/api/v1/workspace/capability',{cache:'no-store'});if(a.ok){const cap=await a.json();loginRequired=cap.login_required===true;}else if(a.status!==404)throw new Error('Workspace discovery unavailable');const r=await fetch('/api/v1/connected/capability',{cache:'no-store'});if(r.ok){const cap=await r.json();if(cap.enabled===true){connectedEnabled=true;registrationEnabled=cap.registration_enabled===true;$('register-profile').hidden=!registrationEnabled;$('connected-panel').hidden=false;}}else if(r.status!==404)throw new Error('Provider discovery unavailable');if(loginRequired||connectedEnabled){$('login-form').hidden=false;text('login-status','Enter the current terminal token to begin.');$('connected-token').focus();}else await revealWorkspace();}catch(e){text('login-status',e.message+' · Reload this page to retry.');}}
+async function discover(){try{const a=await fetch('/api/v1/workspace/capability',{cache:'no-store'});if(a.ok){const cap=await a.json();loginRequired=cap.login_required===true;}else if(a.status!==404)throw new Error('Workspace discovery unavailable');const r=await fetch('/api/v1/connected/capability',{cache:'no-store'});if(r.ok){const cap=await r.json();if(cap.enabled===true){connectedEnabled=true;registrationEnabled=cap.registration_enabled===true;$('register-profile').hidden=!registrationEnabled;$('connected-panel').hidden=false;$('workflow-job').hidden=false;$('workflow-connected-advanced').hidden=false;}}else if(r.status!==404)throw new Error('Provider discovery unavailable');if(loginRequired||connectedEnabled){$('login-form').hidden=false;text('login-status','Enter the current terminal token to begin.');$('connected-token').focus();}else await revealWorkspace();}catch(e){text('login-status',e.message+' · Reload this page to retry.');}}
 // Browser-only review of existing managed audit records. Never authorize or dispatch.
 const managedDigest=value=>typeof value==='string'&&value.length===64&&/^[0-9a-f]{64}$/.test(value);
 function managedAssociation(row,report){
@@ -600,7 +692,119 @@ $('managed-clear').addEventListener('click',()=>{
   $('managed-files').value='';text('managed-status','No imported records.');displayManagedReview(null);
 });
 
+
+// Metadata-only review of the trusted local filesystem catalog. This does not
+// attach or execute a proposal, and a snapshot never establishes authenticity.
+let observationCatalog=null, observationLoading=false, backendSnapshot=null;
+function observationReview(){
+  const report=managedReportSnapshot(reportData,reportRun);
+  if(!observationCatalog||!report)return null;
+  const job=lastConnectedJob;
+  const model=job?.run_id===report.run_id&&job.execution_authorized===false&&typeof job.model==='string'
+    ? {model:job.model,job_id:job.job_id,status:job.status,provenance:'CURRENT_JOB_STATUS_ONLY'}:null;
+  return {version:1,execution_authorized:false,provenance:'LOCAL_MANAGED_AUDIT_UNVERIFIED',
+    report,model,record_count:observationCatalog.records.length,bounded:observationCatalog.bounded,
+    records:observationCatalog.records.map(row=>({...row,association:row.target_id!==report.target_id?'TARGET_MISMATCH':managedAssociation(row,report)}))};
+}
+function renderObservationReview(){
+  const review=observationReview(), table=$('obs-table');table.replaceChildren();
+  $('obs-export').disabled=!review;
+  const job=lastConnectedJob;
+  text('obs-model',job?.run_id===reportRun&&job.execution_authorized===false&&typeof job.model==='string'
+    ? 'Current model job: '+job.model+' · '+job.status+' (not per-row attribution).'
+    :'Model attribution unavailable for this report.');
+  const rows=review?.records||(observationCatalog?.records||[]).map(row=>({...row,association:'NO_REPORT'}));
+  const current=rows.filter(row=>row.association==='MATCHING_RECORDED_DECISION');
+  const historical=rows.filter(row=>row.association!=='MATCHING_RECORDED_DECISION');
+  const selected=$('obs-view').value==='history'?historical:current;
+  text('obs-view-status',!observationCatalog?'Refresh observations to load records.':current.length+' exact decision matches (unverified) · '+historical.length+' historical / unrelated records. '+(!review?'Load a saved report for comparison.':!current.length?'No matches to the selected report.':''));
+  for(const row of selected){
+    const tr=document.createElement('tr');
+    for(const value of [row.target_id+' / '+row.proposal_id,row.status,
+      row.status==='EXECUTED'?'Reported HTTP '+row.reported_status_code+' · '+row.reported_response_length+' bytes':row.failed_stage,
+      row.association||'NO_REPORT']){
+      const td=document.createElement('td');td.textContent=value||'—';tr.append(td);
+    }
+    table.append(tr);
+  }
+}
+async function refreshObservationCatalog(){
+  if(observationLoading)return;
+  observationLoading=true;observationCatalog=null;$('obs-refresh').disabled=true;renderObservationReview();
+  try{
+    const value=await request('/api/v1/workspace/managed-observations');
+    if(value.version!==1||value.execution_authorized!==false||value.provenance!=='LOCAL_MANAGED_AUDIT_UNVERIFIED'||
+      !Array.isArray(value.records)||value.records.length>24||value.record_count!==value.records.length||
+      typeof value.bounded!=='boolean'||!value.records.every(row=>row&&row.provenance===value.provenance&&
+        typeof row.target_id==='string'&&typeof row.proposal_id==='string'&&
+        ['EXECUTED','REJECTED','EXECUTION_FAILED'].includes(row.status)))throw new Error('Invalid local audit catalog');
+    observationCatalog=value;
+    text('obs-status',value.record_count+' recent managed audit records (unverified)'+(value.bounded?' · bounded selection':'')+'.');
+  }catch(e){text('obs-status','Local managed audit review unavailable: '+e.message);}
+  finally{observationLoading=false;$('obs-refresh').disabled=false;renderObservationReview();}
+}
+function renderBackendStatus(){
+  if(!backendSnapshot)return;
+  if(backendSnapshot.status==='REPORTED_HEALTHY')text('backend-status','Managed backend reports healthy · '+backendSnapshot.target_id+
+    (policy&&policy.target_id!==backendSnapshot.target_id?' · Different engagement; do not associate observations.':''));
+  else text('backend-status','Managed backend unavailable. Start the existing local Docker services if needed.');
+}
+async function refreshBackendStatus(){
+  const button=$('backend-refresh');button.disabled=true;backendSnapshot=null;
+  try{
+    const value=await request('/api/v1/workspace/managed-status');
+    if(value.execution_authorized!==false||!['REPORTED_HEALTHY','UNAVAILABLE'].includes(value.status)||
+       (value.status==='REPORTED_HEALTHY'&&typeof value.target_id!=='string'))throw new Error('Invalid health response');
+    backendSnapshot=value;renderBackendStatus();
+  }catch(e){text('backend-status','Managed backend status unavailable: '+e.message);}
+  finally{button.disabled=false;}
+}
+$('backend-refresh').addEventListener('click',refreshBackendStatus);
+$('obs-view').addEventListener('change',renderObservationReview);
+$('obs-refresh').addEventListener('click',refreshObservationCatalog);
+$('obs-export').addEventListener('click',()=>{
+  const review=observationReview();
+  if(review)download('sentinelgate-combined-review-'+review.report.run_id+'.json',{
+    version:1,execution_authorized:false,offline_report:reportData,managed_review:review,
+    interpretation:'Offline decisions and separately stored, unverified managed audit metadata. Not confirmed findings or execution authorization.'});
+});
+
+const workflowRoutes={
+  'assessment-dashboard':'website',engagements:'website',
+  'connected-panel':'model',integration:'model',
+  'dashboard-launch':'review',reports:'reporter',
+  'evaluate-panel':'tools','managed-evidence':'evidence'
+};
+const workflowHashes={website:'assessment-dashboard',model:'connected-panel',review:'dashboard-launch',reporter:'reports',tools:'evaluate-panel',evidence:'managed-evidence'};
+function renderWorkflow(page,focus=false){
+  if(!Object.hasOwn(workflowHashes,page))page='website';
+  for(const el of document.querySelectorAll('[data-page]'))el.hidden=el.dataset.page!==page;
+  for(const link of document.querySelectorAll('[data-workflow]')){
+    if(link.dataset.workflow===page)link.setAttribute('aria-current','step');else link.removeAttribute('aria-current');
+  }
+  if(page==='tools')setManual(true);
+  if(focus){const heading=$('page-'+page).querySelector('.workflow-heading');heading.focus({preventScroll:true});window.scrollTo(0,0);}
+}
+function navigateWorkflow(page){
+  if(!Object.hasOwn(workflowHashes,page))return;
+  if(location.hash!=='#'+workflowHashes[page])historyPushWorkflow(workflowHashes[page]);
+  renderWorkflow(page,true);
+}
+function historyPushWorkflow(hash){window.history.pushState(null,'','#'+hash);}
+function routeWorkflow(){renderWorkflow(workflowRoutes[location.hash.slice(1)]||'website',!$('workspace-shell').hidden);}
+// Handle same-page links without scrolling to hidden panels or dispatching an assessment.
+document.addEventListener('click',event=>{
+  const link=event.target.closest('a[href^="#"]');
+  if(!link||event.defaultPrevented||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||event.button!==0)return;
+  const target=link.getAttribute('href').slice(1),page=workflowRoutes[target];
+  if(!page)return;
+  event.preventDefault();navigateWorkflow(page);
+  if(target==='engagements'||target==='integration')$(target).scrollIntoView({block:'start'});
+});
+window.addEventListener('popstate',routeWorkflow);
+window.addEventListener('hashchange',routeWorkflow);
 initPreferences();
+routeWorkflow();
 discover();
 setInterval(()=>{connectedControls();if(connectedRunning)connectedRefresh();},2000);
 setInterval(()=>{if(online&&!busy&&activeRun&&audit)action('report-status',loadReport);},5000);controls();

@@ -3038,7 +3038,9 @@ def test_sg_workbench_profile_validation_is_not_registration(tmp_path, monkeypat
     assert 'Sblocca area di lavoro' in SCRIPT and 'Guida rapida' in SCRIPT
     assert 'helpTopics' in SCRIPT and 'aria-describedby' in SCRIPT
     assert 'data-theme="dark"' in STYLE
-    assert 'localStorage' not in SCRIPT and 'sessionStorage' not in SCRIPT
+    assert SCRIPT.count('localStorage.setItem(') == 1
+    assert 'localStorage.setItem(selectionKey,JSON.stringify(next))' in SCRIPT
+    assert 'sessionStorage' not in SCRIPT
     assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
 
 
@@ -3102,6 +3104,7 @@ def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
     from reasoning.llm_adapter import normalize_scenario_response
     def evaluate(text, **kw):
         assert kw["run_id"] == run.run_id
+        assert kw["context_digest"] == run.describe()["context_digest"]
         normalized = normalize_scenario_response(text)
         proposal = normalized.pop("proposal")
         result = dict(normalized, decision_result=None, execution_authorized=False)
@@ -3132,12 +3135,32 @@ def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
         altered.write_text("\n".join(json.dumps(row) for row in changed) + "\n", encoding="utf-8")
         with pytest.raises(ValueError):
             verify_connected_report(altered)
+    assert records[1]["gate_result"]["locally_reproduced"] is True
+    assert records[2]["gate_result"]["locally_reproduced"] is True
+    assert records[3]["gate_result"]["locally_reproduced"] is False
     assert records[1]["provenance"] == "LIVE_PROVIDER_RESPONSE" and records[1]["provider_identity"]["reported_model"] == "reported-model"
     assert json.loads(calls[1]["messages"][1]["content"])["previous_gate_feedback"]["decision"] == "DENY"
     assert closed == [True] and "test-credential-never-persisted-9345" not in out.read_text(encoding="utf-8")
     with pytest.raises(FileExistsError):
         connect.run_connected(**options)
     assert len(calls) == 3
+    # An inconsistent returned verdict is not counted or sent back to the model.
+    responses = []
+    def model_once(*args):
+        responses.append(True)
+        return json.dumps(base), {"requested_model": "model-test"}
+    def mismatched(text, **kw):
+        result = evaluate(text, **kw)
+        result["decision_result"]["rule_code"] = "ALTERED"
+        return result
+    monkeypatch.setattr(connect, "_model_text", model_once)
+    monkeypatch.setattr(connect, "evaluate_response", mismatched)
+    rejected_path = tmp_path / "inconsistent.jsonl"
+    rejected = connect.run_connected(**dict(options, out=rejected_path))
+    assert responses == [True] and not rejected["completed"]
+    assert rejected["counts"]["SERVICE_ERROR"] == 1
+    assert rejected["counts"]["ALLOW"] == rejected["counts"]["DENY"] == 0
+    assert verify_connected_report(rejected_path)["internally_consistent"]
     monkeypatch.setattr(connect, "_run_metadata", lambda *a: {})
     with pytest.raises(ValueError):
         connect.run_connected(**dict(options, out=tmp_path / "wrong.jsonl"))
@@ -3298,8 +3321,10 @@ def test_sg_matrix_records_closed_journals(tmp_path, monkeypatch):
 
     monkeypatch.setattr(matrix, "_local", local)
     monkeypatch.setattr(connect, "_run_metadata", lambda rid, port: local(port, "GET", "/api/v1/runs/" + rid))
-    monkeypatch.setattr(connect, "evaluate_response", lambda text, run_id, port, timeout:
-        local(port, "POST", "/api/v1/runs/" + run_id + "/response", {"text": text}))
+    from sentinelgate import client as sg_client
+    def local_post(route, body, port, timeout, workspace_token):
+        return local(port, "POST", route, json.loads(body)), None
+    monkeypatch.setattr(sg_client, "_local_post", local_post)
     calls = []
     def model_provider(config, *, profile, credential):
         assert credential == "matrix-test-credential-not-a-real-secret-87"
@@ -6777,7 +6802,8 @@ def test_sg_managed_fixture_observation(tmp_path, application_id):
                 authorized=True,
             )
 
-            storage = tmp_path / "observations"
+            audit_root = tmp_path / "audit_logs"
+            storage = audit_root / "20261203_100000_mock-llm_local_fixture"
             repo = EvidenceRepository(storage_dir=str(storage))
             observer = AuditObserver()
 
@@ -6852,6 +6878,21 @@ def test_sg_managed_fixture_observation(tmp_path, application_id):
             assert executed["proposal_metadata"] == approved.report_metadata()
             assert record.timestamp and record.timestamp == executed["timestamp"]
             assert reloaded.get_all_evidences() == events
+
+            # The dashboard consumes the actual managed runtime's audit format,
+            # not a fabricated observation or a model claim.
+            from sentinelgate.workbench import read_managed_observation_catalog
+            catalog = read_managed_observation_catalog(audit_root.resolve())
+            assert catalog["record_count"] == 4
+            assert sorted(row["status"] for row in catalog["records"]) == [
+                "EXECUTED", "REJECTED", "REJECTED", "REJECTED"
+            ]
+            observed = next(row for row in catalog["records"] if row["status"] == "EXECUTED")
+            assert observed["reported_status_code"] == 200
+            assert observed["evidence_id"] == record.evidence_id
+            assert observed["managed_decision_binding"] == executed["managed_decision_binding"]
+            assert "endpoint" not in observed and "execution_result" not in observed
+            assert catalog["execution_authorized"] is False
 
             assert sum(
                 event["event_type"] == "ACTION_EXECUTED"
@@ -7492,7 +7533,9 @@ def test_sg_workspace_login_protects_api_and_clears_public_metadata(tmp_path):
         assert page.status_code == 200 and token not in page.text
         assert 'id="login-screen"' in page.text and 'id="workspace-shell" hidden' in page.text
         assert page.text.count('id="connected-token"') == 1
-        assert 'localStorage' not in page.text and 'sessionStorage' not in page.text
+        assert page.text.count('localStorage.setItem(') == 1
+        assert 'localStorage.setItem(selectionKey,JSON.stringify(next))' in page.text
+        assert 'sessionStorage' not in page.text
         assert client.get('/health').status_code == 200
         assert client.get('/api/v1/workspace/capability').json() == {'login_required': True}
         assert client.get('/api/v1/connected/capability').status_code == 404
@@ -7547,9 +7590,10 @@ def test_sg_connected_runner_workspace_auth_is_local_only(tmp_path, monkeypatch)
     from reasoning.llm_adapter import normalize_scenario_response
     def evaluate(text, **kw):
         assert kw['workspace_token'] == token
+        assert kw['context_digest'] == run.describe()['context_digest']
         proposal = normalize_scenario_response(text)['proposal']
         return {'status': 'GATE_DECISION', 'execution_authorized': False,
-                'decision_result': dict(run.evaluate(proposal), context_digest=run.describe()['context_digest'])}
+                'decision_result': run.evaluate_bound(proposal)}
     monkeypatch.setattr(connect, 'evaluate_response', evaluate)
     out = tmp_path / 'primary.jsonl'
     args = dict(profile_path=path, provider_path=config, run_id=run.run_id, port=8001,
@@ -7573,6 +7617,7 @@ def test_sg_desktop_launch_defaults_and_browser_url(tmp_path, monkeypatch):
     assert (tmp_path / 'providers').is_dir()
     assert service.os.environ['SENTINELGATE_MODE'] == 'offline'
     assert '--workspace-login' in calls[0]
+    assert '--managed-backend-status' in calls[0]
     assert '--allow-profile-registration' in calls[0]
     assert '--open-browser' in calls[0]
     assert '--copy-token' not in calls[0]
@@ -8637,3 +8682,266 @@ def test_sg_assessment_report_projection_bounded_and_escaped():
                                   "context_digest": None, "integrity_state": "UNSEALED", "closed": True})
     assert "<img" not in html and "&lt;img src=x&gt;" in html
     assert "Showing 100 of 123" in html
+
+
+def test_sg_dashboard_groups_existing_controls_and_keeps_csp():
+    """The primary page uses one copy of each actual policy/model control."""
+    from html.parser import HTMLParser
+    from collections import Counter
+    import base64
+    import hashlib
+    from sentinelgate.workbench import serve_workbench, MARKUP, SCRIPT
+
+    class Layout(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack, self.ids, self.ancestors = [], [], {}
+
+        def handle_starttag(self, tag, attrs):
+            key = dict(attrs).get("id")
+            if key:
+                self.ids.append(key)
+                self.ancestors[key] = {node for _, node in self.stack if node}
+            if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+                self.stack.append((tag, key))
+
+        def handle_endtag(self, tag):
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    break
+
+    layout = Layout()
+    layout.feed(MARKUP)
+    assert all(n == 1 for n in Counter(layout.ids).values())
+    for page, keys in {
+        "website": ("context", "dashboard-origin", "register-profile"),
+        "model": ("connected-provider", "provider-export", "provider-load-status"),
+        "review": ("dashboard-consent", "dashboard-start", "dashboard-status", "workflow-readiness"),
+        "reporter": ("connected-status", "connected-cancel", "close", "timeline", "run-id", "workflow-job-summary"),
+        "tools": ("connected-start", "evaluate-panel"),
+        "evidence": ("managed-evidence",),
+    }.items():
+        for key in keys:
+            assert "page-" + page in layout.ancestors[key]
+    assert MARKUP.index('id="page-website"') < MARKUP.index('id="page-model"') < MARKUP.index('id="page-review"') < MARKUP.index('id="page-reporter"')
+    assert 'data-page="website"><h1' in MARKUP
+    for page in ("model", "review", "reporter", "tools", "evidence"):
+        assert f'data-page="{page}" hidden' in MARKUP
+    assert SCRIPT.count("navigateWorkflow('reporter')") == 1
+    assert SCRIPT.index("connectedDisplay(job);") < SCRIPT.index("navigateWorkflow('reporter')")
+    assert "window.history.pushState" in SCRIPT
+    assert "window.addEventListener('popstate',routeWorkflow)" in SCRIPT
+    assert 'id="dashboard-start" disabled' in MARKUP
+    assert 'id="dashboard-launch" hidden' in MARKUP
+    assert 'id="dashboard-consent"' in MARKUP
+    assert "No target traffic, exploit execution or automatic follow-up." in MARKUP
+    assert "evaluate-and-execute" not in SCRIPT
+    digest = base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode()
+    assert f"script-src 'sha256-{digest}'" in serve_workbench().headers["content-security-policy"]
+
+
+def test_sg_dashboard_run_matches_reviewed_scope_and_report(sg_run_journal):
+    """Exercise the exact API fields consumed by the new dashboard, without inference."""
+    from sentinelgate.workbench import mount_workbench
+    from uuid import uuid4
+
+    client, profile, _ = sg_run_journal
+    mount_workbench(client.app, lambda: {profile.target_id: profile})
+    policy = client.get("/api/v1/evaluation-contexts/" + profile.target_id).json()
+    contract = policy["assessment_contract"]
+    assert contract["execution_authorized"] is False
+    request_id = uuid4().hex
+    response = client.post("/api/v1/runs", json={"context_id": profile.target_id, "request_id": request_id})
+    assert response.status_code == 201
+    run = response.json()
+    assert run["run_id"] == request_id and run["mode"] == "offline"
+    assert run["target_id"] == policy["target_id"]
+    assert run["policy_digest"] == contract["gate_policy_digest"]
+    assert run["rules_digest"] == contract["rules_digest"]
+    assert run["schema_version"] == contract["proposal_schema_version"]
+    assert run["snapshot_evidence_count"] == run["snapshot_history_count"] == 0
+    path = "/api/v1/runs/" + request_id
+    report = client.get(path + "/report").json()
+    assert report["run_id"] == request_id and report["closed"] is False
+    assert report["context_digest"] == run["context_digest"]
+    assert report["policy_digest"] == run["policy_digest"]
+    assert report["http_observed"] == 0 and report["decision_events"] == 0
+    assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
+    assert client.delete(path).status_code == 200
+
+
+def test_sg_local_managed_catalog_metadata_only_and_bounded(tmp_path):
+    import json
+    from sentinelgate.workbench import read_managed_observation_catalog
+
+    folder = tmp_path / '20261203_100000_live-llm_local_fixture'
+    folder.mkdir()
+    record = {"action_id": "action-1", "proposal_id": "proposal-1", "target_id": "fixture",
+              "status": "EXECUTED", "timestamp": "2026-12-03T10:00:00+00:00",
+              "observed_http_response": True, "evidence_provenance": "HTTP_RESPONSE",
+              "evidence_id": "ev-001", "http_method": "GET", "response_length": 12,
+              "execution_result": {"status_code": 200, "response_length": 12, "response_data": "private-body"},
+              "endpoint": "/private-path", "payload_sent": "private-payload",
+              "managed_decision_binding": {"version": 1, "proposal_digest": "a" * 64,
+                  "execution_context_digest": "b" * 64, "decision": "ALLOW"}}
+    for i in range(30):
+        (folder / f'evidence_{i:02}.json').write_text(json.dumps(record), encoding='utf-8')
+    testfolder = tmp_path / '20261203_110000_pytest_fixture'
+    testfolder.mkdir()
+    (testfolder / 'evidence_99.json').write_text(json.dumps(dict(record, target_id='test-only')), encoding='utf-8')
+    (folder / 'evidence_99.json').write_text('{', encoding='utf-8')
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*.json')}
+    snapshot = read_managed_observation_catalog(tmp_path.resolve())
+    assert snapshot['record_count'] == 24 and snapshot['bounded']
+    assert snapshot['invalid_files'] == 1 and snapshot['execution_authorized'] is False
+    assert all(r['reported_status_code'] == 200 and r['target_id'] == 'fixture' for r in snapshot['records'])
+    assert all(r['provenance'] == 'LOCAL_MANAGED_AUDIT_UNVERIFIED' for r in snapshot['records'])
+    exported = json.dumps(snapshot)
+    assert all(secret not in exported for secret in ('private-body', 'private-path', 'private-payload', 'test-only'))
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob('*.json')}
+
+
+def test_sg_local_managed_catalog_requires_session_and_rejects_bad_records(tmp_path):
+    import json
+    import os
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.workbench import mount_managed_observation_catalog
+    from sentinelgate.workspace_auth import mount_workspace_login
+
+    folder = tmp_path / '20261203_100000_mock-llm_fixture'
+    folder.mkdir()
+    valid = dict(action_id='a', proposal_id='p', target_id='fixture', status='REJECTED',
+                 timestamp='2026-12-03T10:00:00+00:00', failed_stage='SyntacticSanityFilter',
+                 observed_http_response=False, evidence_provenance='NONE')
+    (folder / 'evidence_01.json').write_text(json.dumps(valid), encoding='utf-8')
+    for i, record in enumerate([dict(valid, observed_http_response=True), dict(valid, evidence_id='ev-001'),
+                                dict(valid, timestamp='bad'), dict(valid, target_id='unsafe\nvalue'),
+                                dict(valid, managed_decision_binding={'version': 1, 'decision': 'ALLOW'})]):
+        (folder / f'evidence_bad_{i}.json').write_text(json.dumps(record), encoding='utf-8')
+    outside = tmp_path / 'outside.json'
+    outside.write_text(json.dumps(dict(valid, target_id='outside')), encoding='utf-8')
+    try:
+        os.link(outside, folder / 'evidence_hardlink.json')
+    except OSError:
+        pass
+    try:
+        (folder / 'evidence_link.json').symlink_to(outside)
+    except OSError:
+        pass
+    app = FastAPI()
+    mount_managed_observation_catalog(app, tmp_path.resolve())
+    token = 'a' * 43
+    mount_workspace_login(app, port=8001, token=token)
+    client = TestClient(app, base_url='http://127.0.0.1:8001')
+    path = '/api/v1/workspace/managed-observations'
+    assert client.get(path).status_code == 403
+    headers = {'X-SG-Connected-Token': token}
+    result = client.get(path, headers=headers)
+    assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
+    assert result.json()['record_count'] == 1
+    assert result.json()['records'][0]['status'] == 'REJECTED'
+    assert client.post(path, headers=headers, json={}).status_code == 405
+    assert client.post('/api/v1/evaluate-and-execute', headers=headers, json={}).status_code == 404
+    assert client.get(path, headers={**headers, 'Origin': 'http://other.invalid'}).status_code == 403
+
+
+def test_sg_local_managed_catalog_reporter_does_not_dispatch():
+    from sentinelgate.workbench import MARKUP, SCRIPT
+    assert MARKUP.count('id="observation-panel"') == 1
+    assert MARKUP.index('id="page-reporter"') < MARKUP.index('id="observation-panel"') < MARKUP.index('id="page-tools"')
+    assert 'http://127.0.0.1:8000/' not in MARKUP
+    assert 'id="backend-refresh"' in MARKUP and 'id="obs-view"' in MARKUP
+    assert "request('/api/v1/workspace/managed-status')" in SCRIPT
+    assert 'MATCHING_RECORDED_DECISION' in SCRIPT
+    assert 'rememberSelection("report",id)' in SCRIPT
+    assert "request('/api/v1/workspace/managed-observations')" in SCRIPT
+    assert 'offline_report:reportData,managed_review:review' in SCRIPT
+    assert 'managedAssociation(row,report)' in SCRIPT
+    assert 'evaluate-and-execute' not in SCRIPT
+    assert 'autonomous-turn' not in SCRIPT
+
+
+
+def test_sg_managed_backend_health_is_fixed_bounded_and_authenticated(monkeypatch):
+    import http.client
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.workbench import mount_managed_backend_status
+    from sentinelgate.workspace_auth import mount_workspace_login
+
+    calls = []
+    class Response:
+        status = 200
+        raw = b'{"status":"healthy","module":"SentinelGate Core","target_id":"juice-shop-local","secret":"private"}'
+        def read(self, n):
+            assert n == 8193
+            return self.raw[:n]
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert (host, port, timeout) == ("127.0.0.1", 8000, 2)
+        def request(self, method, path, headers):
+            assert (method, path) == ("GET", "/health")
+            assert set(headers) == {"Accept", "Connection"}
+            calls.append(path)
+        def getresponse(self): return Response()
+        def close(self): pass
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    app = FastAPI()
+    mount_managed_backend_status(app)
+    mount_workspace_login(app, port=8001, token="a" * 43)
+    client = TestClient(app, base_url="http://127.0.0.1:8001")
+    path = "/api/v1/workspace/managed-status"
+    assert client.get(path).status_code == 403 and not calls
+    headers = {"X-SG-Connected-Token": "a" * 43}
+    response = client.get(path, headers=headers)
+    assert response.json() == {"status":"REPORTED_HEALTHY", "target_id":"juice-shop-local", "execution_authorized":False}
+    assert response.headers["cache-control"] == "no-store"
+    assert client.post(path, headers=headers).status_code == 405
+    assert len(calls) == 1
+    Response.status = 302
+    assert client.get(path, headers=headers).json()["status"] == "UNAVAILABLE"
+    Response.status = 200
+    Response.raw = b"x" * 8193
+    assert client.get(path, headers=headers).json()["status"] == "UNAVAILABLE"
+    Response.raw = b"[]"
+    assert client.get(path, headers=headers).json()["status"] == "UNAVAILABLE"
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("drift", ["context_digest", "policy_digest", "proposal_digest",
+                                    "rule_code", "trace", "authorization", "observation", "missing"])
+def test_sg_connected_runner_rejects_unverified_outcome(drift, tmp_path):
+    import json
+    from contracts.schemas import load_target_profile
+    from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
+    from reasoning.llm_adapter import normalize_scenario_response
+    from sentinelgate.connect import _verified_outcome
+
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps({"version": 1, "target_id": "verify-lab", "authorized": True,
+        "base_url": "https://verify.invalid", "allowed_origins": ["https://verify.invalid"],
+        "allowed_methods": ["GET"], "max_payload_length": 512}), encoding="utf-8")
+    run = OfflineEvaluationRun(EvaluationSnapshot(load_target_profile(path)))
+    raw = json.dumps({"proposal_id": "verify-1", "action_type": "RECON", "target_id": "verify-lab",
+                      "target_url": "https://verify.invalid/", "http_method": "GET"})
+    proposal = normalize_scenario_response(raw)["proposal"]
+    result = {"status": "GATE_DECISION", "execution_authorized": False,
+              "decision_result": run.evaluate_bound(proposal)}
+    assert _verified_outcome(raw, result, run)["locally_reproduced"] is True
+    if drift == "authorization":
+        result["execution_authorized"] = True
+    elif drift == "observation":
+        result["observed_http_response"] = True
+    elif drift == "missing":
+        result.update(status="ABSTAIN", decision_result=None)
+    elif drift == "trace":
+        result["decision_result"]["trace"][0]["passed"] = False
+    else:
+        result["decision_result"][drift] = "altered"
+    rejected = _verified_outcome(raw, result, run)
+    assert rejected["status"] == "SERVICE_ERROR"
+    assert rejected["decision_result"] is None
+    assert rejected["execution_authorized"] is rejected["locally_reproduced"] is False
+    assert _verified_outcome("not JSON", result, run)["status"] == "SERVICE_ERROR"
