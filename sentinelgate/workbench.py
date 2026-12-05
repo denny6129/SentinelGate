@@ -234,6 +234,8 @@ def mount_managed_observation_catalog(app, directory):
     """Mount only in the authenticated desktop service, never in the base API."""
     from fastapi.responses import JSONResponse
 
+    app.state.managed_report_directory = directory
+
     @app.get("/api/v1/workspace/managed-observations")
     def local_managed_observations():
         try:

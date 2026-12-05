@@ -328,6 +328,19 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
             runs[run_id] = (run, journal)
         return run.describe()
 
+    @application.get(root + "/catalog")
+    def saved_report_catalog():
+        from fastapi.responses import JSONResponse
+        from reporting.session_catalog import list_offline_report_candidates
+        if audit_root is None:
+            raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"})
+        with lock:
+            try:
+                value = list_offline_report_candidates(audit_root)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(503, detail={"code": "REPORT_CATALOG_UNAVAILABLE"}) from exc
+        return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
     @application.get(root + "/{run_id}/report")
     def get_run_report(run_id: str):
         from reporting.session_catalog import read_offline_run_report
@@ -342,6 +355,29 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
                 raise HTTPException(404, detail={"code": "RUN_JOURNAL_NOT_FOUND"}) from exc
             except (OSError, ValueError) as exc:
                 raise HTTPException(409, detail={"code": "INVALID_RUN_JOURNAL"}) from exc
+
+    @application.get(root + "/{run_id}/assessment-package")
+    def assessment_package(run_id: str, format: str = "json"):
+        from fastapi.responses import HTMLResponse, JSONResponse
+        from reporting.assessment_report import build_assessment_package, render_assessment_html
+        from sentinelgate.workbench import read_managed_observation_catalog
+        if format not in ("json", "html"):
+            raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
+        report = get_run_report(run_id)
+        directory = getattr(application.state, "managed_report_directory", None)
+        catalog = None
+        if directory is not None:
+            try:
+                catalog = read_managed_observation_catalog(directory)
+            except (OSError, RuntimeError, ValueError):
+                pass  # An unavailable independent snapshot never erases a journal.
+        package = build_assessment_package(report, catalog)
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if format == "json":
+            return JSONResponse(package, headers=headers)
+        headers.update({"Content-Disposition": f'attachment; filename="sentinelgate-assessment-{run_id}.html"',
+                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
+        return HTMLResponse(render_assessment_html(report, package=package), headers=headers)
 
     @application.get(root + "/{run_id}")
     def get_run(run_id: str):
@@ -479,16 +515,33 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
         from reasoning.llm_adapter import normalize_scenario_response
 
         with lock:
-            lookup(run_id)
-            if (not isinstance(body, dict) or set(body) != {"text"}
-                    or not isinstance(body["text"], str)):
+            run, journal = lookup(run_id)
+            if (not isinstance(body, dict)
+                    or set(body) not in ({"text"}, {"text", "context_digest"})
+                    or (not isinstance(body["text"], str)
+                        and not (body["text"] is None and "context_digest" in body))):
                 raise HTTPException(400, detail={"code": "INVALID_RESPONSE_ENVELOPE"})
+            pinned = "context_digest" in body
+            metadata = run.describe()
+            if pinned:
+                if (type(body["context_digest"]) is not str
+                        or body["context_digest"] != metadata["context_digest"]):
+                    raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+                if journal is None or audit_root is None:
+                    raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
             result = normalize_scenario_response(body["text"])
             proposal = result.pop("proposal")
             result.update(decision_result=None, execution_authorized=False)
             if proposal is not None:
-                result["decision_result"] = evaluate_run(
-                    run_id, {"proposal": proposal.to_external_dict()}
-                )
+                envelope = {"proposal": proposal.to_external_dict()}
+                if pinned:
+                    envelope["context_digest"] = metadata["context_digest"]
+                result["decision_result"] = evaluate_run(run_id, envelope)
                 result["status"] = "GATE_DECISION"
+            elif pinned:
+                # Record only normalized outcome metadata, never raw model text.
+                persist(journal, run, "RUN_INPUT", context_digest=metadata["context_digest"],
+                        input_outcome={key: result[key] for key in ("status", "reason_code", "error")})
+                result.update(recorded_response=True, run_id=run_id,
+                              context_digest=metadata["context_digest"])
             return result

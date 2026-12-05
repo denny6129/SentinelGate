@@ -73,7 +73,23 @@ def evaluate_response(text, *, context_id=None, run_id=None, port=8000, timeout=
     proposal = result.pop("proposal")
     result.update(decision_result=None, execution_authorized=False)
     if proposal is None:
-        return result
+        if context_digest is None:
+            return result  # Legacy local normalization; no journal claim.
+        # A pinned submission is not complete until the server records the
+        # independently normalized non-proposal. Never retry ambiguous writes.
+        body = json.dumps({"text": text, "context_digest": context_digest},
+                          ensure_ascii=True, allow_nan=False).encode("ascii")
+        if len(body) > _LIMIT:
+            return dict(result, status="SERVICE_ERROR", error="UNRECORDED_RESPONSE_TOO_LARGE")
+        recorded, error = _local_post(f"/api/v1/runs/{run_id}/response", body, port, timeout, workspace_token)
+        if error is not None:
+            return dict(result, **error)
+        expected = dict(result, recorded_response=True, run_id=run_id, context_digest=context_digest)
+        if (type(recorded) is not dict or recorded != expected
+                or recorded.get("recorded_response") is not True
+                or recorded.get("execution_authorized") is not False):
+            return dict(result, status="SERVICE_ERROR", error="INVALID_GATE_RESPONSE")
+        return recorded
 
     try:
         envelope = {"proposal": proposal.to_external_dict()}
@@ -283,8 +299,12 @@ class AssessmentSession:
         normalized = normalize_scenario_response(text)
         proposal = normalized.pop("proposal")
         if proposal is None:
-            return self._result(**normalized, decision_result=None, review_result=None,
-                                locally_reproduced=False)
+            result = evaluate_response(text, run_id=self._run.run_id,
+                                       context_digest=self.metadata["context_digest"],
+                                       port=self._port, timeout=self._timeout, workspace_token=self._token)
+            if result["status"] == "SERVICE_ERROR":
+                self._uncertain = True
+            return self._result(**result, review_result=None, locally_reproduced=False)
         # The local gate must be able to reproduce the pinned context before
         # submission. A model never controls the chosen run or local options.
         try:

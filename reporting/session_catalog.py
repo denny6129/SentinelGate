@@ -148,7 +148,7 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         raise ValueError("Unsafe run directory")
 
     metadata = context = None
-    decisions, batches, report_events = [], [], []
+    decisions, batches, inputs, report_events = [], [], [], []
     closed = 0
     targets = set()
     total_bytes = 0
@@ -198,6 +198,9 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
             report_events.append(event)
         elif status == "RUN_BATCH":
             batches.append(event.get("batch_result"))
+            report_events.append(event)
+        elif status == "RUN_INPUT":
+            inputs.append(event)
             report_events.append(event)
         elif status == "RUN_CLOSED":
             closed += 1
@@ -295,6 +298,25 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         for key in errors:
             errors[key] += actual[key]
 
+    # Pinned non-proposals are journaled separately from gate decisions.
+    from reasoning.llm_adapter import _SCENARIO_ABSTENTION_CODES
+    input_counts = dict.fromkeys(("ABSTAIN", "NO_RESPONSE", "DECODE_ERROR", "VALIDATION_ERROR"), 0)
+    for event in inputs:
+        item = event.get("input_outcome")
+        if (context is None or event.get("context_digest") != metadata.get("context_digest")
+                or type(item) is not dict or set(item) != {"status", "reason_code", "error"}
+                or type(item["status"]) is not str or item["status"] not in input_counts):
+            raise ValueError("Invalid recorded response outcome")
+        status, reason, error = item["status"], item["reason_code"], item["error"]
+        if ((status == "ABSTAIN" and (type(reason) is not str or reason not in _SCENARIO_ABSTENTION_CODES))
+                or (status != "ABSTAIN" and reason is not None)
+                or (status in errors and (type(error) is not str or not re.fullmatch(r"[A-Z_]{1,64}", error)))
+                or (status not in errors and error is not None)):
+            raise ValueError("Invalid recorded response detail")
+        input_counts[status] += 1
+        if status in errors:
+            errors[status] += 1
+
     integrity = verify_audit_directory(folder)
 
     report = {
@@ -308,6 +330,7 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         "legacy_direct_decisions": len(decisions) - len(bindings),
         "batch_events": len(batches), "input_error_counts": errors,
         "batch_attributions": batch_attributions,
+        "response_outcome_counts": input_counts,
         "http_observed": 0,
         "integrity_state": integrity["state"],
         "signature_valid": integrity["signature_valid"],
@@ -315,6 +338,32 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
     from reporting.assessment_report import build_assessment_overview
     report["assessment_overview"] = build_assessment_overview(report_events)
     return report, metadata, context
+
+
+def list_offline_report_candidates(audit_root):
+    """Bounded directory index, not journal validation or a lifecycle operation."""
+    import os
+    from heapq import nlargest
+
+    root = Path(audit_root)
+    if root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError("Unsafe audit root")
+    candidates = []
+    with os.scandir(root) as entries:
+        for number, item in enumerate(entries):
+            if number >= 4096:
+                raise ValueError("Saved report directory limit exceeded")
+            if re.fullmatch(r"[0-9a-f]{32}", item.name) is None:
+                continue
+            path = Path(item.path)
+            if not item.is_dir(follow_symlinks=False) or path.resolve(strict=True) != path:
+                continue
+            candidates.append((item.stat(follow_symlinks=False).st_mtime_ns, item.name))
+    recent = nlargest(100, candidates)
+    return {"version": 1, "execution_authorized": False,
+            "total_candidates": len(candidates), "truncated": len(candidates) > len(recent),
+            "run_ids": [name for _, name in recent],
+            "interpretation": "Directory candidates in modification order; open a report to validate its journal."}
 
 
 def read_offline_run_report(audit_root, run_id):

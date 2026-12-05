@@ -214,3 +214,14 @@ remain distinct from evaluated proposals. Local reproduction is a consistency
 check, not authentication of the provider, evidence of execution, or a security
 finding. External integrations still must route all proposed actions through the
 gate and prevent direct model access to target execution.
+
+
+### Accounting for pinned model submissions
+
+The persistent `AssessmentSession` and connected runner record both gate decisions and normalized non-proposal outcomes. For direct HTTP integrations, use `POST /api/v1/runs/{run_id}/response` with `text` and the operator-pinned `context_digest`. A null or empty text represents no response. A successful pinned non-proposal acknowledgement includes `recorded_response: true`, the run ID and context digest. Unpinned legacy requests continue to record valid decisions as before, but do not journal non-proposals. The journal stores normalized status, reason and error codes, not raw non-proposal text; the connected runner retains its separate private response evidence. `response_outcome_counts` distinguishes these records, and `input_error_counts` includes both batch and pinned response input errors. Transport failures and inputs rejected before admission are not guaranteed to have a journal record; reconcile ambiguous writes rather than retrying. These records are not executed actions or confirmed findings.
+
+### Assessment packages and saved reports
+
+In Reporter, list saved reports and select an existing run without restoring it. The bounded index only lists candidate IDs; opening validates the journal. Close an active run before selecting another report. Coverage tables count every recorded decision, including rows outside the visible timeline. Missing trace steps are not passes; declared weakness categories are not demonstrated vulnerabilities.
+
+Download the assessment package in JSON or static HTML. It contains the validated journal projection, aggregate coverage, exact target/proposal/decision matches from the optional independent local audit snapshot, and counts of unrelated records. A missing snapshot is reported as unavailable. Matching records remain unverified and do not establish execution in the offline run. Exports never call a model or website, restore a run, write evidence, or authorize execution.

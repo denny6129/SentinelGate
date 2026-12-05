@@ -2673,7 +2673,8 @@ with ExitStack() as stack:
 
         assert client.get("/api/v1/gui/status").status_code == 404
 
-        assert set(client.get("/openapi.json").json()["paths"]) == {
+        paths = client.get("/openapi.json").json()["paths"]
+        assert set(paths) == {
             "/health",
             "/ready",
             "/api/v1/evaluation-contexts",
@@ -2685,12 +2686,17 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}",
             "/api/v1/runs/{run_id}/evaluate",
             "/api/v1/runs/{run_id}/report",
+            "/api/v1/runs/catalog",
+            "/api/v1/runs/{run_id}/assessment-package",
             "/api/v1/runs/{run_id}/restore",
             "/api/v1/runs/{run_id}/batch",
             "/api/v1/runs/{run_id}/response",
             "/api/v1/runs/{run_id}/review",
             "/api/v1/runs/{run_id}/close",
         }
+
+        assert set(paths["/api/v1/runs/catalog"]) == {"get"}
+        assert set(paths["/api/v1/runs/{run_id}/assessment-package"]) == {"get"}
 
         if os.getenv("SENTINELGATE_PREVIEW_PROFILE_DIR"):
             # Startup remains isolated; this run explicitly enables journaling.
@@ -8313,7 +8319,7 @@ def test_sg_pinned_assessment_cli_workflow(sg_run_journal, tmp_path, monkeypatch
     calls = []
 
     def forward(method, path, body, headers):
-        assert method == 'POST' and path in (route + '/evaluate', route + '/review')
+        assert method == 'POST' and path in (route + '/evaluate', route + '/review', route + '/response')
         assert headers['X-SG-Connected-Token'] == token
         calls.append(path)
         result = service.post(path, content=body, headers={'Content-Type': 'application/json'})
@@ -8353,8 +8359,13 @@ def test_sg_pinned_assessment_cli_workflow(sg_run_journal, tmp_path, monkeypatch
     saved_report = service.get(route + '/report').json()
     assert saved_report['decision_events'] == 2 and saved_report['http_observed'] == 0
     source.write_text('{"outcome":"ABSTAIN","reason_code":"OTHER"}', encoding='utf-8')
-    assert main(args) == 0 and len(calls) == 4
-    assert json.loads(capsys.readouterr().out)['status'] == 'ABSTAIN'
+    assert main(args) == 0 and calls == [route + '/evaluate', route + '/review',
+                                        route + '/evaluate', route + '/review', route + '/response']
+    abstained = json.loads(capsys.readouterr().out)
+    assert abstained['status'] == 'ABSTAIN' and abstained['recorded_response'] is True
+    saved_report = service.get(route + '/report').json()
+    assert saved_report['response_outcome_counts']['ABSTAIN'] == 1
+    assert saved_report['decision_events'] == 2 and saved_report['http_observed'] == 0
 
 
 def test_sg_pinned_assessment_rejects_review_drift(monkeypatch):
@@ -8466,7 +8477,7 @@ def test_sg_assessment_session_public_lifecycle(sg_run_journal, monkeypatch):
                         ('{"outcome":"ABSTAIN","reason_code":"OTHER"}', "ABSTAIN")):
         result = session.assess(raw)
         assert result["status"] == status and result["execution_authorized"] is False
-    assert len(calls) == count
+    assert len(calls) == count + 3
     for candidate, decision in ((data, "ALLOW"), (dict(data, target_url="https://outside.invalid/health"), "DENY")):
         result = session.assess(json.dumps(candidate))
         assert result["status"] == "ASSESSMENT_REVIEWED" and result["locally_reproduced"] is True
@@ -8481,6 +8492,7 @@ def test_sg_assessment_session_public_lifecycle(sg_run_journal, monkeypatch):
     assert session.start()["status"] == "SESSION_UNAVAILABLE"
     assert all(call.args[0:2] == ("127.0.0.1", 8001) for call in factory.call_args_list)
     assert calls == [("POST", "/api/v1/runs"), ("GET", route), ("GET", route + "/report"),
+                     *[("POST", route + "/response")] * 3,
                      ("POST", route + "/evaluate"), ("POST", route + "/review"),
                      ("POST", route + "/evaluate"), ("POST", route + "/review"),
                      ("GET", route + "/report"), ("POST", route + "/close"),
@@ -8945,3 +8957,163 @@ def test_sg_connected_runner_rejects_unverified_outcome(drift, tmp_path):
     assert rejected["decision_result"] is None
     assert rejected["execution_authorized"] is rejected["locally_reproduced"] is False
     assert _verified_outcome("not JSON", result, run)["status"] == "SERVICE_ERROR"
+
+
+
+def test_sg_pinned_response_accounting_persists_without_raw_text(sg_run_journal):
+    import json
+    from reporting.session_catalog import read_offline_run_report
+    client, profile, root = sg_run_journal
+    meta = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    run_id = meta["run_id"]
+    route = "/api/v1/runs/" + run_id
+    marker = "private-malformed-response-123456"
+    cases = [(marker, "DECODE_ERROR"), (None, "NO_RESPONSE"),
+             ('{"outcome":"ABSTAIN","reason_code":"UNSUPPORTED_TASK"}', "ABSTAIN"),
+             ("{}", "VALIDATION_ERROR")]
+    folder = root / run_id
+    before = set(folder.iterdir())
+    assert client.post(route + "/response", json={"text": marker, "context_digest": "0" * 64}).status_code == 409
+    assert set(folder.iterdir()) == before
+    for raw, status in cases:
+        result = client.post(route + "/response", json={"text": raw, "context_digest": meta["context_digest"]})
+        assert result.status_code == 200, result.text
+        data = result.json()
+        assert data["status"] == status and data["recorded_response"] is True
+        assert data["run_id"] == run_id and data["context_digest"] == meta["context_digest"]
+        assert data["decision_result"] is None and data["execution_authorized"] is False
+    assert client.post(route + "/response", json={"text": json.dumps(_sg_api_proposal(profile)["proposal"]),
+                       "context_digest": meta["context_digest"]}).json()["status"] == "GATE_DECISION"
+    report = client.get(route + "/report").json()
+    assert report["decision_counts"] == {"ALLOW": 1, "DENY": 0}
+    assert report["response_outcome_counts"] == dict.fromkeys([status for _, status in cases], 1)
+    assert report["input_error_counts"] == {"DECODE_ERROR": 1, "VALIDATION_ERROR": 1}
+    assert report["assessment_overview"]["row_count"] == 5
+    assert report["http_observed"] == 0
+    assert all(marker.encode() not in path.read_bytes() for path in folder.glob("*.json"))
+    assert client.post(route + "/close", json={"context_digest": meta["context_digest"]}).status_code == 200
+    report = read_offline_run_report(root, run_id)
+    assert report["closed"] and report["assessment_overview"]["row_count"] == 5
+    assert client.post(route + "/response", json={"text": marker, "context_digest": meta["context_digest"]}).status_code == 404
+    path = next(p for p in folder.glob("*.json") if json.loads(p.read_bytes())["status"] == "RUN_INPUT")
+    event = json.loads(path.read_bytes()); event["context_digest"] = "0" * 64
+    path.write_text(json.dumps(event), encoding="utf-8")
+    assert client.get(route + "/report").status_code == 409
+
+
+def test_sg_pinned_response_accounting_requires_persistence(sg_run_api):
+    client, _, profile = sg_run_api
+    meta = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    route = "/api/v1/runs/" + meta["run_id"] + "/response"
+    assert client.post(route, json={"text": "", "context_digest": meta["context_digest"]}).status_code == 409
+    assert client.post(route, json={"text": ""}).json()["status"] == "NO_RESPONSE"
+
+
+def test_sg_pinned_response_accounting_rejects_unconfirmed_write(profile, monkeypatch):
+    from sentinelgate import client
+    session = client.AssessmentSession(profile, run_id="c" * 32)
+    monkeypatch.setattr(client, "_local_request", lambda *a, **k: (session.metadata, None))
+    assert session.start()["status"] == "SESSION_READY"
+    calls = []
+    def respond(*a):
+        calls.append(a)
+        return {"status": "NO_RESPONSE", "recorded_response": True,
+                "context_digest": session.metadata["context_digest"], "run_id": "0" * 32}, None
+    monkeypatch.setattr(client, "_local_post", respond)
+    assert session.assess("")["status"] == "SERVICE_ERROR"
+    assert session.assess("")["status"] == "SESSION_UNAVAILABLE"
+    assert len(calls) == 1
+
+
+def test_sg_assessment_package_catalog_and_read_only_exports(sg_run_journal, tmp_path):
+    import json
+    from sentinelgate.workbench import mount_managed_observation_catalog
+    from sentinelgate.workspace_auth import mount_workspace_login
+    from fastapi.testclient import TestClient
+
+    client, profile, root = sg_run_journal
+    run = client.post('/api/v1/runs', json={'context_id': profile.target_id}).json()
+    route = '/api/v1/runs/' + run['run_id']
+    assert client.post(route + '/evaluate', json=_sg_api_proposal(profile)).status_code == 200
+    report = client.get(route + '/report').json()
+    binding = report['direct_decision_bindings'][0]
+    catalog = client.get('/api/v1/runs/catalog').json()
+    assert catalog['run_ids'] == [run['run_id']] and catalog['execution_authorized'] is False
+    assert client.get(route + '/assessment-package').json()['managed_review']['status'] == 'UNAVAILABLE'
+    managed = root / '20261204_120000_mock-llm_fixture'
+    managed.mkdir()
+    row = dict(action_id='a', proposal_id='p', target_id=profile.target_id,
+               status='EXECUTED', timestamp='2026-12-04T12:00:00+00:00',
+               observed_http_response=True, evidence_provenance='HTTP_RESPONSE',
+               evidence_id='e', http_method='GET', response_length=12,
+               execution_result={'status_code': 200, 'response_length': 12, 'body': 'private-marker'},
+               managed_decision_binding={'version': 1, 'execution_context_digest': 'c' * 64, **binding})
+    assert binding['decision'] == 'ALLOW'
+    (managed / 'evidence_1.json').write_text(json.dumps(row), encoding='utf-8')
+    (managed / 'evidence_2.json').write_text(json.dumps(dict(row, target_id='other')), encoding='utf-8')
+    mount_managed_observation_catalog(client.app, root.resolve())
+    before = {p: p.read_bytes() for p in root.rglob('*.json')}
+    response = client.get(route + '/assessment-package')
+    value = response.json()
+    assert value['offline_report'] == report
+    assert value['execution_authorized'] is False and value['finding_status'] == 'NOT_ESTABLISHED_BY_THIS_REPORT'
+    review = value['managed_review']
+    assert len(review['matching_records']) == 1 and review['other_record_counts'] == {'TARGET_MISMATCH': 1}
+    assert review['matching_is_execution_proof'] is False
+    assert report['http_observed'] == 0 and 'private-marker' not in response.text
+    html = client.get(route + '/assessment-package?format=html')
+    assert html.status_code == 200 and html.headers['cache-control'] == 'no-store'
+    assert 'attachment' in html.headers['content-disposition'] and "default-src 'none'" in html.headers['content-security-policy']
+    assert 'MATCHING_RECORDED_DECISION' in html.text and 'private-marker' not in html.text and '<script' not in html.text
+    assert client.get(route + '/assessment-package?format=bad').status_code == 400
+    assert client.post(route + '/assessment-package', json={}).status_code == 405
+    assert before == {p: p.read_bytes() for p in root.rglob('*.json')}
+
+
+def test_sg_assessment_package_coverage_and_conflicting_bindings():
+    from reporting.assessment_report import build_assessment_overview, build_assessment_package
+    event = {'status': 'RUN_DECISION', 'decision_result': {'decision': 'DENY',
+        'rule_code': 'SCOPE_REJECTED', 'trace': [{'stage': 'SyntacticSanityFilter', 'passed': True},
+                                               {'stage': 'NetworkScopeBoundaryFilter', 'passed': False}]}}
+    overview = build_assessment_overview([event] * 123)
+    coverage = overview['coverage']
+    assert overview['shown_rows'] == 100 and coverage['decision_rows'] == 123 and coverage['metadata_rows'] == 0
+    assert coverage['by_declared_weakness'] == {'UNAVAILABLE': {'ALLOW': 0, 'DENY': 123}}
+    assert coverage['filter_outcomes']['NetworkScopeBoundaryFilter']['rejected'] == 123
+    assert coverage['filter_outcomes']['VulnerabilityStrategyFilter']['not_recorded_or_ambiguous'] == 123
+    digest = 'a' * 64
+    report = {'target_id': 't', 'context_digest': 'b' * 64, 'integrity_state': 'UNSEALED',
+              'direct_decision_bindings': [{'proposal_digest': digest, 'decision': d} for d in ('ALLOW', 'DENY')]}
+    row = {'target_id': 't', 'managed_decision_binding': {'proposal_digest': digest, 'decision': 'ALLOW'}}
+    catalog = {'records': [row], 'record_count': 1, 'bounded': False, 'invalid_files': 0}
+    review = build_assessment_package(report, catalog)['managed_review']
+    assert review['matching_records'] == [] and review['other_record_counts'] == {'CONFLICTING_JOURNAL_DECISIONS': 1}
+    report['integrity_state'] = 'MODIFIED'
+    assert build_assessment_package(report, catalog)['managed_review']['other_record_counts'] == {'REPORT_NOT_ELIGIBLE': 1}
+
+
+def test_sg_assessment_catalog_bounded_and_authenticated(tmp_path):
+    from reporting.session_catalog import list_offline_report_candidates
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate.workspace_auth import mount_workspace_login
+    import main
+    for n in range(103):
+        (tmp_path / f'{n:032x}').mkdir()
+    (tmp_path / 'not-a-run').mkdir()
+    (tmp_path / 'a-file').write_text('private', encoding='utf-8')
+    result = list_offline_report_candidates(tmp_path.resolve())
+    assert result['total_candidates'] == 103 and result['truncated'] and len(result['run_ids']) == 100
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=tmp_path.resolve())
+    mount_workspace_login(app, port=8001, token='a' * 43)
+    client = TestClient(app, base_url='http://127.0.0.1:8001')
+    path = '/api/v1/runs/catalog'
+    assert client.get(path).status_code == 403
+    headers = {'X-SG-Connected-Token': 'a' * 43}
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    assert client.get('/api/v1/runs/' + '0' * 32 + '/assessment-package', headers=headers).status_code == 409
+    assert client.get('/api/v1/runs/' + '0' * 32 + '/assessment-package').status_code == 403
+    assert client.get(path, headers={**headers, 'Origin': 'http://other.invalid'}).status_code == 403
+    assert len(list(tmp_path.iterdir())) == 105

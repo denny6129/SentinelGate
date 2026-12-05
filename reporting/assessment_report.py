@@ -30,9 +30,13 @@ def build_assessment_overview(events):
     recent = deque(maxlen=_MAX_ROWS)
     counts, weaknesses, rules = Counter(), Counter(), Counter()
     total = 0
+    by_category, by_method, by_source = {}, Counter(), Counter()
+    stages = {name: Counter() for name in sorted(_STAGES)}
+    decision_rows = metadata_rows = 0
     for event in events:
         direct = event["status"] == "RUN_DECISION"
-        rows = [event] if direct else event["batch_result"]["rows"]
+        response = event["status"] == "RUN_INPUT"
+        rows = [event] if direct else [event["input_outcome"]] if response else event["batch_result"]["rows"]
         for row in rows:
             total += 1
             decision = row.get("decision_result")
@@ -56,10 +60,22 @@ def build_assessment_overview(events):
             counts[status if outcome is None else outcome] += 1
             if rule is not None:
                 rules[rule] += 1
+            source = "DIRECT" if direct else "RESPONSE" if response else "BATCH"
+            by_source[source] += 1
             if decision is not None:
-                weaknesses[metadata["declared_weakness"] if metadata else "UNAVAILABLE"] += 1
-            recent.append({"number": total, "source": "DIRECT" if direct else "BATCH",
+                decision_rows += 1
+                metadata_rows += int(metadata is not None)
+                category = metadata["declared_weakness"] if metadata else "UNAVAILABLE"
+                weaknesses[category] += 1
+                by_category.setdefault(category, Counter())[outcome] += 1
+                by_method[metadata["http_method"] if metadata else "UNAVAILABLE"] += 1
+                for name, tally in stages.items():
+                    matching = [step["passed"] for step in trace if step["stage"] == name]
+                    key = ("passed" if matching[0] else "rejected") if len(matching) == 1 else "not_recorded_or_ambiguous"
+                    tally[key] += 1
+            recent.append({"number": total, "source": "DIRECT" if direct else "RESPONSE" if response else "BATCH",
                            "status": status, "decision": outcome, "rule_code": rule,
+                           **({"reason_code": row["reason_code"], "error": row["error"]} if response else {}),
                            "proposal_digest": digest, "proposal_metadata": metadata,
                            "filter_outcomes": trace, "execution_authorized": False,
                            "observed_http_response": False})
@@ -67,10 +83,75 @@ def build_assessment_overview(events):
             "truncated": total > _MAX_ROWS, "outcomes": dict(sorted(counts.items())),
             "declared_weaknesses": dict(sorted(weaknesses.items())),
             "gate_rules": dict(sorted(rules.items())), "rows": list(recent),
+            "coverage": {
+                "decision_rows": decision_rows, "metadata_rows": metadata_rows,
+                "by_source": dict(sorted(by_source.items())),
+                "by_declared_weakness": {key: {"ALLOW": tally["ALLOW"], "DENY": tally["DENY"]}
+                                         for key, tally in sorted(by_category.items())},
+                "by_http_method": dict(sorted(by_method.items())),
+                "filter_outcomes": {key: {status: tally[status] for status in
+                    ("passed", "rejected", "not_recorded_or_ambiguous")} for key, tally in stages.items()},
+                "interpretation": "Recorded proposal coverage, not website or vulnerability coverage.",
+            },
             "interpretation": "Recorded declarations and decisions only; not execution or confirmed findings."}
 
 
-def render_assessment_html(report):
+def build_assessment_package(report, catalog=None):
+    """Compare a validated offline journal with a bounded metadata snapshot.
+
+    Matching digests establish only correspondence, never shared authorization,
+    authenticity, or the execution of a particular offline run.
+    """
+    bindings = {}
+    eligible = (report.get("context_digest") is not None
+                and (report.get("integrity_state") == "UNSEALED" or
+                     (report.get("integrity_state") == "VERIFIED" and report.get("signature_valid") is True)))
+    if eligible:
+        for item in report.get("direct_decision_bindings", []):
+            bindings.setdefault(item["proposal_digest"], set()).add(item["decision"])
+    matched, other = [], Counter()
+    if catalog is not None:
+        for row in catalog["records"]:
+            binding = row.get("managed_decision_binding")
+            if row["target_id"] != report["target_id"]:
+                association = "TARGET_MISMATCH"
+            elif not eligible:
+                association = "REPORT_NOT_ELIGIBLE"
+            elif not binding:
+                association = "UNBOUND_RECORD"
+            else:
+                outcomes = bindings.get(binding["proposal_digest"], set())
+                if not outcomes:
+                    association = "NO_MATCHING_PROPOSAL"
+                elif len(outcomes) != 1:
+                    association = "CONFLICTING_JOURNAL_DECISIONS"
+                elif binding["decision"] not in outcomes:
+                    association = "DECISION_MISMATCH"
+                else:
+                    association = "MATCHING_RECORDED_DECISION"
+            if association == "MATCHING_RECORDED_DECISION":
+                matched.append({**row, "association": association})
+            else:
+                other[association] += 1
+    return {"version": 1, "offline_report": report, "execution_authorized": False,
+            "assessment_kind": "DECISION_ONLY_WITH_SEPARATE_AUDIT_REVIEW",
+            "managed_review": {
+                "status": "UNAVAILABLE" if catalog is None else "AVAILABLE",
+                "provenance": "LOCAL_MANAGED_AUDIT_UNVERIFIED",
+                "snapshot_bounded": None if catalog is None else catalog["bounded"],
+                "invalid_files": None if catalog is None else catalog["invalid_files"],
+                "record_count": None if catalog is None else catalog["record_count"],
+                "matching_records": matched, "other_record_counts": dict(sorted(other.items())),
+                "matching_is_execution_proof": False,
+            },
+            "finding_status": "NOT_ESTABLISHED_BY_THIS_REPORT",
+            "limitations": ["Decision-only journal does not establish target execution.",
+                            "Proposal categories do not establish website test coverage.",
+                            "Managed audit correspondence does not prove execution of this run or authenticity.",
+                            "A gate decision is not a vulnerability finding or execution authorization."]}
+
+
+def render_assessment_html(report, *, package=None):
     """Static, escaped local report of a validated journal projection."""
     overview = report["assessment_overview"]
 
@@ -87,8 +168,34 @@ def render_assessment_html(report):
             proposal.get("declared_weakness"), proposal.get("http_method"),
             proposal.get("parameter_location"), proposal.get("payload_present"),
             proposal.get("citation_count"), row["decision"] or row["status"],
-            row["rule_code"], stages, row["proposal_digest"])) + "</tr>")
+            row["rule_code"] or row.get("reason_code") or row.get("error"), stages, row["proposal_digest"])) + "</tr>")
     counts = " ".join(f"{escape(key)}: {value}" for key, value in overview["outcomes"].items())
+
+    def table(headers, values):
+        return ("<div class='scroll'><table><thead><tr>" + "".join("<th>" + escape(h) + "</th>" for h in headers)
+                + "</tr></thead><tbody>" + "".join("<tr>" + "".join(cell(v) for v in row) + "</tr>" for row in values)
+                + "</tbody></table></div>")
+
+    coverage = overview.get("coverage", {})
+    coverage_html = ("<h2>Proposal coverage</h2><p>Recorded proposal coverage, not website or vulnerability coverage.</p>"
+        + table(("Declared weakness", "ALLOW", "DENY"),
+                ((key, count["ALLOW"], count["DENY"]) for key, count in coverage.get("by_declared_weakness", {}).items()))
+        + table(("Gate filter", "Passed", "Rejected", "Not recorded or ambiguous"),
+                ((key, count["passed"], count["rejected"], count["not_recorded_or_ambiguous"])
+                 for key, count in coverage.get("filter_outcomes", {}).items())))
+    managed_html = ""
+    if package is not None:
+        review = package["managed_review"]
+        managed_html = ("<h2>Independent managed audit review</h2><p>Local audit metadata is unverified. "
+                        "Matching decisions are not evidence of execution in this assessment.</p>"
+                        + "<p>Snapshot: " + escape(review["status"]) + "; records: "
+                        + escape(str(review["record_count"])) + "; bounded: " + escape(str(review["snapshot_bounded"])) + "</p>"
+                        + table(("Proposal", "Recorded outcome", "Reported HTTP status", "Bytes", "Relationship"),
+                            ((row["proposal_id"], row["status"], row.get("reported_status_code"),
+                              row.get("reported_response_length"), row["association"]) for row in review["matching_records"]))
+                        + table(("Other snapshot records (not associated)", "Count"), review["other_record_counts"].items())
+                        + "<h2>Findings and limitations</h2><p>No confirmed findings are established by this report.</p><ul>"
+                        + "".join("<li>" + escape(item) + "</li>" for item in package["limitations"]) + "</ul>")
     return ("<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
             "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
@@ -109,4 +216,5 @@ def render_assessment_html(report):
             "<div class='scroll'><table><thead><tr>"
             + "".join(f"<th>{heading}</th>" for heading in ("Row", "Source", "Action", "Declared weakness",
                 "Method", "Location", "Payload present", "Citations", "Outcome", "Rule", "Filter outcomes", "Proposal digest"))
-            + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div></body></html>\n")
+            + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+            + coverage_html + managed_html + "</body></html>\n")
