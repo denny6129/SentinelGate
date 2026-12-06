@@ -335,8 +335,9 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         "integrity_state": integrity["state"],
         "signature_valid": integrity["signature_valid"],
     }
-    from reporting.assessment_report import build_assessment_overview
+    from reporting.assessment_report import build_assessment_overview, verify_report_totals
     report["assessment_overview"] = build_assessment_overview(report_events)
+    verify_report_totals(report)
     return report, metadata, context
 
 

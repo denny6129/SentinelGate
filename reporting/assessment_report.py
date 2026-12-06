@@ -34,6 +34,8 @@ def build_assessment_overview(events):
     stages = {name: Counter() for name in sorted(_STAGES)}
     decision_rows = metadata_rows = 0
     for event in events:
+        if event["status"] not in ("RUN_DECISION", "RUN_INPUT", "RUN_BATCH"):
+            raise ValueError("Unexpected assessment report event")
         direct = event["status"] == "RUN_DECISION"
         response = event["status"] == "RUN_INPUT"
         rows = [event] if direct else [event["input_outcome"]] if response else event["batch_result"]["rows"]
@@ -52,11 +54,17 @@ def build_assessment_overview(events):
             if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
                 digest = None
             trace = []
+            stage_counts = Counter()
+            stage_first = {}
             if decision is not None and isinstance(decision.get("trace"), list):
-                for step in decision["trace"][:len(_STAGES)]:
+                for step in decision["trace"]:
                     if (type(step) is dict and type(step.get("passed")) is bool
                             and _enum(step.get("stage"), _STAGES) != "UNAVAILABLE"):
-                        trace.append({"stage": step["stage"], "passed": step["passed"]})
+                        name = step["stage"]
+                        stage_counts[name] += 1
+                        stage_first.setdefault(name, step["passed"])
+                        if len(trace) < len(_STAGES):
+                            trace.append({"stage": name, "passed": step["passed"]})
             counts[status if outcome is None else outcome] += 1
             if rule is not None:
                 rules[rule] += 1
@@ -70,8 +78,8 @@ def build_assessment_overview(events):
                 by_category.setdefault(category, Counter())[outcome] += 1
                 by_method[metadata["http_method"] if metadata else "UNAVAILABLE"] += 1
                 for name, tally in stages.items():
-                    matching = [step["passed"] for step in trace if step["stage"] == name]
-                    key = ("passed" if matching[0] else "rejected") if len(matching) == 1 else "not_recorded_or_ambiguous"
+                    key = (("passed" if stage_first[name] else "rejected")
+                           if stage_counts[name] == 1 else "not_recorded_or_ambiguous")
                     tally[key] += 1
             recent.append({"number": total, "source": "DIRECT" if direct else "RESPONSE" if response else "BATCH",
                            "status": status, "decision": outcome, "rule_code": rule,
@@ -94,6 +102,44 @@ def build_assessment_overview(events):
                 "interpretation": "Recorded proposal coverage, not website or vulnerability coverage.",
             },
             "interpretation": "Recorded declarations and decisions only; not execution or confirmed findings."}
+
+
+def verify_report_totals(report):
+    """Check accounting identities; consistency is not evidence authenticity."""
+    def count(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("Invalid report count")
+        return value
+
+    def counts(value, keys):
+        if type(value) is not dict or set(value) != set(keys):
+            raise ValueError("Invalid report count categories")
+        return {key: count(n) for key, n in value.items()}
+
+    decisions = counts(report["decision_counts"], ("ALLOW", "DENY"))
+    errors = counts(report["input_error_counts"], ("DECODE_ERROR", "VALIDATION_ERROR"))
+    responses = counts(report["response_outcome_counts"],
+                       ("ABSTAIN", "NO_RESPONSE", "DECODE_ERROR", "VALIDATION_ERROR"))
+    expected = {**decisions, **errors, "ABSTAIN": responses["ABSTAIN"],
+                "NO_RESPONSE": responses["NO_RESPONSE"]}
+    overview = report["assessment_overview"]
+    outcomes = overview["outcomes"]
+    if type(outcomes) is not dict or not set(outcomes) <= set(expected):
+        raise ValueError("Invalid overview outcomes")
+    if any(count(outcomes.get(k, 0)) != n for k, n in expected.items()):
+        raise ValueError("Inconsistent report outcomes")
+    decision_total = sum(decisions.values())
+    total = sum(expected.values())
+    if (count(report["decision_events"]) != decision_total
+            or count(overview["row_count"]) != total
+            or count(overview["coverage"]["decision_rows"]) != decision_total
+            or count(overview["coverage"]["metadata_rows"]) > decision_total
+            or count(overview["shown_rows"]) != min(total, _MAX_ROWS)
+            or type(overview["rows"]) is not list
+            or len(overview["rows"]) != overview["shown_rows"]
+            or overview["truncated"] is not (total > _MAX_ROWS)
+            or any(responses[k] > errors[k] for k in errors)):
+        raise ValueError("Inconsistent report totals")
 
 
 def build_assessment_package(report, catalog=None):

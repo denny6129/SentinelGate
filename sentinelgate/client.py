@@ -346,6 +346,11 @@ class AssessmentSession:
                 or data.get("execution_authorized", False) is not False
                 or data.get("observed_http_response", False) is not False):
             return self._result("SERVICE_ERROR", error="INVALID_RUN_REPORT")
+        from reporting.assessment_report import verify_report_totals
+        try:
+            verify_report_totals(data)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return self._result("SERVICE_ERROR", error="INVALID_RUN_REPORT")
         return self._result("RUN_REPORT", report=data)
 
     def close(self):

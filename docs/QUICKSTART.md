@@ -225,3 +225,20 @@ The persistent `AssessmentSession` and connected runner record both gate decisio
 In Reporter, list saved reports and select an existing run without restoring it. The bounded index only lists candidate IDs; opening validates the journal. Close an active run before selecting another report. Coverage tables count every recorded decision, including rows outside the visible timeline. Missing trace steps are not passes; declared weakness categories are not demonstrated vulnerabilities.
 
 Download the assessment package in JSON or static HTML. It contains the validated journal projection, aggregate coverage, exact target/proposal/decision matches from the optional independent local audit snapshot, and counts of unrelated records. A missing snapshot is reported as unavailable. Matching records remain unverified and do not establish execution in the offline run. Exports never call a model or website, restore a run, write evidence, or authorize execution.
+
+### Defensive release acceptance
+
+Run `python -m demos.defensive_acceptance --out acceptance.json` from the
+source checkout with the service and test dependencies installed. Choose a new
+output filename. This exercises authenticated, in-process HTTP routes using
+fictional targets, exact context bindings, normalized responses, independent
+decision reproduction, closure, persistence across restart and JSON/HTML
+exports. It attempts no model inference and no target connections. The
+acceptance record is not a penetration-test report.
+
+Current report readers reconcile outcome totals, decision coverage and the
+bounded display window. An inconsistent service report is rejected by the
+reference client. This verifies accounting, not journal authenticity or
+execution. The host dependency constraint on OpenTelemetry API below 1.46
+matches the tested Docker lock's 1.45.x series and avoids FastAPI's deprecated
+logs import until the upstream compatibility issue is resolved.

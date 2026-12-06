@@ -8511,7 +8511,13 @@ def test_sg_assessment_session_fails_closed_on_uncertain_results(profile, monkey
         if route.endswith("/report"):
             return {**session.metadata, "closed": False, "http_observed": 0,
                     "decision_events": 0, "decision_counts": {"ALLOW": 0, "DENY": 0},
-                    "integrity_state": "UNSEALED"}, None
+                    "integrity_state": "UNSEALED",
+                    "input_error_counts": {"DECODE_ERROR": 0, "VALIDATION_ERROR": 0},
+                    "response_outcome_counts": dict.fromkeys(
+                        ("ABSTAIN", "NO_RESPONSE", "DECODE_ERROR", "VALIDATION_ERROR"), 0),
+                    "assessment_overview": {"outcomes": {}, "row_count": 0, "shown_rows": 0,
+                        "rows": [], "truncated": False,
+                        "coverage": {"decision_rows": 0, "metadata_rows": 0}}}, None
         return session.metadata, None
     monkeypatch.setattr(client, "_local_request", request)
     assert session.start()["status"] == "SESSION_READY"
@@ -9117,3 +9123,85 @@ def test_sg_assessment_catalog_bounded_and_authenticated(tmp_path):
     assert client.get('/api/v1/runs/' + '0' * 32 + '/assessment-package').status_code == 403
     assert client.get(path, headers={**headers, 'Origin': 'http://other.invalid'}).status_code == 403
     assert len(list(tmp_path.iterdir())) == 105
+
+
+def test_sg_report_rejects_unknown_events():
+    import pytest
+    from reporting.assessment_report import build_assessment_overview
+
+    with pytest.raises(ValueError, match="Unexpected assessment report event"):
+        build_assessment_overview([
+            {"status": "UNKNOWN", "batch_result": {"rows": []}}
+        ])
+
+
+def test_sg_report_counts_complete_filter_trace():
+    from reporting.assessment_report import build_assessment_overview
+
+    stage = "SyntacticSanityFilter"
+    event = {
+        "status": "RUN_DECISION",
+        "decision_result": {
+            "decision": "DENY",
+            "rule_code": "SCOPE_REJECTED",
+            "trace": [
+                {"stage": stage, "passed": True}
+            ] * 5 + [
+                {"stage": stage, "passed": False}
+            ],
+        },
+    }
+
+    report = build_assessment_overview([event])
+    coverage = report["coverage"]["filter_outcomes"][stage]
+
+    assert coverage["not_recorded_or_ambiguous"] == 1
+    assert coverage["passed"] == 0
+    assert len(report["rows"][0]["filter_outcomes"]) == 5
+    assert report["rows"][0]["execution_authorized"] is False
+
+
+def test_sg_defensive_release_acceptance(tmp_path):
+    import asyncio
+    from demos.defensive_acceptance import exercise
+
+    result = asyncio.run(exercise(tmp_path))
+    assert result["status"] == "PASSED"
+    assert result["checks_passed"] >= 27
+    assert result["model_requests"] == result["target_requests"] == 0
+    assert result["execution_authorized"] is False
+    assert result["confirmed_findings"] == 0
+
+
+def test_sg_report_totals_reject_inconsistent_service_projection():
+    from copy import deepcopy
+    from reporting.assessment_report import build_assessment_overview, verify_report_totals
+
+    overview = build_assessment_overview([
+        {"status": "RUN_DECISION", "decision_result": {"decision": "DENY",
+         "rule_code": "SCOPE_REJECTED", "trace": []}},
+        {"status": "RUN_INPUT", "input_outcome": {"status": "NO_RESPONSE",
+         "reason_code": None, "error": None}},
+    ])
+    report = {
+        "decision_events": 1, "decision_counts": {"ALLOW": 0, "DENY": 1},
+        "input_error_counts": {"DECODE_ERROR": 0, "VALIDATION_ERROR": 0},
+        "response_outcome_counts": {"ABSTAIN": 0, "NO_RESPONSE": 1,
+                                    "DECODE_ERROR": 0, "VALIDATION_ERROR": 0},
+        "assessment_overview": overview,
+    }
+    verify_report_totals(report)
+    variants = [
+        ("decision_events", 2),
+        ("decision_counts", {"ALLOW": False, "DENY": 1}),
+        ("response_outcome_counts", dict(report["response_outcome_counts"], NO_RESPONSE=0)),
+    ]
+    for key, value in variants:
+        invalid = dict(report, **{key: value})
+        with pytest.raises(ValueError):
+            verify_report_totals(invalid)
+    for key, value in (("row_count", 3), ("shown_rows", 1), ("truncated", True)):
+        invalid = deepcopy(report)
+        invalid["assessment_overview"][key] = value
+        with pytest.raises(ValueError):
+            verify_report_totals(invalid)
