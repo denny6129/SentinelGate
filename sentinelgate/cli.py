@@ -301,11 +301,66 @@ def main(argv=None):
     report.add_argument("--connected-journal", help="Reconcile a complete private connected responses.jsonl")
     report.add_argument("--managed-audit", help="Trusted absolute managed audit directory (read only)")
     report.add_argument("--out", help="Create a new report file; never overwrite")
+    passive = commands.add_parser("passive-assessment", help="Review captured HTTP metadata without target traffic")
+    passive.add_argument("--profile", required=True)
+    passive.add_argument("--observations", required=True)
+    model = passive.add_mutually_exclusive_group()
+    model.add_argument("--provider", help="Operator-approved provider configuration")
+    model.add_argument("--model-responses", help="JSON array of original model response strings or null")
+    passive.add_argument("--env-file", help="Private provider environment file")
+    passive.add_argument("--out", help="Create a new private report")
     _add_experiment_commands(commands)
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
     verify.add_argument("path", help="Private responses.jsonl file")
     verify.add_argument("--out", help="Write a new summary JSON file")
     args = parser.parse_args(argv)
+
+    if args.command == "passive-assessment":
+        from pathlib import Path
+        from contracts.schemas import load_target_profile, _read_contract_json
+        from sentinelgate.passive_assessment import assess_captures, prepare_observations
+        try:
+            profile = load_target_profile(args.profile)
+            captures = _read_contract_json(args.observations, kind="observations", limit=1024 * 1024)
+            prepare_observations(profile, captures)
+            if args.out and Path(args.out).exists():
+                raise ValueError("Report already exists")
+            responses = None
+            reviewer = None
+            if args.model_responses:
+                responses = _read_contract_json(args.model_responses, kind="model responses", limit=256 * 1024)
+                if type(responses) is not list:
+                    raise ValueError("Expected model response array")
+            if args.env_file and not args.provider:
+                raise ValueError("Provider configuration required")
+            if args.provider:
+                from sentinelgate.connect import _model_text, _provider_key, _local_secrets
+                from reasoning.llm_adapter import build_configured_provider
+                config = _read_contract_json(args.provider, kind="provider", limit=65536)
+                if type(config) is not dict or config.get("kind") != "groq":
+                    raise ValueError("This review supports configured Groq or imported model responses")
+                if profile.is_url_allowed("https://api.groq.com/openai/v1"):
+                    raise ValueError("Provider must not be an assessment target")
+                key = _provider_key(config, args.env_file)
+                secrets = (key, *_local_secrets())
+                # Only redacted summaries are sent. Reject accidental credential reuse
+                # in the operator-controlled model/provider configuration or target identifier.
+                values = (json.dumps(config, ensure_ascii=False), profile.target_id)
+                if any(secret in value for secret in secrets for value in values):
+                    raise ValueError("Credential must remain private")
+                provider = build_configured_provider(config, profile=profile, credential=key)
+                reviewer = lambda messages: _model_text(provider, messages)[0]
+            report = assess_captures(profile, captures, model_responses=responses, reviewer=reviewer)
+            if args.provider:
+                report["requested_model"] = config["model"]
+                report["provider_kind"] = config["kind"]
+                if any(secret in json.dumps(report, ensure_ascii=False) for secret in secrets):
+                    raise ValueError("Credential found in report")
+            return _report_output(report, args.out) or (
+                0 if report["status"] == "PASSIVE_REVIEW_COMPLETE" else 2)
+        except (OSError, ValueError, TypeError, RuntimeError, RecursionError):
+            _emit({"error": "PASSIVE_ASSESSMENT_UNAVAILABLE"}, sys.stderr)
+            return 2
 
     if args.command == "verify-connected":
         from reporting.audit_report import verify_connected_report

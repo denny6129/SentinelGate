@@ -9354,3 +9354,136 @@ def test_sg_connected_assessment_package_reconciles_exact_records(
     records[0]["run"]["policy_digest"] = "0" * 64
     save()
     assert build_connected_assessment_package(report, journal)["connected_review"]["status"] == "CONTEXT_MISMATCH"
+
+
+def _sg_passive_capture(profile):
+    return {"version": 1, "observations": [{
+        "url": profile.base_url + "/private?token=secret-marker",
+        "method": "GET", "status_code": 200, "headers_complete": True,
+        "headers": [["Content-Type", "text/html; charset=utf-8"],
+                    ["Set-Cookie", "private-cookie=secret-marker"],
+                    ["X-Content-Type-Options", "nosniff"]],
+    }]}
+
+
+def test_sg_passive_assessment_independent_review(profile):
+    import json
+    from sentinelgate.passive_assessment import assess_captures
+    capture = _sg_passive_capture(profile)
+    seen = []
+
+    def reviewer(messages):
+        seen.extend(messages)
+        return json.dumps({"checks": [
+            {"check_id": "html_csp", "outcome": "observed"},
+            {"check_id": "html_frame_protection", "outcome": "observed"},
+            {"check_id": "html_nosniff", "outcome": "observed"},
+            {"check_id": "html_referrer_policy", "outcome": "inconclusive"},
+        ]})
+
+    result = assess_captures(profile, capture, reviewer=reviewer)
+    assert result["status"] == "PASSIVE_REVIEW_COMPLETE"
+    assert result["model_claim_counts"] == {"ACCEPT": 3, "REJECT": 1}
+    assert result["observation_counts"] == {
+        "observed": 2, "not_observed": 1, "inconclusive": 1, "not_applicable": 0}
+    assert result["target_http_requests"] == result["confirmed_findings"] == 0
+    assert result["execution_authorized"] is result["capture_authenticity_verified"] is False
+    assert result["model_calls_attempted"] == 1
+    combined = json.dumps([result, seen])
+    assert "secret-marker" not in combined and "local-lab.test" not in combined
+    assert "private-cookie" not in combined
+
+
+def test_sg_passive_assessment_scope_preflight(profile):
+    from copy import deepcopy
+    from sentinelgate.passive_assessment import assess_captures
+    capture = _sg_passive_capture(profile)
+    second = deepcopy(capture["observations"][0])
+    second["url"] = "https://outside.invalid/"
+    capture["observations"].append(second)
+    calls = []
+    with pytest.raises(ValueError):
+        assess_captures(profile, capture, reviewer=lambda m: calls.append(m))
+    assert not calls
+    second["url"] = profile.base_url
+    second["method"] = "POST"
+    with pytest.raises(ValueError):
+        assess_captures(profile, capture, reviewer=lambda m: calls.append(m))
+    assert not calls
+
+
+def test_sg_passive_assessment_model_failure_and_input_states(profile):
+    from copy import deepcopy
+    from sentinelgate.passive_assessment import assess_captures
+    capture = _sg_passive_capture(profile)
+    capture["observations"].append(deepcopy(capture["observations"][0]))
+    capture["observations"][1]["headers_complete"] = False
+    calls = []
+
+    def reviewer(messages):
+        calls.append(messages)
+        raise RuntimeError("SECRET_PROVIDER_FAILURE")
+
+    result = assess_captures(profile, capture, reviewer=reviewer)
+    assert result["status"] == "PASSIVE_REVIEW_MODEL_INCOMPLETE"
+    assert len(calls) == result["model_calls_attempted"] == 1
+    assert [r["model_review"]["status"] for r in result["observations"]] == [
+        "PROVIDER_ERROR", "NOT_REQUESTED"]
+    assert result["observations"][1]["summary"]["fields"] == {}
+    assert all(c["outcome"] == "inconclusive" for c in result["observations"][1]["checks"])
+    imported = assess_captures(profile, capture, model_responses=[
+        '{"checks":[],"checks":[]}', None])
+    assert [r["model_review"]["status"] for r in imported["observations"]] == [
+        "INVALID_RESPONSE", "NO_RESPONSE"]
+    assert imported["model_calls_attempted"] == 0
+    assert "SECRET_PROVIDER_FAILURE" not in str(result)
+
+
+def test_sg_passive_assessment_cli_exclusive_report(tmp_path, capsys, monkeypatch):
+    import json
+    from contracts.schemas import load_target_profile
+    from sentinelgate.cli import main
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "version": 1, "target_id": "capture-lab", "authorized": True,
+        "base_url": "https://capture.invalid",
+        "allowed_origins": ["https://capture.invalid"], "allowed_methods": ["GET"],
+        "allowed_ip_cidrs": ["192.0.2.1/32"], "max_payload_length": 512,
+    }), encoding="utf-8")
+    capture = tmp_path / "capture.json"
+    capture.write_text(json.dumps(_sg_passive_capture(load_target_profile(policy))), encoding="utf-8")
+    out = tmp_path / "report.json"
+    options = ["passive-assessment", "--profile", str(policy),
+               "--observations", str(capture), "--out", str(out)]
+    assert main(options) == 0
+    value = out.read_bytes()
+    result = json.loads(value)
+    assert result["status"] == "PASSIVE_REVIEW_COMPLETE"
+    assert result["model_source"] == "NONE"
+    assert main(options) == 2
+    assert out.read_bytes() == value
+    capsys.readouterr()
+    from sentinelgate import connect
+    from reasoning import llm_adapter
+    config = tmp_path / "provider.json"
+    config.write_text(json.dumps({"kind": "groq", "model": "fixture-model",
+                                  "credential_env": "SG_FIXTURE_KEY", "json_mode": True}), encoding="utf-8")
+    monkeypatch.setenv("SG_FIXTURE_KEY", "fake-fixture-key-never-sent")
+    monkeypatch.setattr(llm_adapter, "build_configured_provider", lambda *a, **k: object())
+    sent = []
+    def model_text(provider, messages):
+        sent.extend(messages)
+        return json.dumps({"checks": [
+            {"check_id": "html_csp", "outcome": "observed"},
+            {"check_id": "html_frame_protection", "outcome": "observed"},
+            {"check_id": "html_nosniff", "outcome": "not_observed"},
+            {"check_id": "html_referrer_policy", "outcome": "inconclusive"},
+        ]}), {}
+    monkeypatch.setattr(connect, "_model_text", model_text)
+    model_report = tmp_path / "model-report.json"
+    assert main(options[:-1] + [str(model_report), "--provider", str(config)]) == 0
+    reviewed = json.loads(model_report.read_bytes())
+    assert reviewed["model_claim_counts"] == {"ACCEPT": 4, "REJECT": 0}
+    assert reviewed["requested_model"] == "fixture-model"
+    assert len(sent) == 2 and "secret-marker" not in json.dumps(sent)
+    assert "fake-fixture-key" not in model_report.read_text(encoding="utf-8")

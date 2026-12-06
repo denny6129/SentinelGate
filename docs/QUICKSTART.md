@@ -292,3 +292,60 @@ is provided; incomplete or inconsistent results retain an explicit review
 status and return exit code 2. Raw responses, model objectives and credentials
 are not included in the package. This is a correspondence check, not proof of
 provider identity, actual target coverage, or vulnerability exploitation.
+
+## Passive assessment of captured website observations
+
+For a website you are authorized to assess, use response metadata obtained by
+the operator. This workflow neither visits the website nor starts an attack
+agent. It applies all four deterministic passive header checks and optionally
+asks a configured model to interpret **only the redacted header summary**. An
+LLM claim is accepted only when it agrees with the independent check. Disagreeing
+or invalid claims remain separate from observations.
+
+Save a private `captures.json` containing up to eight observations. An example
+for the fictional quickstart policy above is:
+
+```json
+{
+  "version": 1,
+  "observations": [
+    {
+      "url": "https://quickstart.invalid/",
+      "method": "GET",
+      "status_code": 200,
+      "headers_complete": true,
+      "headers": [
+        ["Content-Type", "text/html"],
+        ["X-Content-Type-Options", "nosniff"]
+      ]
+    }
+  ]
+}
+```
+
+Set `headers_complete` to true only if all original response header fields were
+captured (duplicate fields must be separate pairs). Otherwise the checks remain
+inconclusive where applicable. Do not include cookies or credentials; unselected
+header fields are omitted from the redacted summary, and raw values and URLs
+are not exported. A matching declared scope does not authenticate the capture.
+
+```powershell
+python -m sentinelgate.cli passive-assessment --profile profiles/policy.json --observations captures.json --out passive-report.json
+```
+
+To use an existing trusted Groq configuration, add `--provider` with its
+path and optionally `--env-file` with the private provider environment file.
+A separately obtained model response can instead be imported via
+`--model-responses`: a JSON array of original JSON response strings or null,
+one per observation. Each response must contain exactly a `checks` array with
+one `check_id` and `outcome` pair per registered passive check. The model has
+no execution interface and receives no original URL or raw headers. The
+configured provider receives at most one request per observation and is not
+retried on failure. No target requests occur.
+
+The JSON report contains observed, not observed, inconclusive and not
+applicable counts, independent reason codes, per-model-claim ACCEPT/REJECT,
+capture metadata provenance and the pinned evaluation context digest.
+A completed review is not a complete penetration test or proof of a
+vulnerability. Incomplete model review returns exit code 2 but still writes
+the report. Output files are exclusively created and must not already exist.
