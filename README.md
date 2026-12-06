@@ -1,7 +1,7 @@
 # SentinelGate
 **An Explainable Decision-Gate Architecture for AI-Assisted Web Penetration Testing**
 
-SentinelGate decouples LLM offensive reasoning from target execution by introducing a deterministic **5-Stage Verification Gate**[cite: 1, 3]. Before any exploit payload can be executed against the sandbox target, the LLM must cite empirical reconnaissance evidence from a shared **Evidence Store** that strictly satisfies vulnerability-specific rules.
+SentinelGate decouples LLM offensive reasoning from target execution by introducing a deterministic **5-Stage Verification Gate**. Before any exploit payload can be executed against the sandbox target, the LLM must cite empirical reconnaissance evidence from a shared **Evidence Store** that strictly satisfies vulnerability-specific rules.
 
 ---
 
