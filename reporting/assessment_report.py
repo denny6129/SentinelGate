@@ -197,6 +197,50 @@ def build_assessment_package(report, catalog=None):
                             "A gate decision is not a vulnerability finding or execution authorization."]}
 
 
+def build_connected_assessment_package(report, journal_path, catalog=None):
+    """Reconcile a complete saved provider journal with a closed pinned gate run.
+
+    The journal is an untrusted local file, not provider attestation. Correlate
+    the exact ordered outcomes (not just aggregate counts); never interpret
+    matching records as observations, findings or execution authorization.
+    """
+    from reporting.audit_report import verify_connected_report
+
+    verify_report_totals(report)
+    connected = verify_connected_report(journal_path, include_bindings=True)
+    bindings = connected.pop("gate_rows")
+    pinned = connected.pop("pinned_context")
+    overview = report["assessment_overview"]
+    if any(report.get(key) != value or value is None for key, value in pinned.items()):
+        status = "CONTEXT_MISMATCH"
+    elif report.get("closed") is not True:
+        status = "RUN_NOT_CLOSED"
+    elif not (report.get("integrity_state") == "UNSEALED" or
+              (report.get("integrity_state") == "VERIFIED" and report.get("signature_valid") is True)):
+        status = "JOURNAL_INTEGRITY_UNAVAILABLE"
+    elif not connected["completed"]:
+        status = "CONNECTED_JOB_INCOMPLETE"
+    elif (overview["truncated"] or len(bindings) != connected["requested_turns"]
+          or overview["row_count"] != len(bindings)):
+        status = "JOURNAL_ROW_COUNT_MISMATCH"
+    else:
+        status = "MATCHING_RECORDED_TRANSCRIPT"
+        for binding, recorded in zip(bindings, overview["rows"]):
+            if (binding["binding_verified"] is not True
+                    or any(recorded.get(k) != value for k, value in binding.items()
+                           if k != "binding_verified")):
+                status = "JOURNAL_ROW_MISMATCH"
+                break
+    package = build_assessment_package(report, catalog)
+    package["connected_review"] = {"status": status, "summary": connected,
+                                   "row_count": len(bindings),
+                                   "provider_authenticity_verified": False,
+                                   "execution_authorized": False}
+    package["limitations"].append(
+        "A matching provider transcript proves only internal correspondence, not identity, execution or findings.")
+    return package
+
+
 def render_assessment_html(report, *, package=None):
     """Static, escaped local report of a validated journal projection."""
     overview = report["assessment_overview"]
@@ -230,8 +274,16 @@ def render_assessment_html(report, *, package=None):
                 ((key, count["passed"], count["rejected"], count["not_recorded_or_ambiguous"])
                  for key, count in coverage.get("filter_outcomes", {}).items())))
     managed_html = ""
+    connected_html = ""
     if package is not None:
         review = package["managed_review"]
+        if "connected_review" in package:
+            connected = package["connected_review"]
+            connected_html = ("<h2>Connected provider transcript reconciliation</h2><p>Status: "
+                + escape(connected["status"]) + "; processed: "
+                + escape(str(connected["summary"]["processed_responses"]))
+                + "; requested: " + escape(str(connected["summary"]["requested_turns"]))
+                + ". Internal consistency only; no provider authenticity or target execution proof.</p>")
         managed_html = ("<h2>Independent managed audit review</h2><p>Local audit metadata is unverified. "
                         "Matching decisions are not evidence of execution in this assessment.</p>"
                         + "<p>Snapshot: " + escape(review["status"]) + "; records: "
@@ -263,4 +315,4 @@ def render_assessment_html(report, *, package=None):
             + "".join(f"<th>{heading}</th>" for heading in ("Row", "Source", "Action", "Declared weakness",
                 "Method", "Location", "Payload present", "Citations", "Outcome", "Rule", "Filter outcomes", "Proposal digest"))
             + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
-            + coverage_html + managed_html + "</body></html>\n")
+            + coverage_html + connected_html + managed_html + "</body></html>\n")

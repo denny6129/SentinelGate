@@ -370,3 +370,107 @@ class AssessmentSession:
             return self._result("SERVICE_ERROR", error="INVALID_CLOSE_RESPONSE")
         self._closed = True
         return self._result("RUN_CLOSED", run_id=self._run.run_id, context_digest=digest)
+
+
+# Imported, provider-independent assessment transcripts; no target transport.
+_TRANSCRIPT_LIMIT = 1024 * 1024
+_TRANSCRIPT_ROWS = 32
+_TRANSCRIPT_ITEM_LIMIT = 64 * 1024
+_TRANSCRIPT_NONPROPOSALS = frozenset({"ABSTAIN", "NO_RESPONSE", "DECODE_ERROR", "VALIDATION_ERROR"})
+
+
+def validate_transcript(responses):
+    """Validate every row before any journal mutation, preserving raw response text."""
+    if type(responses) is not list or not 1 <= len(responses) <= _TRANSCRIPT_ROWS:
+        raise ValueError("Expected a bounded JSON array of response strings or null")
+    for item in responses:
+        if item is not None and (type(item) is not str or len(item.encode("utf-8")) > _TRANSCRIPT_ITEM_LIMIT):
+            raise ValueError("Invalid transcript row")
+    if len(json.dumps(responses, ensure_ascii=True).encode("ascii")) > _TRANSCRIPT_LIMIT:
+        raise ValueError("Transcript exceeds size limit")
+    return tuple(responses)
+
+
+def assess_transcript(session, responses):
+    """Create a fresh pinned run, account for every row, and close only on success.
+
+    The caller owns the run ID and source. This never contacts a model or a
+    target. No automatic retry, resume, or close on incomplete verification.
+    Only normalized outcomes, decision digests and gate rules are returned.
+    """
+    from collections import Counter
+
+    items = validate_transcript(responses)
+    outcomes = Counter()
+    rows = []
+    attempted = 0
+
+    def result(status, *, error=None, report=None):
+        return {"status": status, "error": error, "metadata": session.metadata,
+                "provenance": "IMPORTED_RESPONSE_TRANSCRIPT", "requested_rows": len(items),
+                "attempted_rows": attempted, "verified_rows": len(rows),
+                "outcomes": dict(sorted(outcomes.items())), "rows": list(rows),
+                "report": report, "execution_authorized": False,
+                "observed_http_response": False}
+
+    def stop(error):
+        # Even a successfully acknowledged write can leave an incomplete run.
+        # Explicitly prevent reusing this instance until a separate review.
+        session._uncertain = True
+        return result("TRANSCRIPT_REVIEW_REQUIRED", error=error)
+
+    def report_matches(report, *, closed):
+        overview = report["assessment_overview"]
+        if (report["closed"] is not closed or overview["row_count"] != len(rows)
+                or overview["outcomes"] != dict(sorted(outcomes.items()))
+                or len(overview["rows"]) != len(rows)):
+            return False
+        # Fresh runs are bounded below the report's truncation threshold.
+        for expected, actual in zip(rows, overview["rows"]):
+            if type(actual) is not dict or any(actual.get(k) != expected[k] for k in expected):
+                return False
+        return True
+
+    opened = session.start()
+    if opened["status"] != "SESSION_READY":
+        return stop("RUN_START_UNVERIFIED")
+    initial = session.report()
+    if initial["status"] != "RUN_REPORT" or not report_matches(initial["report"], closed=False):
+        return stop("FRESH_JOURNAL_REQUIRED")
+
+    for index, text in enumerate(items, 1):
+        attempted = index
+        response = session.assess(text)
+        status = response["status"]
+        if (response.get("execution_authorized") is not False or
+                response.get("observed_http_response") is not False):
+            return stop("INVALID_RESPONSE_BOUNDARY")
+        if status == "ASSESSMENT_REVIEWED" and response.get("locally_reproduced") is True:
+            decision = response["decision_result"]
+            row = {"number": index, "source": "DIRECT", "status": "GATE_DECISION",
+                   "decision": decision["decision"], "rule_code": decision["rule_code"],
+                   "proposal_digest": decision["proposal_digest"]}
+            category = decision["decision"]
+        elif status in _TRANSCRIPT_NONPROPOSALS and response.get("recorded_response") is True:
+            row = {"number": index, "source": "RESPONSE", "status": status,
+                   "decision": None, "rule_code": None, "proposal_digest": None,
+                   "reason_code": response.get("reason_code"), "error": response.get("error")}
+            category = status
+        else:
+            return stop("RESPONSE_UNVERIFIED")
+        rows.append(row)
+        outcomes[category] += 1
+        current = session.report()
+        if current["status"] != "RUN_REPORT" or not report_matches(current["report"], closed=False):
+            rows.pop()
+            outcomes[category] -= 1
+            if not outcomes[category]:
+                del outcomes[category]
+            return stop("JOURNAL_RECONCILIATION_FAILED")
+
+    if session.close()["status"] != "RUN_CLOSED":
+        return stop("CLOSE_UNVERIFIED")
+    final = session.report()
+    if final["status"] != "RUN_REPORT" or not report_matches(final["report"], closed=True):
+        return stop("CLOSED_JOURNAL_UNVERIFIED")
+    return result("TRANSCRIPT_VERIFIED", report=final["report"])

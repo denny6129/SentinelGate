@@ -9205,3 +9205,152 @@ def test_sg_report_totals_reject_inconsistent_service_projection():
         invalid["assessment_overview"][key] = value
         with pytest.raises(ValueError):
             verify_report_totals(invalid)
+
+
+def test_sg_transcript_complete_and_closed(sg_run_journal, monkeypatch, tmp_path, capsys):
+    import json
+    from sentinelgate import client
+    from sentinelgate.cli import main
+    import contracts.schemas
+
+    service, profile, _ = sg_run_journal
+    monkeypatch.setattr(contracts.schemas, "load_target_profile", lambda path: profile)
+    def request(method, route, body, *args, expected_status=200):
+        response = service.request(method, route, content=body, headers={"Content-Type": "application/json"})
+        if response.status_code != expected_status:
+            return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR", "http_status": response.status_code}
+        return response.json(), None
+    monkeypatch.setattr(client, "_local_request", request)
+    candidate = _sg_api_proposal(profile)["proposal"]
+    rows = [json.dumps(candidate), json.dumps(dict(candidate, target_url="https://outside.invalid/health")),
+            "not JSON private marker", None, '{}', '{"outcome":"ABSTAIN","reason_code":"OTHER"}']
+    file = tmp_path / "transcript.json"
+    file.write_text(json.dumps(rows), encoding="utf-8")
+    assert main(["assessment-session", "transcript", "--profile", "policy.json", "--run-id", "a" * 32,
+                 "--responses", str(file)]) == 0
+    output = capsys.readouterr().out
+    result = json.loads(output)
+    assert result["status"] == "TRANSCRIPT_VERIFIED"
+    assert result["requested_rows"] == result["attempted_rows"] == result["verified_rows"] == 6
+    assert result["outcomes"] == dict.fromkeys(("ALLOW", "DENY", "DECODE_ERROR", "NO_RESPONSE",
+                                               "VALIDATION_ERROR", "ABSTAIN"), 1)
+    assert result["report"]["closed"] is True
+    assert result["execution_authorized"] is False and result["observed_http_response"] is False
+    assert "not JSON private marker" not in output
+    assert len(result["rows"]) == 6
+    assert main(["assessment-session", "transcript", "--profile", "policy.json", "--run-id", "a" * 32,
+                 "--responses", str(file)]) == 2
+    assert json.loads(capsys.readouterr().out)["attempted_rows"] == 0
+
+
+def test_sg_transcript_preflight_no_mutation(profile, monkeypatch):
+    from sentinelgate import client
+    session = client.AssessmentSession(profile, run_id="a" * 32)
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Invalid transcript must not access the service")
+    monkeypatch.setattr(client, "_local_request", unexpected)
+    for rows in ([], [None] * 33, [1], ["x" * 65537], ["\ud800"], ["é" * 32768] * 32):
+        with pytest.raises(ValueError):
+            client.assess_transcript(session, rows)
+
+
+def test_sg_transcript_stops_on_journal_mismatch(sg_run_journal, monkeypatch):
+    import json
+    from sentinelgate import client
+    service, profile, _ = sg_run_journal
+    calls = []
+    report_reads = 0
+    def request(method, route, body, *args, expected_status=200):
+        nonlocal report_reads
+        calls.append((method, route))
+        response = service.request(method, route, content=body, headers={"Content-Type": "application/json"})
+        if response.status_code != expected_status:
+            return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR", "http_status": response.status_code}
+        data = response.json()
+        if route.endswith("/report"):
+            report_reads += 1
+            if report_reads == 2:
+                data["assessment_overview"]["rows"][0]["proposal_digest"] = "0" * 64
+        return data, None
+    monkeypatch.setattr(client, "_local_request", request)
+    session = client.AssessmentSession(profile, run_id="b" * 32)
+    text = json.dumps(_sg_api_proposal(profile)["proposal"])
+    result = client.assess_transcript(session, [text, None])
+    assert result["status"] == "TRANSCRIPT_REVIEW_REQUIRED"
+    assert result["error"] == "JOURNAL_RECONCILIATION_FAILED"
+    assert result["attempted_rows"] == 1 and result["verified_rows"] == 0
+    assert not any(route.endswith(("/response", "/close")) for _, route in calls)
+    assert session.assess(text)["status"] == "SESSION_UNAVAILABLE"
+    assert session.report()["report"]["closed"] is False
+
+
+def test_sg_connected_assessment_package_reconciles_exact_records(
+        sg_run_journal, monkeypatch, tmp_path, tmp_path_factory, capsys):
+    import hashlib
+    import json
+    from reporting.audit_report import _CONNECTED_COUNTS
+    from reporting.assessment_report import build_connected_assessment_package
+    from reporting.session_catalog import read_offline_run_report
+    from sentinelgate import client
+    from sentinelgate.cli import main
+    from sentinelgate.connect import _verified_outcome
+
+    service, profile, root = sg_run_journal
+    def request(method, route, body, *args, expected_status=200):
+        response = service.request(method, route, content=body, headers={"Content-Type": "application/json"})
+        if response.status_code != expected_status:
+            return None, {"status": "SERVICE_ERROR", "error": "HTTP_ERROR", "http_status": response.status_code}
+        return response.json(), None
+    monkeypatch.setattr(client, "_local_request", request)
+    session = client.AssessmentSession(profile, run_id="b" * 32)
+    assert session.start()["status"] == "SESSION_READY"
+    candidate = _sg_api_proposal(profile)["proposal"]
+    texts = [json.dumps(candidate), json.dumps(dict(candidate, target_url="https://outside.invalid/health")),
+             '{"outcome":"ABSTAIN","reason_code":"OTHER"}']
+    counts = dict.fromkeys(_CONNECTED_COUNTS, 0)
+    records = [{"type": "run_start", "format_version": 1, "run": session.metadata,
+                "requested_turns": len(texts), "requested_model": "synthetic-fixture",
+                "execution_authorized": False, "target_http_requests": 0}]
+    for i, raw in enumerate(texts, 1):
+        result = client.evaluate_response(raw, run_id=session.metadata["run_id"],
+                    context_digest=session.metadata["context_digest"])
+        result = _verified_outcome(raw, result, session._run)
+        category = result["decision_result"]["decision"] if result["status"] == "GATE_DECISION" else result["status"]
+        counts[category] += 1
+        records.append({"type": "turn", "turn": i, "status": result["status"],
+                        "provenance": "LIVE_PROVIDER_RESPONSE", "provider_identity": {"requested_model": "synthetic-fixture"},
+                        "raw_response": raw, "response_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                        "gate_result": result, "execution_authorized": False})
+    records.append({"type": "run_end", "completed": True, "processed_responses": len(texts),
+                    "counts": counts, "target_http_requests": 0, "execution_authorized": False})
+    journal = tmp_path / "fixture-responses.jsonl"
+    def save():
+        journal.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8", newline="\n")
+    save()
+    report = read_offline_run_report(root, session.metadata["run_id"])
+    assert build_connected_assessment_package(report, journal)["connected_review"]["status"] == "RUN_NOT_CLOSED"
+    assert session.close()["status"] == "RUN_CLOSED"
+    report = read_offline_run_report(root, session.metadata["run_id"])
+    package = build_connected_assessment_package(report, journal)
+    assert package["connected_review"]["status"] == "MATCHING_RECORDED_TRANSCRIPT"
+    assert package["connected_review"]["provider_authenticity_verified"] is False
+    assert package["execution_authorized"] is False
+    assert "raw_response" not in json.dumps(package)
+    options = ["assessment-report", "--audit-root", str(root), "--run-id", session.metadata["run_id"],
+               "--connected-journal", str(journal)]
+    assert main(options) == 0
+    assert json.loads(capsys.readouterr().out)["connected_review"]["status"] == "MATCHING_RECORDED_TRANSCRIPT"
+    unsafe = root / "package.html"
+    assert main(options + ["--format", "html", "--out", str(unsafe)]) == 2
+    assert not unsafe.exists()
+    html = tmp_path_factory.mktemp("connected-assessment-export") / "package.html"
+    assert main(options + ["--format", "html", "--out", str(html)]) == 0
+    assert "MATCHING_RECORDED_TRANSCRIPT" in html.read_text(encoding="utf-8")
+    records[1]["gate_result"]["decision_result"]["rule_code"] = "SCOPE_REJECTED"
+    save()
+    assert main(options) == 2
+    assert json.loads(capsys.readouterr().out)["connected_review"]["status"] == "JOURNAL_ROW_MISMATCH"
+    records[1]["gate_result"]["decision_result"]["rule_code"] = "APPROVED"
+    records[0]["run"]["policy_digest"] = "0" * 64
+    save()
+    assert build_connected_assessment_package(report, journal)["connected_review"]["status"] == "CONTEXT_MISMATCH"

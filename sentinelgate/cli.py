@@ -177,7 +177,7 @@ def _assessment_session_command(args):
     import os
     from pathlib import Path
     from contracts.schemas import load_target_profile
-    from sentinelgate.client import AssessmentSession
+    from sentinelgate.client import AssessmentSession, assess_transcript, validate_transcript
 
     if args.out is not None and (Path(args.out).exists() or Path(args.out).is_symlink()):
         _emit({"error": "REPORT_ALREADY_EXISTS"}, sys.stderr)
@@ -190,7 +190,19 @@ def _assessment_session_command(args):
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError):
         _emit({"error": "INVALID_SESSION_OPTIONS"}, sys.stderr)
         return 2
-    if args.operation == "start":
+    if args.operation == "transcript":
+        try:
+            with Path(args.responses).open("rb") as stream:
+                raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("Oversized transcript")
+            responses = json.loads(raw.decode("utf-8-sig"))
+            validate_transcript(responses)
+        except (OSError, ValueError, TypeError, RecursionError):
+            _emit({"error": "INVALID_TRANSCRIPT_FILE"}, sys.stderr)
+            return 2
+        result = assess_transcript(session, responses)
+    elif args.operation == "start":
         result = session.start()
     elif args.operation == "report":
         result = session.report()
@@ -211,7 +223,7 @@ def _assessment_session_command(args):
     if _report_output(result, args.out):
         return 2
     return 0 if result["status"] in ("SESSION_READY", "RUN_REPORT", "RUN_CLOSED",
-                                     "ASSESSMENT_REVIEWED", "ABSTAIN") else 2
+                                     "ASSESSMENT_REVIEWED", "ABSTAIN", "TRANSCRIPT_VERIFIED") else 2
 
 
 def main(argv=None):
@@ -271,7 +283,7 @@ def main(argv=None):
     assessment_session = commands.add_parser(
         "assessment-session", help="Manage a pinned, decision-only assessment session")
     operations = assessment_session.add_subparsers(dest="operation", required=True)
-    for operation in ("start", "submit", "report", "close"):
+    for operation in ("start", "submit", "report", "close", "transcript"):
         command = operations.add_parser(operation)
         command.add_argument("--profile", required=True, help="Operator-selected authorized profile")
         command.add_argument("--run-id", required=True, help="Operator-selected 32-character hexadecimal ID")
@@ -280,10 +292,14 @@ def main(argv=None):
         command.add_argument("--out", help="Write a new private JSON result file")
         if operation == "submit":
             command.add_argument("--response", required=True, help="Original UTF-8 response file")
+        if operation == "transcript":
+            command.add_argument("--responses", required=True, help="JSON array of original response strings or null")
     report = commands.add_parser("assessment-report", help="Render a saved decision-only assessment journal")
     report.add_argument("--audit-root", required=True, help="Trusted absolute audit directory")
     report.add_argument("--run-id", required=True)
     report.add_argument("--format", choices=("json", "html"), default="json")
+    report.add_argument("--connected-journal", help="Reconcile a complete private connected responses.jsonl")
+    report.add_argument("--managed-audit", help="Trusted absolute managed audit directory (read only)")
     report.add_argument("--out", help="Create a new report file; never overwrite")
     _add_experiment_commands(commands)
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
@@ -303,17 +319,33 @@ def main(argv=None):
     if args.command == "assessment-report":
         from pathlib import Path
         from reporting.session_catalog import read_offline_run_report
-        from reporting.assessment_report import render_assessment_html
+        from reporting.assessment_report import (render_assessment_html, build_assessment_package,
+                                                 build_connected_assessment_package)
         try:
             audit_root = Path(args.audit_root)
             if args.out and Path(args.out).resolve().is_relative_to(audit_root.resolve()):
                 raise ValueError("Report output must be outside the audit root")
             report = read_offline_run_report(audit_root, args.run_id)
+            package = None
+            if args.managed_audit:
+                from sentinelgate.workbench import read_managed_observation_catalog
+                managed = Path(args.managed_audit)
+                if args.out and Path(args.out).resolve().is_relative_to(managed.resolve()):
+                    raise ValueError("Report output must be outside the managed audit root")
+                catalog = read_managed_observation_catalog(managed)
+            else:
+                catalog = None
+            if args.connected_journal:
+                package = build_connected_assessment_package(report, args.connected_journal, catalog)
+            elif catalog is not None:
+                package = build_assessment_package(report, catalog)
+            mismatch = (args.connected_journal and
+                        package["connected_review"]["status"] != "MATCHING_RECORDED_TRANSCRIPT")
             if args.format == "json":
-                return _report_output(report, args.out)
+                return _report_output(report if package is None else package, args.out) or (2 if mismatch else 0)
             if not args.out:
                 raise ValueError("HTML requires a new output file")
-            content = render_assessment_html(report)
+            content = render_assessment_html(report, package=package)
             destination = Path(args.out)
             created = False
             try:
@@ -330,7 +362,7 @@ def main(argv=None):
         except (OSError, ValueError, TypeError, RecursionError, RuntimeError, KeyError):
             _emit({"error": "ASSESSMENT_REPORT_UNAVAILABLE"}, sys.stderr)
             return 2
-        return 0
+        return 2 if mismatch else 0
 
     if args.command == "assessment-session":
         return _assessment_session_command(args)

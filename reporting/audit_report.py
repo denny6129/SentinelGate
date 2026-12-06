@@ -918,7 +918,7 @@ _CONNECTED_COUNTS = (
 )
 
 
-def verify_connected_report(path):
+def verify_connected_report(path, *, include_bindings=False):
     """Check a local connected-run journal without calling a model or website.
 
     This is internal consistency verification, not a signature, provider
@@ -955,6 +955,7 @@ def verify_connected_report(path):
                 for row in (start, end)))
     counts = dict.fromkeys(_CONNECTED_COUNTS, 0)
     processed = 0
+    bindings = []
     for index, row in enumerate(turns, 1):
         require(row.get("type") == "turn" and type(row.get("turn")) is int and row["turn"] == index)
         status = row.get("status")
@@ -996,6 +997,23 @@ def verify_connected_report(path):
                 else:
                     require(index == len(turns))
                 category = status
+            if include_bindings:
+                if status == "GATE_DECISION":
+                    bindings.append({
+                        "number": index, "source": "DIRECT", "status": status,
+                        "decision": category, "rule_code": decision.get("rule_code"),
+                        "proposal_digest": decision["proposal_digest"],
+                        "binding_verified": result.get("locally_reproduced") is True,
+                    })
+                elif status != "SERVICE_ERROR":
+                    bindings.append({
+                        "number": index, "source": "RESPONSE", "status": status,
+                        "decision": None, "rule_code": None, "proposal_digest": None,
+                        "reason_code": normalized["reason_code"], "error": normalized["error"],
+                        "binding_verified": (result.get("recorded_response") is True
+                            and result.get("run_id") == run_id
+                            and result.get("context_digest") == context),
+                    })
             processed += 1
         counts[category] += 1
     saved = end.get("counts")
@@ -1006,8 +1024,13 @@ def verify_connected_report(path):
     require(processed == requested or failed)
     completed = processed == requested and not failed
     require(end.get("completed") is completed)
-    return {"format_version": 1, "internally_consistent": True, "completed": completed,
+    summary = {"format_version": 1, "internally_consistent": True, "completed": completed,
             "run_id": run_id, "requested_turns": requested, "processed_responses": processed,
             "counts": counts, "journal_sha256": sha256(raw).hexdigest(),
             "execution_authorized": False, "recorded_target_http_requests": 0,
             "provider_authenticity_verified": False, "network_isolation_verified": False}
+    if include_bindings:
+        summary.update(pinned_context={key: run.get(key) for key in
+            ("run_id", "target_id", "policy_digest", "context_digest", "schema_version", "mode")},
+            gate_rows=bindings)
+    return summary

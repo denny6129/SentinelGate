@@ -242,3 +242,53 @@ reference client. This verifies accounting, not journal authenticity or
 execution. The host dependency constraint on OpenTelemetry API below 1.46
 matches the tested Docker lock's 1.45.x series and avoids FastAPI's deprecated
 logs import until the upstream compatibility issue is resolved.
+
+### Import a complete external decision transcript
+
+Prepare a private UTF-8 JSON array of 1–32 original model response strings or
+`null` (no response). For example, use a fictional authorized fixture:
+
+```json
+["not JSON", null, "{\"outcome\":\"ABSTAIN\",\"reason_code\":\"OTHER\"}"]
+```
+
+With an existing registered profile and authenticated local workspace service,
+select a fresh run ID and use the same pinned profile locally:
+
+```powershell
+$run = (python -c "import uuid; print(uuid.uuid4().hex)").Trim()
+python -m sentinelgate.cli assessment-session transcript --profile profiles/policy.json --run-id $run --port 8001 --responses transcript.json --out transcript-report.json
+```
+
+The command validates all input before creating the run, reviews and locally
+reproduces each valid gate decision, reconciles each journal row, and closes the
+run only after all rows are verified. Non-proposals remain distinct recorded
+outcomes. A DENY is a successful gate evaluation, not a failed transcript.
+`TRANSCRIPT_REVIEW_REQUIRED` stops processing without automatically retrying or
+closing an incomplete run. Inspect the run journal before any further action;
+`attempted_rows` may exceed `verified_rows` after an ambiguous write. The input
+is a bounded imported transcript, not attestation of fresh model inference or
+website coverage. No provider or target request is made by this operation, and
+no execution authority or vulnerability finding is produced.
+
+### Reconcile the final provider and gate records
+
+For a completed connected-model job on its own closed, persistent run, export
+the exact matching assessment package. The original provider transcript is a
+private `responses.jsonl` journal, not a browser job-summary JSON.
+
+```powershell
+python -m sentinelgate.cli assessment-report --audit-root "$audit" --run-id $run --connected-journal "$journal" --managed-audit "$managed" --out assessment-package.json
+python -m sentinelgate.cli assessment-report --audit-root "$audit" --run-id $run --connected-journal "$journal" --managed-audit "$managed" --format html --out assessment-package.html
+```
+
+Omit `--managed-audit` when no separate local managed audit directory exists.
+Set paths to the actual private journal and audit directories. The command is
+read-only and never replaces output files. It verifies original response hashes,
+run identity, policy/context digests, exact ordered outcome and proposal digest
+bindings, locally reproduced decisions and non-proposal acknowledgements.
+Only `MATCHING_RECORDED_TRANSCRIPT` exits successfully when a connected journal
+is provided; incomplete or inconsistent results retain an explicit review
+status and return exit code 2. Raw responses, model objectives and credentials
+are not included in the package. This is a correspondence check, not proof of
+provider identity, actual target coverage, or vulnerability exploitation.
