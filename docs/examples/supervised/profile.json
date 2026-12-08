@@ -1,0 +1,1 @@
+{"version":1,"authorized":true,"target_id":"local-header-fixture","base_url":"http://127.0.0.1:8765","allowed_origins":["http://127.0.0.1:8765"],"allowed_methods":["HEAD"],"allowed_ip_cidrs":["127.0.0.1/32"],"max_payload_length":64}

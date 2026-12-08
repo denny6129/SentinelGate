@@ -230,6 +230,9 @@ def main(argv=None):
     # Session operations retain their existing parser and safeguards.
     import sys
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["supervised-headers"]:
+        from sentinelgate.supervised import main as supervised_main
+        return supervised_main(argv[1:])
     if argv[:1] == ["session"]:
         from reporting.session_cli import main as session_main
         return session_main(argv[1:])
@@ -243,6 +246,7 @@ def main(argv=None):
 
     parser.add_argument("--version", action="version", version="%(prog)s " + release)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("supervised-headers", help="Open the human-operated live header-check dashboard")
     commands.add_parser("session", help="Manage saved audit sessions")
 
     profile = commands.add_parser("profile", help="Inspect authorized target profiles")
@@ -304,8 +308,14 @@ def main(argv=None):
     passive = commands.add_parser("passive-assessment", help="Review captured HTTP metadata without target traffic")
     passive.add_argument("--profile", required=True)
     passive.add_argument("--observations", required=True)
+    passive.add_argument("--adaptive", action="store_true",
+                         help="Let the model select and review local captures turn by turn")
+    passive.add_argument("--turn-log", help="New private JSONL journal for adaptive decisions and feedback")
+    passive.add_argument("--review-capture", action="append", default=[], metavar="ID",
+                         help="Require a terminal decision before releasing this capture to the configured model")
     model = passive.add_mutually_exclusive_group()
     model.add_argument("--provider", help="Operator-approved provider configuration")
+    model.add_argument("--stdio-model", action="store_true", help="Exchange adaptive JSON turns on standard input/output")
     model.add_argument("--model-responses", help="JSON array of original model response strings or null")
     passive.add_argument("--env-file", help="Private provider environment file")
     passive.add_argument("--out", help="Create a new private report")
@@ -319,7 +329,14 @@ def main(argv=None):
         from pathlib import Path
         from contracts.schemas import load_target_profile, _read_contract_json
         from sentinelgate.passive_assessment import assess_captures, prepare_observations
+        provider = None
         try:
+            if args.turn_log and not args.adaptive:
+                raise ValueError("Turn journal requires adaptive mode")
+            if args.review_capture and not (args.out or args.turn_log):
+                raise ValueError("Restricted capture review requires an output path")
+            if args.review_capture and not (args.adaptive and args.provider and sys.stdin.isatty() and sys.stderr.isatty()):
+                raise ValueError("Capture review requires an interactive operator and configured model")
             profile = load_target_profile(args.profile)
             captures = _read_contract_json(args.observations, kind="observations", limit=1024 * 1024)
             prepare_observations(profile, captures)
@@ -327,6 +344,11 @@ def main(argv=None):
                 raise ValueError("Report already exists")
             responses = None
             reviewer = None
+            if args.stdio_model:
+                if not args.adaptive or not args.out:
+                    raise ValueError("External turn exchange requires --adaptive and --out")
+                from sentinelgate.capture_loop import stdio_reviewer
+                reviewer = stdio_reviewer
             if args.model_responses:
                 responses = _read_contract_json(args.model_responses, kind="model responses", limit=256 * 1024)
                 if type(responses) is not list:
@@ -337,30 +359,72 @@ def main(argv=None):
                 from sentinelgate.connect import _model_text, _provider_key, _local_secrets
                 from reasoning.llm_adapter import build_configured_provider
                 config = _read_contract_json(args.provider, kind="provider", limit=65536)
-                if type(config) is not dict or config.get("kind") != "groq":
-                    raise ValueError("This review supports configured Groq or imported model responses")
-                if profile.is_url_allowed("https://api.groq.com/openai/v1"):
-                    raise ValueError("Provider must not be an assessment target")
-                key = _provider_key(config, args.env_file)
-                secrets = (key, *_local_secrets())
+                if type(config) is not dict or config.get("kind") not in (
+                        "groq", "openai-compatible", "openai", "anthropic", "gemini", "ollama"):
+                    raise ValueError("Unknown passive provider")
+                key = None if config["kind"] == "ollama" else _provider_key(config, args.env_file)
+                secrets = tuple(filter(None, (key, *_local_secrets())))
                 # Only redacted summaries are sent. Reject accidental credential reuse
                 # in the operator-controlled model/provider configuration or target identifier.
                 values = (json.dumps(config, ensure_ascii=False), profile.target_id)
                 if any(secret in value for secret in secrets for value in values):
                     raise ValueError("Credential must remain private")
-                provider = build_configured_provider(config, profile=profile, credential=key)
-                reviewer = lambda messages: _model_text(provider, messages)[0]
-            report = assess_captures(profile, captures, model_responses=responses, reviewer=reviewer)
+                if config["kind"] in ("groq", "openai-compatible"):
+                    provider = build_configured_provider(config, profile=profile, credential=key)
+                    if args.adaptive:
+                        provider.max_output_tokens = 2048
+                    reviewer = lambda messages: _model_text(provider, messages)[0]
+                else:
+                    from reasoning.passive_provider import native_reviewer
+                    reviewer = native_reviewer(config, profile, key)
+            if args.adaptive:
+                from sentinelgate.capture_loop import review_capture_loop
+                def approve(turn, target, identifier, digest):
+                    ticket = f"y{turn}"
+                    print(f"Gate REVIEW_REQUIRED: operator-restricted capture. Turn {turn}. "
+                          f"Release redacted summary {identifier} from {target} to "
+                          f"{config['kind']} model {config['model']}? SHA-256 {digest}. "
+                          f"Type '{ticket}' to release it, or press Enter to decline.",
+                          file=sys.stderr, flush=True)
+                    return input().strip().lower() == ticket
+
+                if reviewer is None and responses is None:
+                    raise ValueError("Choose a model response source")
+                from uuid import uuid4
+                import os
+                log_path = args.turn_log or (args.out + ".turns.jsonl" if args.out else None)
+                if log_path is None:
+                    log_path = f"capture-turns-{uuid4().hex}.jsonl"
+                    print(f"Turn journal: {log_path}", file=sys.stderr)
+                if args.out and Path(log_path).resolve() == Path(args.out).resolve():
+                    raise ValueError("Report and turn journal need different paths")
+                with open(log_path, "x", encoding="utf-8",
+                          opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+                    def record(event, feedback):
+                        record = {"target_id": profile.target_id, "event": event, "feedback": feedback}
+                        stream.write(json.dumps(record, ensure_ascii=True, allow_nan=False) + "\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+
+                    report = review_capture_loop(profile, captures, model_responses=responses, reviewer=reviewer,
+                                                 restricted_ids=args.review_capture,
+                                                 operator=approve if args.review_capture else None,
+                                                 record_turn=record, paired=bool(args.provider))
+            else:
+                report = assess_captures(profile, captures, model_responses=responses, reviewer=reviewer)
             if args.provider:
                 report["requested_model"] = config["model"]
                 report["provider_kind"] = config["kind"]
                 if any(secret in json.dumps(report, ensure_ascii=False) for secret in secrets):
                     raise ValueError("Credential found in report")
             return _report_output(report, args.out) or (
-                0 if report["status"] == "PASSIVE_REVIEW_COMPLETE" else 2)
+                0 if report["status"] in ("PASSIVE_REVIEW_COMPLETE", "CAPTURE_REVIEW_COMPLETE") else 2)
         except (OSError, ValueError, TypeError, RuntimeError, RecursionError):
             _emit({"error": "PASSIVE_ASSESSMENT_UNAVAILABLE"}, sys.stderr)
             return 2
+        finally:
+            if provider is not None:
+                provider.client.close()
 
     if args.command == "verify-connected":
         from reporting.audit_report import verify_connected_report

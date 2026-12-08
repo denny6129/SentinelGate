@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinelgate"
-version = "0.1.0rc1"
+version = "0.1.0rc6"
 description = "Independent policy gate and assessment reporting for LLM-assisted web security"
 readme = "README.md"
 requires-python = ">=3.11"

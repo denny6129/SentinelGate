@@ -432,6 +432,9 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
 
     @application.post(root + "/{run_id}/evaluate")
     def evaluate_run(run_id: str, body: Any = Body(...)):
+        return record_decision(run_id, body)
+
+    def record_decision(run_id, body, source=None):
         with lock:
             run, journal = lookup(run_id)
             if isinstance(body, dict) and set(body) == {"proposal", "context_digest"}:
@@ -460,8 +463,162 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
             persist(journal, run, "RUN_DECISION", audit_detail="STRUCTURED_V1",
                     decision_result=_offline_audit_decision(result),
                     proposal_fingerprint=proposal.fingerprint(),
-                    proposal_metadata=proposal.report_metadata())
+                    proposal_metadata=proposal.report_metadata(), **({"response_source": source} if source else {}))
             return result
+
+    @application.post(root + "/{run_id}/submission")
+    def submit_assessment_proposal(run_id: str, body: Any = Body(...)):
+        return record_submission(run_id, body)
+
+    def record_submission(run_id, body, source=None):
+        from hashlib import sha256
+        from gate.assessment_protocol import evaluate_submission
+        with lock:
+            run, journal = lookup(run_id)
+            if journal is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            try:
+                signature = sha256(json.dumps([body, source], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+                result = evaluate_submission(body, run)
+            except (ValueError, RecursionError, UnicodeError) as exc:
+                raise HTTPException(400, detail={"code": "INVALID_PROPOSAL_ENCODING"}) from exc
+            except RuntimeError as exc:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_CHANGED"}) from exc
+            result["submission_digest"] = signature
+            if source:
+                result["response_source"] = source
+            prior = get_run_report(run_id).get("submission_history", [])
+            for previous in prior:
+                if previous["submission_digest"] == signature:
+                    return previous
+            if result["proposal_id"] and any(r["proposal_id"] == result["proposal_id"] for r in prior):
+                result.update(decision="DENY", rule_code="PROPOSAL_ID_CONFLICT", responsible_filter="duplicates")
+            elif result["decision"] == "ALLOW" and result.get("action_fingerprint") and any(
+                r.get("action_fingerprint") == result["action_fingerprint"] and r["decision"] == "ALLOW" for r in prior
+            ):
+                result.update(decision="DENY", rule_code="DUPLICATE_PROPOSAL", responsible_filter="duplicates")
+            if result["decision"] != "INVALID_PROPOSAL":
+                result["declarations"] = {key: body[key] for key in
+                    ("objective", "justification", "expected_observation", "capability", "side_effects")
+                    if isinstance(body[key], str) and len(body[key]) <= 512}
+            persist(journal, run, "PROTOCOL_DECISION", result=result)
+            return result
+
+    @application.post(root + "/{run_id}/operator-review")
+    def record_operator_review(run_id: str, body: Any = Body(...)):
+        if not getattr(application.state, "operator_review_enabled", False):
+            raise HTTPException(403, detail={"code": "AUTHENTICATED_WORKSPACE_REQUIRED"})
+        if not isinstance(body, dict) or set(body) != {"submission_digest", "disposition"} or (
+                body["disposition"] not in ("acknowledged", "rejected")):
+            raise HTTPException(400, detail={"code": "INVALID_REVIEW"})
+        with lock:
+            run, journal = lookup(run_id)
+            report = get_run_report(run_id)
+            if not any(row["submission_digest"] == body["submission_digest"] and row["decision"] == "REVIEW_REQUIRED"
+                       for row in report.get("submission_history", [])):
+                raise HTTPException(409, detail={"code": "NO_PENDING_REVIEW"})
+            for reviewed in report.get("operator_reviews", []):
+                if reviewed["submission_digest"] == body["submission_digest"]:
+                    if reviewed["disposition"] != body["disposition"]:
+                        raise HTTPException(409, detail={"code": "ALREADY_REVIEWED"})
+                    return reviewed
+            review = dict(body, execution_authorized=False)
+            persist(journal, run, "OPERATOR_REVIEW", review=review)
+            return review
+
+    @application.post(root + "/{run_id}/provider-response")
+    def import_provider_response(run_id: str, body: Any = Body(...)):
+        from reasoning.response_import import extract_answer
+        if not isinstance(body, dict) or set(body) != {"format", "response", "context_digest"}:
+            raise HTTPException(400, detail={"code": "INVALID_PROVIDER_ENVELOPE"})
+        try:
+            answer = extract_answer(body["format"], body["response"])
+        except ValueError as exc:
+            raise HTTPException(400, detail={"code": "INVALID_PROVIDER_RESPONSE"}) from exc
+        import re
+        payload = body["response"]
+        reported = payload.get("model", payload.get("modelVersion")) if isinstance(payload, dict) else None
+        source = {"format": body["format"], "provenance": "IMPORTED_UNVERIFIED",
+                  "reported_model": reported if isinstance(reported, str) and re.fullmatch(r"[a-zA-Z0-9_./:-]{1,128}", reported) else None}
+        from reasoning.llm_adapter import _load_model_json
+        try:
+            candidate = _load_model_json(answer)
+        except (ValueError, RecursionError):
+            candidate = None
+        if isinstance(candidate, dict) and ("assessment_id" in candidate or "capability" in candidate):
+            with lock:
+                run, _ = lookup(run_id)
+                if body["context_digest"] != run.describe()["context_digest"]:
+                    raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+                return record_submission(run_id, candidate, source)
+        return record_response(run_id, {"text": answer, "context_digest": body["context_digest"]}, source)
+
+    @application.post(root + "/{run_id}/passive-review")
+    def record_passive_review(run_id: str, body: Any = Body(...)):
+        from sentinelgate.passive_assessment import assess_captures
+        if not isinstance(body, dict) or set(body) not in (
+                {"context_digest", "captures"}, {"context_digest", "captures", "responses"},
+                {"context_digest", "captures", "adaptive_responses"}):
+            raise HTTPException(400, detail={"code": "INVALID_CAPTURE_ENVELOPE"})
+        with lock:
+            run, journal = lookup(run_id)
+            if journal is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            meta = run.describe()
+            profile = profiles().get(meta["target_id"])
+            if profile is None or body["context_digest"] != meta["context_digest"]:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+            try:
+                if "adaptive_responses" in body:
+                    from sentinelgate.capture_loop import review_capture_loop
+                    from sentinelgate.passive_assessment import _digest
+                    review = review_capture_loop(profile, body["captures"], model_responses=body["adaptive_responses"])
+                    if review["context_digest"] != meta["context_digest"]:
+                        raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+                    receipt = {"context_digest": meta["context_digest"], "report_sha256": _digest(review),
+                               "turn_count": len(review["turns"]), "status": review["status"],
+                               "capture_count": len(review["evidence"]), "pending_count": len(review["pending"])}
+                    if receipt not in get_run_report(run_id).get("capture_replays", []):
+                        persist(journal, run, "CAPTURE_REPLAY", receipt=receipt)
+                    return review
+                review = assess_captures(profile, body["captures"], model_responses=body.get("responses"))
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise HTTPException(400, detail={"code": "INVALID_CAPTURE"}) from exc
+            if review["context_digest"] != meta["context_digest"]:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+            # Redacted summaries, independent checks and per-observation model claims share
+            # one atomic event. Raw captures and model responses stay outside the journal.
+            if review not in get_run_report(run_id).get("passive_reviews", []):
+                persist(journal, run, "PASSIVE_REVIEW", review=review)
+            return review
+
+    @application.post(root + "/{run_id}/tool-evidence")
+    def import_tool_evidence(run_id: str, body: Any = Body(...)):
+        from reporting.tool_import import import_export
+        if not isinstance(body, dict) or set(body) not in ({"format", "source", "context_digest"}, {"format", "source", "context_digest", "proposal_digest"}):
+            raise HTTPException(400, detail={"code": "INVALID_TOOL_ENVELOPE"})
+        with lock:
+            run, journal = lookup(run_id)
+            if journal is None:
+                raise HTTPException(409, detail={"code": "PERSISTENCE_REQUIRED"})
+            digest = run.describe()["context_digest"]
+            if body["context_digest"] != digest:
+                raise HTTPException(409, detail={"code": "RUN_CONTEXT_MISMATCH"})
+            try:
+                record = import_export(body["format"], body["source"])
+            except ValueError as exc:
+                raise HTTPException(400, detail={"code": "INVALID_TOOL_EXPORT"}) from exc
+            report = get_run_report(run_id)
+            if "proposal_digest" in body:
+                known = {item["proposal_digest"] for item in report.get("direct_decision_bindings", [])}
+                known.update(item["proposal_digest"] for item in report.get("submission_history", []) if "proposal_digest" in item)
+                if type(body["proposal_digest"]) is not str or body["proposal_digest"] not in known:
+                    raise HTTPException(409, detail={"code": "UNKNOWN_DECISION_BINDING"})
+                record["proposal_digest"] = body["proposal_digest"]
+            existing = report.get("tool_imports", [])
+            if record not in existing:
+                persist(journal, run, "TOOL_IMPORT", context_digest=digest, tool_record=record)
+            return {"run_id": run_id, "tool_record": record, "execution_authorized": False}
 
     @application.post(root + "/{run_id}/review")
     def review_recorded_response(run_id: str, body: Any = Body(...)):
@@ -511,6 +668,9 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
 
     @application.post(root + "/{run_id}/response")
     def evaluate_response_text(run_id: str, body: Any = Body(...)):
+        return record_response(run_id, body)
+
+    def record_response(run_id, body, source=None):
         """Normalize external model text using the same contract as the reference client."""
         from reasoning.llm_adapter import normalize_scenario_response
 
@@ -536,11 +696,12 @@ def mount_offline_run_routes(application, *, profiles, parse_proposal,
                 envelope = {"proposal": proposal.to_external_dict()}
                 if pinned:
                     envelope["context_digest"] = metadata["context_digest"]
-                result["decision_result"] = evaluate_run(run_id, envelope)
+                result["decision_result"] = record_decision(run_id, envelope, source)
                 result["status"] = "GATE_DECISION"
             elif pinned:
                 # Record only normalized outcome metadata, never raw model text.
                 persist(journal, run, "RUN_INPUT", context_digest=metadata["context_digest"],
+                        **({"response_source": source} if source else {}),
                         input_outcome={key: result[key] for key in ("status", "reason_code", "error")})
                 result.update(recorded_response=True, run_id=run_id,
                               context_digest=metadata["context_digest"])

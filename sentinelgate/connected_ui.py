@@ -25,7 +25,7 @@ from sentinelgate.workbench import describe_profile
 
 
 class ProfileRegistration:
-    """Append-only offline registration, published only after durable file creation."""
+    """Manage workspace target policies independently of assessment records."""
 
     def __init__(self, directory, profiles, publish, reserved_ids):
         self.directory = directory
@@ -73,6 +73,32 @@ class ProfileRegistration:
                     except OSError:
                         pass
 
+    def remove(self, target_id):
+        with self.lock:
+            current = dict(self.profiles())
+            if target_id not in current or target_id.casefold() in self.reserved:
+                raise HTTPException(404, detail={"code": "UNKNOWN_WORKSPACE_PROFILE"})
+            try:
+                if self.directory.resolve(strict=True) != self.directory:
+                    raise ValueError
+                matches = []
+                for path in self.directory.glob("*.json"):
+                    if path.resolve(strict=True) != path or not path.is_file():
+                        raise ValueError
+                    profile = load_target_profile(path)
+                    if profile.target_id == target_id:
+                        if profile != current[target_id]:
+                            raise ValueError
+                        matches.append(path)
+                if len(matches) != 1:
+                    raise ValueError
+                matches[0].unlink()
+            except (OSError, ValueError, RuntimeError):
+                raise HTTPException(409, detail={"code": "PROFILE_FILES_CHANGED"}) from None
+            del current[target_id]
+            self.publish(MappingProxyType(current))
+            return {"removed": target_id}
+
 
 class ConnectedJobs:
     def __init__(self, *, workspace, provider_path, env_file, port, profiles,
@@ -99,6 +125,7 @@ class ConnectedJobs:
         self.job = None
         self.process = None
         self.worker = None
+        self.supervised_target = None
         self.closed = False
         self.started = 0
 
@@ -157,13 +184,13 @@ class ConnectedJobs:
         if not isinstance(provider_id, str) or provider_id not in self.providers:
             raise HTTPException(400, detail={"code": "UNKNOWN_PROVIDER_ID"})
         provider = self.providers[provider_id]
-        profile = self.profiles().get(context_id)
-        if profile is None or profile.authorized is not True:
-            raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
-        if any(self.token in value for value in (task, json.dumps(describe_profile(profile)), json.dumps(provider))):
-            raise HTTPException(400, detail={"code": "WORKSPACE_TOKEN_IN_JOB_INPUT"})
-        # The child independently checks the exact pinned run before inference.
         with self.lock:
+            profile = self.profiles().get(context_id)
+            if profile is None or profile.authorized is not True:
+                raise HTTPException(404, detail={"code": "UNKNOWN_CONTEXT_ID"})
+            if any(self.token in value for value in (task, json.dumps(describe_profile(profile)), json.dumps(provider))):
+                raise HTTPException(400, detail={"code": "WORKSPACE_TOKEN_IN_JOB_INPUT"})
+            # The child independently checks the exact pinned run before inference.
             if self.closed or self.process is not None:
                 raise HTTPException(409, detail={"code": "CONNECTED_RUN_BUSY"})
             if self.started >= 32:
@@ -241,7 +268,7 @@ class ConnectedJobs:
             worker.join(timeout=5)
 
 
-def mount_connected_jobs(app, broker):
+def mount_connected_jobs(app, broker, *, supervised_headers=False):
     origin = f"http://127.0.0.1:{broker.port}"
 
     def guard(request):
@@ -254,9 +281,14 @@ def mount_connected_jobs(app, broker):
                 or not supplied.isascii() or not hmac.compare_digest(supplied, broker.token)):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
 
+    shutdown_headers = None
+    if supervised_headers:
+        from sentinelgate.supervised_workspace import mount_supervised_workspace
+        shutdown_headers = mount_supervised_workspace(app, broker, guard)
+
     @app.get("/api/v1/connected/capability")
     def capability():
-        return {"enabled": True, "execution_authorized": False, "max_turns": 4,
+        return {"enabled": True, "execution_authorized": False, "max_turns": 4, **({"supervised_headers": True} if supervised_headers else {}),
                 "registration_enabled": getattr(broker, "register_profile", None) is not None}
 
     @app.get("/api/v1/connected/job")
@@ -292,6 +324,16 @@ def mount_connected_jobs(app, broker):
             return JSONResponse(broker.register_profile(body), status_code=201,
                                 headers={"Cache-Control": "no-store"})
 
+        @app.delete("/api/v1/connected/profiles/{target_id}")
+        def remove_profile(target_id: str, request: Request):
+            guard(request)
+            if request.headers.getlist("origin") != [origin]:
+                raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+            with broker.lock:
+                if broker.supervised_target == target_id or broker.process is not None:
+                    raise HTTPException(409, detail={"code": "FINISH_ACTIVE_ASSESSMENT_FIRST"})
+                return broker.register_profile.remove(target_id)
+
     from contextlib import asynccontextmanager
 
     previous_lifespan = app.router.lifespan_context
@@ -302,6 +344,10 @@ def mount_connected_jobs(app, broker):
             async with previous_lifespan(application) as state:
                 yield state
         finally:
-            broker.close()
+            try:
+                if shutdown_headers:
+                    shutdown_headers()
+            finally:
+                broker.close()
 
     app.router.lifespan_context = connected_lifespan

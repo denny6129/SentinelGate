@@ -147,6 +147,11 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
     if folder.resolve(strict=True) != folder:
         raise ValueError("Unsafe run directory")
 
+    reviews = []
+    passive_reviews = []
+    capture_replays = []
+    submissions = []
+    imports = []
     metadata = context = None
     decisions, batches, inputs, report_events = [], [], [], []
     closed = 0
@@ -202,6 +207,57 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
         elif status == "RUN_INPUT":
             inputs.append(event)
             report_events.append(event)
+        elif status == "CAPTURE_REPLAY":
+            receipt = event.get("receipt")
+            if (type(receipt) is not dict or set(receipt) != {
+                    "context_digest", "report_sha256", "turn_count", "capture_count", "pending_count", "status"}
+                    or any(type(receipt[k]) is not str or not re.fullmatch(r"[a-f0-9]{64}", receipt[k])
+                           for k in ("context_digest", "report_sha256"))
+                    or any(type(receipt[k]) is not int for k in ("turn_count", "capture_count", "pending_count"))
+                    or not 1 <= receipt["capture_count"] <= 8
+                    or not 0 <= receipt["pending_count"] <= receipt["capture_count"]
+                    or not 0 <= receipt["turn_count"] <= 2 * receipt["capture_count"] + 4
+                    or receipt["status"] not in ("CAPTURE_REVIEW_COMPLETE", "TURN_LIMIT", "TRANSCRIPT_EXHAUSTED")
+                    or (receipt["status"] == "CAPTURE_REVIEW_COMPLETE") != (receipt["pending_count"] == 0)):
+                raise ValueError("Invalid capture replay receipt")
+            capture_replays.append(receipt)
+        elif status == "PASSIVE_REVIEW":
+            review = event.get("review")
+            if (not isinstance(review, dict) or review.get("scope") != "OPERATOR_SUPPLIED_RESPONSE_METADATA"
+                    or review.get("target_id") != target_id or review.get("execution_authorized") is not False
+                    or review.get("capture_authenticity_verified") is not False or review.get("confirmed_findings") != 0
+                    or review.get("target_http_requests") != 0 or not isinstance(review.get("observations"), list)
+                    or not 1 <= len(review["observations"]) <= 8):
+                raise ValueError("Invalid passive capture review")
+            for row in review["observations"]:
+                if (not isinstance(row, dict) or not isinstance(row.get("summary_sha256"), str)
+                        or not re.fullmatch("[0-9a-f]{64}", row["summary_sha256"])
+                        or not isinstance(row.get("checks"), list) or not all(isinstance(check, dict)
+                        and isinstance(check.get("check_id"), str) and check.get("outcome") in
+                        ("observed","not_observed","inconclusive","not_applicable") for check in row["checks"])):
+                    raise ValueError("Invalid passive evidence row")
+            passive_reviews.append(review)
+        elif status == "OPERATOR_REVIEW":
+            review = event.get("review")
+            if (not isinstance(review, dict) or set(review) != {"submission_digest", "disposition", "execution_authorized"}
+                    or review["execution_authorized"] is not False or review["disposition"] not in ("acknowledged", "rejected")):
+                raise ValueError("Invalid operator review")
+            reviews.append(review)
+        elif status == "PROTOCOL_DECISION":
+            item = event.get("result")
+            if (not isinstance(item, dict) or item.get("assessment_id") != run_id
+                    or item.get("target_id") != target_id or item.get("execution_authorized") is not False
+                    or item.get("decision") not in ("ALLOW", "DENY", "INVALID_PROPOSAL", "UNSUPPORTED_CAPABILITY", "REVIEW_REQUIRED")
+                    or not isinstance(item.get("submission_digest"), str)
+                    or not re.fullmatch("[a-f0-9]{64}", item["submission_digest"])
+                    or not all(isinstance(item.get(k), str) for k in ("rule_code", "responsible_filter"))):
+                raise ValueError("Invalid protocol decision")
+            submissions.append(item)
+        elif status == "TOOL_IMPORT":
+            from reporting.tool_import import validate_record
+            record = event.get("tool_record")
+            validate_record(record)
+            imports.append((event.get("context_digest"), record))
         elif status == "RUN_CLOSED":
             closed += 1
         else:
@@ -337,6 +393,45 @@ def _read_offline_run_journal(audit_root, run_id, *, bound_decisions=None):
     }
     from reporting.assessment_report import build_assessment_overview, verify_report_totals
     report["assessment_overview"] = build_assessment_overview(report_events)
+    sources = [event["response_source"] for event in decisions + inputs if "response_source" in event]
+    sources.extend(row["response_source"] for row in submissions if "response_source" in row)
+    if sources:
+        totals = {}
+        for source in sources:
+            if (not isinstance(source, dict) or set(source) != {"format", "reported_model", "provenance"}
+                    or source["provenance"] != "IMPORTED_UNVERIFIED" or source["format"] not in
+                    ("openai-compatible", "local-compatible", "groq", "openai", "anthropic", "gemini", "ollama", "external")
+                    or (source["reported_model"] is not None and (not isinstance(source["reported_model"], str)
+                        or not re.fullmatch(r"[a-zA-Z0-9_./:-]{1,128}", source["reported_model"])))):
+                raise ValueError("Invalid response source")
+            key = (source["format"], source["reported_model"])
+            totals[key] = totals.get(key, 0) + 1
+        report["imported_response_sources"] = [{"format": kind, "reported_model": model,
+            "provenance": "IMPORTED_UNVERIFIED", "records": count} for (kind, model), count in totals.items()]
+    if submissions:
+        if context is None or any(row.get("context_digest") != metadata["context_digest"]
+                or row.get("policy_digest") != metadata["policy_digest"] for row in submissions):
+            raise ValueError("Foreign submission context")
+        report["submission_history"] = submissions
+    if capture_replays:
+        if context is None or any(row["context_digest"] != metadata["context_digest"] for row in capture_replays):
+            raise ValueError("Foreign capture replay context")
+        report["capture_replays"] = capture_replays
+    if passive_reviews:
+        if context is None or any(row.get("context_digest") != metadata["context_digest"] for row in passive_reviews):
+            raise ValueError("Foreign passive evidence context")
+        report["passive_reviews"] = passive_reviews
+    if reviews:
+        pending = {row["submission_digest"] for row in submissions if row["decision"] == "REVIEW_REQUIRED"}
+        for review in reviews:
+            if type(review["submission_digest"]) is not str or review["submission_digest"] not in pending:
+                raise ValueError("Unbound or duplicate operator review")
+            pending.remove(review["submission_digest"])
+        report["operator_reviews"] = reviews
+    if imports:
+        if context is None or any(digest != metadata["context_digest"] for digest, _ in imports):
+            raise ValueError("Foreign tool import context")
+        report["tool_imports"] = [record for _, record in imports]
     verify_report_totals(report)
     return report, metadata, context
 

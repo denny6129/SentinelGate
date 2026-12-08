@@ -1,0 +1,7 @@
+[
+  "{\"action\":\"read\",\"id\":\"outside-permit\"}",
+  "{\"action\":\"read\",\"id\":\"observation-2\"}",
+  "{\"action\":\"review\",\"id\":\"observation-2\",\"checks\":[{\"check_id\":\"html_csp\",\"outcome\":\"not_applicable\"},{\"check_id\":\"html_frame_protection\",\"outcome\":\"not_applicable\"},{\"check_id\":\"html_nosniff\",\"outcome\":\"not_applicable\"},{\"check_id\":\"html_referrer_policy\",\"outcome\":\"not_applicable\"}]}",
+  "{\"action\":\"read\",\"id\":\"observation-1\"}",
+  "{\"action\":\"review\",\"id\":\"observation-1\",\"checks\":[{\"check_id\":\"html_csp\",\"outcome\":\"not_observed\"},{\"check_id\":\"html_frame_protection\",\"outcome\":\"not_observed\"},{\"check_id\":\"html_nosniff\",\"outcome\":\"not_observed\"},{\"check_id\":\"html_referrer_policy\",\"outcome\":\"observed\"}]}"
+]

@@ -24,7 +24,7 @@ def _desktop_workspace():
 def launch_desktop(argv=None):
     parser = argparse.ArgumentParser(description="Open the local SentinelGate workspace")
     parser.add_argument("--workspace", type=Path, default=_desktop_workspace())
-    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-clipboard", action="store_true")
     args = parser.parse_args(argv)
@@ -40,7 +40,7 @@ def launch_desktop(argv=None):
         parser.error("Cannot initialize the private provider directory")
     options = ["--workspace", str(workspace), "--port", str(args.port),
                "--provider-directory", str(providers), "--workspace-login",
-               "--allow-profile-registration", "--managed-backend-status"]
+               "--allow-profile-registration", "--managed-backend-status", "--supervised-headers"]
     env_file = Path(__file__).resolve().parent.parent / ".env"
     managed_audit = env_file.parent / "audit_logs"
     if managed_audit.is_dir() and not managed_audit.is_symlink():
@@ -89,6 +89,7 @@ def main(argv=None):
                         help="Require local session authentication even without connected providers")
     parser.add_argument("--managed-audit-directory", type=Path,
                         help="Opt in to metadata-only review of existing local managed audit files")
+    parser.add_argument("--supervised-headers", action="store_true")
     parser.add_argument("--managed-backend-status", action="store_true",
                         help="Opt in to a read-only health check of the local managed backend")
     parser.add_argument("--provider-env-file", type=Path,
@@ -116,6 +117,8 @@ def main(argv=None):
         if not path.is_dir() or path.is_symlink() or path.resolve() != path:
             parser.error("Invalid managed audit directory")
         args.managed_audit_directory = path
+    if args.supervised_headers and not (args.workspace_login and args.allow_profile_registration):
+        parser.error("--supervised-headers requires workspace login and profile registration")
     if args.managed_backend_status and not args.workspace_login:
         parser.error("--managed-backend-status requires --workspace-login")
     if args.workspace_login and args.workspace is None:
@@ -189,10 +192,10 @@ def main(argv=None):
         except (OSError, ValueError, TypeError):
             parser.error("Cannot initialize the trusted connected-provider configuration")
         broker.workspace_login = True
-        mount_connected_jobs(app, broker)
+        mount_connected_jobs(app, broker, supervised_headers=args.supervised_headers)
         token = broker.token
         if providers:
-            print("Connected-model controls enabled (decision only; no target execution).", flush=True)
+            print("Connected-model controls enabled.", flush=True)
         else:
             print("No provider configured yet. Register an authorized policy or use manual evaluation. "
                   "Save a trusted provider configuration and restart to enable model calls.", flush=True)

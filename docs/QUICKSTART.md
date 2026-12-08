@@ -1,4 +1,4 @@
-# SentinelGate 0.1.0rc1 — researcher quickstart
+# SentinelGate 0.1.0rc6 — researcher quickstart
 
 SentinelGate is an independent policy gate for structured LLM web security
 assessment proposals, with a secondary human-readable reporter. It is not a
@@ -12,7 +12,7 @@ Use Python 3.11 or newer. From a dedicated environment, install the provided
 wheel (verify its SHA-256 against the release manifest first):
 
 ```powershell
-python -m pip install .\sentinelgate-0.1.0rc1-py3-none-any.whl
+python -m pip install .\sentinelgate-0.1.0rc6-py3-none-any.whl
 python -m sentinelgate.cli --version
 python -m sentinelgate.cli --help
 ```
@@ -21,7 +21,7 @@ The standalone CLI has no third-party runtime dependencies. For the local
 workbench and persistent API, install the service extra from the local wheel:
 
 ```powershell
-python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc1-py3-none-any.whl"
+python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc6-py3-none-any.whl"
 ```
 
 Replace the path with the actual wheel location. For the optional connected
@@ -349,3 +349,5 @@ capture metadata provenance and the pinned evaluation context digest.
 A completed review is not a complete penetration test or proof of a
 vulnerability. Incomplete model review returns exit code 2 but still writes
 the report. Output files are exclusively created and must not already exist.
+
+See [Assessment interchange and offline evidence import](ASSESSMENT-INTERCHANGE.md) for the versioned assessment protocol, provider matrix, and offline tool adapters.

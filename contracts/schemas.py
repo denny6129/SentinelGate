@@ -510,6 +510,12 @@ class TargetProfile:
                                  else r"[^:\[\]]+(?::[0-9]+)?")
             if not re.fullmatch(authority_pattern, parsed.netloc):
                 return None
+            # Only IPv6 literals may use brackets. Keep a single DNS root dot
+            # equivalent to the bare hostname, but reject empty DNS labels.
+            if parsed.netloc.startswith("["):
+                ipaddress.IPv6Address(parsed.hostname)
+            elif any(not label for label in parsed.hostname.removesuffix(".").split(".")):
+                return None
             # Default ports are made explicit so http://host and http://host:80 compare as the same origin.
             port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
             if port < 1 or port > 65535:

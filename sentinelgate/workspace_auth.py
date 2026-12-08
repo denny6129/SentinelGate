@@ -37,6 +37,7 @@ class WorkspaceAuthentication:
 
 
 def mount_workspace_login(app, *, port, token):
+    app.state.operator_review_enabled = True
     app.add_middleware(WorkspaceAuthentication, port=port, token=token)
 
     @app.get("/api/v1/workspace/capability")

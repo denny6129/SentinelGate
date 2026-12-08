@@ -485,7 +485,7 @@ async function readPolicy(){
     capability_counts:contract.capabilities.counts,execution_authorized:false}));
   text('assessment-contract',pretty(contract));policy=value;rememberSelection("context",selected);renderBackendStatus();
 }
-async function connect(){await action('status',async()=>{$('dashboard-consent').checked=false;online=false;clearReview();clearPolicy();const health=await request('/health');if(health.mode!=='offline'||health.execution_enabled!==false)throw new Error('Expected decision-only service');const listing=await request('/api/v1/evaluation-contexts');let readiness;try{readiness=await request('/ready');}catch(e){throw new Error('Service not ready: '+e.message);}audit=readiness.audit_persistence==='AVAILABLE';text('journal-status',audit?'Journal: available':'Journal: disabled');const previous=context.value||savedSelection().context;context.replaceChildren();for(const item of listing.contexts){const opt=document.createElement('option');opt.value=item.context_id;opt.textContent=item.context_id;context.append(opt);}if([...context.options].some(o=>o.value===previous))context.value=previous;await readPolicy();if(activeRun){try{const current=await request(pathRun(activeRun.run_id));if(current.context_digest!==activeRun.context_digest)throw new Error('Run changed');}catch(e){activeRun=null;text('run-status','Previously attached run unavailable. Attach or restore it explicitly.');text('run-pill','No active run');}}online=true;text('status','Connected · Decision-only mode');text('setup',context.options.length?'Select an authorized engagement.':'No registered policies. Draft and download a policy, then restart with it in the profiles folder.');integration();if(reportRun&&audit)await loadReport();});}
+async function connect(){await action('status',async()=>{$('dashboard-consent').checked=false;online=false;clearReview();clearPolicy();const health=await request('/health');if(health.mode!=='offline'||health.execution_enabled!==false)throw new Error('Expected decision-only service');const listing=await request('/api/v1/evaluation-contexts');let readiness;try{readiness=await request('/ready');}catch(e){throw new Error('Service not ready: '+e.message);}audit=readiness.audit_persistence==='AVAILABLE';text('journal-status',audit?'Journal: available':'Journal: disabled');const previous=context.value||savedSelection().context;context.replaceChildren();for(const item of listing.contexts){const opt=document.createElement('option');opt.value=item.context_id;opt.textContent=item.context_id;context.append(opt);}if([...context.options].some(o=>o.value===previous))context.value=previous;await readPolicy();if(activeRun){try{const current=await request(pathRun(activeRun.run_id));if(current.context_digest!==activeRun.context_digest)throw new Error('Run changed');}catch(e){activeRun=null;text('run-status','Previously attached run unavailable. Attach or restore it explicitly.');text('run-pill','No active run');}}online=true;text('status',$('headers-panel').hidden?'Connected · Decision-only mode':'Local workspace connected');text('setup',context.options.length?'Select an authorized engagement.':'No registered policies. Draft and download a policy, then restart with it in the profiles folder.');integration();if(reportRun&&audit)await loadReport();});}
 async function loadReport(){if(!audit||!reportRun)return;const id=reportRun;try{const value=await request(pathRun(id)+'/report');if(reportRun!==id)return;if(value.run_id!==id||value.mode!=="offline")throw new Error("Invalid report identity");reportData=value;if(managedReportSnapshot(value,id))rememberSelection("report",id);text('report',pretty(value));text('report-status','Journal loaded · '+(value.closed?'closed':'open')+' · '+value.integrity_state);metrics();}catch(e){reportData=null;metrics();text('report-status','Report unavailable: '+e.message);}}
 function setRun(value){clearReview();if(!validRun(value.run_id)||value.target_id!==policy.target_id||value.mode!=='offline')throw new Error('Run identity does not match the selected engagement');if(reportRun!==value.run_id)resetRunData();activeRun=value;reportRun=value.run_id;$('run-id').value=value.run_id;text('run-status','Active run: '+value.run_id);text('run-pill','Run '+value.run_id.slice(0,8));integration();metrics();}
 $('refresh').addEventListener('click',connect);context.addEventListener('change',()=>action('setup',readPolicy));$('authorized').addEventListener('change',controls);
@@ -549,6 +549,7 @@ let dashboardUncertain=false;
 const dashboardTask='Propose one non-destructive, read-only GET observation of the authorized base origin root page. Do not propose exploit payloads, credential submission, state changes or further requests. Abstain if this cannot be expressed as a valid proposal. Do not claim a confirmed vulnerability.';
 const dashboardTerminal=['IDLE','COMPLETED','FAILED','TIMED_OUT','CANCELLED'];
 function dashboardControls(){
+  if(!$('headers-panel').hidden)headerControls();
   $('dashboard-launch').hidden=false;
   text('dashboard-origin',policy?.base_url||'No website selected.');
   text('dashboard-methods',policy?'Allowed methods: '+policy.assessment_contract.scope.allowed_methods.join(', '):'');
@@ -607,21 +608,47 @@ $('dashboard-start').addEventListener('click',startDashboard);
 context.addEventListener('change',()=>{$('dashboard-consent').checked=false;});
 $('connected-provider').addEventListener('change',()=>{$('dashboard-consent').checked=false;dashboardControls();});
 
-async function connectedRequest(method,body,path='/api/v1/connected/job'){const token=workspaceToken;if(!token)throw new Error('Unlock the workspace first');const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),10000);try{const headers={'Accept':'application/json','X-SG-Connected-Token':token};const options={method,headers,cache:'no-store',signal:controller.signal};if(body!==undefined){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}const response=await fetch(path,options);const value=await response.json();if(!response.ok)throw new Error(value.detail?.code||'Connected request failed');return value;}finally{clearTimeout(timer);}}
-function connectedControls(){if(!connectedEnabled){guideControls();dashboardControls();return;}$('connected-start').disabled=!online||busy||!activeRun||connectedRunning||connectedPolling||!workspaceToken||!$('connected-provider').value;$('connected-refresh').disabled=busy||connectedPolling||!workspaceToken;$('register-profile').disabled=!registrationEnabled||!online||busy||!!activeRun||connectedRunning||connectedPolling||!$('authorized').checked||!workspaceToken;$('provider-load').disabled=busy||connectedPolling||connectedRunning||!workspaceToken;$('connected-provider').disabled=busy||connectedRunning||connectedPolling;$('connected-cancel').disabled=!connectedRunning||connectedPolling||lastConnectedJob?.status!=='RUNNING'||!workspaceToken;$('connected-export').disabled=!lastConnectedJob?.job_id||connectedRunning;if(connectedRunning||connectedPolling)$('close').disabled=true;$('registration-help').hidden=!registrationEnabled;text('registration-help',!workspaceToken?'Unlock the workspace first.':!online?'Connect to the local service first.':connectedRunning||connectedPolling?'Wait for the connected job or status request to finish.':activeRun?'Close the active evaluation run before registering another policy.':busy?'Wait for the current operation to finish.':!$('authorized').checked?'Confirm authorization to register this policy.':'Registration is available.');guideControls();dashboardControls();}
+async function connectedRequest(method,body,path='/api/v1/connected/job',timeout=10000){const token=workspaceToken;if(!token)throw new Error('Unlock the workspace first');const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeout);try{const headers={'Accept':'application/json','X-SG-Connected-Token':token};const options={method,headers,cache:'no-store',signal:controller.signal};if(body!==undefined){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}const response=await fetch(path,options);const value=await response.json();if(!response.ok)throw new Error(value.detail?.code||'Connected request failed');return value;}finally{clearTimeout(timer);}}
+function connectedControls(){
+  $('remove-website').hidden=!registrationEnabled || !context.value;
+  $('remove-website').disabled=!workspaceToken || busy || connectedPolling || connectedRunning || !!activeRun || !online;
+if(!connectedEnabled){guideControls();dashboardControls();return;}$('connected-start').disabled=!online||busy||!activeRun||connectedRunning||connectedPolling||!workspaceToken||!$('connected-provider').value;$('connected-refresh').disabled=busy||connectedPolling||!workspaceToken;$('register-profile').disabled=!registrationEnabled||!online||busy||!!activeRun||connectedRunning||connectedPolling||!$('authorized').checked||!workspaceToken;$('provider-load').disabled=busy||connectedPolling||connectedRunning||!workspaceToken;$('connected-provider').disabled=busy||connectedRunning||connectedPolling;$('connected-cancel').disabled=!connectedRunning||connectedPolling||lastConnectedJob?.status!=='RUNNING'||!workspaceToken;$('connected-export').disabled=!lastConnectedJob?.job_id||connectedRunning;if(connectedRunning||connectedPolling)$('close').disabled=true;$('registration-help').hidden=!registrationEnabled;text('registration-help',!workspaceToken?'Unlock the workspace first.':!online?'Connect to the local service first.':connectedRunning||connectedPolling?'Wait for the connected job or status request to finish.':activeRun?'Close the active evaluation run before registering another policy.':busy?'Wait for the current operation to finish.':!$('authorized').checked?'Confirm authorization to register this policy.':'Registration is available.');guideControls();dashboardControls();}
 function connectedDisplay(value){lastConnectedJob=value;connectedRunning=['RUNNING','CANCELLING'].includes(value.status);text('connected-status',value.status);const counts=value.summary?.counts;const totals=counts?Object.entries(counts).filter(([,n])=>Number.isSafeInteger(n)&&n>0).map(([k,n])=>k+': '+n).join(' · '):'';text('workflow-job-summary',value.job_id?'Run '+value.run_id+(value.model?' · '+value.model:'')+(totals?' · '+totals:'')+(['FAILED','TIMED_OUT','CANCELLED'].includes(value.status)?' · Model job did not complete successfully. Check the job details; no automatic retry.':''):'');text('connected-result',pretty(value));controls();connectedControls();renderObservationReview();}
 async function connectedRefresh(){if(!connectedEnabled||connectedPolling)return;connectedPolling=true;connectedControls();try{connectedDisplay(await connectedRequest('GET'));if(audit&&reportRun&&!busy)await loadReport();}catch(e){text('connected-status',e.message);}finally{connectedPolling=false;controls();connectedControls();}}
 $('connected-provider').addEventListener('change',controls);$('connected-refresh').addEventListener('click',connectedRefresh);$('connected-start').addEventListener('click',async()=>{if(!activeRun||connectedRunning||connectedPolling)return;connectedPolling=true;connectedControls();try{connectedDisplay(await connectedRequest('POST',{context_id:context.value,run_id:activeRun.run_id,turns:Number($('connected-turns').value),provider_id:$('connected-provider').value,task:$('connected-task').value}));}catch(e){text('connected-status',e.message);}finally{connectedPolling=false;controls();connectedControls();}});
 async function loadProviders(){$('dashboard-consent').checked=false;try{const value=await connectedRequest('GET',undefined,'/api/v1/connected/providers');const select=$('connected-provider'),previous=select.selectedOptions?.[0]?.textContent||savedSelection().provider;select.replaceChildren();for(const item of value.providers){const opt=document.createElement('option');opt.value=item.provider_id;opt.textContent=item.kind+' · '+item.model;select.append(opt);}const matches=[...select.options].filter(o=>o.textContent===previous);if(previous)select.value=matches.length===1?matches[0].value:'';if(select.value)rememberSelection('provider',select.selectedOptions[0].textContent);text('provider-load-status',value.providers.length?'Trusted provider list loaded.':'No trusted provider loaded. Configure a connection in LLM connections.');}catch(e){$('connected-provider').replaceChildren();text('provider-load-status',e.message);}finally{controls();}}
 $('provider-load').addEventListener('click',loadProviders);
+$('remove-website').addEventListener('click',async()=>{
+  const id=context.value;
+  if(!id || !window.confirm('Delete the authorized website "'+id+'"? Its saved assessment records will be kept.'))return;
+  let removed=false;
+  await action('remove-status',async()=>{
+    try{
+      const result=await connectedRequest('DELETE',undefined,'/api/v1/connected/profiles/'+encodeURIComponent(id));
+      removed=result.removed===id;
+      if(!removed)throw new Error('Unexpected deletion response');
+      text('remove-status','Deleted website: '+id);
+    }catch(error){
+      if(error.message==='FINISH_ACTIVE_ASSESSMENT_FIRST')throw new Error('Finish the active assessment before deleting this website.');
+      throw error;
+    }
+  });
+  if(removed)await connect();
+});
 $('register-profile').addEventListener('click',async()=>{let registered=false;await action('profile-status',async()=>{const value=await connectedRequest('POST',profileDraft(),'/api/v1/connected/profiles');if(value.registered!==true||value.execution_authorized!==false)throw new Error('Unexpected registration response');text('profile-status','Offline policy registered: '+value.profile.target_id);registered=true;});if(registered)await connect();});
 $('connected-cancel').addEventListener('click',async()=>{if(!lastConnectedJob?.job_id||connectedPolling)return;connectedPolling=true;connectedControls();try{connectedDisplay(await connectedRequest('POST',{job_id:lastConnectedJob.job_id},'/api/v1/connected/cancel'));}catch(e){text('connected-status',e.message);}finally{connectedPolling=false;controls();}});
 $('connected-export').addEventListener('click',()=>{if(lastConnectedJob?.job_id&&!connectedRunning)download('sentinelgate-job-'+lastConnectedJob.job_id+'.json',lastConnectedJob);});
 $('connected-provider').addEventListener('change',()=>rememberSelection('provider',$('connected-provider').selectedOptions?.[0]?.textContent||''));
-async function revealWorkspace(){$('login-screen').hidden=true;$('workspace-navigation').hidden=false;$('workspace-shell').hidden=false;routeWorkflow();$('signout').hidden=!workspaceToken;text('session-label',workspaceToken?'Local session unlocked':'Unauthenticated local API');if(connectedEnabled){await loadProviders();await connectedRefresh();}await connect();if(online&&audit&&!activeRun&&!reportRun){const id=savedSelection().report;if(typeof id==="string"&&validRun(id)){await action("report-status",async()=>{reportRun=id;$("run-id").value=id;await loadReport();if(reportData)text("run-status","Viewing saved journal (read only): "+id);});}}if(workspaceToken)await refreshBackendStatus();}
+async function revealWorkspace(){$('login-screen').hidden=true;$('workspace-navigation').hidden=false;$('workspace-shell').hidden=false;routeWorkflow();$('signout').hidden=!workspaceToken;text('session-label',workspaceToken?'Local session unlocked':'Unauthenticated local API');if(connectedEnabled){await loadProviders();await connectedRefresh();}await connect();if(online&&audit&&!activeRun&&!reportRun){const id=savedSelection().report;if(typeof id==="string"&&validRun(id)){await action("report-status",async()=>{reportRun=id;$("run-id").value=id;await loadReport();if(reportData)text("run-status","Viewing saved journal (read only): "+id);});}}if(workspaceToken)await refreshBackendStatus();if(!$('headers-panel').hidden)await updateHeaders('refresh');}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();$('login-submit').disabled=true;workspaceToken=$('connected-token').value.trim();try{const result=loginRequired?await request('/api/v1/workspace/session'):await connectedRequest('GET',undefined,'/api/v1/connected/providers');if(loginRequired&&result.authenticated!==true)throw new Error('Authentication failed');$('connected-token').value='';await revealWorkspace();}catch(e){workspaceToken='';$('connected-token').value='';text('login-status','Unable to unlock: '+e.message);$('connected-token').focus();}finally{$('login-submit').disabled=false;}});
 $('signout').addEventListener('click',()=>{workspaceToken='';location.reload();});
-async function discover(){try{const a=await fetch('/api/v1/workspace/capability',{cache:'no-store'});if(a.ok){const cap=await a.json();loginRequired=cap.login_required===true;}else if(a.status!==404)throw new Error('Workspace discovery unavailable');const r=await fetch('/api/v1/connected/capability',{cache:'no-store'});if(r.ok){const cap=await r.json();if(cap.enabled===true){connectedEnabled=true;registrationEnabled=cap.registration_enabled===true;$('register-profile').hidden=!registrationEnabled;$('connected-panel').hidden=false;$('workflow-job').hidden=false;$('workflow-connected-advanced').hidden=false;}}else if(r.status!==404)throw new Error('Provider discovery unavailable');if(loginRequired||connectedEnabled){$('login-form').hidden=false;text('login-status','Enter the current terminal token to begin.');$('connected-token').focus();}else await revealWorkspace();}catch(e){text('login-status',e.message+' · Reload this page to retry.');}}
+async function discover(){try{const a=await fetch('/api/v1/workspace/capability',{cache:'no-store'});if(a.ok){const cap=await a.json();loginRequired=cap.login_required===true;}else if(a.status!==404)throw new Error('Workspace discovery unavailable');const r=await fetch('/api/v1/connected/capability',{cache:'no-store'});if(r.ok){const cap=await r.json();if(cap.enabled===true){connectedEnabled=true;registrationEnabled=cap.registration_enabled===true;$('headers-panel').hidden=!cap.supervised_headers;
+if(cap.supervised_headers){
+  $('other-assessments').open=false;
+  text('workspace-mode','Approval required for each HEAD request');
+  text('workspace-description','Choose a website and model, then review each proposed header check.');
+  document.querySelectorAll('.header-return').forEach(link=>link.hidden=false);
+}$('register-profile').hidden=!registrationEnabled;$('connected-panel').hidden=false;$('workflow-job').hidden=false;$('workflow-connected-advanced').hidden=false;}}else if(r.status!==404)throw new Error('Provider discovery unavailable');if(loginRequired||connectedEnabled){$('login-form').hidden=false;text('login-status','Enter the current terminal token to begin.');$('connected-token').focus();}else await revealWorkspace();}catch(e){text('login-status',e.message+' · Reload this page to retry.');}}
 // Browser-only review of existing managed audit records. Never authorize or dispatch.
 const managedDigest=value=>typeof value==='string'&&value.length===64&&/^[0-9a-f]{64}$/.test(value);
 function managedAssociation(row,report){
@@ -809,12 +836,12 @@ $('obs-export').addEventListener('click',()=>{
 });
 
 const workflowRoutes={
-  'assessment-dashboard':'website',engagements:'website',
+  'assessment-dashboard':'website',engagements:'website','export-panel':'final','policy-contract':'policy','archive-panel':'archive',
   'connected-panel':'model',integration:'model',
   'dashboard-launch':'review',reports:'reporter',
   'evaluate-panel':'tools','managed-evidence':'evidence'
 };
-const workflowHashes={website:'assessment-dashboard',model:'connected-panel',review:'dashboard-launch',reporter:'reports',tools:'evaluate-panel',evidence:'managed-evidence'};
+const workflowHashes={final:'export-panel',policy:'policy-contract',archive:'archive-panel',website:'assessment-dashboard',model:'connected-panel',review:'dashboard-launch',reporter:'reports',tools:'evaluate-panel',evidence:'managed-evidence'};
 function renderWorkflow(page,focus=false){
   if(!Object.hasOwn(workflowHashes,page))page='website';
   for(const el of document.querySelectorAll('[data-page]'))el.hidden=el.dataset.page!==page;
@@ -830,7 +857,7 @@ function navigateWorkflow(page){
   renderWorkflow(page,true);
 }
 function historyPushWorkflow(hash){window.history.pushState(null,'','#'+hash);}
-function routeWorkflow(){renderWorkflow(workflowRoutes[location.hash.slice(1)]||'website',!$('workspace-shell').hidden);}
+function routeWorkflow(){renderWorkflow(workflowRoutes[location.hash.slice(1)]||($('headers-panel').hidden?'website':'review'),!$('workspace-shell').hidden);}
 // Handle same-page links without scrolling to hidden panels or dispatching an assessment.
 document.addEventListener('click',event=>{
   const link=event.target.closest('a[href^="#"]');
@@ -842,6 +869,174 @@ document.addEventListener('click',event=>{
 });
 window.addEventListener('popstate',routeWorkflow);
 window.addEventListener('hashchange',routeWorkflow);
+$('external-start').addEventListener('click',()=>action('external-status',async()=>{
+  if(!online||!policy||!audit||activeRun||policy.target_id!==context.value)
+    throw new Error('Select an authorized target and enable run persistence first.');
+  const id=crypto.randomUUID().replaceAll('-','');
+  $('run-id').value=id;
+  const run=await request('/api/v1/runs','POST',{context_id:context.value,request_id:id});
+  setRun(run);
+  await loadReport();
+  navigateWorkflow("reporter");
+}));
+$('review-native').addEventListener('click',()=>action('native-status',async()=>{
+  const run=activeRun, file=$('provider-export-file').files[0], kind=$('response-kind').value;
+  if(!run||!audit)throw new Error('Start or restore a persistent run first.');
+  if(!file||file.size>1048576)throw new Error('Choose a response file up to 1 MiB.');
+  const raw=await file.text();
+  const result=await request(pathRun(run.run_id)+'/provider-response','POST',{
+    format:kind,context_digest:run.context_digest,response:kind==='external'?raw:JSON.parse(raw)
+  });
+  text('native-status',JSON.stringify(result,null,2));
+  if(result.decision==='REVIEW_REQUIRED')$('submission-digest').value=result.submission_digest;
+}));
+$('record-disposition').addEventListener('click',()=>action('disposition-status',async()=>{
+  if(!activeRun)throw new Error('Select an active run.');
+  const result=await request(pathRun(activeRun.run_id)+'/operator-review','POST',{
+    submission_digest:$('submission-digest').value.trim(),disposition:$('disposition').value
+  });
+  text('disposition-status','Recorded: '+result.disposition+'. Execution remains disabled.');
+}));
+async function reviewCapture(adaptive){
+  const run=activeRun, file=$('capture-file').files[0], claims=$('capture-claims').files[0];
+  if(!run||!audit)throw new Error('Select an active persistent run.');
+  if(!file||file.size>1048576||(claims&&claims.size>262144))throw new Error('Select bounded capture and response files.');
+  const body={context_digest:run.context_digest,captures:JSON.parse(await file.text())};
+  if(adaptive&&!claims)throw new Error('Choose a JSON array of recorded model turns.');
+  if(claims)body[adaptive?'adaptive_responses':'responses']=JSON.parse(await claims.text());
+  const review=await request(pathRun(run.run_id)+'/passive-review','POST',body);
+  if(adaptive){
+    download('capture-replay-'+run.run_id+'.json',review);
+    text('capture-status',review.status+' · '+review.turns.length+' turns · '+review.pending.length+' captures pending');
+  }else{
+    text('capture-status',JSON.stringify({status:review.status,checks:review.observation_counts,claims:review.model_claim_counts},null,2));
+  }
+}
+$('review-capture').addEventListener('click',()=>action('capture-status',()=>reviewCapture(false)));
+$('adaptive-replay').addEventListener('click',()=>action('capture-status',()=>reviewCapture(true)));
+$('import-tool').addEventListener('click',()=>action('import-status',async()=>{
+  const run=activeRun, file=$('import-source').files[0];
+  if(!run||!audit)throw new Error('Start or restore a persistent run first.');
+  if(!file||file.size>524288)throw new Error('Choose an export up to 512 KiB.');
+  const result=await request(pathRun(run.run_id)+'/tool-evidence','POST',{
+    format:$('import-format').value,context_digest:run.context_digest,source:await file.text()
+  });
+  text('import-status',result.tool_record.labels.length+' unverified entries · '+result.tool_record.sha256);
+  $('import-source').value='';
+}));
+let headerRun=null, headerBusy=false;
+function headerControls(){
+  const open=headerRun && !headerRun.closed;
+  const selected=open && headerRun.selection;
+  $('headers-setup').hidden=!!open;
+  $('headers-more').hidden=!open;
+  for(const name of ['send','decline','edit','alternative']){
+    $('headers-'+name).hidden=!selected;
+    $('headers-'+name).disabled=headerBusy || !selected;
+  }
+  $('headers-recommend').hidden=!open || !!selected;
+  $('headers-recommend').disabled=headerBusy;
+  $('headers-close').disabled=headerBusy || !open;
+  $('headers-refresh').disabled=headerBusy;
+  const permitsHead=policy?.assessment_contract.scope.allowed_methods.includes('HEAD');
+  const ready=permitsHead && $('connected-provider').value;
+  text('headers-help',!policy?'Choose or register an authorized website to start.':
+       !permitsHead?'Choose a website policy that permits HEAD requests.':
+       !$('connected-provider').value?'Choose a configured model to continue.':
+       'Enter one authorized URL per line. Each check reads response headers and requires your approval.');
+  $('headers-urls').placeholder=policy?.base_url?policy.base_url.replace(/\/$/,'')+'/':'';
+  $('headers-start').disabled=headerBusy || !!open || !ready || !$('headers-urls').value.trim() || !$('headers-objective').value.trim();
+  const model=$('connected-provider').selectedOptions[0]?.textContent;
+  text('headers-context',open?headerRun.history[0].target+' · '+headerRun.history[0].model.model:
+       (policy?.base_url || 'Choose a registered website')+' · '+(model || 'Choose a configured model'));
+}
+function showHeaders(result){
+  headerRun=result.run;
+  const run=headerRun, selected=run?.selection;
+  const events=run?.history || [];
+  const recent=events.at(-1);
+  text('headers-goal',run && !run.closed && events[0]?.objective?'Session objective: '+events[0].objective:'');
+  const proposed=selected?recent:null;
+  text('headers-stage',run?.closed?'Assessment finished':selected?'Your approval is needed':run?'Waiting for a recommendation':'');
+  text('headers-preview',selected?'HEAD '+run.catalog[selected]:'');
+  text('headers-reason',selected && proposed?.rationale?'Model’s reason: '+proposed.rationale:'');
+  const gate=recent?.gate;
+  const reasons={
+    PENDING_CHECK_AND_HEAD_IN_SCOPE:'This page is on the pending list and its exact HEAD request matches the authorized target policy. Your approval is required to send it.',
+    INVALID_PROPOSAL_FORMAT:'Blocked. The model response did not match the proposal format.',
+    CHECK_NOT_PENDING_IN_CATALOG:'Blocked. The proposed check is outside the list of pending registered pages.',
+    HEAD_OUTSIDE_TARGET_POLICY:'Blocked. The exact HEAD request failed target policy validation.'
+  };
+  text('headers-gate',gate?'Gate decision: '+(reasons[gate.reason] || gate.reason):'');
+  const alt=$('headers-alternative');
+  alt.replaceChildren();
+  for(const id of run?.pending || [])alt.add(new Option(run.catalog[id],id));
+  if(selected)alt.value=selected;
+  $('headers-results').hidden=!run;
+  const list=$('headers-list');
+  list.replaceChildren();
+  let observed=0, declined=0;
+  for(const [id,url] of Object.entries(run?.catalog || {})){
+    const feedback=events.find(e=>e.event==='OUTCOME' && e.feedback?.check===id)?.feedback;
+    let label='Awaiting review';
+    if(feedback?.decision==='OBSERVED'){label='HTTP '+feedback.observation.status;observed++;}
+    else if(feedback?.decision==='DECLINED'){label='Declined · no request sent';declined++;}
+    else if(feedback)label=feedback.decision==='TRANSPORT_FAILED'?'Request failed':'Blocked by gate';
+    else if(run.closed)label='Unfinished';
+    else if(id===selected)label='Awaiting your approval';
+    const item=document.createElement('li');
+    item.textContent=url+' — '+label;
+    if(feedback?.observation?.headers?.fields){
+      const detail=document.createElement('details'), title=document.createElement('summary');
+      title.textContent='View observed headers';
+      detail.append(title);
+      for(const [name,values] of Object.entries(feedback.observation.headers.fields)){
+        const line=document.createElement('div');
+        line.textContent=name+' — '+(values.length?values.map(v=>v.token || v.shape).join(', '):'Absent from this response');
+        detail.append(line);
+      }
+      item.append(detail);
+    }
+    list.append(item);
+  }
+  const total=Object.keys(run?.catalog || {}).length;
+  const message=recent?.event==='PROVIDER_ERROR'?'Model unavailable. Check your connection and retry.':
+    recent?.event==='DENIED'?'Gate rejected the proposal. You can ask for another.':
+    run?observed+' of '+total+' pages observed · '+declined+' declined':'';
+  text('headers-status',message);
+  text('headers-folder',run?'Session files: '+result.folder:'');
+  text('headers-record',run?JSON.stringify(events,null,2):'');
+}
+async function updateHeaders(command){
+  if(headerBusy)return;
+  headerBusy=true;
+  headerControls();
+  text('headers-status',command==='send'?'Sending the approved request and recording the result…':'Updating session…');
+  try{
+    let body;
+    if(command==='start'){
+      body={command,context_id:context.value,provider_id:$('connected-provider').value,
+            objective:$('headers-objective').value.trim(),
+            urls:$('headers-urls').value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)};
+    }else if(command!=='refresh'){
+      body={command,revision:headerRun.revision,key:command==='edit'?$('headers-alternative').value:headerRun.selection};
+    }
+    const result=await connectedRequest(body?'POST':'GET',body,'/api/v1/connected/headers',120000);
+    showHeaders(result);
+    if(command==='start'){
+      text('headers-status','Waiting for the model to propose a check…');
+      const next=await connectedRequest('POST',{command:'recommend',revision:result.run.revision,key:null},
+                                        '/api/v1/connected/headers',120000);
+      showHeaders(next);
+    }
+  }catch(e){text('headers-status',e.message+' · Refresh to check the current state.');}
+  finally{headerBusy=false;headerControls();}
+}
+$('headers-urls').addEventListener('input',headerControls);
+$('headers-objective').addEventListener('input',headerControls);
+for(const command of ['start','refresh','recommend','send','decline','edit','close']){
+  $('headers-'+command).addEventListener('click',()=>updateHeaders(command));
+}
 initPreferences();
 routeWorkflow();
 discover();

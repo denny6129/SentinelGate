@@ -69,7 +69,13 @@ def _model_text(provider, messages):
     except Exception as exc:
         raise _classify_provider_exception(exc) from None
     identity = provider.model_identity(getattr(response, "model", None))
-    return _proposal_only_content(response), identity
+    try:
+        return _proposal_only_content(response), identity
+    except ProviderFailure as exc:
+        choices = getattr(response, "choices", None)
+        reason = getattr(choices[0], "finish_reason", None) if isinstance(choices, list) and len(choices) == 1 else None
+        exc.finish_category = reason if reason in ("length", "stop", "tool_calls", "content_filter", "function_call") else "other"
+        raise
 
 
 _RESERVED_CREDENTIAL_REFS = frozenset({"sg_workspace_token", "sentinelgate_operator_token"})

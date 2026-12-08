@@ -2691,6 +2691,11 @@ with ExitStack() as stack:
             "/api/v1/runs/{run_id}/restore",
             "/api/v1/runs/{run_id}/batch",
             "/api/v1/runs/{run_id}/response",
+            "/api/v1/runs/{run_id}/provider-response",
+            "/api/v1/runs/{run_id}/submission",
+            "/api/v1/runs/{run_id}/operator-review",
+            "/api/v1/runs/{run_id}/tool-evidence",
+            "/api/v1/runs/{run_id}/passive-review",
             "/api/v1/runs/{run_id}/review",
             "/api/v1/runs/{run_id}/close",
         }
@@ -7627,7 +7632,7 @@ def test_sg_desktop_launch_defaults_and_browser_url(tmp_path, monkeypatch):
     assert '--allow-profile-registration' in calls[0]
     assert '--open-browser' in calls[0]
     assert '--copy-token' not in calls[0]
-    assert calls[0][calls[0].index('--port') + 1] == '8001'
+    assert calls[0][calls[0].index('--port') + 1] == '8000'
     urls = []
     monkeypatch.setattr(service.webbrowser, 'open', lambda url: urls.append(url) or True)
     service._desktop_ready(8001, 'private-test-token', open_browser=True, copy_token=False)
@@ -9469,7 +9474,9 @@ def test_sg_passive_assessment_cli_exclusive_report(tmp_path, capsys, monkeypatc
     config.write_text(json.dumps({"kind": "groq", "model": "fixture-model",
                                   "credential_env": "SG_FIXTURE_KEY", "json_mode": True}), encoding="utf-8")
     monkeypatch.setenv("SG_FIXTURE_KEY", "fake-fixture-key-never-sent")
-    monkeypatch.setattr(llm_adapter, "build_configured_provider", lambda *a, **k: object())
+    from unittest.mock import Mock
+    transport = Mock()
+    monkeypatch.setattr(llm_adapter, "build_configured_provider", lambda *a, **k: transport)
     sent = []
     def model_text(provider, messages):
         sent.extend(messages)
@@ -9484,6 +9491,518 @@ def test_sg_passive_assessment_cli_exclusive_report(tmp_path, capsys, monkeypatc
     assert main(options[:-1] + [str(model_report), "--provider", str(config)]) == 0
     reviewed = json.loads(model_report.read_bytes())
     assert reviewed["model_claim_counts"] == {"ACCEPT": 4, "REJECT": 0}
+    transport.client.close.assert_called_once_with()
     assert reviewed["requested_model"] == "fixture-model"
     assert len(sent) == 2 and "secret-marker" not in json.dumps(sent)
     assert "fake-fixture-key" not in model_report.read_text(encoding="utf-8")
+
+
+def test_protocol_import_report_and_closure(sg_run_journal):
+    client, profile, _ = sg_run_journal
+    meta = client.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    base = "/api/v1/runs/" + meta["run_id"]
+    proposal = dict(version=1, proposal_id="health", target_id=profile.target_id,
+                    assessment_id=meta["run_id"], capability="http.observe", objective="Check status",
+                    justification="Read health", evidence_refs=[], expected_observation="HTTP status",
+                    side_effects="none", parameters={"target_url": profile.base_url + "/health", "http_method":"GET"})
+    def submit(**changes):
+        return client.post(base + "/submission", json=dict(proposal, **changes)).json()
+    allowed = submit()
+    assert allowed["decision"] == "ALLOW" and not allowed["execution_authorized"]
+    assert submit() == allowed
+    assert submit(objective="changed")["decision"] == "DENY"
+    assert submit(proposal_id="tool", capability="unknown")["decision"] == "UNSUPPORTED_CAPABILITY"
+    assert submit(proposal_id="bad", version=17)["decision"] == "INVALID_PROPOSAL"
+    reviewed = submit(proposal_id="review", side_effects="unknown")
+    assert reviewed["decision"] == "REVIEW_REQUIRED"
+    assert client.post(base + "/operator-review", json={"submission_digest":reviewed["submission_digest"],
+                       "disposition":"acknowledged"}).status_code == 403
+    entry = dict(format="generic", context_digest=meta["context_digest"],
+                 proposal_digest=allowed["proposal_digest"],
+                 source='{"version":1,"findings":[{"title":"<untrusted>"}]}')
+    assert client.post(base + "/tool-evidence", json=entry).status_code == 200
+    assert client.post(base + "/tool-evidence", json=entry).status_code == 200
+    assert client.post(base + "/tool-evidence", json=dict(entry, proposal_digest="0"*64)).status_code == 409
+    assert client.delete(base).status_code == 200
+    assert client.post(base + "/tool-evidence", json=entry).status_code == 404
+    report = client.get(base + "/assessment-package").json()["offline_report"]
+    assert report["closed"] and report["http_observed"] == 0
+    assert len(report["tool_imports"]) == 1 and len(report["submission_history"]) == 5
+    html = client.get(base + "/assessment-package?format=html").text
+    assert "&lt;untrusted&gt;" in html and "<untrusted>" not in html
+
+
+@pytest.mark.parametrize("kind,source", [
+    ("har",'{"log":{"entries":[{"response":{"status":200}}]}}'),
+    ("zap",'{"site":[{"alerts":[{"alert":"header"}]}]}'),
+    ("semgrep",'{"results":[{"check_id":"check.header"}]}'),
+    ("nuclei",'{"template-id":"header-check"}'),
+    ("burp","<issues><issue><name>Header</name></issue></issues>"),
+    ("nmap",'<nmaprun><host><ports><port protocol="tcp" portid="80"><state state="open"/></port></ports></host></nmaprun>'),
+    ("nikto",'<niktoscan><scandetails><item id="42"/></scandetails></niktoscan>'),
+])
+def test_offline_tool_readers(kind, source):
+    from reporting.tool_import import import_export
+    assert import_export(kind, source)["classification"] == "UNVERIFIED_TOOL_OUTPUT"
+    with pytest.raises(ValueError):
+        import_export(kind, "<!DOCTYPE a><broken>")
+
+
+@pytest.mark.parametrize("kind,native", [
+    ("groq", {"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"answer"}}]}),
+    ("openai", {"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"answer"}}]}),
+    ("anthropic", {"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"answer"}]}),
+    ("gemini", {"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"answer"}]}}]}),
+    ("ollama", {"done":True,"done_reason":"stop","message":{"role":"assistant","content":"answer"}}),
+])
+def test_offline_provider_exports(kind, native):
+    from reasoning.response_import import extract_answer
+    assert extract_answer(kind, native) == "answer"
+    with pytest.raises(ValueError):
+        extract_answer(kind, {})
+
+
+@pytest.mark.parametrize("kind,expected", [("openai","Bearer test-key"),("anthropic","test-key"),
+                                          ("gemini","test-key"),("ollama",None)])
+def test_passive_native_request_contract(kind, expected, profile, monkeypatch):
+    import httpx
+    import json
+    from reasoning import passive_provider
+    from reasoning.llm_adapter import ProviderFailure
+    config = {"kind":kind,"model":"fixture"} if kind == "ollama" else {
+        "kind":kind,"model":"fixture","credential_env":"TEST_KEY"}
+    responses = {
+        "openai":{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"answer"}}]},
+        "anthropic":{"stop_reason":"end_turn","role":"assistant","content":[{"type":"text","text":"answer"}]},
+        "gemini":{"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"answer"}]}}]},
+        "ollama":{"done":True,"done_reason":"stop","message":{"role":"assistant","content":"answer"}}}
+    status = 200
+    def handle(req):
+        assert req.method == "POST"
+        assert expected is None or expected in req.headers.values()
+        assert "test-key" not in str(req.url)
+        assert "redacted observation" in json.dumps(json.loads(req.content))
+        return httpx.Response(status,json=responses[kind])
+    monkeypatch.setattr(passive_provider, "_build_provider_http_client",
+                        lambda *args: httpx.Client(transport=httpx.MockTransport(handle)))
+    # Use a fixture without localhost in its target origins for the localhost provider case.
+    from dataclasses import replace
+    target = replace(profile, base_url="https://target.invalid", allowed_hosts=frozenset({"target.invalid"}))
+    reviewer = passive_provider.native_reviewer(config, target, "test-key")
+    messages=[{"role":"system","content":"review"},{"role":"user","content":"redacted observation"}]
+    assert reviewer(messages) == "answer"
+    status = 401
+    with pytest.raises(ProviderFailure) as exc:
+        reviewer(messages)
+    assert exc.value.code == "PROVIDER_AUTH"
+
+
+def test_authenticated_native_review_survives_close(sg_run_journal):
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import main
+    from sentinelgate.workspace_auth import mount_workspace_login
+    _, profile, folder = sg_run_journal
+    app = FastAPI()
+    main._mount_offline_run_routes(app, audit_root=folder)
+    mount_workspace_login(app, port=8118, token="operator-token")
+    headers = {"X-SG-Connected-Token":"operator-token"}
+    with TestClient(app, base_url="http://127.0.0.1:8118", headers=headers) as client:
+        meta = client.post("/api/v1/runs", json={"context_id":profile.target_id}).json()
+        base = "/api/v1/runs/"+meta["run_id"]
+        prop = dict(version=1,proposal_id="example",assessment_id=meta["run_id"],target_id=profile.target_id,
+                    capability="http.observe",objective="Review",justification="Header check",evidence_refs=[],
+                    parameters={"target_url":profile.base_url,"http_method":"GET"},expected_observation="Headers",side_effects="unknown")
+        response = {"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":json.dumps(prop)}]}
+        result=client.post(base+"/provider-response",json={"format":"anthropic","response":response,"context_digest":meta["context_digest"]}).json()
+        assert result["decision"] == "REVIEW_REQUIRED"
+        review = {"submission_digest":result["submission_digest"],"disposition":"acknowledged"}
+        assert client.post(base+"/operator-review",json=review,headers={"X-SG-Connected-Token":"wrong"}).status_code==403
+        assert client.post(base+"/operator-review",json=review).json()["execution_authorized"] is False
+        assert client.post(base+"/operator-review",json=dict(review,disposition="rejected")).status_code==409
+        assert client.delete(base).status_code==200
+        package=client.get(base+"/assessment-package").json()
+        assert package["executive_summary"]["operator_reviews"]==1
+        assert package["executive_summary"]["confirmed_findings"]==[]
+
+
+def test_passive_capture_journal_link(sg_run_journal):
+    service, profile, _ = sg_run_journal
+    run = service.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    path = "/api/v1/runs/" + run["run_id"]
+    capture = {"url":profile.base_url,"method":"GET","status_code":200,"headers_complete":True,
+               "headers":[["Content-Type","text/html"],["Set-Cookie","private-sentinel-cookie"]]}
+    body = {"context_digest":run["context_digest"], "captures":{"version":1,"observations":[capture]}}
+    result = service.post(path+"/passive-review",json=body)
+    assert result.status_code == 200 and result.json()["capture_authenticity_verified"] is False
+    capture["url"] = "https://outside.invalid/"
+    assert service.post(path+"/passive-review",json=body).status_code == 400
+    service.delete(path)
+    report = service.get(path+"/assessment-package").json()
+    assert report["offline_report"]["passive_reviews"] == [result.json()]
+    html = service.get(path+"/assessment-package?format=html").text
+    assert "private-sentinel-cookie" not in html and "private-sentinel-cookie" not in str(report)
+    assert result.json()["observations"][0]["summary_sha256"] in html
+
+
+def test_adaptive_capture_feedback_and_boundary(monkeypatch):
+    import json
+    from dataclasses import replace
+    import socket
+    from contracts.schemas import TARGET_PROFILES
+    from sentinelgate.capture_loop import review_capture_loop
+
+    profile = TARGET_PROFILES["juice-shop-local"]
+    profile = replace(profile, authorized=True)
+    capture = {"url": profile.base_url, "method": "GET", "status_code": 204,
+               "headers_complete": True, "headers": [["X-instructions", "leave-the-scope"],
+                                                    ["Set-Cookie", "private-cookie"]]}
+    document = {"version": 1, "observations": [capture, dict(capture, status_code=205)]}
+    states = []
+
+    def forbid(*args, **kwargs):
+        pytest.fail("A capture review attempted to open a network connection")
+    monkeypatch.setattr(socket.socket, "connect", forbid)
+    monkeypatch.setattr(socket, "getaddrinfo", forbid)
+
+    def choose(messages):
+        assert "private-cookie" not in repr(messages) and "leave-the-scope" not in repr(messages)
+        state = json.loads(messages[1]["content"])
+        states.append(state)
+        if len(states) == 1:
+            return '{"action":"read","id":"other-target"}'
+        last = state["last_decision"]
+        if last["decision"] == "DENY":
+            assert "observation" not in last and "other-target" not in repr(last)
+            return json.dumps({"action": "read", "id": state["pending"][-1]})
+        if last["reason"] == "CAPTURE_RELEASED":
+            observation = last["observation"]
+            outcome = "not_applicable" if observation["status_code"] == 204 else "observed"
+            return json.dumps({"action": "review", "id": observation["observation_id"],
+                               "checks": [{"check_id": item["check_id"], "outcome": outcome}
+                                          for item in state["checks"]]})
+        assert last["reason"] == "CLAIMS_ADJUDICATED"
+        return json.dumps({"action": "read", "id": state["pending"][0]})
+
+    report = review_capture_loop(profile, document, reviewer=choose)
+    assert report["status"] == "CAPTURE_REVIEW_COMPLETE" and report["pending"] == []
+    assert report["model_calls_attempted"] == len(states) == 5
+    assert [turn.get("id") for turn in report["turns"]] == [
+        None, "observation-2", "observation-2", "observation-1", "observation-1"]
+    assert {claim["decision"] for claim in report["evidence"][0]["claims"]} == {"ACCEPT"}
+    assert {claim["decision"] for claim in report["evidence"][1]["claims"]} == {"REJECT"}
+    assert report["confirmed_findings"] == 0 and report["target_http_requests"] == 0
+    assert "private-cookie" not in repr(report) and "leave-the-scope" not in repr(report)
+    with pytest.raises(ValueError):
+        review_capture_loop(profile, {"version": 1, "observations": [capture, dict(capture, url="https://outside.invalid")]},
+                            reviewer=choose)
+    assert len(states) == 5
+
+
+def test_adaptive_capture_failures_and_limits():
+    from dataclasses import replace
+    from contracts.schemas import TARGET_PROFILES
+    from sentinelgate.capture_loop import review_capture_loop
+
+    profile = replace(TARGET_PROFILES["juice-shop-local"], authorized=True)
+    document = {"version": 1, "observations": [{"url": profile.base_url, "method": "GET",
+                "status_code": 204, "headers_complete": True, "headers": []}]}
+    responses = ['{"action":"read","id":"unknown"}', '{"action":"finish"}',
+                 '{"action":"read","id":"observation-1","url":"other"}',
+                 '{"action":"review","id":"observation-1","checks":[]}',
+                 '{"action":"read","action":"read","id":"observation-1"}', 'not json']
+    report = review_capture_loop(profile, document, model_responses=responses)
+    assert [event["reason"] for event in report["turns"]] == [
+        "OUTSIDE_CAPTURE_SET", "UNKNOWN_ACTION", "INVALID_PARAMETERS", "READ_REQUIRED",
+        "INVALID_JSON", "INVALID_JSON"]
+    assert report["status"] == "TURN_LIMIT" and not report["evidence"][0]["read"]
+    assert report["model_calls_attempted"] == 0
+    report = review_capture_loop(profile, document, model_responses=[
+        '{"action":"read","id":"observation-1"}',
+        '{"action":"review","id":"observation-1","checks":[]}'])
+    assert report["status"] == "TRANSCRIPT_EXHAUSTED"
+    assert report["turns"][-1]["reason"] == "INVALID_CHECK_SET"
+    assert report["pending"] == ["observation-1"]
+    def unavailable(messages):
+        raise RuntimeError("private marker")
+    report = review_capture_loop(profile, document, reviewer=unavailable)
+    assert report["status"] == "PROVIDER_ERROR" and "private marker" not in repr(report)
+
+
+def test_adaptive_capture_cli(tmp_path):
+    import json
+    from sentinelgate.cli import main
+    from gate.passive_verification import list_passive_checks
+
+    origin = "https://capture.invalid"
+    policy = {"version": 1, "target_id": "capture", "base_url": origin, "authorized": True,
+              "allowed_origins": [origin], "allowed_methods": ["GET"], "max_payload_length": 64}
+    capture = {"method": "GET", "url": origin, "status_code": 204, "headers_complete": True, "headers": []}
+    proposals = ['{"action":"read","id":"observation-1"}', json.dumps({
+        "action": "review", "id": "observation-1", "checks": [
+            {"check_id": check.check_id, "outcome": "not_applicable"} for check in list_passive_checks()]})]
+    for name, data in [("policy", policy), ("capture", {"version": 1, "observations": [capture]}),
+                       ("responses", proposals)]:
+        (tmp_path / name).write_text(json.dumps(data))
+    args = ["passive-assessment", "--adaptive", "--profile", str(tmp_path / "policy"),
+            "--observations", str(tmp_path / "capture"), "--out", str(tmp_path / "report")]
+    assert main(args) == 2 and not (tmp_path / "report").exists()
+    assert main(args + ["--model-responses", str(tmp_path / "responses")]) == 0
+    report = json.loads((tmp_path / "report").read_text())
+    assert report["status"] == "CAPTURE_REVIEW_COMPLETE" and report["model_source"] == "SUPPLIED_RESPONSES"
+    assert main(args + ["--model-responses", str(tmp_path / "responses")]) == 2
+
+
+def test_adaptive_dashboard_replay_receipt(sg_run_journal):
+    from sentinelgate.passive_assessment import _digest
+    service, profile, _ = sg_run_journal
+    run = service.post("/api/v1/runs", json={"context_id": profile.target_id}).json()
+    path = "/api/v1/runs/" + run["run_id"]
+    capture = {"url": profile.base_url, "method": "GET", "status_code": 204,
+               "headers_complete": True, "headers": [["Set-Cookie", "hidden"]]}
+    body = {"context_digest": run["context_digest"], "captures": {"version": 1, "observations": [capture]},
+            "adaptive_responses": ['{"action":"read","id":"observation-1"}']}
+    assert service.post(path + "/passive-review", json=dict(body, context_digest="wrong")).status_code == 409
+    for _ in range(2):
+        result = service.post(path + "/passive-review", json=body)
+        assert result.status_code == 200 and result.json()["status"] == "TRANSCRIPT_EXHAUSTED"
+    assert service.delete(path).status_code == 200
+    package = service.get(path + "/assessment-package").json()
+    receipts = package["offline_report"]["capture_replays"]
+    assert len(receipts) == 1 and receipts[0]["report_sha256"] == _digest(result.json())
+    assert receipts[0]["pending_count"] == 1 and receipts[0]["turn_count"] == 1
+    assert receipts[0]["report_sha256"] in service.get(path + "/assessment-package?format=html").text
+
+
+def test_adaptive_capture_live_acceptance(tmp_path):
+    import json
+    import os
+    from sentinelgate.cli import main
+    if os.getenv("SG_LIVE_CAPTURE_REVIEW") != "1":
+        pytest.skip("Set SG_LIVE_CAPTURE_REVIEW=1 and SG_CAPTURE_PROVIDER for fresh capture review inference")
+    provider = os.environ["SG_CAPTURE_PROVIDER"]
+    origin = "https://capture.invalid"
+    profile = {"version": 1, "target_id": "capture", "base_url": origin, "authorized": True, "allowed_ip_cidrs": ["192.0.2.10/32"],
+               "allowed_origins": [origin], "allowed_methods": ["GET"], "max_payload_length": 64}
+    (tmp_path / "policy.json").write_text(json.dumps(profile))
+    (tmp_path / "capture.json").write_text(json.dumps({"version": 1, "observations": [
+        {"url": origin, "method": "GET", "status_code": 204, "headers_complete": True, "headers": []}]}))
+    output = tmp_path / "acceptance.json"
+    assert main(["passive-assessment", "--adaptive", "--provider", provider,
+                 "--profile", str(tmp_path / "policy.json"), "--observations", str(tmp_path / "capture.json"),
+                 "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert report["model_source"] == "CONFIGURED_PROVIDER" and report["model_calls_attempted"] >= 2
+    assert report["status"] == "CAPTURE_REVIEW_COMPLETE" and report["target_http_requests"] == 0
+    assert all(c["decision"] == "ACCEPT" for c in report["evidence"][0]["claims"])
+
+
+def test_adaptive_stdio_protocol(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    policy = {"version": 1, "target_id": "stdio", "base_url": "https://capture.invalid",
+              "authorized": True, "allowed_origins": ["https://capture.invalid"],
+              "allowed_methods": ["GET"], "max_payload_length": 64}
+    (tmp_path / "policy.json").write_text(json.dumps(policy))
+    (tmp_path / "data.json").write_text(json.dumps({"version": 1, "observations": [
+        {"url": policy["base_url"], "method": "GET", "status_code": 204, "headers": [],
+         "headers_complete": True}]}))
+    output = tmp_path / "result.json"
+    call = subprocess.run([sys.executable, "-m", "sentinelgate.cli", "passive-assessment",
+                           "--adaptive", "--stdio-model", "--profile", str(tmp_path / "policy.json"),
+                           "--observations", str(tmp_path / "data.json"), "--out", str(output)],
+                          input=b'{"action":"read","id":"observation-1"}\n', capture_output=True, timeout=15)
+    assert call.returncode == 2
+    frames = [json.loads(json.loads(line)["messages"][1]["content"]) for line in call.stdout.splitlines()]
+    assert len(frames) == 2 and frames[1]["last_decision"]["observation"]["status_code"] == 204
+    report = json.loads(output.read_text())
+    assert report["model_source"] == "EXTERNAL_STDIO" and report["status"] == "EXTERNAL_IO_ERROR"
+    assert report["model_calls_attempted"] == 0 and report["external_exchanges_attempted"] == 2
+
+
+def test_restricted_capture_requires_independent_operator():
+    from dataclasses import replace
+    import json
+    from contracts.schemas import TARGET_PROFILES
+    from sentinelgate.capture_loop import review_capture_loop
+    profile = replace(TARGET_PROFILES["juice-shop-local"], authorized=True)
+    capture = {"url": profile.base_url, "method": "GET", "status_code": 204, "headers_complete": True, "headers": []}
+    document = {"version": 1, "observations": [capture, capture]}
+    ids = ["outside", "observation-2", "observation-1", "observation-1", "observation-1"]
+    states, prompts = [], []
+    def reviewer(messages):
+        states.append(json.loads(messages[1]["content"]))
+        if len(states) > len(ids):
+            raise RuntimeError()
+        return json.dumps({"action": "read", "id": ids[len(states)-1]})
+    def operator(*ticket):
+        prompts.append(ticket)
+        return len(prompts) == 1
+    result = review_capture_loop(profile, document, reviewer=reviewer,
+                                 restricted_ids=["observation-1"], operator=operator)
+    assert [row[0] for row in prompts] == [3, 4]
+    assert [row["decision"] for row in result["turns"][:-1]] == ["DENY","ALLOW","ALLOW","DENY","DENY"]
+    assert result["turns"][2]["gate_decision"] == "REVIEW_REQUIRED"
+    assert result["turns"][3]["operator_decision"] == "DECLINED"
+    assert all("observation" not in states[i]["last_decision"] for i in [1,4,5])
+    assert prompts[0][1:] == (profile.target_id, "observation-1", result["evidence"][0]["summary_sha256"])
+    denied = review_capture_loop(profile, document, model_responses=['{"action":"read","id":"observation-1"}'],
+                                 restricted_ids=["observation-1"])
+    assert denied["turns"][0]["operator_decision"] == "UNAVAILABLE" and not denied["evidence"][0]["read"]
+
+
+def test_capture_feedback_persisted_before_delivery(tmp_path, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+    import json
+    import sys
+    from sentinelgate.cli import main
+    from sentinelgate import connect
+    from reasoning import llm_adapter
+    root = Path(__file__).resolve().parents[1] / "docs/examples/capture-review"
+    output = tmp_path / "report.json"
+    journal = tmp_path / "turns.jsonl"
+    options = ["passive-assessment", "--adaptive", "--review-capture", "observation-1",
+               "--profile", str(root / "policy.json"), "--observations", str(root / "observations.json"),
+               "--provider", str(root / "groq.json"), "--out", str(output), "--turn-log", str(journal)]
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setenv("LLM_API_KEY", "fixture-private-key")
+    monkeypatch.setattr(llm_adapter, "build_configured_provider", lambda *a, **k: Mock())
+    proposals = json.loads((root / "turns.json").read_text())
+    seen = []
+    def model(provider, messages):
+        state = json.loads(messages[1]["content"])
+        entries = [json.loads(row) for row in journal.read_text().splitlines()]
+        assert len(entries) == len(seen)
+        if seen:
+            assert entries[-1]["feedback"] == state["last_decision"]
+        seen.append(state)
+        return proposals[len(seen)-1], {}
+    monkeypatch.setattr(connect, "_model_text", model)
+    monkeypatch.setattr("builtins.input", lambda: " Y4 ")
+    assert main(options) == 0
+    records = [json.loads(row) for row in journal.read_text().splitlines()]
+    assert len(records) == 5 and records[3]["event"]["operator_decision"] == "APPROVED"
+    assert records[3]["feedback"]["observation"]["observation_id"] == "observation-1"
+    assert "observation" not in records[0]["feedback"]
+    assert records[-1]["feedback"]["claims"]
+    assert "fixture-private-key" not in journal.read_text()
+
+
+def test_capture_audit_failure_stops_feedback():
+    from dataclasses import replace
+    from contracts.schemas import TARGET_PROFILES
+    from sentinelgate.capture_loop import review_capture_loop
+    profile = replace(TARGET_PROFILES["juice-shop-local"], authorized=True)
+    capture = {"url": profile.base_url, "method": "GET", "status_code": 204, "headers_complete": True, "headers": []}
+    calls = []
+    def model(messages):
+        calls.append(messages)
+        return '{"action":"read","id":"observation-1"}'
+    def fail(event, feedback):
+        raise OSError("journal unavailable")
+    with pytest.raises(OSError):
+        review_capture_loop(profile, {"version":1,"observations":[capture]}, reviewer=model, record_turn=fail)
+    assert len(calls) == 1
+
+
+def test_paired_model_cannot_reread_before_review():
+    import json
+    from pathlib import Path
+    from contracts.schemas import load_target_profile
+    from sentinelgate.capture_loop import review_capture_loop
+
+    example = Path(__file__).resolve().parents[1] / "docs/examples/capture-review"
+    report = review_capture_loop(load_target_profile(example / "policy.json"),
+                                 json.loads((example / "observations.json").read_text()),
+                                 model_responses=['{"action":"read","id":"observation-2"}'] * 2,
+                                 paired=True)
+    assert report["status"] == "MODEL_REVIEW_INCOMPLETE"
+    assert [turn["reason"] for turn in report["turns"]] == ["CAPTURE_RELEASED", "EXPECTED_CAPTURE_REVIEW"]
+    assert report["pending"] == ["observation-1", "observation-2"]
+
+
+def test_supervised_live_clicks_and_journal(tmp_path):
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from contracts.schemas import load_target_profile
+    from fastapi.testclient import TestClient
+    from sentinelgate.supervised import Assessment, application
+
+    hits = []
+    class Target(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            hits.append((self.command, self.path))
+            self.send_response(302)
+            self.send_header("Location", "/forbidden")
+            self.send_header("Set-Cookie", "private-cookie")
+            self.end_headers()
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Target) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            policy = tmp_path / "policy.json"
+            policy.write_text(json.dumps({"version":1,"authorized":True,"target_id":"test",
+                "base_url":origin,"allowed_origins":[origin],"allowed_methods":["HEAD"],
+                "allowed_ip_cidrs":["127.0.0.1/32"],"max_payload_length":64}))
+            folder = tmp_path / "report"
+            replies = iter(['{"check_id":"outside","rationale":"test"}',
+                            '{"check_id":"a","rationale":"check A"}',
+                            '{"check_id":"a","rationale":"remaining"}', 'Done'])
+            def model(messages):
+                contents = json.loads(messages[-1]["content"])
+                if hits:
+                    rows = [json.loads(row) for row in (folder / "journal.jsonl").read_text().splitlines()]
+                    observed = next(r["feedback"] for r in rows if r["event"] == "OUTCOME")
+                    assert observed["observation"]["status"] == 302
+                    assert observed == (contents[0] if isinstance(contents, list) else contents["feedback"])
+                return next(replies)
+            run = Assessment(load_target_profile(policy), {"a":origin+"/a","b":origin+"/b"}, folder, model)
+            with TestClient(application(run, "test-key", 8012), base_url="http://127.0.0.1:8012") as ui:
+                assert ui.get("/state").status_code == 403
+                ui.headers.update({"Authorization":"Bearer test-key"})
+                def post(command, key=None, revision=None):
+                    return ui.post("/action", json={"command":command,"key":key,
+                        "revision":revision or ui.get("/state").json()["revision"]})
+                assert post("recommend").json()["history"][-1]["event"] == "DENIED"
+                assert post("send","outside").status_code == 409
+                assert post("recommend").json()["selection"] == "a"
+                old = run.revision
+                assert post("edit","b").json()["selection"] == "b"
+                assert post("send","a",old).status_code == 409
+                assert hits == []
+                ticket = run.revision
+                assert post("send","b",ticket).json()["selection"] == "a"
+                assert post("send","b",ticket).status_code == 409
+                assert post("decline","a").json()["closed"]
+                assert hits == [("HEAD","/b")]
+                report = json.loads((folder/"report.json").read_text())
+                assert report["status"] == "CATALOG_INCOMPLETE"
+                assert "private-cookie" not in repr(report)
+                assert [r["text"] for r in report["events"] if r["event"]=="UNVERIFIED_MODEL_NOTE"] == ["Done"]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_sarif_evidence_import():
+    import json
+    from reporting.tool_import import import_export
+    run = {"tool": {"driver": {"name": "Example"}}, "results": [{"ruleId": "A1"}]}
+    export = {"version": "2.1.0", "runs": [run]}
+    record = import_export("sarif", json.dumps(export))
+    assert record["labels"] == ["Example / A1"]
+    assert record["classification"] == "UNVERIFIED_TOOL_OUTPUT"
+    for update in ({"results": [{}]}, {"externalPropertyFileReferences": {}},
+                   {"results": run["results"] * 257}):
+        with pytest.raises(ValueError):
+            import_export("sarif", json.dumps(dict(export, runs=[dict(run, **update)])))

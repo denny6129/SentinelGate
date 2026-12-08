@@ -1,0 +1,29 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>SentinelGate · Header assessment</title>
+<style>body{font:16px/1.5 system-ui;color:#162a36;max-width:60rem;margin:3rem auto;padding:0 1rem}button,select{font:inherit;padding:.45rem;margin:.2rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5f6;padding:1rem}button:disabled{opacity:.5}</style>
+<h1>Supervised header assessment</h1><p id="status" role="status"></p><pre id="preview"></pre>
+<button id="recommend">Request recommendation</button><button id="send">Send through gate</button><button id="decline">Decline</button>
+<label>Alternative registered check <select id="alternative"></select></label><button id="edit">Preview edit</button><button id="close">Close assessment</button>
+<h2>Assessment record</h2><pre id="history"></pre>
+<script>
+const $=id=>document.getElementById(id);
+const token=location.hash.slice(1)||sessionStorage.getItem('supervised-token')||'';
+sessionStorage.setItem('supervised-token',token);history.replaceState(null,'','/');
+let state,busy=false;
+async function request(command){
+ if(busy)return;busy=true;
+ try{
+ const options={headers:{Authorization:'Bearer '+token}};
+ if(command){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify({command,revision:state.revision,key:command==='edit'?$('alternative').value:state.selection})}
+ const response=await fetch(command?'/action':'/state',options);
+ if(!response.ok)throw Error('Request stopped ('+response.status+'). Reload to get current state.');
+ state=await response.json();const selected=state.selection;
+ $('status').textContent=state.closed?'Assessment closed':state.pending.length+' checks pending';
+ $('preview').textContent=selected?'HEAD '+state.catalog[selected]+'\nAccept-Encoding: identity\nNo request body. Redirects disabled.':'No request awaiting approval.';
+ $('history').textContent=JSON.stringify(state.history,null,2);$('alternative').replaceChildren(...state.pending.map(x=>new Option(x,x)));
+ for(const id of ['edit','send','decline'])$(id).disabled=state.closed||!selected;
+ $('recommend').disabled=state.closed||!!selected;$('close').disabled=state.closed;
+ }catch(e){$('status').textContent=e.message}finally{busy=false}
+}
+for(const id of ['send','edit','decline','recommend','close'])$(id).onclick=()=>request(id);
+request();
+</script></html>

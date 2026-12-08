@@ -1,0 +1,1 @@
+{"version":1,"target_id":"acceptance","base_url":"https://capture.invalid","authorized":true,"allowed_origins":["https://capture.invalid"],"allowed_methods":["GET"],"max_payload_length":64,"allowed_ip_cidrs":["192.0.2.10/32"]}

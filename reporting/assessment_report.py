@@ -179,7 +179,21 @@ def build_assessment_package(report, catalog=None):
                 matched.append({**row, "association": association})
             else:
                 other[association] += 1
-    return {"version": 1, "offline_report": report, "execution_authorized": False,
+    summary = {
+        "completion": "closed" if report.get("closed") else "open",
+        "completion_scope": "DECISION_JOURNAL",
+        "website_assessment_completion": "NOT_ESTABLISHED",
+        "target_id": report.get("target_id"), "policy_digest": report.get("policy_digest"),
+        "recorded_gate_decisions": report.get("decision_counts", {}),
+        "assessment_protocol_outcomes": dict(Counter(r["decision"] for r in report.get("submission_history", []))),
+        "operator_reviews": len(report.get("operator_reviews", [])),
+        "imported_export_count": len(report.get("tool_imports", [])),
+        "unverified_imported_items": sum(len(r["labels"]) for r in report.get("tool_imports", [])),
+        "confirmed_findings": [],
+        "recommendations": ["Review denied actions against the configured scope.",
+                            "Independently verify imported claims before assigning remediation."]
+    }
+    return {"version": 1, "executive_summary": summary, "offline_report": report, "execution_authorized": False,
             "assessment_kind": "DECISION_ONLY_WITH_SEPARATE_AUDIT_REVIEW",
             "managed_review": {
                 "status": "UNAVAILABLE" if catalog is None else "AVAILABLE",
@@ -273,6 +287,42 @@ def render_assessment_html(report, *, package=None):
         + table(("Gate filter", "Passed", "Rejected", "Not recorded or ambiguous"),
                 ((key, count["passed"], count["rejected"], count["not_recorded_or_ambiguous"])
                  for key, count in coverage.get("filter_outcomes", {}).items())))
+    imported_html = ""
+    if report.get("tool_imports"):
+        imported_html = ("<h2>Imported tool evidence</h2><p>Operator-associated, independently unverified claims.</p>"
+                         + table(("Export", "Source digest", "Reported item"),
+                                 ((record["format"], record["sha256"], label)
+                                  for record in report["tool_imports"] for label in record["labels"])))
+    protocol_html = ""
+    if report.get("submission_history"):
+        protocol_html = "<h2>Assessment proposal decisions</h2>" + table(
+            ("Proposal", "Objective", "Decision", "Rule", "Digest"),
+            ((r["proposal_id"], r.get("declarations", {}).get("objective"), r["decision"], r["rule_code"],
+              r["submission_digest"]) for r in report["submission_history"]))
+    if report.get("imported_response_sources"):
+        protocol_html += "<h2>Imported model attribution (unverified)</h2>" + table(
+            ("Format", "Reported model", "Records"),
+            ((r["format"], r["reported_model"], r["records"]) for r in report["imported_response_sources"]))
+    if report.get("capture_replays"):
+        protocol_html += "<h2>Recorded capture replays</h2>" + table(
+            ("Status", "Turns", "Captures", "Pending", "Report SHA-256"),
+            ((r["status"], r["turn_count"], r["capture_count"], r["pending_count"], r["report_sha256"])
+             for r in report["capture_replays"]))
+    if report.get("passive_reviews"):
+        protocol_html += "<h2>Independent checks on supplied captures</h2>" + table(
+            ("Evidence summary digest", "Check", "Independent outcome"),
+            ((r["summary_sha256"], check["check_id"], check["outcome"])
+             for review in report["passive_reviews"] for r in review["observations"] for check in r["checks"]))
+    if report.get("operator_reviews"):
+        protocol_html += "<h2>Operator reviews</h2>" + table(
+            ("Submission digest", "Operator disposition"),
+            ((r["submission_digest"], r["disposition"]) for r in report["operator_reviews"]))
+    if package and "executive_summary" in package:
+        summary = package["executive_summary"]
+        protocol_html += "<h2>Assessment summary</h2>" + table(
+            ("Measure", "Count"), ((k, summary[k]) for k in ("operator_reviews", "imported_export_count", "unverified_imported_items")))
+        protocol_html += "<h2>Recommendations</h2><ul>" + "".join(
+            "<li>" + escape(item) + "</li>" for item in summary["recommendations"]) + "</ul>"
     managed_html = ""
     connected_html = ""
     if package is not None:
@@ -308,11 +358,13 @@ def render_assessment_html(report, *, package=None):
             f"<br>Context: <code>{escape(report.get('context_digest') or 'Unavailable')}</code>"
             f"<br>Policy: <code>{escape(report['policy_digest'])}</code>"
             f"<br>Integrity: {escape(report['integrity_state'])} (not authenticity proof)"
-            f"<br>Closed: {report['closed']}</p><h2>Recorded outcomes</h2><p>{counts}</p>"
+            f"<br>Decision journal closed: {report['closed']}"
+            "<br>Website assessment completion: not established</p>"
+            f"<h2>Recorded outcomes</h2><p>{counts}</p>"
             f"<p>Showing {overview['shown_rows']} of {overview['row_count']} rows in journal file order. "
             "Proposal descriptions are declarations, not confirmed vulnerabilities. Raw request data omitted.</p>"
             "<div class='scroll'><table><thead><tr>"
             + "".join(f"<th>{heading}</th>" for heading in ("Row", "Source", "Action", "Declared weakness",
                 "Method", "Location", "Payload present", "Citations", "Outcome", "Rule", "Filter outcomes", "Proposal digest"))
             + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
-            + coverage_html + connected_html + managed_html + "</body></html>\n")
+            + coverage_html + protocol_html + imported_html + connected_html + managed_html + "</body></html>\n")

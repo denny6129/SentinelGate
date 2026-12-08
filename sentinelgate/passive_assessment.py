@@ -146,9 +146,12 @@ def assess_captures(profile, document, *, model_responses=None, reviewer=None):
             model_calls += 1
             try:
                 raw = reviewer(review_messages(row["summary"]))
-            except Exception:
+            except Exception as exc:
+                from reasoning.llm_adapter import ProviderFailure
                 # Do not expose provider error bodies, credentials, or model content.
                 model = {"status": "PROVIDER_ERROR", "claims": []}
+                if isinstance(exc, ProviderFailure):
+                    model["error_code"] = exc.code
                 stopped = True
             else:
                 model = verify_model_review(raw, row["checks"])

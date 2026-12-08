@@ -1,0 +1,1 @@
+{"kind":"groq","model":"openai/gpt-oss-120b","credential_env":"LLM_API_KEY","json_mode":false}

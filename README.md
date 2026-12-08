@@ -1,4 +1,8 @@
 # SentinelGate
+
+[Human-operated live HTTP header checks](docs/SUPERVISED-HEADERS.md)
+
+[Adaptive capture review and real-provider acceptance](docs/ADAPTIVE-CAPTURE-REVIEW.md)
 **An Explainable Decision-Gate Architecture for AI-Assisted Web Penetration Testing**
 
 SentinelGate decouples LLM offensive reasoning from target execution by introducing a deterministic **5-Stage Verification Gate**. Before any exploit payload can be executed against the sandbox target, the LLM must cite empirical reconnaissance evidence from a shared **Evidence Store** that strictly satisfies vulnerability-specific rules.
@@ -14,8 +18,8 @@ the boundary between assessment and managed execution, see the
 ## Quick desktop launch
 
 After installing the requirements once (`python -m pip install -r requirements.txt`),
-run `python main.py` (or `py main.py` on Windows). The standalone, decision-only
-workspace starts on `http://127.0.0.1:8001/` and opens the default browser only
+run `python main.py` (or `py main.py` on Windows). The authenticated local
+workspace starts on `http://127.0.0.1:8000/` and opens the default browser only
 after the listener has started. On Windows the temporary session token is copied
 to the clipboard when possible; paste it into Unlock workspace, then clear the
 clipboard. The terminal prints the token as a fallback. Clipboard history and sync
@@ -273,7 +277,7 @@ build the development distribution:
 
 ```powershell
 py -m pip wheel --no-deps --wheel-dir dist .
-$wheel = (Resolve-Path .\dist\sentinelgate-0.1.0rc1-py3-none-any.whl).Path
+$wheel = (Resolve-Path .\dist\sentinelgate-0.1.0rc6-py3-none-any.whl).Path
 ```
 
 Use the actual wheel filename when installing another version.
@@ -627,7 +631,7 @@ lightweight). For example, from a directory outside the checkout in PowerShell:
 ```powershell
 py -m venv .venv
 $python = (Resolve-Path .venv\Scripts\python.exe).Path
-& $python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc1-py3-none-any.whl"
+& $python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc6-py3-none-any.whl"
 $env:SENTINELGATE_PREVIEW_PROFILE_DIR = (Resolve-Path .\profiles).Path
 Remove-Item Env:SENTINELGATE_MODE -ErrorAction SilentlyContinue
 & $python -m sentinelgate.service --port 8000
@@ -2420,3 +2424,25 @@ observations, and never change offline counts. The exported imported review reta
 its comparison snapshot; a matching digest or HTTP status is not proof of a
 vulnerability. The original managed audit store and execution authorization
 boundary are unchanged.
+
+## Assessment interchange
+
+See [Assessment interchange](docs/ASSESSMENT-INTERCHANGE.md) for protocol decisions, operator reviews, tool imports and model response compatibility in the assessment workbench.
+
+### Supervised header checks in the main workspace
+
+Run `python main.py` and unlock the local workspace at `http://127.0.0.1:8000/`.
+Select an authorized target that permits HEAD and select a configured model under LLM connection.
+Under Run assessment enter one exact in-scope URL per line, then start the header assessment.
+Request a recommendation and inspect the method and URL. Send authorizes one HEAD request.
+Decline records the decision. The model receives the recorded outcome for its next recommendation.
+Refresh recovers the open session while the server is running. Closing writes report.json beside
+journal.jsonl in the folder shown on screen. Server shutdown closes an unfinished assessment.
+This workflow covers the registered header checks. Live provider availability depends on the
+configured credentials and endpoint.
+
+Under Tools and evidence, select sarif for a self-contained SARIF 2.1.0 export.
+The importer records the source digest and each inline result's driver name and
+ruleId. It accepts up to 256 total results within the existing 512 KiB limit.
+External result sets and results without ruleId are unsupported. Imported
+labels are unverified tool output. Importing an export grants no tool privileges.
