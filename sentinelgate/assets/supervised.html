@@ -1,29 +1,131 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>SentinelGate · Header assessment</title>
-<style>body{font:16px/1.5 system-ui;color:#162a36;max-width:60rem;margin:3rem auto;padding:0 1rem}button,select{font:inherit;padding:.45rem;margin:.2rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5f6;padding:1rem}button:disabled{opacity:.5}</style>
-<h1>Supervised header assessment</h1><p id="status" role="status"></p><pre id="preview"></pre>
-<button id="recommend">Request recommendation</button><button id="send">Send through gate</button><button id="decline">Decline</button>
-<label>Alternative registered check <select id="alternative"></select></label><button id="edit">Preview edit</button><button id="close">Close assessment</button>
-<h2>Assessment record</h2><pre id="history"></pre>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SentinelGate · Supervisor queue</title>
+  <style>
+    body{font:16px/1.5 system-ui,sans-serif;color:#172b38;max-width:72rem;margin:2rem auto;padding:0 1rem}
+    label{display:block;font-weight:600;margin:.8rem 0 .25rem}
+    input,select,textarea,button{font:inherit;padding:.55rem;box-sizing:border-box}
+    input,select,textarea{width:100%;border:1px solid #8799a3;border-radius:.25rem}
+    textarea{min-height:12rem;font-family:ui-monospace,monospace}
+    button{margin:.5rem .3rem .5rem 0;cursor:pointer}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5f6;padding:1rem}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:1rem}
+    .status{min-height:1.5rem}button:disabled{opacity:.5;cursor:not-allowed}
+  </style>
+</head>
+<body>
+  <h1>Human supervisor queue</h1>
+  <p>Review the proposed request or tool action, its rationale, and the gate explanation before deciding.</p>
+  <form id="login">
+    <label for="token">Workspace session token</label>
+    <input id="token" type="password" autocomplete="off" required>
+    <button type="submit">Connect</button>
+  </form>
+  <p id="status" class="status" role="status">Enter the local workspace token to load pending actions.</p>
+  <main id="queue" hidden>
+    <div class="grid">
+      <section>
+        <label for="pending">Pending action</label>
+        <select id="pending"></select>
+        <h2>Action and LLM rationale</h2>
+        <pre id="details"></pre>
+      </section>
+      <section>
+        <label for="edited">Edit proposal JSON (used only with Edit &amp; Approve)</label>
+        <textarea id="edited" spellcheck="false"></textarea>
+        <label for="reason">Supervisor guidance / decision note</label>
+        <textarea id="reason" maxlength="2000" rows="4"></textarea>
+      </section>
+    </div>
+    <div>
+      <button id="approve" type="button">Approve</button>
+      <button id="edit-approve" type="button">Edit &amp; Approve</button>
+      <button id="reject" type="button">Reject</button>
+      <button id="pause" type="button">Pause</button>
+      <button id="resume" type="button">Resume</button>
+      <button id="kill" type="button">Kill Session</button>
+      <button id="refresh" type="button">Refresh queue</button>
+    </div>
+    <h2>Supervisor feedback and history</h2>
+    <pre id="history"></pre>
+  </main>
 <script>
 const $=id=>document.getElementById(id);
-const token=location.hash.slice(1)||sessionStorage.getItem('supervised-token')||'';
-sessionStorage.setItem('supervised-token',token);history.replaceState(null,'','/');
-let state,busy=false;
-async function request(command){
- if(busy)return;busy=true;
- try{
- const options={headers:{Authorization:'Bearer '+token}};
- if(command){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify({command,revision:state.revision,key:command==='edit'?$('alternative').value:state.selection})}
- const response=await fetch(command?'/action':'/state',options);
- if(!response.ok)throw Error('Request stopped ('+response.status+'). Reload to get current state.');
- state=await response.json();const selected=state.selection;
- $('status').textContent=state.closed?'Assessment closed':state.pending.length+' checks pending';
- $('preview').textContent=selected?'HEAD '+state.catalog[selected]+'\nAccept-Encoding: identity\nNo request body. Redirects disabled.':'No request awaiting approval.';
- $('history').textContent=JSON.stringify(state.history,null,2);$('alternative').replaceChildren(...state.pending.map(x=>new Option(x,x)));
- for(const id of ['edit','send','decline'])$(id).disabled=state.closed||!selected;
- $('recommend').disabled=state.closed||!!selected;$('close').disabled=state.closed;
- }catch(e){$('status').textContent=e.message}finally{busy=false}
+let token='',state=null,busy=false;
+async function api(path,body){
+  const headers={'X-SG-Connected-Token':token,'Accept':'application/json'};
+  const options={method:body?'POST':'GET',headers,cache:'no-store'};
+  if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
+  const response=await fetch(path,options);
+  const data=await response.json();
+  if(!response.ok)throw Error(data.detail?.code||'Supervisor request failed ('+response.status+').');
+  return data;
 }
-for(const id of ['send','edit','decline','recommend','close'])$(id).onclick=()=>request(id);
-request();
-</script></html>
+function selected(){
+  return (state?.pending||[]).find(item=>item.action_id===$('pending').value)||null;
+}
+function render(){
+  const pending=state?.pending||[];
+  $('queue').hidden=false;
+  $('pending').replaceChildren(...pending.map(item=>new Option(item.action_id,item.action_id)));
+  const item=selected();
+  $('details').textContent=item?JSON.stringify({
+    action_id:item.action_id,
+    gate_reason:item.gate_reason,
+    rationale:item.proposal?.reasoning_note||item.proposal?.rationale||'Not supplied',
+    proposal:item.proposal
+  },null,2):'No action is awaiting approval.';
+  $('edited').value=item?JSON.stringify(item.proposal,null,2):'';
+  $('history').textContent=JSON.stringify({
+    state:state.state,
+    feedback:state.feedback,
+    history:state.history
+  },null,2);
+  $('status').textContent=state.state+' · '+pending.length+' pending action(s)';
+  for(const id of ['approve','edit-approve','reject'])$(id).disabled=!item||state.state==='KILLED';
+  $('pause').disabled=state.state==='PAUSED'||state.state==='KILLED';
+  $('resume').disabled=state.state!=='PAUSED';
+  $('kill').disabled=state.state==='KILLED';
+}
+async function refresh(){
+  if(busy)return;busy=true;
+  try{state=await api('/api/v1/supervisor');render();}
+  catch(error){$('status').textContent=error.message}
+  finally{busy=false}
+}
+async function decide(decision){
+  const item=selected();
+  if(busy)return;busy=true;
+  try{
+    const body={action_id:item?.action_id||'',decision,revision:state.revision,reason:$('reason').value};
+    if(decision==='edit_approve')body.edited_proposal=JSON.parse($('edited').value);
+    await api('/api/v1/supervisor/decision',body);
+    state=await api('/api/v1/supervisor');
+    $('reason').value='';
+    render();
+  }catch(error){$('status').textContent=error.message}
+  finally{busy=false}
+}
+$('login').addEventListener('submit',async event=>{
+  event.preventDefault();token=$('token').value.trim();$('token').value='';
+  await refresh();
+});
+$('pending').addEventListener('change',render);
+$('approve').onclick=()=>decide('approve');
+$('edit-approve').onclick=()=>decide('edit_approve');
+$('reject').onclick=()=>decide('reject');
+$('pause').onclick=()=>decide('pause');
+$('kill').onclick=()=>decide('kill');
+$('resume').onclick=async()=>{
+  if(busy)return;busy=true;
+  try{state=await api('/api/v1/supervisor/resume',{revision:state.revision});render();}
+  catch(error){$('status').textContent=error.message}
+  finally{busy=false}
+};
+$('refresh').onclick=refresh;
+</script>
+</body>
+</html>

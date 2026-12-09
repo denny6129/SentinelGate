@@ -187,10 +187,16 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
     from fastapi import Body, HTTPException, Request
     from fastapi.responses import JSONResponse
 
+    def no_store(value):
+        return JSONResponse(
+            value,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
     @app.get("/api/v1/supervisor")
     def snapshot(request: Request):
         guard(request)
-        return JSONResponse(session.snapshot(), headers={"Cache-Control": "no-store"})
+        return no_store(session.snapshot())
 
     @app.post("/api/v1/supervisor/checkpoint")
     def checkpoint(request: Request, body: dict = Body(...)):
@@ -201,7 +207,7 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
             item = session.checkpoint(
                 body["action_id"], body["proposal"], body["gate_reason"]
             )
-            return JSONResponse(session.snapshot())
+            return no_store(session.snapshot())
         except ValueError as exc:
             raise HTTPException(409, detail={"code": "INVALID_SUPERVISOR_STATE",
                                              "reason": str(exc)}) from None
@@ -215,7 +221,7 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
         if not required.issubset(body) or set(body) - required - {"edited_proposal", "reason"}:
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_DECISION"})
         try:
-            return JSONResponse(session.decide(
+            return no_store(session.decide(
                 body["action_id"],
                 body["decision"],
                 body["revision"],
@@ -232,7 +238,7 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
         if not isinstance(body, dict) or set(body) != {"revision"}:
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_RESUME"})
         try:
-            return JSONResponse(session.resume(body["revision"]))
+            return no_store(session.resume(body["revision"]))
         except ValueError as exc:
             raise HTTPException(409, detail={"code": "INVALID_SUPERVISOR_RESUME",
                                              "reason": str(exc)}) from None

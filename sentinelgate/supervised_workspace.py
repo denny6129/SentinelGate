@@ -1,8 +1,9 @@
 """Authenticated workbench access to the registered HEAD assessment."""
 import secrets
+from pathlib import Path
 
 from fastapi import Body, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from reasoning.llm_adapter import build_configured_provider
 from sentinelgate.connect import _model_text, _provider_key
@@ -10,13 +11,37 @@ from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 
 
-def mount_supervised_workspace(app, broker, guard):
+def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     lock = broker.lock
     run = None
     provider = None
     origin = f"http://127.0.0.1:{broker.port}"
-    supervisor = SupervisorSession()
+    supervisor = supervisor or getattr(broker, "supervisor_session", None)
+    if supervisor is None:
+        supervisor = SupervisorSession()
+    if not isinstance(supervisor, SupervisorSession):
+        raise ValueError("Expected a SupervisorSession")
+    broker.supervisor_session = supervisor
     mount_supervisor_api(app, supervisor, guard)
+
+    @app.get("/supervisor", response_class=HTMLResponse)
+    def supervisor_ui():
+        return HTMLResponse(
+            (Path(__file__).parent / "assets" / "supervised.html").read_text(
+                encoding="utf-8"
+            ),
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": (
+                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; connect-src 'self'; "
+                    "base-uri 'none'; frame-ancestors 'none'"
+                ),
+            },
+        )
 
     def snapshot():
         return JSONResponse({"run": run.state() if run else None,

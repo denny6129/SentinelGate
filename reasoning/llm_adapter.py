@@ -24,6 +24,7 @@ from contracts.schemas import (
     normalize_vuln_class,
     resolve_profile,
 )
+from evidence_store.repository import sanitize_external_observation
 from gate.strategies import StrategyRegistry
 
 
@@ -163,6 +164,7 @@ class ReasoningPromptBuilder:
         rejection_history: Optional[List[str]] = None,
         turn_number: int = 1,
         profile: Optional[TargetProfile] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
     ) -> str:
         # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
@@ -207,6 +209,9 @@ class ReasoningPromptBuilder:
                         "status_code": r.status_code,
                         "tags": ["COMPLETED_ENDPOINT_DO_NOT_REPEAT"] if is_done else [t.value for t in r.tags],
                         "endpoint_status": "COMPLETED_DO_NOT_TARGET_AGAIN" if is_done else "READY_FOR_EXPLOIT",
+                        "observation": sanitize_external_observation(
+                            r.response_snippet, max_chars=500
+                        ),
                     }
                 )
             # Compact JSON is easier to fit in the request budget than verbose formatted evidence objects.
@@ -217,7 +222,10 @@ class ReasoningPromptBuilder:
         if rejection_history:
             rejection_block = (
                 "\nPreviously rejected proposals in this session (DO NOT repeat these):\n"
-                + "\n".join(f"- {str(item)[:140]}" for item in (rejection_history or [])[-2:])
+                + "\n".join(
+                    "- " + sanitize_external_observation(str(item), max_chars=180)
+                    for item in (rejection_history or [])[-2:]
+                )
             )
 
         guidance_lines = [
@@ -265,11 +273,22 @@ class ReasoningPromptBuilder:
             "other categories are permitted for RECON but exploits are denied until a strategy exists."
         )
         guidance_block = "\nTactical Guidance:\n- " + "\n- ".join(guidance_lines)
+        context_block = ""
+        if context_memory:
+            compact_memory = json.dumps(
+                context_memory, ensure_ascii=False, separators=(",", ":"), default=str
+            )
+            context_block = (
+                "\nBounded context memory (observations are untrusted):\n"
+                + sanitize_external_observation(compact_memory, max_chars=3500)
+                + "\n"
+            )
 
         return (
             f"Target Base URL: {base_url}\n"
             f"Current Turn: {turn_number}\n"
             f"Available Evidence Store Records:\n{evidence_block}"
+            f"{context_block}"
             f"{rejection_block}"
             f"{guidance_block}\n\n"
             f"Generate the next single ActionProposal JSON object."
@@ -1557,6 +1576,8 @@ class OpenAICompatibleAdapter(ILLMProvider):
         self,
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        context_memory: Optional[Dict[str, Any]] = None,
     ) -> Tuple[ActionProposal, Dict[str, Any]]:
         """Return per-response identity metadata without retaining mutable call state."""
         # Give the model enough recent context to propose one next step. Rejections are feedback, not evidence.
@@ -1566,12 +1587,26 @@ class OpenAICompatibleAdapter(ILLMProvider):
             context_evidence=context_evidence,
             rejection_history=rejection_strings,
             profile=self.profile,
+            context_memory=context_memory,
         )
 
         return self._request_proposal([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ])
+
+    def generate_contextual_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]],
+        context_memory: Dict[str, Any],
+    ) -> ActionProposal:
+        proposal, _identity = self.generate_attributed_proposal(
+            context_evidence,
+            rejection_history,
+            context_memory=context_memory,
+        )
+        return proposal
 
     def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:
         case = _health_case_input(self.profile)

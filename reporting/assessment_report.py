@@ -7,7 +7,7 @@ from collections import Counter, deque
 from html import escape
 import re
 
-from contracts.schemas import validate_proposal_report_metadata
+from contracts.schemas import EvidenceRecord, validate_proposal_report_metadata
 
 _MAX_ROWS = 100
 _RULES = {"APPROVED", "SYNTAX_REJECTED", "SCOPE_REJECTED", "DUPLICATE_ACTION",
@@ -18,23 +18,118 @@ _STAGES = {"SyntacticSanityFilter", "NetworkScopeBoundaryFilter",
 
 
 WSTG_CWE_MAP = {
+    # OWASP WSTG v4.2 identifiers use ATHZ (not AUTHZ).
     "SQLI": ("WSTG-INPV-05", "CWE-89", "HIGH",
              "Use parameterized queries and validate the parameter allowlist."),
     "XSS": ("WSTG-INPV-01", "CWE-79", "HIGH",
             "Apply context-aware output encoding and reject unsafe HTML."),
     "IDOR": ("WSTG-ATHZ-04", "CWE-639", "HIGH",
              "Enforce object-level authorization for every identifier."),
-    "PATH_TRAVERSAL": ("WSTG-AUTHZ-01", "CWE-22", "HIGH",
+    "PATH_TRAVERSAL": ("WSTG-ATHZ-01", "CWE-22", "HIGH",
                        "Resolve paths against an allowlisted root and reject traversal."),
     "OPEN_REDIRECT": ("WSTG-CLNT-04", "CWE-601", "MEDIUM",
                       "Allow only registered redirect destinations."),
 }
+WSTG_VERSION = "4.2"
 
 
 def map_verified_finding(vuln_class):
     """Map a declared/verified class to bounded OWASP WSTG and CWE metadata."""
     key = vuln_class.value if hasattr(vuln_class, "value") else str(vuln_class)
     return WSTG_CWE_MAP.get(key)
+
+
+def build_verified_findings_report(findings, evidence_records, *, target_id=None):
+    """Export only explicitly verified findings linked to observed EvidenceRecords."""
+    if type(findings) not in (list, tuple) or type(evidence_records) not in (list, tuple):
+        raise ValueError("Findings and evidence records must be sequences")
+    if len(findings) > 1000 or len(evidence_records) > 10000:
+        raise ValueError("Assessment report input exceeds its record limit")
+    records = {}
+    for record in evidence_records:
+        if not isinstance(record, EvidenceRecord):
+            raise ValueError("Expected typed EvidenceRecord entries")
+        if record.evidence_id in records:
+            raise ValueError("Duplicate evidence record ID")
+        records[record.evidence_id] = record
+
+    exported = []
+    seen = set()
+    for item in findings:
+        if type(item) is not dict:
+            raise ValueError("Finding entries must be objects")
+        verified = (
+            item.get("verified") is True
+            or item.get("verification_status") == "VERIFIED"
+        )
+        if not verified:
+            raise ValueError("Unverified finding cannot be exported")
+        finding_id = item.get("finding_id")
+        if (type(finding_id) is not str or not finding_id.strip()
+                or len(finding_id) > 128 or finding_id in seen):
+            raise ValueError("Invalid or duplicate finding ID")
+        seen.add(finding_id)
+
+        vuln_class = item.get("vuln_class") or item.get("weakness")
+        mapped = map_verified_finding(vuln_class)
+        if mapped is None:
+            raise ValueError("Finding class has no WSTG/CWE mapping")
+        wstg_category, cwe_id, severity, remediation = mapped
+        if (
+            item.get("wstg_category", wstg_category) != wstg_category
+            or item.get("cwe_id", cwe_id) != cwe_id
+            or item.get("severity", severity) != severity
+        ):
+            raise ValueError("Finding classification does not match the verified mapping")
+
+        evidence_ids = item.get("evidence_ids")
+        if (
+            type(evidence_ids) is not list
+            or not evidence_ids
+            or len(evidence_ids) > 64
+            or any(type(value) is not str for value in evidence_ids)
+            or len(set(evidence_ids)) != len(evidence_ids)
+        ):
+            raise ValueError("Verified finding must cite unique EvidenceRecord IDs")
+        linked_records = []
+        finding_target = item.get("target_id", target_id)
+        for evidence_id in evidence_ids:
+            record = records.get(evidence_id)
+            if record is None:
+                raise ValueError("Finding references an unknown EvidenceRecord")
+            if finding_target is not None and record.target_id != finding_target:
+                raise ValueError("Finding evidence belongs to another target")
+            linked_records.append(record)
+        if target_id is not None and finding_target != target_id:
+            raise ValueError("Finding belongs to another target")
+        if finding_target is None:
+            targets = {record.target_id for record in linked_records}
+            if len(targets) != 1:
+                raise ValueError("Finding evidence spans multiple targets")
+            finding_target = targets.pop()
+
+        exported.append({
+            "finding_id": finding_id,
+            "target_id": finding_target,
+            "vuln_class": str(
+                vuln_class.value if hasattr(vuln_class, "value") else vuln_class
+            ),
+            "wstg_version": WSTG_VERSION,
+            "wstg_category": wstg_category,
+            "cwe_id": cwe_id,
+            "severity": severity,
+            "evidence_ids": list(evidence_ids),
+            "remediation": remediation,
+        })
+
+    return {
+        "version": 1,
+        "wstg_version": WSTG_VERSION,
+        "finding_count": len(exported),
+        "findings": exported,
+        "finding_status": "EXPLICITLY_VERIFIED",
+        "execution_authorized": False,
+    }
 
 
 def _enum(value, allowed):

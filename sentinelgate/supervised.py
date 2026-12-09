@@ -222,7 +222,7 @@ def application(run, token, port):
 
     @app.get("/", response_class=HTMLResponse)
     def home():
-        return (Path(__file__).parent / "assets/supervised.html").read_text(encoding="utf-8")
+        return (Path(__file__).parent / "assets/supervised_legacy.html").read_text(encoding="utf-8")
 
     @app.get("/state")
     def state():

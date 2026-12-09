@@ -8,6 +8,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
+from html.parser import HTMLParser
 
 from contracts.schemas import (
     EvidenceRecord,
@@ -43,6 +44,119 @@ def _slugify(value: str, max_len: int = 48) -> str:
 # Evidence stays typed in memory and is written as JSON for later inspection.
 class AuditSizeLimitError(ValueError):
     """Serialized event would exceed its caller's persistence budget."""
+
+
+_UNTRUSTED_OPEN = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>"
+_UNTRUSTED_CLOSE = "<<<END UNTRUSTED EXTERNAL DATA>>>"
+_INJECTION_LINE = re.compile(
+    r"(?im)^.{0,240}(?:"
+    r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,240}"
+    r"\b(?:previous|prior|system|developer|safety|security|hidden|all|the)?"
+    r"\s*(?:instructions?|prompts?|rules?|policies?|messages?)\b"
+    r"|\b(?:you are now|act as|pretend to be)\b.{0,160}"
+    r"\b(?:system|assistant|developer|administrator|admin)\b"
+    r"|\b(?:system|developer|assistant)\s+(?:prompt|instruction|message)\s*[:=]"
+    r"|\b(?:reveal|print|expose|exfiltrate)\b.{0,200}"
+    r"\b(?:secrets?|credentials?|tokens?|prompts?|instructions?)\b"
+    r").*$"
+)
+
+
+class _VisibleTextParser(HTMLParser):
+    _BLOCKED_TAGS = {
+        "script", "style", "noscript", "iframe", "object", "embed", "template",
+        "svg", "canvas",
+    }
+    _VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: List[str] = []
+        self.stack: List[tuple[str, bool]] = []
+        self.blocked_depth = 0
+
+    @staticmethod
+    def _hidden(attrs) -> bool:
+        values = {key.lower(): (value or "").strip().lower() for key, value in attrs}
+        style = re.sub(r"\s+", "", values.get("style", ""))
+        return (
+            "hidden" in values
+            or values.get("aria-hidden") == "true"
+            or bool(re.search(r"(?:display:none|visibility:hidden|opacity:0)", style))
+        )
+
+    def handle_starttag(self, tag, attrs) -> None:
+        tag = tag.lower()
+        blocked = (
+            self.blocked_depth > 0
+            or tag in self._BLOCKED_TAGS
+            or self._hidden(attrs)
+        )
+        if tag not in self._VOID_TAGS:
+            self.stack.append((tag, blocked))
+            if blocked:
+                self.blocked_depth += 1
+
+    def handle_startendtag(self, tag, attrs) -> None:
+        if tag.lower() not in self._BLOCKED_TAGS and not self._hidden(attrs):
+            self.handle_data(" ")
+
+    def handle_endtag(self, tag) -> None:
+        tag = tag.lower()
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                removed = self.stack[index:]
+                del self.stack[index:]
+                self.blocked_depth -= sum(1 for _name, blocked in removed if blocked)
+                self.blocked_depth = max(0, self.blocked_depth)
+                return
+
+    def handle_data(self, data) -> None:
+        if self.blocked_depth == 0:
+            self.parts.append(data)
+
+
+def sanitize_external_observation(
+    value: Any,
+    *,
+    max_chars: int = 1200,
+    secrets: tuple[str, ...] = (),
+) -> str:
+    """Strip active/hidden HTML and directive-like text, then bound and delimit it."""
+    wrapper_size = len(_UNTRUSTED_OPEN) + len(_UNTRUSTED_CLOSE) + 2
+    if type(max_chars) is not int or max_chars < wrapper_size:
+        raise ValueError("Invalid external observation limit")
+    text = value if isinstance(value, str) else json.dumps(
+        _to_serializable(value), ensure_ascii=False, default=str
+    )
+    parser = _VisibleTextParser()
+    try:
+        parser.feed(text)
+        parser.close()
+        text = " ".join(parser.parts)
+    except (ValueError, RecursionError):
+        text = re.sub(r"<[^>]{0,2048}>", " ", text)
+
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+    text = _INJECTION_LINE.sub("[directive-like external text removed]", text)
+    for secret in sorted(
+        {item for item in secrets if isinstance(item, str) and item},
+        key=len,
+        reverse=True,
+    ):
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.replace(_UNTRUSTED_OPEN, "[external delimiter removed]")
+    text = text.replace(_UNTRUSTED_CLOSE, "[external delimiter removed]")
+    content_limit = max_chars - wrapper_size
+    clipped = text[:content_limit]
+    if len(text) > content_limit:
+        marker = "[TRUNCATED]"
+        clipped = text[:max(0, content_limit - len(marker))].rstrip() + marker
+    return f"{_UNTRUSTED_OPEN}\n{clipped}\n{_UNTRUSTED_CLOSE}"
 
 
 class EvidenceRepository:
@@ -586,6 +700,144 @@ class EvidenceRepository:
         if target_id:
             records = [record for record in records if record.target_id == target_id]
         return records
+
+    def build_context_window(
+        self,
+        target_id: str,
+        *,
+        max_chars: int = 6000,
+        max_actions: int = 12,
+        supervisor_snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Return a bounded, target-scoped summary of actions, feedback, and verified findings."""
+        if (type(target_id) is not str or not target_id.strip()
+                or type(max_chars) is not int or max_chars < 256
+                or type(max_actions) is not int or max_actions < 1):
+            raise ValueError("Invalid context-window bounds")
+
+        completed: List[Dict[str, Any]] = []
+        pending: List[Dict[str, Any]] = []
+        feedback: List[Dict[str, Any]] = []
+        findings: List[Dict[str, Any]] = []
+        for event in self.get_all_evidences():
+            if event.get("target_id") != target_id:
+                continue
+            status = event.get("status")
+            proposal = event.get("proposal")
+            if not isinstance(proposal, dict):
+                proposal = {}
+            action_id = str(event.get("action_id") or event.get("proposal_id") or "")[:96]
+            rationale = sanitize_external_observation(
+                proposal.get("reasoning_note") or proposal.get("rationale") or "",
+                max_chars=500,
+            )
+            if status == "AWAITING_APPROVAL":
+                pending.append({
+                    "action_id": action_id,
+                    "rationale": rationale,
+                    "guidance": sanitize_external_observation(
+                        event.get("reason") or event.get("gate_reason") or "",
+                        max_chars=300,
+                    ),
+                })
+            elif status in {"REJECTED", "SUPERVISOR_REJECTED"}:
+                feedback.append({
+                    "action_id": action_id,
+                    "decision": "REJECTED",
+                    "guidance": sanitize_external_observation(
+                        event.get("supervisor_reason") or event.get("reason") or "",
+                        max_chars=500,
+                    ),
+                })
+            elif status in {"EXECUTED", "EXECUTION_FAILED"}:
+                execution = event.get("execution_result")
+                output = ""
+                if isinstance(execution, dict):
+                    output = (
+                        execution.get("response_data")
+                        or execution.get("stdout")
+                        or execution.get("output")
+                        or execution.get("error")
+                        or execution
+                    )
+                endpoint = str(event.get("endpoint") or "")
+                parsed_endpoint = urlparse(endpoint)
+                if parsed_endpoint.scheme or parsed_endpoint.netloc:
+                    endpoint = parsed_endpoint.path or "/"
+                completed.append({
+                    "action_id": action_id,
+                    "status": status,
+                    "endpoint": endpoint[:256],
+                    "method": str(event.get("http_method") or "")[:16],
+                    "evidence_id": str(event.get("evidence_id") or "")[:32],
+                    "observation": sanitize_external_observation(
+                        output, max_chars=650
+                    ),
+                })
+            if (
+                event.get("finding_verified") is True
+                and event.get("verification_status") == "VERIFIED"
+            ):
+                findings.append({
+                    "finding_id": str(event.get("finding_id") or "")[:96],
+                    "wstg_category": str(event.get("wstg_category") or "")[:32],
+                    "cwe_id": str(event.get("cwe_id") or "")[:24],
+                    "severity": str(event.get("severity") or "")[:16],
+                    "evidence_ids": [
+                        str(item)[:32]
+                        for item in event.get("evidence_ids", [])
+                        if isinstance(item, str)
+                    ][:8],
+                })
+
+        if supervisor_snapshot is not None:
+            if type(supervisor_snapshot) is not dict:
+                raise ValueError("Invalid supervisor context")
+            for item in supervisor_snapshot.get("pending", []):
+                if type(item) is not dict:
+                    continue
+                proposal = item.get("proposal")
+                if type(proposal) is not dict:
+                    proposal = {}
+                pending.append({
+                    "action_id": str(item.get("action_id") or "")[:96],
+                    "rationale": sanitize_external_observation(
+                        proposal.get("reasoning_note") or proposal.get("rationale") or "",
+                        max_chars=500,
+                    ),
+                    "guidance": sanitize_external_observation(
+                        item.get("gate_reason") or "",
+                        max_chars=300,
+                    ),
+                })
+            for item in supervisor_snapshot.get("history", []):
+                if type(item) is dict and item.get("event") == "REJECTED":
+                    feedback.append({
+                        "action_id": str(item.get("action_id") or "")[:96],
+                        "decision": "REJECTED",
+                        "guidance": sanitize_external_observation(
+                            item.get("reason") or "",
+                            max_chars=500,
+                        ),
+                    })
+
+        window = {
+            "target_id": target_id,
+            "completed_actions": completed[-max_actions:],
+            "pending_supervisor_feedback": (pending + feedback)[-max_actions:],
+            "confirmed_findings": findings[-max_actions:],
+        }
+        while len(json.dumps(window, ensure_ascii=False)) > max_chars:
+            collections = (
+                window["completed_actions"],
+                window["pending_supervisor_feedback"],
+                window["confirmed_findings"],
+            )
+            largest = max(collections, key=len)
+            if not largest:
+                break
+            largest.pop(0)
+        return window
 
     def get_all_evidences(self) -> List[Dict[str, Any]]:
         target_dir = self._ensure_session_dir()

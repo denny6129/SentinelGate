@@ -1,6 +1,7 @@
 """Coordinate reasoning, gate approval, execution and audit evidence."""
 
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -20,7 +21,11 @@ from contracts.schemas import (
     resolve_profile,
 )
 from evidence_store.audit_observer import AuditObserver
-from evidence_store.repository import EvidenceRepository, _to_serializable
+from evidence_store.repository import (
+    EvidenceRepository,
+    _to_serializable,
+    sanitize_external_observation,
+)
 from execution.http_client import HTTPClient
 from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
 from execution.tool_runner import ToolRunner
@@ -175,12 +180,34 @@ class PipelineMediator:
     def evaluate_and_execute(self, proposal: ActionProposal) -> Dict[str, Any]:
         return self.process_proposal(proposal=proposal)
 
+    def _supervisor_control_result(
+        self, action_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        supervisor = getattr(self, "supervisor", None)
+        if supervisor is None:
+            return None
+        state = supervisor.snapshot().get("state")
+        if state not in {"PAUSED", "KILLED"}:
+            return None
+        result = "session_paused" if state == "PAUSED" else "session_killed"
+        reason = "Supervisor paused the assessment." if state == "PAUSED" else (
+            "Supervisor terminated the assessment."
+        )
+        self.audit_observer.notify(
+            "SUPERVISOR_SESSION_BLOCKED",
+            {"state": state, "action_id": action_id},
+        )
+        return {"result": result, "reason": reason}
+
     def process_proposal(
         self, proposal: ActionProposal, verdict: Optional[GateVerdict] = None
     ) -> Dict[str, Any]:
         # Ignore external approvals. Every request gets a fresh gate verdict.
         if verdict is not None:
             raise ValueError("Pre-approved gate verdicts are not accepted.")
+        control_result = self._supervisor_control_result(proposal.action_id)
+        if control_result is not None:
+            return control_result
         # Scope evidence to the active target before it reaches the gate. A citation from another target is not valid here.
         same_target_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
         managed = self._managed_execution
@@ -536,6 +563,9 @@ class PipelineMediator:
             raise ValueError("Only approve decisions may execute")
         if type(approved_proposal) is not dict:
             raise ValueError("Approved proposal required")
+        supervisor = getattr(self, "supervisor", None)
+        if supervisor is not None and supervisor.snapshot().get("state") == "KILLED":
+            raise ValueError("Supervisor terminated the assessment")
 
         proposal = ActionProposal.from_dict(dict(approved_proposal))
         original = self._supervisor_pending_proposals.pop(action_id, None)
@@ -715,17 +745,46 @@ class PipelineMediator:
             )
         ):
             raise ValueError("Invalid campaign identifier.")
+        control_result = self._supervisor_control_result()
+        if control_result is not None:
+            return control_result
         # An autonomous turn needs a provider, but direct proposal evaluation does not.
         if self.llm_provider is None:
             raise RuntimeError("No ILLMProvider configured on PipelineMediator.")
 
         # Pass the latest evidence and recent gate feedback to the provider; it never gets an execution client.
         context_records = self.evidence_repo.get_evidence_records(target_id=self.profile.target_id)
-        try:
-            proposal = self.llm_provider.generate_proposal(
-                context_evidence=context_records,
-                rejection_history=self.rejection_history,
+        safe_context_records = [
+            replace(
+                record,
+                response_snippet=sanitize_external_observation(
+                    record.response_snippet, max_chars=500
+                ),
             )
+            for record in context_records
+        ]
+        supervisor = getattr(self, "supervisor", None)
+        supervisor_snapshot = supervisor.snapshot() if supervisor is not None else None
+        context_memory = self.evidence_repo.build_context_window(
+            self.profile.target_id,
+            supervisor_snapshot=supervisor_snapshot,
+        )
+        try:
+            contextual_provider = getattr(
+                type(self.llm_provider), "generate_contextual_proposal", None
+            )
+            if callable(contextual_provider):
+                proposal = contextual_provider(
+                    self.llm_provider,
+                    context_evidence=safe_context_records,
+                    rejection_history=self.rejection_history,
+                    context_memory=context_memory,
+                )
+            else:
+                proposal = self.llm_provider.generate_proposal(
+                    context_evidence=safe_context_records,
+                    rejection_history=self.rejection_history,
+                )
         except Exception as exc:
             # Never persist raw model output, prompts, or credentials.
             # A reasoning failure is NOT an HTTP observation.

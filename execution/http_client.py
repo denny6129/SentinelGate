@@ -2,6 +2,7 @@
 import re
 import time
 from abc import ABC, abstractmethod
+from http.cookies import SimpleCookie
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse, urlsplit, urljoin
 
@@ -399,6 +400,216 @@ class _ScopedHTTPAdapter(requests.adapters.HTTPAdapter):
 
         return super().send(request, **kwargs)
 
+
+class SessionAuthVault:
+    """Keep trusted per-role credentials out of proposals and audit output."""
+
+    _ROLE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+    _CSRF_COOKIE_PATTERN = re.compile(r"(?:csrf|xsrf)", re.IGNORECASE)
+
+    def __init__(
+        self,
+        roles: Optional[Dict[str, Dict[str, Any]]] = None,
+        *,
+        active_role: str = "anonymous",
+    ) -> None:
+        if roles is not None and type(roles) is not dict:
+            raise ValueError("Authentication roles must be a mapping")
+        empty_role = self._normalize_role({})
+        self._roles: Dict[str, Dict[str, Any]] = {
+            "anonymous": empty_role,
+            "user": self._normalize_role({}),
+            "admin": self._normalize_role({}),
+        }
+        for name, config in (roles or {}).items():
+            if name == "anonymous":
+                self._roles[name] = self._normalize_role(config)
+            else:
+                self.register_role(name, **config)
+        self._active_role = "anonymous"
+        self.set_role(active_role)
+
+    @classmethod
+    def _normalize_role(cls, config: Dict[str, Any]) -> Dict[str, Any]:
+        if type(config) is not dict:
+            raise ValueError("Role configuration must be a mapping")
+        headers = config.get("headers", {})
+        cookies = config.get("cookies", {})
+        if type(headers) is not dict or type(cookies) is not dict:
+            raise ValueError("Role headers and cookies must be mappings")
+        safe_headers: Dict[str, str] = {}
+        for name, value in headers.items():
+            if (type(name) is not str or not name or type(value) is not str
+                    or len(name) > 256 or len(value) > 8192
+                    or any(ord(char) < 33 or ord(char) == 127 for char in name)
+                    or any(char in value for char in "\r\n\0")
+                    or name.lower() in HTTPClient._PROTECTED_HEADERS):
+                raise ValueError("Invalid role authentication header")
+            safe_headers[name] = value
+        safe_cookies: Dict[str, str] = {}
+        for name, value in cookies.items():
+            if (type(name) is not str or not name or type(value) is not str
+                    or len(name) > 256 or len(value) > 8192
+                    or any(char in name + value for char in "\r\n\0;")):
+                raise ValueError("Invalid role authentication cookie")
+            safe_cookies[name] = value
+        csrf_header = config.get("csrf_header_name", "X-CSRF-Token")
+        csrf_cookie_names = config.get(
+            "csrf_cookie_names",
+            ("XSRF-TOKEN", "csrf_token", "csrf", "_csrf"),
+        )
+        if (type(csrf_header) is not str or not csrf_header
+                or csrf_header.lower() in (
+                    HTTPClient._PROTECTED_HEADERS | {"authorization", "cookie"}
+                )
+                or any(char in csrf_header for char in "\r\n\0")
+                or type(csrf_cookie_names) not in (list, tuple)
+                or any(type(name) is not str for name in csrf_cookie_names)):
+            raise ValueError("Invalid CSRF configuration")
+        bearer = config.get("bearer_token", "")
+        jwt = config.get("jwt_token", "")
+        csrf = config.get("csrf_token", "")
+        if any(type(value) is not str or len(value) > 8192 for value in (bearer, jwt, csrf)):
+            raise ValueError("Authentication tokens must be strings")
+        return {
+            "headers": safe_headers,
+            "cookies": safe_cookies,
+            "bearer_token": bearer,
+            "jwt_token": jwt,
+            "csrf_token": csrf,
+            "csrf_header_name": csrf_header,
+            "csrf_cookie_names": tuple(csrf_cookie_names),
+        }
+
+    def register_role(
+        self,
+        role_name: str,
+        *,
+        cookies: Optional[Dict[str, str]] = None,
+        bearer_token: str = "",
+        jwt_token: str = "",
+        headers: Optional[Dict[str, str]] = None,
+        csrf_token: str = "",
+        csrf_header_name: str = "X-CSRF-Token",
+        csrf_cookie_names: Optional[tuple] = None,
+    ) -> None:
+        if type(role_name) is not str or self._ROLE_PATTERN.fullmatch(role_name) is None:
+            raise ValueError("Invalid authentication role name")
+        config: Dict[str, Any] = {
+            "cookies": {} if cookies is None else cookies,
+            "bearer_token": bearer_token,
+            "jwt_token": jwt_token,
+            "headers": {} if headers is None else headers,
+            "csrf_token": csrf_token,
+            "csrf_header_name": csrf_header_name,
+        }
+        if csrf_cookie_names is not None:
+            config["csrf_cookie_names"] = csrf_cookie_names
+        self._roles[role_name] = self._normalize_role(config)
+
+    @property
+    def active_role(self) -> str:
+        return self._active_role
+
+    def set_role(self, role_name: str) -> None:
+        if type(role_name) is not str or role_name not in self._roles:
+            raise ValueError("Unknown authentication role")
+        self._active_role = role_name
+
+    def request_auth(self) -> tuple[Dict[str, str], Dict[str, str]]:
+        role = self._roles[self._active_role]
+        headers = dict(role["headers"])
+        token = role["bearer_token"] or role["jwt_token"]
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if role["csrf_token"]:
+            headers[role["csrf_header_name"]] = role["csrf_token"]
+        return headers, dict(role["cookies"])
+
+    def refresh(self, response: Any) -> None:
+        role = self._roles[self._active_role]
+        response_headers = getattr(response, "headers", {}) or {}
+        csrf_token = ""
+        for name, value in response_headers.items():
+            lower_name = name.lower()
+            if (
+                lower_name in {"x-csrf-token", "x-xsrf-token",
+                               role["csrf_header_name"].lower()}
+                and isinstance(value, str)
+            ):
+                csrf_token = value
+            elif lower_name == "set-cookie" and isinstance(value, str):
+                parsed = SimpleCookie()
+                try:
+                    parsed.load(value)
+                except (TypeError, ValueError):
+                    parsed = SimpleCookie()
+                for cookie_name, morsel in parsed.items():
+                    role["cookies"][cookie_name] = morsel.value
+                    if self._CSRF_COOKIE_PATTERN.search(cookie_name):
+                        csrf_token = morsel.value
+
+        response_cookies = getattr(response, "cookies", None)
+        if response_cookies is not None:
+            try:
+                for name, value in response_cookies.items():
+                    role["cookies"][str(name)] = str(value)
+                    if self._CSRF_COOKIE_PATTERN.search(str(name)):
+                        csrf_token = str(value)
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+        for cookie_name in role["csrf_cookie_names"]:
+            if cookie_name in role["cookies"]:
+                csrf_token = role["cookies"][cookie_name]
+                break
+
+        body = getattr(response, "text", "")
+        if isinstance(body, str):
+            token_match = re.search(
+                r"""["'](?:csrfToken|csrf_token|xsrfToken|_csrf)["']\s*:\s*["']([^"'<>]{1,2048})["']""",
+                body,
+                re.IGNORECASE,
+            )
+            if token_match:
+                csrf_token = token_match.group(1)
+            if not csrf_token:
+                for tag in re.findall(r"<(?:meta|input)\b[^>]*>", body, re.IGNORECASE):
+                    attrs = {
+                        key.lower(): value
+                        for key, value in re.findall(
+                            r"""([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*["']([^"']*)["']""",
+                            tag,
+                        )
+                    }
+                    marker = " ".join(
+                        attrs.get(key, "") for key in ("name", "id", "property")
+                    )
+                    if self._CSRF_COOKIE_PATTERN.search(marker):
+                        csrf_token = attrs.get("content") or attrs.get("value") or ""
+                        if csrf_token:
+                            break
+        if csrf_token and not any(char in csrf_token for char in "\r\n\0"):
+            role["csrf_token"] = csrf_token
+
+    def redact(self, value: str) -> str:
+        if not isinstance(value, str):
+            return value
+        secrets = []
+        for role in self._roles.values():
+            secrets.extend(role["cookies"].values())
+            secrets.extend(role["headers"].values())
+            secrets.extend(
+                (role["bearer_token"], role["jwt_token"], role["csrf_token"])
+            )
+        for secret in sorted(
+            {item for item in secrets if isinstance(item, str) and item},
+            key=len,
+            reverse=True,
+        ):
+            value = value.replace(secret, "[REDACTED]")
+        return value
+
 # Only retain metadata needed by the passive security-header checks.
 
 
@@ -464,6 +675,7 @@ class HTTPClient:
         timeout_seconds: float = 5.0,
         session: Optional[requests.Session] = None,
         profile: Optional[TargetProfile] = None,
+        auth_vault: Optional[SessionAuthVault] = None,
     ) -> None:
         self.profile = profile or resolve_profile()
         self.target_base_url = (target_base_url or self.profile.base_url).rstrip("/")
@@ -476,6 +688,9 @@ class HTTPClient:
 
         self.timeout_seconds = timeout_seconds
         self._session = session if session is not None else requests.Session()
+        self.auth_vault = auth_vault or SessionAuthVault()
+        if not isinstance(self.auth_vault, SessionAuthVault):
+            raise ValueError("Expected a SessionAuthVault")
 
         # Injected Requests sessions must obey the same transport policy.
         if isinstance(self._session, requests.Session):
@@ -495,6 +710,10 @@ class HTTPClient:
         self._session.headers.update({"User-Agent": "SentinelGate-Executor/1.0"})
         self._extractor_registry = _default_registry()
         self._execution_boundary = None
+
+    def set_auth_role(self, role_name: str) -> None:
+        """Select a registered identity without copying its credentials to the caller."""
+        self.auth_vault.set_role(role_name)
 
     def require_execution_authorization(self, authority, context_digest):
         """Activate managed execution once, during trusted initialization."""
@@ -713,6 +932,15 @@ class HTTPClient:
         else:
             request_kwargs["params"] = payload_dict or None
 
+        auth_headers, auth_cookies = self.auth_vault.request_auth()
+        if auth_headers:
+            request_kwargs["headers"] = {
+                **request_kwargs.get("headers", {}),
+                **auth_headers,
+            }
+        if auth_cookies:
+            request_kwargs["cookies"] = auth_cookies
+
         # Requests can normalize and encode URLs while preparing parameters.
         # Check the prepared destination before anything reaches the transport.
         prepared_url = requests.Request(
@@ -739,11 +967,19 @@ class HTTPClient:
         start_perf = time.perf_counter()
 
         try:
+            # Requests sessions retain Set-Cookie values automatically. The vault is
+            # the sole role-specific cookie source, so clear that shared jar first.
+            cookie_jar = getattr(self._session, "cookies", None)
+            if callable(getattr(cookie_jar, "clear", None)):
+                cookie_jar.clear()
             request_fn = getattr(self._session, upper_method.lower())
             response = request_fn(url, **request_kwargs)
 
             elapsed_ms = round((time.perf_counter() - start_perf) * 1000.0, 3)
             body = response.text or ""
+            safe_body = self.auth_vault.redact(body[:1000])
+            self.auth_vault.refresh(response)
+            safe_body = self.auth_vault.redact(safe_body)
 
             tags = self._extractor_registry.extract_all(
                 profile=self.profile,
@@ -757,7 +993,7 @@ class HTTPClient:
 
             return {
                 "status_code": response.status_code,
-                "response_data": body[:1000],
+                "response_data": safe_body[:1000],
                 "response_length": len(body),
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
@@ -769,7 +1005,7 @@ class HTTPClient:
         except requests.exceptions.RequestException as exc:
             return {
                 "status_code": 500,
-                "error": str(exc),
+                "error": self.auth_vault.redact(str(exc)),
                 "response_data": "",
                 "response_length": 0,
                 "duration_ms": round(
