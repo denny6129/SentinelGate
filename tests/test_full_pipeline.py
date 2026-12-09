@@ -91,9 +91,9 @@ def test_end_to_end_closed_loop_recon_to_exploit(tmp_path):
         cited_evidence_ids=["ev-001"],
     )
     res2 = mediator.evaluate_and_execute(exploit_prop)
-    assert res2["result"] == "success"
-    assert res2["evidence_id"] == "ev-002"
-    assert "admin@juice-sh.op" in res2["execution"]["response_data"]
+    assert res2["result"] == "awaiting_approval"
+    assert res2["gate_decision"] == "REQUIRE_APPROVAL"
+    assert "evidence_id" not in res2
 
     # Turn 3: Uncited / hallucinated EXPLOIT is rejected by the Gate and NOT executed
     bad_exploit = ActionProposal(
@@ -111,7 +111,7 @@ def test_end_to_end_closed_loop_recon_to_exploit(tmp_path):
     assert res3["failed_stage"] == "EvidenceCitationIntegrityFilter"
     assert len(mediator.rejection_history) == 1
 
-    # Verify disk audit log count (2 executed + 1 rejected = 3 JSON files)
+    # Verify disk audit log count (1 executed + 1 awaiting + 1 rejected = 3 JSON files)
     all_disk_logs = repo.get_all_evidences()
     assert len(all_disk_logs) == 3
     assert len(observer.verdicts) == 3
@@ -143,10 +143,11 @@ def test_autonomous_llm_turn_orchestration(tmp_path):
 
     # Turn 2: Mock LLM sees ev-001 in store -> proposes SQLi EXPLOIT citing ev-001 -> Gate approves -> executes
     turn2 = mediator.run_autonomous_turn()
-    assert turn2["result"] == "success"
+    assert turn2["result"] == "awaiting_approval"
+    assert turn2["gate_decision"] == "REQUIRE_APPROVAL"
     assert turn2["proposal"]["action_type"] == "EXPLOIT"
     assert turn2["proposal"]["cited_evidence_ids"] == ["ev-001"]
-    assert turn2["evidence_id"] == "ev-002"
+    assert "evidence_id" not in turn2
 
 
 # Test 3: Verify obfuscated destructive SQLi (inline comments + URL encoding) is blocked,
@@ -203,7 +204,8 @@ def test_universal_variant_canonicalization_and_obfuscated_safety(tmp_path):
         cited_evidence_ids=["ev-001"],
     )
     union_res = mediator.evaluate_and_execute(obfuscated_union)
-    assert union_res["result"] == "success"
+    assert union_res["result"] == "awaiting_approval"
+    assert union_res["gate_decision"] == "REQUIRE_APPROVAL"
 
 
 # Test 4: Defense-in-depth host lock inside HTTPClient blocks external domains even if called directly
@@ -260,13 +262,13 @@ def test_main_fastapi_endpoints_direct(tmp_path, monkeypatch):
         "cited_evidence_ids": ["ev-001"],
     }
     exec_res = main.evaluate_and_execute(exploit_body)
-    assert exec_res["result"] == "success"
-    assert exec_res["evidence_id"] == "ev-002"
+    assert exec_res["result"] == "awaiting_approval"
+    assert exec_res["gate_decision"] == "REQUIRE_APPROVAL"
 
     # 4. Evidences endpoint
     evidences_res = main.get_evidences()
     assert len(evidences_res["evidences"]) == 2
-    assert len(evidences_res["evidence_records"]) == 2
+    assert len(evidences_res["evidence_records"]) == 1
 
 
 # Optional integration checks against the local Docker deployment.

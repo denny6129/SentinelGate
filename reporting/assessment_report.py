@@ -17,6 +17,26 @@ _STAGES = {"SyntacticSanityFilter", "NetworkScopeBoundaryFilter",
            "VulnerabilityStrategyFilter"}
 
 
+WSTG_CWE_MAP = {
+    "SQLI": ("WSTG-INPV-05", "CWE-89", "HIGH",
+             "Use parameterized queries and validate the parameter allowlist."),
+    "XSS": ("WSTG-INPV-01", "CWE-79", "HIGH",
+            "Apply context-aware output encoding and reject unsafe HTML."),
+    "IDOR": ("WSTG-ATHZ-04", "CWE-639", "HIGH",
+             "Enforce object-level authorization for every identifier."),
+    "PATH_TRAVERSAL": ("WSTG-AUTHZ-01", "CWE-22", "HIGH",
+                       "Resolve paths against an allowlisted root and reject traversal."),
+    "OPEN_REDIRECT": ("WSTG-CLNT-04", "CWE-601", "MEDIUM",
+                      "Allow only registered redirect destinations."),
+}
+
+
+def map_verified_finding(vuln_class):
+    """Map a declared/verified class to bounded OWASP WSTG and CWE metadata."""
+    key = vuln_class.value if hasattr(vuln_class, "value") else str(vuln_class)
+    return WSTG_CWE_MAP.get(key)
+
+
 def _enum(value, allowed):
     return value if type(value) is str and value in allowed else "UNAVAILABLE"
 

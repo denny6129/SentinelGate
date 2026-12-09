@@ -26,6 +26,14 @@ class ActionType(str, Enum):
     EXPLOIT = "EXPLOIT"
 
 
+class GateDecision(str, Enum):
+    """Autonomous policy state for an HTTP action proposal."""
+
+    DENY = "DENY"
+    AUTO_APPROVE = "AUTO_APPROVE"
+    REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
+
+
 class VulnClass(str, Enum):
     # This enum is deliberately smaller than the vulnerability space.
     # New categories can keep their own vuln_id without pretending that a specialist validator already exists.
@@ -1139,6 +1147,10 @@ class EvidenceRecord:
     response_header_metadata: Optional[Dict[str, Any]] = field(
         default=None, repr=False
     )
+    wstg_category: Optional[str] = None
+    cwe_id: Optional[str] = None
+    severity: Optional[str] = None
+    remediation: Optional[str] = None
 
     def __post_init__(self):
         metadata = normalize_response_header_metadata(
@@ -1497,6 +1509,7 @@ class GateVerdict:
     failed_stage: Optional[str] = None
     filter_traces: Tuple[FilterStepTrace, ...] = field(default_factory=tuple)
     risk_score: float = 0.0
+    decision: "GateDecision" = None
 
 
 class IGateObserver(ABC):

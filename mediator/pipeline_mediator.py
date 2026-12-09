@@ -14,6 +14,7 @@ from contracts.schemas import (
     EvidenceRecord,
     FindingTag,
     GateVerdict,
+    GateDecision,
     TargetProfile,
     ParamLocation,
     resolve_profile,
@@ -24,6 +25,7 @@ from execution.http_client import HTTPClient
 from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
 from gate.handlers import VerificationGatePipeline, GatePolicyConfig
 from reasoning.llm_adapter import ILLMProvider
+from reporting.assessment_report import map_verified_finding
 
 
 # The API and console use this view so callers do not need to know the immutable proposal implementation.
@@ -196,8 +198,33 @@ class PipelineMediator:
                 "action_type": proposal.action_type.value,
                 "vuln_class": proposal.vuln_class.value,
                 "approved": verdict.approved,
+                "gate_decision": (
+                    verdict.decision.value
+                    if isinstance(verdict.decision, GateDecision)
+                    else GateDecision.DENY.value
+                ),
             },
         )
+
+        if verdict.decision == GateDecision.REQUIRE_APPROVAL:
+            pending_entry = {
+                **audit_binding,
+                "action_id": proposal.action_id,
+                "proposal_id": proposal.proposal_id,
+                "status": "AWAITING_APPROVAL",
+                "target_id": self.profile.target_id,
+                "reason": verdict.reason,
+                "filter_traces": [_to_serializable(t) for t in verdict.filter_traces],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.evidence_repo.save_evidence(pending_entry)
+            self.audit_observer.notify("AWAITING_APPROVAL", pending_entry)
+            return {
+                "result": "awaiting_approval",
+                "gate_decision": GateDecision.REQUIRE_APPROVAL.value,
+                "reason": verdict.reason,
+                "verdict": _to_serializable(verdict),
+            }
 
         # The provider needs to know *why* its previous action failed.
         # Keep the detailed attempt in local history, while API callers get the structured gate verdict and an ordinary reason.
@@ -408,6 +435,7 @@ class PipelineMediator:
         )
         # The stored snippet is intentionally short; length and tags retain some context without keeping full HTML.
         resp_len = int(exec_result.get("response_length", len(resp_text)))
+        finding_map = map_verified_finding(proposal.vuln_class)
         evidence_record = EvidenceRecord(
             evidence_id=evidence_id,
             endpoint=parsed_path,
@@ -422,6 +450,10 @@ class PipelineMediator:
             target_id=self.profile.target_id,
             route_template=parsed_path,
             param_location=proposal.param_location.value,
+            wstg_category=finding_map[0] if finding_map else None,
+            cwe_id=finding_map[1] if finding_map else None,
+            severity=finding_map[2] if finding_map else None,
+            remediation=finding_map[3] if finding_map else None,
         )
 
         # Save a compact record for the next LLM turn and the complete outcome for audit.
@@ -446,6 +478,10 @@ class PipelineMediator:
             "target_id": self.profile.target_id,
             "param_location": proposal.param_location.value,
             "vuln_id": proposal.vuln_id,
+            "wstg_category": evidence_record.wstg_category,
+            "cwe_id": evidence_record.cwe_id,
+            "severity": evidence_record.severity,
+            "remediation": evidence_record.remediation,
             "execution_result": exec_result,
             "timestamp": evidence_record.timestamp,
         }

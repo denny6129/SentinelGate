@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from contracts.schemas import (
     ActionProposal,
     ActionType,
+    GateDecision,
     EvidenceRecord,
     FilterStepTrace,
     GateVerdict,
@@ -314,6 +315,17 @@ class DuplicateActionSuppressionFilter(GateFilterHandler):
         prop = envelope.proposal
         fp = prop.fingerprint()
 
+        recent_statuses = [
+            record.status_code
+            for record in reversed(envelope.store_records)
+            if record.target_id == (prop.target_id or envelope.active_target_id)
+        ][-5:]
+        if len(recent_statuses) == 5 and all(
+            type(code) is int and code >= 400
+            for code in recent_statuses
+        ):
+            return True, "High 4xx/5xx streak detected; supervisor review is required."
+
         if fp in envelope.executed_fingerprints:
             return False, f"Duplicate action blocked (fingerprint {fp} already ran in this session)."
 
@@ -538,6 +550,19 @@ class VerificationGatePipeline:
         if type(verdict) is not GateVerdict or type(verdict.approved) is not bool:
             raise ValueError("Invalid gate verdict")
 
+        if verdict.decision not in (
+            GateDecision.DENY,
+            GateDecision.AUTO_APPROVE,
+            GateDecision.REQUIRE_APPROVAL,
+        ):
+            raise ValueError("Invalid tri-state gate decision")
+
+        if verdict.decision == GateDecision.DENY and verdict.approved:
+            raise ValueError("Inconsistent deny verdict")
+
+        if verdict.decision == GateDecision.AUTO_APPROVE and not verdict.approved:
+            raise ValueError("Inconsistent auto-approval verdict")
+
         if verdict.approved and (
             verdict.proposal_id != proposal.proposal_id
             or verdict.failed_stage is not None
@@ -576,6 +601,41 @@ class VerificationGatePipeline:
             executed_fingerprints=self._executed_fingerprints,
         )
         verdict = self._head_filter.handle(envelope, self._observers)
+
+        decision = GateDecision.DENY if not verdict.approved else GateDecision.AUTO_APPROVE
+
+        if verdict.approved:
+            method = proposal.http_method.upper()
+            is_passive_recon = (
+                proposal.action_type == ActionType.RECON
+                and method in {"GET", "HEAD", "OPTIONS"}
+            )
+
+            if not is_passive_recon:
+                decision = GateDecision.REQUIRE_APPROVAL
+
+            # A sustained 4xx/5xx streak is a loop-circuit-breaker signal:
+            # preserve the gate pass, but pause for supervisor review.
+            recent_statuses = [
+                record.status_code
+                for record in reversed(store_records)
+                if record.target_id == (proposal.target_id or self.config.target_id)
+            ][-5:]
+            if len(recent_statuses) == 5 and all(
+                type(code) is int and code >= 400
+                for code in recent_statuses
+            ):
+                decision = GateDecision.REQUIRE_APPROVAL
+
+        verdict = GateVerdict(
+            approved=verdict.approved,
+            reason=verdict.reason,
+            proposal_id=verdict.proposal_id,
+            failed_stage=verdict.failed_stage,
+            filter_traces=verdict.filter_traces,
+            risk_score=verdict.risk_score,
+            decision=decision,
+        )
 
         # Only an approved proposal enters this cache. A rejected one may be reformulated and checked again.
         if verdict.approved:

@@ -1,0 +1,41 @@
+You are working on **SentinelGate**, an existing Python codebase in this workspace. First inspect the repository structure and existing modules to confirm exact file paths, classes, and tests, then design and build SentinelGate into a **complete, universal, technology-agnostic web penetration testing gateway** driven by an LLM reasoning engine under human supervision.
+
+### 1. Existing Codebase Baseline (What Is Already Built in This Repository)
+Build directly on top of our existing modular architecture rather than rewriting from scratch:
+- **`contracts/schemas.py`**: Schema v3 `ActionProposal`, `TargetProfile` (exact origin, scheme, host, port, and IP CIDR allowlists), `EvidenceRecord`, and `normalize_external_proposal()` (which strips/blocks model-injected decision fields like `approved` or `verdict`).
+- **`gate/handlers.py`**: 5-stage Chain-of-Responsibility (`SyntacticSanityFilter` → `NetworkScopeBoundaryFilter` → `DuplicateActionSuppressionFilter` → `EvidenceCitationIntegrityFilter` → `VulnerabilityStrategyFilter`) with cryptographic policy binding (`bind_execution_policy()`). Currently returns a binary boolean `approved` in `VerificationGatePipeline.evaluate_proposal()`.
+- **`execution/http_client.py` & `execution/authorization.py`**: `_ScopedHTTPAdapter` enforcing exact origin and resolved DNS IP CIDR locks at the socket layer, blocking redirects/proxy overrides, requiring single-use `ExecutionAuthority` tokens, and extracting `FindingTag`s.
+- **`mediator/pipeline_mediator.py`**: Orchestrates `HTTPClient`, `EvidenceRepository`, `AuditObserver`, `VerificationGatePipeline`, and `ILLMProvider` in `run_autonomous_turn()` and `process_proposal()`.
+- **`sentinelgate/supervised.py`, `sentinelgate/supervised_workspace.py`, `sentinelgate/assets/supervised.html`**: Authenticated loopback approval UI with one-use revision tokens and `journal.jsonl` logging—currently restricted to a static catalog of 1–16 canonical `HEAD`-only URLs without query strings, bodies, or custom headers.
+- **`reporting/tool_import.py` & `reporting/assessment_report.py`**: Static offline parsers (`har`, `zap`, `semgrep`, `nuclei`, `burp`, `nmap`, `nikto`, `sarif`, `generic`) marked `UNVERIFIED_TOOL_OUTPUT`, without live tool execution or proxy integration.
+- **`sentinelgate/service.py`, `sentinelgate/workbench.py`, `sentinelgate/capture_loop.py`, & `tests/`**: Local FastAPI workspace (`127.0.0.1:8000`), capture loop, and existing unit tests.
+
+---
+
+### 2. Target Architecture & End-to-End Closed Loop
+Upgrade SentinelGate into a universal governance and execution gateway connecting five subsystems in a continuous closed loop:
+1. **LLM Reasoning Engine (`ILLMProvider`):** Provider-agnostic interface (supporting local Ollama models and cloud APIs) acting as the main analytical brain across the full web pentest lifecycle—reconnaissance, attack-surface mapping, configuration review, authentication/session/authorization analysis, input-validation probing, business-logic verification, exploit/PoC validation, and structured reporting.
+2. **Autonomous Tri-State Policy Gate (`gate/`):** Intercepts 100% of LLM proposals (raw HTTP requests, external tool runs, proxy replays, exploit modules, and custom scripts) before any packet leaves the host or any process runs:
+   - **`DENY` (Autonomous Rejection):** Immediately rejects out-of-scope hosts/IPs/ports, forbidden HTTP methods, excluded paths (e.g., `/logout`, payment, or destructive administrative routes), malformed/hallucinated parameters, or rate-limit violations, returning a structured rejection reason so the LLM can adjust.
+   - **`AUTO_APPROVE` (Autonomous Execution):** Automatically approves low-risk, passive, read-only, in-scope discovery actions explicitly permitted by the engagement policy, issuing an `ExecutionAuthority` token and executing immediately.
+   - **`REQUIRE_APPROVAL` (Human Supervisor Gate):** Checkpoints state (`AWAITING_APPROVAL`) and pauses execution whenever the LLM proposes active probing, state-changing HTTP requests (`POST`, `PUT`, `DELETE`, `PATCH`), external tool invocations, proxy replays, or custom validation scripts—waiting until the human supervisor reviews and approves, edits, or rejects the action.
+3. **Human Supervisor Dashboard & Control API (`sentinelgate/supervised*.py` & `supervised.html`):** Real-time web dashboard and FastAPI endpoints replacing the old `HEAD`-only catalog restriction so the human operator can monitor the LLM's reasoning chain, inspect full pending requests/commands/headers/bodies/scripts to catch hallucinations or destructive actions, and trigger **Approve**, **Edit & Approve** (re-validating edited parameters/scripts through the Gate before execution), **Reject** (attaching corrective feedback notes fed back to the LLM), or **Pause / Emergency Kill-Switch**.
+4. **Universal, Technology-Agnostic Tool & Execution Layer (`execution/`):** Never tie SentinelGate to a single language or hardcoded tool list. Support any tool a human pentester uses—such as **Nmap**, **Burp Suite / OWASP ZAP** intercepting proxies, **Metasploit (`msfrpcd` / resource scripts)**, CLI scanners (`nuclei`, `ffuf`, `sqlmap`, `nikto`), MCP servers, and LLM-authored scripts/payloads (Python, Bash, Go, Node, `curl`)—through a declarative `ToolManifest` schema backed by three universal runtime adapters:
+   - **CLI & Container Runner Adapter:** Wraps any external binary or containerized tool via JSON input schemas and normalized output parsers (`XML`, `JSON`, `stdout`).
+   - **Intercepting Proxy & Daemon/MCP Bridge:** Integrates with stateful proxies (Burp Suite, ZAP) and daemon/RPC/MCP interfaces so the LLM can inspect captured traffic, replay/modify requests, or invoke external modules while SentinelGate gates every outbound action.
+   - **Isolated Script & Payload Sandbox:** Runs LLM-authored scripts inside ephemeral, non-privileged containers (`--read-only`, `--cap-drop ALL`, CPU/memory/timeout limits) whose network egress is forced exclusively through SentinelGate's scope-enforcing proxy, always requiring human sign-off.
+5. **Controlled Target Website Connection & Persistent Response Storage (`execution/http_client.py`, `evidence_store/`, `reporting/`):** Routes approved HTTP traffic through the scope-locked client, persists every proposal, gate verdict, human decision, raw/normalized HTTP response, tool output, and confirmed finding in SQLite + `EvidenceRepository`, and feeds summarized, size-bounded observations back into `ILLMProvider` so the LLM retains continuous memory across multi-step assessments.
+
+---
+
+### 3. Crucial Web Penetration Testing Requirements
+- **Hallucination & Loop Circuit Breakers:** Extend `DuplicateActionSuppressionFilter` and session monitoring to detect repeated identical requests, high 4xx/5xx error streaks, non-existent endpoint/parameter loops, or sudden scope drift, automatically pausing for supervisor review.
+- **Multi-Role Authentication, Session & CSRF Vault:** Support unauthenticated, standard-user, and privileged-user identities inside `HTTPClient` (automatic cookie/Bearer/JWT injection and CSRF token extraction/refresh) without leaking raw credentials into LLM prompts, enabling broken access control, IDOR, and privilege-escalation testing.
+- **Indirect Prompt-Injection Defense:** Sanitize target HTTP responses and tool outputs (strip active scripts/hidden prompt directives, truncate oversized payloads, and wrap all external data in strict untrusted-content delimiters) before feeding observations back to the LLM.
+- **Structured OWASP WSTG v4.2 & CWE Reporting:** Map verified findings in `reporting/assessment_report.py` to OWASP Web Security Testing Guide (WSTG v4.2) categories, CWE IDs, severity ratings, replayable HTTP/tool evidence IDs, and remediation guidance, backed by a tamper-evident audit trail.
+
+---
+
+### 4. Execution Instructions
+1. Inspect the repository first and output a concise architectural plan mapped to our existing files (`contracts/`, `gate/`, `execution/`, `mediator/`, `sentinelgate/`, `reporting/`, `tests/`).
+2. Implement the upgrades cleanly in modular phases, preserving existing security invariants (socket-level scope lock, single-use `ExecutionAuthority`, untrusted model normalization) and updating/adding `pytest` unit tests for every new gate state, adapter, and supervision endpoint.

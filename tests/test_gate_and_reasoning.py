@@ -10,6 +10,7 @@ from contracts.schemas import (
     FilterStepTrace,
     FindingTag,
     GateVerdict,
+    GateDecision,
     IGateObserver,
     VulnClass,
 )
@@ -207,7 +208,7 @@ def test_citation_filter_blocks_hallucinated_evidence_id(full_evidence_store):
         target_url="http://localhost:3000/rest/products/search",
         http_method="GET",
         parameter="q",
-        payload="' OR 1=1--",
+        payload="' UNION SELECT 1,2--",
         cited_evidence_ids=["ev-999"],
     )
 
@@ -8814,6 +8815,82 @@ def test_sg_execution_rule_identity_rejects_changes_during_gate(monkeypatch):
     monkeypatch.setattr(gate, "evaluate_proposal", changed)
     with pytest.raises(ValueError, match="Execution policy changed"):
         gate.evaluate_for_execution(proposal, [], binding)
+
+
+def test_tri_state_recon_auto_approve():
+    pipeline = VerificationGatePipeline()
+    proposal = ActionProposal(
+        proposal_id="tri-recon",
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url="http://localhost:3000/ftp",
+        http_method="GET",
+        parameter="",
+        payload="",
+    )
+    verdict = pipeline.evaluate_proposal(proposal, [])
+    assert verdict.decision == GateDecision.AUTO_APPROVE
+    assert verdict.approved is True
+
+
+def test_tri_state_active_exploit_requires_approval():
+    pipeline = VerificationGatePipeline()
+    proposal = ActionProposal(
+        proposal_id="tri-exploit",
+        action_type=ActionType.EXPLOIT,
+        vuln_class=VulnClass.SQLI,
+        target_url="http://localhost:3000/rest/products/search",
+        http_method="GET",
+        parameter="q",
+        payload="' UNION SELECT 1,2--",
+        cited_evidence_ids=["ev-001"],
+    )
+    verdict = pipeline.evaluate_proposal(
+        proposal,
+        [
+            EvidenceRecord(
+                evidence_id="ev-001",
+                endpoint="/rest/products/search",
+                http_method="GET",
+                parameter="q",
+                payload_sent="apple",
+                status_code=200,
+                response_snippet="",
+                target_id="juice-shop-local",
+                tags=[FindingTag.SQL_ERROR_DETECTED],
+            )
+        ],
+    )
+    assert verdict.decision == GateDecision.REQUIRE_APPROVAL
+    assert verdict.approved is True
+
+
+def test_tri_state_error_streak_requires_supervisor_review():
+    pipeline = VerificationGatePipeline()
+    proposal = ActionProposal(
+        proposal_id="tri-loop",
+        action_type=ActionType.RECON,
+        vuln_class=VulnClass.NONE,
+        target_url="http://localhost:3000/not-found",
+        http_method="GET",
+        parameter="",
+        payload="",
+    )
+    records = [
+        EvidenceRecord(
+            evidence_id=f"ev-{number}",
+            endpoint="/not-found",
+            http_method="GET",
+            parameter="",
+            payload_sent="",
+            status_code=404,
+            response_snippet="",
+            target_id="juice-shop-local",
+        )
+        for number in range(1, 6)
+    ]
+    verdict = pipeline.evaluate_proposal(proposal, records)
+    assert verdict.decision == GateDecision.REQUIRE_APPROVAL
 
 
 
