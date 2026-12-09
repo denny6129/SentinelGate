@@ -226,6 +226,156 @@ def _assessment_session_command(args):
                                      "ASSESSMENT_REVIEWED", "ABSTAIN", "TRANSCRIPT_VERIFIED") else 2
 
 
+def _supervise_command(args):
+    """Start a live loopback-only supervisor dashboard and run a supervised campaign."""
+    import ipaddress
+    import threading
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    try:
+        from fastapi import FastAPI
+        import uvicorn
+
+        from contracts.schemas import TargetProfile
+        from evidence_store.audit_observer import AuditObserver
+        from evidence_store.repository import EvidenceRepository
+        from execution.http_client import HTTPClient
+        from execution.tool_registry import ToolRegistry
+        from mediator.pipeline_mediator import PipelineMediator
+        from reasoning.llm_adapter import (
+            DeterministicMockLLMProvider,
+            OllamaLLMAdapter,
+            build_configured_provider,
+        )
+        from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
+        from sentinelgate.supervised_workspace import mount_supervisor_dashboard
+        from sentinelgate.supervisor import SupervisorSession
+
+        if type(args.max_turns) is not int or args.max_turns < 1:
+            raise ValueError("Invalid max turns")
+        if not 1 <= args.port <= 65535:
+            raise ValueError("Invalid port")
+        if not args.target_url or not args.allowed_cidr:
+            raise ValueError("Target URL and CIDR are required")
+
+        parsed = urlsplit(args.target_url)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or parsed.query
+            or "\\" in args.target_url
+        ):
+            raise ValueError("Invalid target origin")
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        origin = f"{parsed.scheme}://{parsed.hostname.lower().rstrip('.')}:{port}"
+        if ":" in parsed.hostname and "[" not in parsed.netloc:
+            raise ValueError("IPv6 targets must use bracketed URLs")
+        networks = []
+        for cidr in args.allowed_cidr:
+            networks.append(str(ipaddress.ip_network(cidr, strict=False)))
+
+        profile = TargetProfile(
+            target_id="operator-supervised-target",
+            base_url=origin,
+            allowed_hosts=frozenset({parsed.hostname.lower().rstrip(".")}),
+            allowed_schemes=frozenset({parsed.scheme}),
+            allowed_ports=frozenset({port}),
+            allowed_methods=frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}),
+            max_payload_length=1024,
+            authorized=True,
+            allowed_origins=frozenset({origin}),
+            allowed_ip_cidrs=frozenset(networks),
+            scope_description="Operator-locked supervised assessment origin.",
+        )
+        if not profile.is_url_allowed(origin):
+            raise ValueError("Target profile is outside the authorized origin")
+
+        provider_kind = (args.provider or "deterministic").strip().lower()
+        if provider_kind in {"deterministic", "mock", "mock-llm"}:
+            provider = DeterministicMockLLMProvider(profile=profile)
+        elif provider_kind == "ollama":
+            provider_url = args.provider_url or "http://127.0.0.1:11434/v1"
+            provider = OllamaLLMAdapter(
+                model=args.model or "qwen3.5:9b",
+                base_url=provider_url,
+                profile=profile,
+            )
+        elif provider_kind in {"openai-compatible", "groq"}:
+            config = {
+                "kind": provider_kind,
+                "model": args.model or "model",
+                "credential_env": "LLM_API_KEY",
+                "json_mode": True,
+            }
+            if provider_kind == "openai-compatible":
+                config["base_url"] = args.provider_url or "http://127.0.0.1:8001/v1"
+            provider = build_configured_provider(config, profile=profile)
+        else:
+            raise ValueError("Unsupported provider")
+
+        supervisor = SupervisorSession()
+        repository_dir = (
+            Path(args.report_out).expanduser().resolve().parent / "supervisor_evidence"
+            if args.report_out else Path("audit_logs") / "supervisor_evidence"
+        )
+        repository = EvidenceRepository(storage_dir=str(repository_dir))
+        observer = AuditObserver()
+        client = HTTPClient(
+            profile=profile,
+            target_base_url=origin,
+            timeout_seconds=5.0,
+        )
+        mediator = PipelineMediator(
+            client,
+            repository,
+            observer,
+            llm_provider=provider,
+            profile=profile,
+            supervisor=supervisor,
+            managed_execution=True,
+        )
+        registry = ToolRegistry()
+        if args.tools_dir:
+            tools_dir = Path(args.tools_dir).expanduser().resolve()
+            if not tools_dir.is_dir():
+                raise ValueError("Invalid tools directory")
+            registry.load_directory(str(tools_dir))
+        runner = SupervisedAssessmentRunner(
+            provider,
+            mediator,
+            supervisor,
+            repository,
+            tool_registry=registry,
+            max_turns=args.max_turns,
+            report_out=args.report_out,
+        )
+
+        app = FastAPI(title="SentinelGate Supervisor")
+        mount_supervisor_dashboard(app, supervisor)
+
+        config = uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="warning")
+        server = uvicorn.Server(config)
+        server_thread = threading.Thread(target=server.run, daemon=True)
+        server_thread.start()
+        try:
+            result = runner.run()
+        finally:
+            server.should_exit = True
+            server_thread.join(timeout=5)
+            close = getattr(getattr(client, "_session", None), "close", None)
+            if callable(close):
+                close()
+        _emit(result)
+        return 0
+    except (OSError, ValueError, TypeError, RuntimeError, RecursionError):
+        _emit({"error": "SUPERVISE_UNAVAILABLE"}, sys.stderr)
+        return 2
+
+
 def main(argv=None):
     # Session operations retain their existing parser and safeguards.
     import sys
@@ -323,7 +473,27 @@ def main(argv=None):
     verify = commands.add_parser("verify-connected", help="Check a saved connected journal offline")
     verify.add_argument("path", help="Private responses.jsonl file")
     verify.add_argument("--out", help="Write a new summary JSON file")
+    supervise = commands.add_parser(
+        "supervise",
+        help="Run a scope-locked assessment with the live local supervisor dashboard",
+    )
+    supervise.add_argument("--target-url", required=True)
+    supervise.add_argument("--allowed-cidr", action="append", required=True)
+    supervise.add_argument("--model")
+    supervise.add_argument(
+        "--provider",
+        choices=("deterministic", "mock", "ollama", "openai-compatible", "groq"),
+        default="deterministic",
+    )
+    supervise.add_argument("--provider-url")
+    supervise.add_argument("--tools-dir")
+    supervise.add_argument("--max-turns", type=int, default=10)
+    supervise.add_argument("--port", type=int, default=8000)
+    supervise.add_argument("--report-out")
     args = parser.parse_args(argv)
+
+    if args.command == "supervise":
+        return _supervise_command(args)
 
     if args.command == "passive-assessment":
         from pathlib import Path

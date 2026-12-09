@@ -8,7 +8,7 @@ before execution.
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from threading import RLock
+from threading import Condition, RLock
 from typing import Any, Dict, Optional
 
 
@@ -33,6 +33,7 @@ class PendingAction:
 class SupervisorSession:
     def __init__(self, decision_callback=None) -> None:
         self.lock = RLock()
+        self._changed = Condition(self.lock)
         self.state = "RUNNING"
         self.revision = secrets.token_urlsafe(32)
         self.pending: Dict[str, PendingAction] = {}
@@ -60,8 +61,10 @@ class SupervisorSession:
         with self.lock:
             self.pending[action_id] = item
             self.state = "AWAITING_APPROVAL"
+            self.revision = secrets.token_urlsafe(32)
             self._record("AWAITING_APPROVAL", action_id=action_id,
                          proposal=dict(proposal), reason=gate_reason)
+            self._changed.notify_all()
         return item
 
     def snapshot(self) -> Dict[str, Any]:
@@ -105,12 +108,14 @@ class SupervisorSession:
                 self.state = "PAUSED"
                 self.feedback = {"decision": "PAUSED", "reason": reason}
                 self._record("PAUSE", reason=reason)
+                self._changed.notify_all()
                 return self.snapshot()
             if decision == "kill":
                 self.state = "KILLED"
                 self.feedback = {"decision": "KILLED", "reason": reason}
                 self.pending.clear()
                 self._record("KILL", reason=reason)
+                self._changed.notify_all()
                 return self.snapshot()
             if action_id not in self.pending:
                 raise ValueError("Unknown pending action")
@@ -155,6 +160,7 @@ class SupervisorSession:
                 self._record("REJECTED", action_id=action_id, reason=reason)
 
             self.state = "RUNNING" if not self.pending else "AWAITING_APPROVAL"
+            self._changed.notify_all()
             return {
                 "state": self.snapshot()["state"],
                 "revision": self.revision,
@@ -172,6 +178,22 @@ class SupervisorSession:
             self.revision = secrets.token_urlsafe(32)
             self.feedback = {"decision": "RESUMED"}
             self._record("RESUME")
+            self._changed.notify_all()
+            return self.snapshot()
+
+    def wait_for_change(self, revision: str, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Block until an operator transition changes the one-use revision."""
+        if type(revision) is not str:
+            raise ValueError("Invalid supervisor revision")
+        if timeout is not None and (
+            type(timeout) not in (int, float) or isinstance(timeout, bool) or timeout < 0
+        ):
+            raise ValueError("Invalid supervisor wait timeout")
+        with self._changed:
+            self._changed.wait_for(
+                lambda: self.revision != revision or self.state == "KILLED",
+                timeout=timeout,
+            )
             return self.snapshot()
 
     def _record(self, event: str, **fields: Any) -> None:

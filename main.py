@@ -113,6 +113,23 @@ app = FastAPI(
     version="1.0.0",
 )
 
+
+def create_app(*, supervisor=None, profile=None):
+    """Create an active FastAPI app and optionally mount the unified supervisor UI."""
+    application = FastAPI(
+        title="SentinelGate Supervisor",
+        description="Scope-locked autonomous assessment with human supervision",
+        version="1.0.0",
+    )
+    if supervisor is not None:
+        from sentinelgate.supervised_workspace import mount_supervisor_dashboard
+        mount_supervisor_dashboard(application, supervisor)
+    return application
+
+
+# Backward-compatible alias for integrations that use an app-factory name.
+create_supervisor_app = create_app
+
 # Resolve active profile at boot
 active_profile = (
     resolve_profile(os.getenv("TARGET_PROFILE_ID"))

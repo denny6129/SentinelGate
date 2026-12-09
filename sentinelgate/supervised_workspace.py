@@ -11,6 +11,39 @@ from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 
 
+def mount_supervisor_dashboard(app, supervisor, *, guard=None):
+    """Mount the live supervisor API and dashboard on any FastAPI app."""
+    if not isinstance(supervisor, SupervisorSession):
+        raise ValueError("Expected a SupervisorSession")
+
+    def local_guard(request):
+        if guard is not None:
+            guard(request)
+
+    mount_supervisor_api(app, supervisor, local_guard)
+
+    @app.get("/supervisor", response_class=HTMLResponse)
+    def supervisor_ui():
+        return HTMLResponse(
+            (Path(__file__).parent / "assets" / "supervised.html").read_text(
+                encoding="utf-8"
+            ),
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": (
+                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; connect-src 'self'; "
+                    "base-uri 'none'; frame-ancestors 'none'"
+                ),
+            },
+        )
+
+    return supervisor
+
+
 def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     lock = broker.lock
     run = None

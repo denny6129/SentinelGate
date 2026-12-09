@@ -1,0 +1,228 @@
+"""Human-supervised multi-turn assessment orchestration."""
+
+import json
+import os
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from contracts.schemas import ActionProposal, EvidenceRecord
+from evidence_store.repository import EvidenceRepository, sanitize_external_observation
+from mediator.pipeline_mediator import PipelineMediator
+from reasoning.llm_adapter import ILLMProvider
+from reporting.assessment_report import build_verified_findings_report
+from sentinelgate.supervisor import SupervisorSession
+
+
+class SupervisedAssessmentRunner:
+    def __init__(
+        self,
+        llm_provider: ILLMProvider,
+        mediator: PipelineMediator,
+        supervisor: SupervisorSession,
+        evidence_repository: Optional[EvidenceRepository] = None,
+        *,
+        tool_registry: Optional[Any] = None,
+        max_turns: int = 10,
+        report_out: Optional[os.PathLike | str] = None,
+        context_max_chars: int = 6000,
+    ) -> None:
+        if not isinstance(llm_provider, ILLMProvider):
+            raise TypeError("Expected an ILLMProvider")
+        if not isinstance(mediator, PipelineMediator):
+            raise TypeError("Expected a PipelineMediator")
+        if not isinstance(supervisor, SupervisorSession):
+            raise TypeError("Expected a SupervisorSession")
+        if mediator.supervisor is not supervisor:
+            raise ValueError("Runner and mediator must share the same SupervisorSession")
+        if type(max_turns) is not int or max_turns < 1:
+            raise ValueError("max_turns must be a positive integer")
+        if type(context_max_chars) is not int or context_max_chars < 512:
+            raise ValueError("context_max_chars must be at least 512")
+        if tool_registry is not None and not callable(
+            getattr(tool_registry, "render_prompt_catalog", None)
+        ):
+            raise TypeError("Tool registry must render a prompt catalog")
+
+        self.llm_provider = llm_provider
+        self.mediator = mediator
+        self.supervisor = supervisor
+        self.evidence_repository = evidence_repository or mediator.evidence_repo
+        if self.evidence_repository is not mediator.evidence_repo:
+            raise ValueError("Runner and mediator must share the same EvidenceRepository")
+        self.tool_registry = tool_registry
+        self.max_turns = max_turns
+        self.report_out = Path(report_out) if report_out is not None else None
+        self.context_max_chars = context_max_chars
+
+    def _context(self) -> tuple[List[EvidenceRecord], Dict[str, Any]]:
+        profile = self.mediator.profile
+        records = self.evidence_repository.get_evidence_records(
+            target_id=profile.target_id
+        )
+        bounded = []
+        used_chars = 0
+        for record in reversed(records):
+            safe_snippet = sanitize_external_observation(
+                record.response_snippet, max_chars=500
+            )
+            cost = len(safe_snippet) + len(record.endpoint) + 128
+            if bounded and used_chars + cost > self.context_max_chars:
+                break
+            if not bounded and cost > self.context_max_chars:
+                safe_snippet = sanitize_external_observation(
+                    record.response_snippet,
+                    max_chars=max(128, self.context_max_chars - len(record.endpoint) - 128),
+                )
+                cost = len(safe_snippet) + len(record.endpoint) + 128
+            bounded.append(replace(record, response_snippet=safe_snippet))
+            used_chars += cost
+        bounded.reverse()
+
+        memory = self.evidence_repository.build_context_window(
+            profile.target_id,
+            max_chars=self.context_max_chars,
+            supervisor_snapshot=self.supervisor.snapshot(),
+        )
+        return bounded, memory
+
+    def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
+        while True:
+            snapshot = self.supervisor.snapshot()
+            if snapshot["state"] == "KILLED":
+                return {"state": "KILLED", "feedback": snapshot.get("feedback")}
+            if snapshot["state"] == "PAUSED" or any(
+                item["action_id"] == action_id for item in snapshot["pending"]
+            ):
+                self.supervisor.wait_for_change(snapshot["revision"])
+                continue
+            return {"state": snapshot["state"], "feedback": snapshot.get("feedback")}
+
+    def _wait_if_paused(self) -> bool:
+        while True:
+            snapshot = self.supervisor.snapshot()
+            if snapshot["state"] == "KILLED":
+                return False
+            if snapshot["state"] != "PAUSED":
+                return True
+            self.supervisor.wait_for_change(snapshot["revision"])
+
+    def _export_report(self) -> Optional[Dict[str, Any]]:
+        if self.report_out is None:
+            return None
+
+        findings = []
+        target_id = self.mediator.profile.target_id
+        for event in self.evidence_repository.get_all_evidences():
+            if event.get("target_id") != target_id:
+                continue
+            if not (
+                event.get("finding_verified") is True
+                or event.get("verification_status") == "VERIFIED"
+            ):
+                continue
+            finding = {
+                "finding_id": event.get("finding_id"),
+                "verified": True,
+                "vuln_class": event.get("vuln_class") or event.get("weakness"),
+                "evidence_ids": event.get("evidence_ids"),
+                "target_id": event.get("target_id"),
+            }
+            for field in ("wstg_category", "cwe_id", "severity"):
+                if event.get(field) is not None:
+                    finding[field] = event[field]
+            findings.append(finding)
+
+        report = build_verified_findings_report(
+            findings,
+            self.evidence_repository.get_evidence_records(
+                target_id=target_id
+            ),
+            target_id=target_id,
+        )
+        self.report_out.parent.mkdir(parents=True, exist_ok=True)
+        self.report_out.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return report
+
+    def run(self) -> Dict[str, Any]:
+        turns: List[Dict[str, Any]] = []
+        operator_guidance: List[str] = []
+        status = "max_turns"
+
+        for turn_number in range(1, self.max_turns + 1):
+            if not self._wait_if_paused():
+                status = "killed"
+                break
+
+            records, memory = self._context()
+            catalog = (
+                self.tool_registry.render_prompt_catalog()
+                if self.tool_registry is not None else ""
+            )[:4096]
+            rejection_history = [
+                replace(
+                    verdict,
+                    reason=sanitize_external_observation(
+                        verdict.reason or "", max_chars=500
+                    ),
+                )
+                for verdict in self.mediator.rejection_history[-8:]
+            ]
+            proposal = self.llm_provider.generate_supervised_proposal(
+                context_evidence=records,
+                rejection_history=rejection_history,
+                tool_catalog=catalog,
+                operator_guidance=operator_guidance[-4:],
+                context_memory=memory,
+            )
+            if proposal is None:
+                status = "provider_complete"
+                break
+            if not isinstance(proposal, ActionProposal):
+                raise TypeError("Provider must return an ActionProposal or None")
+
+            outcome = self.mediator.process_proposal(proposal)
+            turn = {
+                "turn": turn_number,
+                "proposal_id": proposal.proposal_id,
+                "outcome": outcome,
+            }
+            turns.append(turn)
+
+            if outcome.get("result") == "awaiting_approval":
+                resolved = self._wait_until_resolved(proposal.action_id)
+                turn["supervisor"] = resolved
+                if resolved["state"] == "KILLED":
+                    status = "killed"
+                    break
+                feedback = resolved.get("feedback") or {}
+                if feedback.get("decision") == "REJECTED":
+                    guidance = sanitize_external_observation(
+                        feedback.get("reason", ""), max_chars=500
+                    )
+                    if guidance:
+                        operator_guidance.append(guidance)
+                if feedback.get("decision") == "KILLED":
+                    status = "killed"
+                    break
+            elif outcome.get("result") in {"session_killed", "session_paused"}:
+                if outcome["result"] == "session_killed":
+                    status = "killed"
+                    break
+                continue
+            elif outcome.get("result") == "rejected":
+                guidance = sanitize_external_observation(
+                    outcome.get("reason", ""), max_chars=500
+                )
+                if guidance:
+                    operator_guidance.append(guidance)
+
+        report = self._export_report()
+        result = {"status": status, "turns": turns}
+        if self.report_out is not None:
+            result["report"] = report
+            result["report_path"] = str(self.report_out)
+        return result

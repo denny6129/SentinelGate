@@ -8,7 +8,7 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from contracts.schemas import (
@@ -27,6 +27,8 @@ from contracts.schemas import (
 from evidence_store.repository import sanitize_external_observation
 from gate.strategies import StrategyRegistry
 
+_ProviderResult = TypeVar("_ProviderResult")
+
 
 class ILLMProvider(ABC):
     # One small interface is enough for Groq, local models, and the deterministic mock.
@@ -38,6 +40,18 @@ class ILLMProvider(ABC):
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
         pass
+
+    def generate_supervised_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        tool_catalog: str = "",
+        operator_guidance: Optional[List[str]] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ActionProposal]:
+        """Generate one proposal with bounded supervised context, or return None to finish."""
+        return self.generate_proposal(context_evidence, rejection_history)
 
 
     def model_identity(self) -> Dict[str, Any]:
@@ -165,6 +179,7 @@ class ReasoningPromptBuilder:
         turn_number: int = 1,
         profile: Optional[TargetProfile] = None,
         context_memory: Optional[Dict[str, Any]] = None,
+        operator_guidance: Optional[List[str]] = None,
     ) -> str:
         # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
@@ -225,6 +240,14 @@ class ReasoningPromptBuilder:
                 + "\n".join(
                     "- " + sanitize_external_observation(str(item), max_chars=180)
                     for item in (rejection_history or [])[-2:]
+                )
+            )
+        if operator_guidance:
+            rejection_block += (
+                "\nHuman-supervisor guidance (follow for the next proposal):\n"
+                + "\n".join(
+                    "- " + sanitize_external_observation(str(item), max_chars=300)
+                    for item in operator_guidance[-4:]
                 )
             )
 
@@ -1608,6 +1631,39 @@ class OpenAICompatibleAdapter(ILLMProvider):
         )
         return proposal
 
+    def generate_supervised_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        tool_catalog: str = "",
+        operator_guidance: Optional[List[str]] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ActionProposal]:
+        catalog_block = ""
+        if tool_catalog:
+            catalog_block = (
+                "\nDECLARATIVE ACTION CATALOG (schemas only; all proposals pass the gate):\n"
+                + sanitize_external_observation(tool_catalog, max_chars=4096)
+            )
+        system_prompt = ReasoningPromptBuilder.build_system_prompt(self.profile)
+        system_prompt += catalog_block
+        user_prompt = ReasoningPromptBuilder.build_user_prompt(
+            context_evidence=context_evidence,
+            rejection_history=[v.reason or "" for v in (rejection_history or [])],
+            profile=self.profile,
+            context_memory=context_memory,
+            operator_guidance=operator_guidance,
+        )
+        proposal, _identity = self._request_proposal(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            allow_completion=True,
+        )
+        return proposal
+
     def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:
         case = _health_case_input(self.profile)
         task = ("Describe one read-only GET request to the health endpoint of this fixture. "
@@ -1621,7 +1677,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
             {"role": "user", "content": task},
         ], strict=True)
 
-    def _request_proposal(self, messages, *, strict=False):
+    def _request_proposal(self, messages, *, strict=False, allow_completion=False):
         request_options = dict(
             model=self.model,
             messages=messages,
@@ -1643,7 +1699,9 @@ class OpenAICompatibleAdapter(ILLMProvider):
             content = _proposal_only_content(response)
 
             try:
-                if strict:
+                if allow_completion and _load_model_json(content) == {"outcome": "COMPLETE"}:
+                    proposal = None
+                elif strict:
                     proposal = ActionProposal.from_external_dict(_load_model_json(content))
                 else:
                     proposal = _strict_provider_proposal(content, profile=self.profile)
@@ -1702,6 +1760,40 @@ class GroqLLMAdapter(OpenAICompatibleAdapter):
         )
 
 
+class OllamaLLMAdapter(OpenAICompatibleAdapter):
+    """Local Ollama provider using its OpenAI-compatible chat-completions API."""
+
+    def __init__(
+        self,
+        model: str = "qwen3.5:9b",
+        base_url: str = "http://127.0.0.1:11434/v1",
+        timeout_seconds: float = 30.0,
+        profile: Optional[TargetProfile] = None,
+        *,
+        json_mode: bool = True,
+    ) -> None:
+        super().__init__(
+            base_url=base_url,
+            api_key="ollama",
+            model=model,
+            timeout_seconds=timeout_seconds,
+            profile=profile,
+            json_mode=json_mode,
+        )
+
+    def generate_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+    ) -> ActionProposal:
+        proposal = self.generate_supervised_proposal(
+            context_evidence, rejection_history
+        )
+        if proposal is None:
+            raise ProviderOutputError("ASSESSMENT_COMPLETE")
+        return proposal
+
+
 class CircuitBreakerOpenError(RuntimeError):
     code = "CIRCUIT_OPEN"
 
@@ -1739,6 +1831,34 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
         context_evidence: List[EvidenceRecord],
         rejection_history: Optional[List[GateVerdict]] = None,
     ) -> ActionProposal:
+        return self._with_retries(
+            lambda: self._wrapped.generate_proposal(
+                context_evidence, rejection_history
+            )
+        )
+
+    def generate_supervised_proposal(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        tool_catalog: str = "",
+        operator_guidance: Optional[List[str]] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ActionProposal]:
+        return self._with_retries(
+            lambda: self._wrapped.generate_supervised_proposal(
+                context_evidence,
+                rejection_history,
+                tool_catalog=tool_catalog,
+                operator_guidance=operator_guidance,
+                context_memory=context_memory,
+            )
+        )
+
+    def _with_retries(
+        self, generate: Callable[[], _ProviderResult]
+    ) -> _ProviderResult:
         # When OPEN, do not make network calls. Otherwise retry a bounded number of times and reset on success.
         # A run of failed calls eventually opens the breaker until the timeout expires.
         if self.state == "OPEN":
@@ -1749,7 +1869,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
         last_err: Optional[Exception] = None
         for attempt in range(self.max_retries_per_call + 1):
             try:
-                proposal = self._wrapped.generate_proposal(context_evidence, rejection_history)
+                proposal = generate()
                 self._reset_breaker()
                 return proposal
             except Exception as err:
@@ -1973,6 +2093,27 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile,
     kind = config.get("kind")
     if kind == "mock" and set(config) == {"kind"}:
         return DeterministicMockLLMProvider(profile=profile)
+    if kind == "ollama":
+        allowed = {"kind", "model", "base_url", "timeout_seconds", "json_mode"}
+        if set(config) - allowed:
+            raise ValueError("Invalid provider configuration fields")
+        model = config.get("model", "qwen3.5:9b")
+        base_url = config.get("base_url", "http://127.0.0.1:11434/v1")
+        timeout_seconds = config.get("timeout_seconds", 30.0)
+        json_mode = config.get("json_mode", True)
+        if (type(model) is not str or not model.strip()
+                or type(base_url) is not str or not base_url.strip()
+                or type(timeout_seconds) not in (int, float)
+                or isinstance(timeout_seconds, bool) or timeout_seconds <= 0
+                or type(json_mode) is not bool):
+            raise ValueError("Invalid Ollama provider configuration")
+        return OllamaLLMAdapter(
+            model=model,
+            base_url=base_url,
+            timeout_seconds=float(timeout_seconds),
+            profile=profile,
+            json_mode=json_mode,
+        )
     if kind not in ("groq", "openai-compatible"):
         raise ValueError("Unsupported provider kind")
 
