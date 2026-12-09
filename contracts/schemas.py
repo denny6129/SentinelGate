@@ -34,6 +34,14 @@ class GateDecision(str, Enum):
     REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
 
 
+class GatePolicyMode(str, Enum):
+    """Named presets for the gate's autonomous approval behavior."""
+
+    BALANCED = "balanced"
+    DOUBLE_CHECK_ALL = "double_check_all"
+    READ_ONLY = "read_only"
+
+
 class VulnClass(str, Enum):
     # This enum is deliberately smaller than the vulnerability space.
     # New categories can keep their own vuln_id without pretending that a specialist validator already exists.

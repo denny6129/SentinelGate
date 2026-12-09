@@ -45,8 +45,12 @@ def observe(profile, url):
 
 
 class Assessment:
-    def __init__(self, profile, catalog, folder, model, model_info=None, objective=None):
+    def __init__(self, profile, catalog, folder, model, model_info=None, objective=None,
+                 policy_mode="balanced"):
+        if policy_mode not in {"balanced", "double_check_all", "read_only"}:
+            raise ValueError("Invalid policy mode")
         self.share_pages = objective is not None
+        self.policy_mode = policy_mode
         if objective is None:
             objective = "Compare the response headers on the selected pages."
         if (not isinstance(objective, str) or not objective.strip() or len(objective) > 500
@@ -66,11 +70,14 @@ class Assessment:
         self.selection = None
         self.history = []
         self.feedback = None
+        self.paused = False
         self.turns = 0
         self.closed = False
         self.revision = secrets.token_hex(16)
         folder.mkdir(mode=0o700, exist_ok=False)
-        self.record("OPENED", target=profile.target_id, catalog=self.catalog, model=model_info, objective=self.objective, request_budget=len(catalog))
+        self.record("OPENED", target=profile.target_id, catalog=self.catalog, model=model_info,
+                    objective=self.objective, request_budget=len(catalog),
+                    policy_mode=self.policy_mode)
 
     def record(self, kind, **fields):
         row = dict(event=kind, time=datetime.now(timezone.utc).isoformat(), **fields)
@@ -87,9 +94,12 @@ class Assessment:
 
     def state(self):
         return dict(catalog=self.catalog, pending=self.pending, selection=self.selection,
-                    history=self.history, closed=self.closed, revision=self.revision)
+                    history=self.history, closed=self.closed, paused=self.paused,
+                    policy_mode=self.policy_mode, revision=self.revision)
 
     def recommend(self):
+        if self.paused or self.closed:
+            return
         self.selection = None
         self.turns += 1
         if self.turns > 2 * len(self.catalog) + 2:
@@ -149,15 +159,29 @@ class Assessment:
         self.closed = True
         self.record("CLOSED", status=status, pending=list(self.pending))
         with (self.folder / "report.json").open("x", encoding="utf-8") as stream:
-            json.dump(dict(status=status, scope="REGISTERED_HEAD_OBSERVATIONS", pending=self.pending,
+            json.dump(dict(status=status, scope="REGISTERED_HEAD_OBSERVATIONS",
+                           policy_mode=self.policy_mode, pending=self.pending,
                            events=self.history), stream, indent=2)
 
-    def act(self, command, revision, key=None):
+    def act(self, command, revision, key=None, reason=""):
         if self.closed or revision != self.revision:
             raise ValueError("Closed assessment or stale operator decision")
+        if (type(reason) is not str or len(reason) > 2000
+                or not all(char.isprintable() or char in "\r\n" for char in reason)):
+            raise ValueError("Invalid operator feedback")
+        if self.paused and command not in {"resume", "close"}:
+            raise ValueError("Assessment is paused")
         self.revision = secrets.token_hex(16)
         if command == "close":
             self.finish("OPERATOR_STOPPED")
+        elif command == "pause" and not self.paused:
+            self.paused = True
+            self.record("PAUSED", reason=reason)
+        elif command == "resume" and self.paused:
+            self.paused = False
+            self.record("RESUMED", reason=reason)
+            if self.pending and self.selection is None:
+                self.recommend()
         elif command == "recommend" and self.selection is None:
             self.recommend()
         elif command == "edit" and self.selection and key in self.pending:
@@ -167,7 +191,7 @@ class Assessment:
             self.pending.remove(key)
             url = self.catalog[key]
             if command == "decline":
-                self.feedback = {"check": key, "decision": "DECLINED"}
+                self.feedback = {"check": key, "decision": "DECLINED", "reason": reason}
             else:
                 try:
                     exact_request(self.profile, url)

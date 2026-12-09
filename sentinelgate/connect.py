@@ -70,7 +70,12 @@ def _model_text(provider, messages):
         raise _classify_provider_exception(exc) from None
     identity = provider.model_identity(getattr(response, "model", None))
     try:
-        return _proposal_only_content(response), identity
+        content = _proposal_only_content(response)
+        key = getattr(provider, "api_key", None)
+        if (key and not getattr(provider, "api_key_is_placeholder", False)
+                and key in content):
+            raise ProviderFailure("SENSITIVE_PROVIDER_OUTPUT")
+        return content, identity
     except ProviderFailure as exc:
         choices = getattr(response, "choices", None)
         reason = getattr(choices[0], "finish_reason", None) if isinstance(choices, list) and len(choices) == 1 else None
@@ -82,7 +87,7 @@ _RESERVED_CREDENTIAL_REFS = frozenset({"sg_workspace_token", "sentinelgate_opera
 
 
 def _provider_reference(config):
-    reference = config.get("credential_env")
+    reference = config.get("credential_env", config.get("api_key_env"))
     if (not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", reference)
             or reference.casefold() in _RESERVED_CREDENTIAL_REFS):
         raise ValueError("Invalid or reserved provider credential reference")
@@ -168,10 +173,15 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
     inputs = (scope_text, task, json.dumps(cfg, ensure_ascii=False))
     if any(secret in value for secret in local_secrets for value in inputs):
         raise ValueError("Workspace token must remain local")
-    key = _provider_key(cfg, env_file)
-    if any(key in value for value in inputs):
+    key = (
+        None
+        if cfg.get("kind") in ("api", "openai_compatible")
+        and not cfg.get("api_key_env")
+        else _provider_key(cfg, env_file)
+    )
+    if key and any(key in value for value in inputs):
         raise ValueError("Credential must not appear in the task, profile or provider configuration")
-    secrets = (key, *local_secrets)
+    secrets = ((key,) if key else ()) + local_secrets
     provider = build_configured_provider(cfg, profile=profile, credential=key)
     counts = {"ALLOW": 0, "DENY": 0, "ABSTAIN": 0, "NO_RESPONSE": 0,
               "DECODE_ERROR": 0, "VALIDATION_ERROR": 0, "PROVIDER_ERROR": 0,

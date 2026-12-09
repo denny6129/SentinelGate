@@ -3,129 +3,300 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SentinelGate · Supervisor queue</title>
+  <title>SentinelGate · Supervised session</title>
   <style>
-    body{font:16px/1.5 system-ui,sans-serif;color:#172b38;max-width:72rem;margin:2rem auto;padding:0 1rem}
-    label{display:block;font-weight:600;margin:.8rem 0 .25rem}
-    input,select,textarea,button{font:inherit;padding:.55rem;box-sizing:border-box}
-    input,select,textarea{width:100%;border:1px solid #8799a3;border-radius:.25rem}
-    textarea{min-height:12rem;font-family:ui-monospace,monospace}
-    button{margin:.5rem .3rem .5rem 0;cursor:pointer}
-    pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5f6;padding:1rem}
+    :root{font:16px/1.5 system-ui,sans-serif;color:#172b38;background:#f4f7f8}
+    body{max-width:76rem;margin:2rem auto;padding:0 1rem}
+    h1,h2,h3{line-height:1.2}
+    section,.card{background:#fff;border:1px solid #d5e0e4;border-radius:.65rem;padding:1.2rem;margin:1rem 0}
+    label{display:block;font-weight:650;margin:.8rem 0 .25rem}
+    input,select,textarea,button{font:inherit;padding:.6rem;box-sizing:border-box}
+    input,select,textarea{width:100%;border:1px solid #8799a3;border-radius:.3rem;background:#fff}
+    textarea{min-height:5rem}
+    button{border:0;border-radius:.35rem;background:#175b78;color:#fff;margin:.35rem .3rem .35rem 0;cursor:pointer}
+    button.secondary{background:#435964}
+    button.danger{background:#a52e38}
+    button:disabled{opacity:.5;cursor:not-allowed}
     .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:1rem}
-    .status{min-height:1.5rem}button:disabled{opacity:.5;cursor:not-allowed}
+    .status{min-height:1.5rem;font-weight:600}
+    .badge{display:inline-block;padding:.2rem .55rem;border-radius:1rem;background:#fff1ce;color:#674500;font-weight:700}
+    .muted{color:#536873}
+    .actions{display:flex;flex-wrap:wrap;gap:.2rem}
+    .card h3{margin-top:0}
+    .field-value{overflow-wrap:anywhere}
+    #history{white-space:pre-wrap;overflow-wrap:anywhere;max-height:20rem;overflow:auto;background:#f1f5f6;padding:.8rem}
+    [hidden]{display:none!important}
   </style>
 </head>
 <body>
-  <h1>Human supervisor queue</h1>
-  <p>Review the proposed request or tool action, its rationale, and the gate explanation before deciding.</p>
-  <form id="login">
+  <h1>SentinelGate supervised session</h1>
+  <p class="muted">Choose an authorized target and model. This browser workflow only proposes registered, read-only HEAD checks; requests stay within the target profile and wait for your approval.</p>
+
+  <form id="login" class="card">
     <label for="token">Workspace session token</label>
     <input id="token" type="password" autocomplete="off" required>
     <button type="submit">Connect</button>
   </form>
-  <p id="status" class="status" role="status">Enter the local workspace token to load pending actions.</p>
-  <main id="queue" hidden>
-    <div class="grid">
+  <p id="status" class="status" role="status">Connect with your local workspace token to begin.</p>
+
+  <main id="workspace" hidden>
+    <section id="setup">
+      <h2>Quick Start / Session Setup</h2>
+      <p class="muted">A target can only be selected from a registered, authorized profile. API keys are never entered here—provide an environment-variable name instead.</p>
+      <form id="start-form">
+        <div class="grid">
+          <div>
+            <label for="target-profile">Authorized target</label>
+            <select id="target-profile" required></select>
+            <label for="target-url">Target URL</label>
+            <input id="target-url" type="url" required>
+            <label for="policy-mode">Policy preset</label>
+            <select id="policy-mode">
+              <option value="balanced">Balanced Gate</option>
+              <option value="double_check_all">Double-Check Every Action</option>
+              <option value="read_only">Read-Only Safe Mode</option>
+            </select>
+          </div>
+          <div>
+            <label for="provider-kind">LLM provider</label>
+            <select id="provider-kind">
+              <option value="ollama">Ollama (local)</option>
+              <option value="groq">Groq</option>
+              <option value="openai_compatible">OpenAI-compatible API</option>
+            </select>
+            <label for="model">Model</label>
+            <input id="model" maxlength="256" required placeholder="Model name">
+            <label for="provider-url">Provider base URL</label>
+            <input id="provider-url" type="url" placeholder="Required for local/API providers">
+            <label for="api-key-env">API key environment variable (optional for local providers)</label>
+            <input id="api-key-env" maxlength="128" placeholder="e.g. OPENAI_API_KEY">
+          </div>
+        </div>
+        <label for="objective">Session goal (optional)</label>
+        <input id="objective" maxlength="500" placeholder="Compare response headers on selected pages">
+        <button id="start" type="submit">Start supervised session</button>
+      </form>
+    </section>
+
+    <section id="live" hidden>
+      <div class="grid">
+        <div>
+          <h2>Live review queue</h2>
+          <p id="run-state" class="status" role="status"></p>
+        </div>
+        <div class="actions">
+          <button id="recommend" type="button">Ask AI for next check</button>
+          <button id="pause" class="secondary" type="button">Pause</button>
+          <button id="resume" class="secondary" type="button">Resume</button>
+          <button id="stop" class="danger" type="button">Stop session</button>
+          <button id="download" class="secondary" type="button">Download WSTG Report</button>
+        </div>
+      </div>
+
+      <article id="pending-card" class="card" hidden>
+        <h3>What the AI wants to do</h3>
+        <p id="what" class="field-value"></p>
+        <h3>Why (AI rationale)</h3>
+        <p id="why" class="field-value"></p>
+        <p><span class="badge" id="risk"></span></p>
+        <h3>Editable parameters</h3>
+        <p id="parameters" class="field-value"></p>
+        <label for="edit-check">Choose another registered check (optional)</label>
+        <select id="edit-check"></select>
+        <label for="reason">Feedback for the AI (optional; required when rejecting)</label>
+        <textarea id="reason" maxlength="2000" rows="3"></textarea>
+        <div class="actions">
+          <button id="approve" type="button">Approve</button>
+          <button id="edit-approve" type="button">Edit &amp; Approve</button>
+          <button id="reject" class="danger" type="button">Reject</button>
+        </div>
+      </article>
+      <p id="empty" class="card">No action is waiting for review. Ask the AI for a registered check when ready.</p>
+
       <section>
-        <label for="pending">Pending action</label>
-        <select id="pending"></select>
-        <h2>Action and LLM rationale</h2>
-        <pre id="details"></pre>
+        <h2>Session activity</h2>
+        <pre id="history">No activity yet.</pre>
       </section>
-      <section>
-        <label for="edited">Edit proposal JSON (used only with Edit &amp; Approve)</label>
-        <textarea id="edited" spellcheck="false"></textarea>
-        <label for="reason">Supervisor guidance / decision note</label>
-        <textarea id="reason" maxlength="2000" rows="4"></textarea>
-      </section>
-    </div>
-    <div>
-      <button id="approve" type="button">Approve</button>
-      <button id="edit-approve" type="button">Edit &amp; Approve</button>
-      <button id="reject" type="button">Reject</button>
-      <button id="pause" type="button">Pause</button>
-      <button id="resume" type="button">Resume</button>
-      <button id="kill" type="button">Kill Session</button>
-      <button id="refresh" type="button">Refresh queue</button>
-    </div>
-    <h2>Supervisor feedback and history</h2>
-    <pre id="history"></pre>
+    </section>
   </main>
 <script>
 const $=id=>document.getElementById(id);
-let token='',state=null,busy=false;
+let token='',setupData=null,queueState=null,runState=null,busy=false;
+
 async function api(path,body){
   const headers={'X-SG-Connected-Token':token,'Accept':'application/json'};
   const options={method:body?'POST':'GET',headers,cache:'no-store'};
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
-  if(!response.ok)throw Error(data.detail?.code||'Supervisor request failed ('+response.status+').');
+  if(!response.ok)throw Error(data.detail?.code||'Request failed ('+response.status+').');
   return data;
 }
-function selected(){
-  return (state?.pending||[]).find(item=>item.action_id===$('pending').value)||null;
+function setBusy(value){busy=value;for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop'])$(id).disabled=value;}
+function profileSelected(){return setupData.profiles.find(item=>item.context_id===$('target-profile').value);}
+function syncProviderFields(){
+  const kind=$('provider-kind').value;
+  $('provider-url').disabled=kind==='groq';
+  $('provider-url').placeholder=kind==='groq'?'Groq endpoint is preset':'Required for local/API providers';
+  $('api-key-env').disabled=kind==='ollama';
+  $('api-key-env').placeholder=kind==='groq'?'GROQ_API_KEY':'e.g. OPENAI_API_KEY';
+  if(kind==='ollama'&&!$('provider-url').value)$('provider-url').value='http://127.0.0.1:11434/v1';
+  if(kind==='openai_compatible'&&!$('provider-url').value)$('provider-url').value='https://api.openai.com/v1';
+  if(kind==='ollama'&&!$('model').value)$('model').value='qwen3.5:9b';
+  if(kind==='groq'&&!$('model').value)$('model').value='openai/gpt-oss-120b';
+  if(kind==='openai_compatible'&&!$('model').value)$('model').value='gpt-4o-mini';
 }
-function render(){
-  const pending=state?.pending||[];
-  $('queue').hidden=false;
-  $('pending').replaceChildren(...pending.map(item=>new Option(item.action_id,item.action_id)));
-  const item=selected();
-  $('details').textContent=item?JSON.stringify({
-    action_id:item.action_id,
-    gate_reason:item.gate_reason,
-    rationale:item.proposal?.reasoning_note||item.proposal?.rationale||'Not supplied',
-    proposal:item.proposal
-  },null,2):'No action is awaiting approval.';
-  $('edited').value=item?JSON.stringify(item.proposal,null,2):'';
-  $('history').textContent=JSON.stringify({
-    state:state.state,
-    feedback:state.feedback,
-    history:state.history
-  },null,2);
-  $('status').textContent=state.state+' · '+pending.length+' pending action(s)';
-  for(const id of ['approve','edit-approve','reject'])$(id).disabled=!item||state.state==='KILLED';
-  $('pause').disabled=state.state==='PAUSED'||state.state==='KILLED';
-  $('resume').disabled=state.state!=='PAUSED';
-  $('kill').disabled=state.state==='KILLED';
+function loadSetup(data){
+  setupData=data;
+  $('target-profile').replaceChildren(...data.profiles.map(item=>new Option(item.target_id,item.context_id)));
+  if(data.profiles.length){
+    $('target-url').value=data.profiles[0].base_url.replace(/\/$/,'')+'/';
+  }
+  const configured=data.providers.find(item=>item);
+  if(configured){
+    $('model').value=configured.model;
+    if(configured.kind==='groq')$('provider-kind').value='groq';
+  }
+  syncProviderFields();
+}
+function renderQueue(){
+  if(!queueState)return;
+  $('run-state').textContent=queueState.state+' · policy: '+(runState?.policy_mode||'balanced');
+  const item=queueState.pending;
+  $('pending-card').hidden=!item;
+  $('empty').hidden=!!item;
+  if(item){
+    $('what').textContent=item.what;
+    $('why').textContent=item.why;
+    $('risk').textContent=item.risk+' · '+item.policy_mode;
+    $('parameters').textContent=JSON.stringify(item.parameters,null,2);
+    $('edit-check').replaceChildren(...item.editable_checks.map(check=>new Option(check.check_id+' — '+check.url,check.check_id)));
+    $('edit-check').value=item.check_id;
+  }
+  $('recommend').disabled=busy||queueState.state!=='RUNNING'||!!item;
+  $('pause').disabled=busy||queueState.state!=='RUNNING';
+  $('resume').disabled=busy||queueState.state!=='PAUSED';
+  $('stop').disabled=busy||queueState.state==='STOPPED';
+  $('download').disabled=!queueState.report_available;
+  $('history').textContent=JSON.stringify(queueState.history||[],null,2);
 }
 async function refresh(){
-  if(busy)return;busy=true;
-  try{state=await api('/api/v1/supervisor');render();}
-  catch(error){$('status').textContent=error.message}
-  finally{busy=false}
+  const [snapshot,queue]=await Promise.all([
+    api('/api/v1/connected/headers'),api('/api/v1/connected/headers/queue')
+  ]);
+  runState=snapshot.run;
+  queueState=queue;
+  $('live').hidden=!runState;
+  renderQueue();
 }
-async function decide(decision){
-  const item=selected();
-  if(busy)return;busy=true;
+function providerConfig(){
+  const kind=$('provider-kind').value;
+  const config={kind,model:$('model').value.trim()};
+  if(kind!=='groq')config.base_url=$('provider-url').value.trim();
+  if(kind!=='ollama'&&$('api-key-env').value.trim())config.api_key_env=$('api-key-env').value.trim();
+  return config;
+}
+async function command(name,extra={}){
+  if(busy)return;
+  setBusy(true);
   try{
-    const body={action_id:item?.action_id||'',decision,revision:state.revision,reason:$('reason').value};
-    if(decision==='edit_approve')body.edited_proposal=JSON.parse($('edited').value);
-    await api('/api/v1/supervisor/decision',body);
-    state=await api('/api/v1/supervisor');
+    const pending=queueState?.pending;
+    await api('/api/v1/connected/headers',{
+      command:name,revision:runState.revision,key:pending?.check_id||'',
+      reason:$('reason').value,...extra
+    });
     $('reason').value='';
-    render();
+    await refresh();
+    $('status').textContent='Session updated.';
   }catch(error){$('status').textContent=error.message}
-  finally{busy=false}
+  finally{setBusy(false);if(queueState)renderQueue();}
 }
 $('login').addEventListener('submit',async event=>{
-  event.preventDefault();token=$('token').value.trim();$('token').value='';
-  await refresh();
+  event.preventDefault();
+  token=$('token').value.trim();
+  $('token').value='';
+  setBusy(true);
+  try{
+    const data=await api('/api/v1/connected/headers/setup');
+    loadSetup(data);
+    $('workspace').hidden=false;
+    await refresh();
+    $('status').textContent='Connected. Start a supervised session when ready.';
+  }catch(error){token='';$('status').textContent=error.message}
+  finally{setBusy(false);if(queueState)renderQueue();}
 });
-$('pending').addEventListener('change',render);
-$('approve').onclick=()=>decide('approve');
-$('edit-approve').onclick=()=>decide('edit_approve');
-$('reject').onclick=()=>decide('reject');
-$('pause').onclick=()=>decide('pause');
-$('kill').onclick=()=>decide('kill');
-$('resume').onclick=async()=>{
-  if(busy)return;busy=true;
-  try{state=await api('/api/v1/supervisor/resume',{revision:state.revision});render();}
-  catch(error){$('status').textContent=error.message}
-  finally{busy=false}
+$('target-profile').addEventListener('change',()=>{
+  const profile=profileSelected();
+  if(profile)$('target-url').value=profile.base_url.replace(/\/$/,'')+'/';
+});
+$('provider-kind').addEventListener('change',syncProviderFields);
+$('start-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(busy)return;
+  setBusy(true);
+  try{
+    const body={
+      command:'start',context_id:$('target-profile').value,
+      target_url:$('target-url').value.trim(),policy_mode:$('policy-mode').value,
+      provider:providerConfig()
+    };
+    if($('objective').value.trim())body.objective=$('objective').value.trim();
+    await api('/api/v1/connected/headers',body);
+    $('setup').hidden=true;
+    await refresh();
+    $('status').textContent='Supervised session started. Review each proposed check before approving it.';
+  }catch(error){$('status').textContent=error.message}
+  finally{setBusy(false);if(queueState)renderQueue();}
+});
+$('recommend').onclick=()=>command('recommend');
+$('approve').onclick=()=>command('send');
+$('reject').onclick=()=>command('decline');
+$('pause').onclick=()=>command('pause');
+$('resume').onclick=()=>command('resume');
+$('stop').onclick=()=>command('close');
+$('edit-approve').onclick=async()=>{
+  const pending=queueState?.pending;
+  const selected=$('edit-check').value;
+  if(!pending)return;
+  if(selected!==pending.check_id){
+    if(busy)return;
+    setBusy(true);
+    try{
+      await api('/api/v1/connected/headers',{
+        command:'edit',revision:runState.revision,key:selected,reason:$('reason').value
+      });
+      await refresh();
+      const current=queueState.pending;
+      if(!current)throw Error('The edited check is no longer available.');
+      await api('/api/v1/connected/headers',{
+        command:'send',revision:runState.revision,key:current.check_id,
+        reason:$('reason').value
+      });
+      $('reason').value='';
+      await refresh();
+    }catch(error){$('status').textContent=error.message}
+    finally{setBusy(false);if(queueState)renderQueue();}
+  }else{
+    await command('send');
+  }
 };
-$('refresh').onclick=refresh;
+$('download').onclick=async()=>{
+  if(busy)return;
+  setBusy(true);
+  try{
+    const response=await fetch('/api/v1/connected/headers/report',{
+      headers:{'X-SG-Connected-Token':token},cache:'no-store'
+    });
+    if(!response.ok)throw Error('Report is not available yet.');
+    const blob=await response.blob();
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(blob);
+    link.download='sentinelgate-wstg-report.json';
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }catch(error){$('status').textContent=error.message}
+  finally{setBusy(false);if(queueState)renderQueue();}
+};
 </script>
 </body>
 </html>

@@ -1530,10 +1530,18 @@ class OpenAICompatibleAdapter(ILLMProvider):
         timeout_seconds: float = 15.0,
         profile: Optional[TargetProfile] = None,
         max_output_tokens: Optional[int] = None,
-        *, json_mode: Optional[bool] = None,
+        *, json_mode: Optional[bool] = None, max_retries: Optional[int] = None,
     ):
         if json_mode is not None and type(json_mode) is not bool:
             raise ValueError("json_mode must be a boolean")
+        if (max_retries is not None
+                and (type(max_retries) is not int or not 0 <= max_retries <= 5)):
+            raise ValueError("max_retries must be between zero and five")
+        if (type(timeout_seconds) not in (int, float)
+                or isinstance(timeout_seconds, bool)
+                or not math.isfinite(timeout_seconds)
+                or timeout_seconds <= 0):
+            raise ValueError("timeout_seconds must be a positive finite number")
 
         for name, value in (("base_url", base_url), ("model", model), ("api_key", api_key)):
             if not isinstance(value, str) or not value.strip():
@@ -1543,6 +1551,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
         self.base_url = base_url.strip()
         self.model = model.strip()
         self.api_key = api_key.strip()
+        self.api_key_is_placeholder = False
         endpoint = urlparse(self.base_url)
         if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname
                 or endpoint.username is not None or endpoint.password is not None
@@ -1576,13 +1585,16 @@ class OpenAICompatibleAdapter(ILLMProvider):
 
         self.base_url = _validate_provider_endpoint(self.base_url, self.profile)
         transport = _build_provider_http_client(self.base_url, self.profile)
+        client_options = {
+            "base_url": self.base_url,
+            "api_key": self.api_key,
+            "timeout": self.timeout_seconds,
+            "http_client": transport,
+        }
+        if max_retries is not None:
+            client_options["max_retries"] = max_retries
         try:
-            self.client = OpenAI(
-                base_url=self.base_url,
-                api_key=self.api_key,
-                timeout=self.timeout_seconds,
-                http_client=transport,
-            )
+            self.client = OpenAI(**client_options)
         except BaseException:
             transport.close()
             raise
@@ -1697,6 +1709,10 @@ class OpenAICompatibleAdapter(ILLMProvider):
         try:
             # Validate the response before either proposal parsing path.
             content = _proposal_only_content(response)
+            api_key = getattr(self, "api_key", None)
+            if (api_key and not getattr(self, "api_key_is_placeholder", False)
+                    and api_key in content):
+                raise ProviderOutputError("SENSITIVE_PROVIDER_OUTPUT")
 
             try:
                 if allow_completion and _load_model_json(content) == {"outcome": "COMPLETE"}:
@@ -1731,6 +1747,53 @@ class OpenAICompatibleAdapter(ILLMProvider):
             "reported_model": reported,
             "reported_model_source": "PROVIDER_RESPONSE" if reported else "UNAVAILABLE",
         }
+
+
+class OpenAICompatibleLLMAdapter(OpenAICompatibleAdapter):
+    """Operator-configured OpenAI Chat Completions provider for compatible APIs."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key_env: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout_seconds: float = 15.0,
+        max_retries: int = 2,
+        profile: Optional[TargetProfile] = None,
+        json_mode: bool = True,
+    ) -> None:
+        if type(json_mode) is not bool:
+            raise ValueError("json_mode must be a boolean")
+        if api_key is None and api_key_env is not None:
+            if (type(api_key_env) is not str
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)
+                    or api_key_env.casefold() in {
+                        "sg_workspace_token", "sentinelgate_operator_token"
+                    }):
+                raise ValueError("Invalid API key environment variable reference")
+            api_key = os.getenv(api_key_env)
+            if not isinstance(api_key, str) or not api_key.strip():
+                raise ProviderConfigurationError(
+                    "MISSING_PROVIDER_CREDENTIAL",
+                    "Configured API key environment variable is not set.",
+                )
+        is_placeholder = api_key is None and api_key_env is None
+        # OpenAI's client requires a string even when a local compatible endpoint
+        # does not use authentication. It is not a real credential and is never
+        # incorporated into prompts, metadata, or audit records.
+        api_key = api_key or "sentinelgate-anonymous"
+        super().__init__(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            profile=profile,
+            json_mode=json_mode,
+            max_retries=max_retries,
+        )
+        self.api_key_is_placeholder = is_placeholder
 
 
 class GroqLLMAdapter(OpenAICompatibleAdapter):
@@ -1780,6 +1843,7 @@ class OllamaLLMAdapter(OpenAICompatibleAdapter):
             profile=profile,
             json_mode=json_mode,
         )
+        self.api_key_is_placeholder = True
 
     def generate_proposal(
         self,
@@ -2111,6 +2175,46 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile,
             model=model,
             base_url=base_url,
             timeout_seconds=float(timeout_seconds),
+            profile=profile,
+            json_mode=json_mode,
+        )
+    if kind in ("openai_compatible", "api"):
+        allowed = {
+            "kind", "model", "base_url", "api_key_env", "timeout_seconds",
+            "max_retries", "json_mode",
+        }
+        if set(config) - allowed or not {"kind", "model", "base_url"} <= set(config):
+            raise ValueError("Invalid OpenAI-compatible provider configuration")
+        model = config["model"]
+        base_url = config["base_url"]
+        api_key_env = config.get("api_key_env")
+        timeout_seconds = config.get("timeout_seconds", 15.0)
+        max_retries = config.get("max_retries", 2)
+        json_mode = config.get("json_mode", True)
+        if (type(model) is not str or not model.strip() or len(model) > 256
+                or type(base_url) is not str or not base_url.strip()
+                or (api_key_env is not None and (
+                    type(api_key_env) is not str
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)
+                    or api_key_env.casefold() in {
+                        "sg_workspace_token", "sentinelgate_operator_token"
+                    }
+                ))
+                or type(timeout_seconds) not in (int, float)
+                or isinstance(timeout_seconds, bool) or timeout_seconds <= 0
+                or type(max_retries) is not int or not 0 <= max_retries <= 5
+                or type(json_mode) is not bool):
+            raise ValueError("Invalid OpenAI-compatible provider configuration")
+        key = credential
+        if key is None and api_key_env:
+            key = os.getenv(api_key_env)
+        return OpenAICompatibleLLMAdapter(
+            base_url=base_url,
+            model=model,
+            api_key_env=api_key_env if key is None else None,
+            api_key=key,
+            timeout_seconds=float(timeout_seconds),
+            max_retries=max_retries,
             profile=profile,
             json_mode=json_mode,
         )

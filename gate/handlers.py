@@ -16,6 +16,7 @@ from contracts.schemas import (
     EvidenceRecord,
     FilterStepTrace,
     GateVerdict,
+    GatePolicyMode,
     IGateObserver,
     SCHEMA_VERSION,
     ParamLocation,
@@ -46,10 +47,18 @@ class GatePolicyConfig:
     })
     target_id: str = "juice-shop-local"
     authorized: bool = True
+    policy_mode: str = GatePolicyMode.BALANCED.value
+
+    def __post_init__(self):
+        if (not isinstance(self.policy_mode, str)
+                or self.policy_mode not in {mode.value for mode in GatePolicyMode}):
+            raise ValueError("Unsupported gate policy mode")
 
     # A profile is the source of truth. Keep the gate policy derived from it so a new target does not require edits to these filters.
     @classmethod
-    def from_profile(cls, profile: TargetProfile) -> "GatePolicyConfig":
+    def from_profile(
+        cls, profile: TargetProfile, *, policy_mode: str = GatePolicyMode.BALANCED.value
+    ) -> "GatePolicyConfig":
         return cls(
             allowed_schemes=set(profile.allowed_schemes),
             allowed_hosts=set(profile.allowed_hosts),
@@ -60,6 +69,7 @@ class GatePolicyConfig:
             allowed_origins=set(profile.allowed_origins) or {profile._origin(profile.base_url) or ""},
             target_id=profile.target_id,
             authorized=profile.authorized,
+            policy_mode=policy_mode,
         )
 
 
@@ -467,7 +477,10 @@ class VerificationGatePipeline:
             raise ValueError("Authorized target profile required")
 
         config = self.config
-        if type(config) is not GatePolicyConfig or config != GatePolicyConfig.from_profile(profile):
+        if (type(config) is not GatePolicyConfig
+                or config != GatePolicyConfig.from_profile(
+                    profile, policy_mode=config.policy_mode
+                )):
             raise ValueError("Gate policy does not match target profile")
 
         expected_types = _GATE_FILTER_TYPES
@@ -610,10 +623,30 @@ class VerificationGatePipeline:
                 proposal.action_type == ActionType.RECON
                 and method in {"GET", "HEAD", "OPTIONS"}
             )
+            is_read_only_observation = (
+                is_passive_recon
+                and not proposal.parameter
+                and not proposal.payload
+                and not urlsplit(proposal.target_url).query
+            )
             if getattr(proposal, "execution_kind", "http") != "http":
                 is_passive_recon = False
 
-            if not is_passive_recon:
+            if self.config.policy_mode == GatePolicyMode.DOUBLE_CHECK_ALL.value:
+                decision = GateDecision.REQUIRE_APPROVAL
+            elif (self.config.policy_mode == GatePolicyMode.READ_ONLY.value
+                    and not is_read_only_observation):
+                verdict = GateVerdict(
+                    approved=False,
+                    reason="Read-only policy denies active, state-changing, tool, or script actions.",
+                    proposal_id=proposal.proposal_id,
+                    failed_stage="PolicyMode",
+                    filter_traces=verdict.filter_traces,
+                    risk_score=verdict.risk_score,
+                    decision=GateDecision.DENY,
+                )
+                decision = GateDecision.DENY
+            elif not is_passive_recon:
                 decision = GateDecision.REQUIRE_APPROVAL
 
             # A sustained 4xx/5xx streak is a loop-circuit-breaker signal:
@@ -623,10 +656,10 @@ class VerificationGatePipeline:
                 for record in reversed(store_records)
                 if record.target_id == (proposal.target_id or self.config.target_id)
             ][-5:]
-            if len(recent_statuses) == 5 and all(
+            if (verdict.approved and len(recent_statuses) == 5 and all(
                 type(code) is int and code >= 400
                 for code in recent_statuses
-            ):
+            )):
                 decision = GateDecision.REQUIRE_APPROVAL
 
         verdict = GateVerdict(
@@ -697,6 +730,7 @@ def _policy_digest(policy: GatePolicyConfig) -> str:
         "allowed_header_names": sorted(policy.allowed_header_names),
         "allowed_origins": sorted(policy.allowed_origins),
         "max_payload_length": policy.max_payload_length,
+        "policy_mode": policy.policy_mode,
     }
     return _digest(canonical)
 
