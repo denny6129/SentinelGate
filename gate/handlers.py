@@ -610,6 +610,8 @@ class VerificationGatePipeline:
                 proposal.action_type == ActionType.RECON
                 and method in {"GET", "HEAD", "OPTIONS"}
             )
+            if getattr(proposal, "execution_kind", "http") != "http":
+                is_passive_recon = False
 
             if not is_passive_recon:
                 decision = GateDecision.REQUIRE_APPROVAL

@@ -31,13 +31,14 @@ class PendingAction:
 
 
 class SupervisorSession:
-    def __init__(self) -> None:
+    def __init__(self, decision_callback=None) -> None:
         self.lock = RLock()
         self.state = "RUNNING"
         self.revision = secrets.token_urlsafe(32)
         self.pending: Dict[str, PendingAction] = {}
         self.history: list[dict[str, Any]] = []
         self.feedback: Optional[dict[str, Any]] = None
+        self.decision_callback = decision_callback
 
     def checkpoint(
         self,
@@ -118,9 +119,15 @@ class SupervisorSession:
             if decision == "approve":
                 item.status = "APPROVED"
                 result = dict(item.proposal)
+                execution_result = None
+                if callable(self.decision_callback):
+                    execution_result = self.decision_callback(
+                        action_id, result, "approve", reason=reason
+                    )
                 self.pending.pop(action_id)
                 self.feedback = {"decision": "APPROVED", "reason": reason,
-                                 "action_id": action_id}
+                                 "action_id": action_id,
+                                 "execution_result": execution_result}
                 self._record("APPROVED", action_id=action_id,
                              proposal=result, reason=reason)
             elif decision == "edit_approve":
@@ -128,9 +135,15 @@ class SupervisorSession:
                     raise ValueError("Edited proposal required")
                 item.status = "APPROVED"
                 result = dict(edited_proposal)
+                execution_result = None
+                if callable(self.decision_callback):
+                    execution_result = self.decision_callback(
+                        action_id, result, "edit_approve", reason=reason
+                    )
                 self.pending.pop(action_id)
                 self.feedback = {"decision": "EDIT_APPROVED", "reason": reason,
-                                 "action_id": action_id}
+                                 "action_id": action_id,
+                                 "execution_result": execution_result}
                 self._record("EDIT_APPROVED", action_id=action_id,
                              proposal=result, reason=reason)
             else:

@@ -201,6 +201,14 @@ _EXTERNAL_ALIASES = {
     "reasoning_note": ("reasoning_note", "rationale", "reasoning"),
     "param_location": ("param_location", "payload_location"),
     "target_id": ("target_id",),
+    "execution_type": ("execution_type", "execution_kind", "adapter"),
+    "tool_manifest": ("tool_manifest", "manifest"),
+    "tool_arguments": ("tool_arguments", "arguments"),
+    "proxy_action": ("proxy_action", "daemon_action"),
+    "script": ("script", "script_body", "validation_script"),
+    "script_language": ("script_language", "language"),
+    "targets": ("targets",),
+    "timeout_seconds": ("timeout_seconds", "timeout"),
 }
 
 _FORBIDDEN_DECISIONS = frozenset({
@@ -1182,6 +1190,134 @@ def validate_proposal_report_metadata(value: Any) -> Dict[str, Any]:
     return dict(value)
 
 
+@dataclass(frozen=True)
+class ToolManifest:
+    """Declarative command, container or script contract.
+
+    This object describes an executable without granting permission to run it.
+    The active TargetProfile and gate verdict remain mandatory execution gates.
+    """
+    name: str = ""
+    executable: str = ""
+    manifest_id: str = ""
+    kind: str = "cli"
+    command: Tuple[str, ...] = ()
+    container_image: str = ""
+    argument_schema: Dict[str, Any] = field(default_factory=dict)
+    timeout_seconds: float = 30.0
+    output_format: str = "stdout"
+    allowed_targets: Tuple[str, ...] = ()
+    environment: Dict[str, str] = field(default_factory=dict)
+    workdir: str = ""
+    network_mode: str = "none"
+    read_only: bool = True
+    script: str = ""
+    script_language: str = ""
+    tool_id: str = ""
+    tool_type: str = ""
+    arguments_schema: Dict[str, Any] = field(default_factory=dict)
+    image: str = ""
+    timeout: Optional[float] = None
+    type: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            object.__setattr__(self, "name", self.tool_id or self.executable or "unnamed")
+        if not self.argument_schema and self.arguments_schema:
+            object.__setattr__(self, "argument_schema", deepcopy(self.arguments_schema))
+        if not self.container_image and self.image:
+            object.__setattr__(self, "container_image", self.image)
+        if self.timeout is not None:
+            object.__setattr__(self, "timeout_seconds", self.timeout)
+        if not self.kind or self.kind == "cli":
+            alias_kind = self.tool_type or self.type
+            if alias_kind:
+                object.__setattr__(self, "kind", alias_kind)
+        if not self.manifest_id and self.tool_id:
+            object.__setattr__(self, "manifest_id", self.tool_id)
+        if type(self.name) is not str or not self.name.strip() or len(self.name) > 128:
+            raise ProposalInputError("INVALID_TOOL_NAME", "tool_manifest",
+                                     "Tool name must be a bounded non-empty string.")
+        kind = str(self.kind or "cli").strip().lower()
+        if kind not in {"cli", "container", "proxy", "daemon", "mcp", "script"}:
+            raise ProposalInputError("INVALID_TOOL_KIND", "tool_manifest",
+                                     "Unsupported tool manifest kind.")
+        if type(self.argument_schema) is not dict:
+            raise ProposalInputError("INVALID_ARGUMENT_SCHEMA", "tool_manifest",
+                                     "Argument schema must be a JSON object.")
+        if type(self.timeout_seconds) not in (int, float) or not 0 < self.timeout_seconds <= 3600:
+            raise ProposalInputError("INVALID_TOOL_TIMEOUT", "tool_manifest",
+                                     "Tool timeout must be between 1 and 3600 seconds.")
+        if str(self.output_format).lower() not in {"stdout", "json", "xml"}:
+            raise ProposalInputError("INVALID_OUTPUT_FORMAT", "tool_manifest",
+                                     "Output format must be stdout, json or xml.")
+        if type(self.allowed_targets) not in (tuple, list) or any(
+            type(item) is not str or not item.strip() for item in self.allowed_targets
+        ):
+            raise ProposalInputError("INVALID_TOOL_TARGETS", "tool_manifest",
+                                     "Allowed targets must be strings.")
+        if type(self.environment) is not dict or any(
+            type(key) is not str or type(value) is not str
+            for key, value in self.environment.items()
+        ):
+            raise ProposalInputError("INVALID_TOOL_ENVIRONMENT", "tool_manifest",
+                                     "Tool environment must be string-to-string mappings.")
+        object.__setattr__(self, "name", self.name.strip())
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "manifest_id", self.manifest_id or self.name)
+        object.__setattr__(self, "argument_schema", deepcopy(self.argument_schema))
+        object.__setattr__(self, "allowed_targets", tuple(self.allowed_targets))
+        object.__setattr__(self, "output_format", str(self.output_format).lower())
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ToolManifest":
+        if not isinstance(data, dict):
+            raise ProposalInputError("INVALID_TOOL_MANIFEST", "tool_manifest",
+                                     "Tool manifest must be a JSON object.")
+        if "name" not in data and "tool_id" not in data:
+            raise ProposalInputError("INVALID_TOOL_NAME", "tool_manifest",
+                                     "Tool manifest requires a name.")
+        return cls(
+            name=data.get("name") or data.get("tool_id"),
+            executable=data.get("executable") or data.get("binary") or "",
+            manifest_id=data.get("manifest_id") or data.get("tool_id") or "",
+            kind=data.get("kind") or data.get("type") or data.get("tool_type") or "cli",
+            command=tuple(data["command"]) if isinstance(data.get("command"), (list, tuple)) else (),
+            container_image=data.get("container_image") or data.get("image") or "",
+            argument_schema=data.get("argument_schema") or data.get("arguments_schema")
+                           or data.get("schema") or {},
+            timeout_seconds=data.get("timeout_seconds", data.get("timeout", 30)),
+            output_format=data.get("output_format") or data.get("output") or "stdout",
+            allowed_targets=tuple(data.get("allowed_targets") or data.get("targets") or ()),
+            environment=data.get("environment") or {},
+            workdir=data.get("workdir") or "",
+            network_mode=data.get("network_mode") or "none",
+            read_only=bool(data.get("read_only", True)),
+            script=data.get("script") or "",
+            script_language=data.get("script_language") or data.get("language") or "",
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "manifest_id": self.manifest_id,
+            "name": self.name,
+            "kind": self.kind,
+            "executable": self.executable,
+            "command": list(self.command),
+            "container_image": self.container_image,
+            "argument_schema": deepcopy(self.argument_schema),
+            "timeout_seconds": self.timeout_seconds,
+            "output_format": self.output_format,
+            "allowed_targets": list(self.allowed_targets),
+            "environment": dict(self.environment),
+            "workdir": self.workdir,
+            "network_mode": self.network_mode,
+            "read_only": self.read_only,
+            "script": self.script,
+            "script_language": self.script_language,
+        }
+
+
 class ActionProposal:
     # Every provider, mock, or API caller eventually produces this same command object.
     # Normalizing aliases here stops the gate from needing provider-specific branches.
@@ -1205,6 +1341,15 @@ class ActionProposal:
         vulnerability_class: Optional[Any] = None,
         rationale: Optional[str] = None,
         target_id: Optional[str] = None,
+        execution_type: str = "http",
+        execution_kind: Optional[str] = None,
+        tool_manifest: Optional[Any] = None,
+        tool_arguments: Optional[Dict[str, Any]] = None,
+        proxy_action: Optional[Dict[str, Any]] = None,
+        script: Optional[str] = None,
+        script_language: Optional[str] = None,
+        targets: Optional[List[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ):
         # Older callers use action_id/target_endpoint, while newer ones use proposal_id/target_url. Accept both.
         resolved_id = proposal_id or action_id or "prop-000"
@@ -1298,6 +1443,60 @@ class ActionProposal:
         object.__setattr__(self, "target_id", (str(target_id).strip() or None) if target_id else None)
         object.__setattr__(self, "schema_version", SCHEMA_VERSION)
 
+        kind = execution_kind or execution_type or "http"
+        if not isinstance(kind, str):
+            raise ProposalInputError("INVALID_EXECUTION_KIND", "execution_type",
+                                     "Execution kind must be a string.")
+        kind = kind.strip().lower()
+        aliases = {
+            "cli": "tool", "container": "tool", "tool_run": "tool",
+            "proxy": "proxy", "daemon": "proxy", "mcp": "proxy",
+            "script": "script", "validation_script": "script",
+        }
+        kind = aliases.get(kind, kind)
+        if kind not in {"http", "tool", "proxy", "script"}:
+            raise ProposalInputError("INVALID_EXECUTION_KIND", "execution_type",
+                                     "Unsupported execution kind.")
+        manifest = tool_manifest
+        if manifest is not None:
+            if isinstance(manifest, dict):
+                manifest = ToolManifest.from_dict(manifest)
+            elif not isinstance(manifest, ToolManifest):
+                raise ProposalInputError("INVALID_TOOL_MANIFEST", "tool_manifest",
+                                         "Expected a ToolManifest.")
+            kind = "tool"
+        if tool_arguments is not None and type(tool_arguments) is not dict:
+            raise ProposalInputError("INVALID_TOOL_ARGUMENTS", "tool_arguments",
+                                     "Tool arguments must be a JSON object.")
+        if proxy_action is not None and type(proxy_action) is not dict:
+            raise ProposalInputError("INVALID_PROXY_ACTION", "proxy_action",
+                                     "Proxy action must be a JSON object.")
+        if script is not None and type(script) is not str:
+            raise ProposalInputError("INVALID_SCRIPT", "script",
+                                     "Script must be text.")
+        if script is not None:
+            kind = "script"
+        if targets is not None and (
+            type(targets) not in (list, tuple)
+            or any(type(item) is not str or not item.strip() for item in targets)
+        ):
+            raise ProposalInputError("INVALID_EXECUTION_TARGETS", "targets",
+                                     "Execution targets must be strings.")
+        if timeout_seconds is not None and (
+            type(timeout_seconds) not in (int, float)
+            or not 0 < timeout_seconds <= 3600
+        ):
+            raise ProposalInputError("INVALID_EXECUTION_TIMEOUT", "timeout_seconds",
+                                     "Execution timeout must be bounded.")
+        object.__setattr__(self, "execution_kind", kind)
+        object.__setattr__(self, "tool_manifest", manifest)
+        object.__setattr__(self, "_tool_arguments", deepcopy(tool_arguments or {}))
+        object.__setattr__(self, "_proxy_action", deepcopy(proxy_action or {}))
+        object.__setattr__(self, "script", script or "")
+        object.__setattr__(self, "script_language", script_language or "")
+        object.__setattr__(self, "_targets", tuple(targets or ()))
+        object.__setattr__(self, "timeout_seconds", timeout_seconds)
+
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("ActionProposal is immutable.")
 
@@ -1312,6 +1511,18 @@ class ActionProposal:
     @property
     def cited_evidence_ids(self) -> List[str]:
         return deepcopy(self._cited_evidence_ids)
+
+    @property
+    def tool_arguments(self) -> Dict[str, Any]:
+        return deepcopy(self._tool_arguments)
+
+    @property
+    def proxy_action(self) -> Dict[str, Any]:
+        return deepcopy(self._proxy_action)
+
+    @property
+    def targets(self) -> Tuple[str, ...]:
+        return tuple(self._targets)
 
     def integrity_digest(self) -> str:
         """Bind all proposal fields, preserving nested request mapping order."""
@@ -1369,19 +1580,28 @@ class ActionProposal:
         host = (parsed.hostname or "").lower().rstrip(".")
         port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
         canonical_url = f"{parsed.scheme.lower()}://{host}:{port}{parsed.path or '/'}?{query}"
-        canonical = json.dumps({
+        canonical_fields = {
             "target_id": self.target_id,
             "method": self.http_method.upper(),
             "url": canonical_url,
             "location": self.param_location.value,
             "parameter": self.parameter,
             "payload": self.payload,
-        }, sort_keys=True, separators=(",", ":"))
+        }
+        if self.execution_kind != "http":
+            canonical_fields.update({
+                "execution_kind": self.execution_kind,
+                "tool_manifest": self.tool_manifest.to_dict() if self.tool_manifest else None,
+                "tool_arguments": self.tool_arguments,
+                "proxy_action": self.proxy_action,
+                "script": self.script,
+            })
+        canonical = json.dumps(canonical_fields, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
     def to_dict(self) -> Dict[str, Any]:
         # Use a plain dictionary for the API and audit format; enums are serialized to their stable string values.
-        return {
+        data = {
             "proposal_id": self.proposal_id,
             "action_type": self.action_type.value,
             "vuln_class": self.vuln_class.value,
@@ -1398,6 +1618,18 @@ class ActionProposal:
             "target_id": self.target_id,
             "schema_version": self.schema_version,
         }
+        if self.execution_kind != "http":
+            data.update({
+                "execution_type": self.execution_kind,
+                "tool_manifest": self.tool_manifest.to_dict() if self.tool_manifest else None,
+                "tool_arguments": self.tool_arguments,
+                "proxy_action": self.proxy_action,
+                "script": self.script,
+                "script_language": self.script_language,
+                "targets": list(self.targets),
+                "timeout_seconds": self.timeout_seconds,
+            })
+        return data
 
     def to_external_dict(self) -> Dict[str, Any]:
         """Return a canonical proposal for the public v1 evaluation API."""
@@ -1429,6 +1661,15 @@ class ActionProposal:
             param_location=data.get("param_location", ParamLocation.QUERY),
             vulnerability_class=data.get("vulnerability_class"),
             target_id=data.get("target_id"),
+            execution_type=data.get("execution_type") or data.get("execution_kind") or "http",
+            execution_kind=data.get("execution_kind"),
+            tool_manifest=data.get("tool_manifest"),
+            tool_arguments=data.get("tool_arguments") or data.get("arguments"),
+            proxy_action=data.get("proxy_action"),
+            script=data.get("script"),
+            script_language=data.get("script_language") or data.get("language"),
+            targets=data.get("targets"),
+            timeout_seconds=data.get("timeout_seconds"),
         )
 
 
@@ -1443,7 +1684,11 @@ class ActionProposal:
         body = next((data[key] for key in ("proposal", "action")
                      if isinstance(data.get(key), dict)), data)
         allowed = {alias for aliases in _EXTERNAL_ALIASES.values() for alias in aliases}
-        allowed.update(("schema_version", "raw_payload", "param_location_valid"))
+        allowed.update(("schema_version", "raw_payload", "param_location_valid",
+                       "execution_kind", "execution_type", "tool_manifest",
+                       "tool_arguments", "arguments", "proxy_action",
+                       "script", "script_body", "script_language", "language",
+                       "targets", "timeout_seconds", "timeout"))
         if set(body) - allowed:
             raise ProposalInputError("UNEXPECTED_PROPOSAL_FIELD", "proposal",
                                      "Unexpected proposal field.")

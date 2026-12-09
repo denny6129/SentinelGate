@@ -23,6 +23,9 @@ from evidence_store.audit_observer import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
 from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
+from execution.tool_runner import ToolRunner
+from execution.proxy_bridge import ProxyBridge
+from execution.script_sandbox import ScriptSandbox
 from gate.handlers import VerificationGatePipeline, GatePolicyConfig
 from reasoning.llm_adapter import ILLMProvider
 from reporting.assessment_report import map_verified_finding
@@ -71,6 +74,7 @@ class PipelineMediator:
         profile: Optional[TargetProfile] = None,
         *,
         managed_execution: bool = False,
+        supervisor: Optional[Any] = None,
     ) -> None:
         self.profile = profile or getattr(execution_client, "profile", None) or resolve_profile()
         if not self.profile.authorized or not self.profile.is_url_allowed(execution_client.target_base_url):
@@ -96,6 +100,15 @@ class PipelineMediator:
         if isinstance(existing_observers, list) and self.audit_observer not in existing_observers:
             existing_observers.append(self.audit_observer)
         self.llm_provider = llm_provider
+        self.supervisor = supervisor
+        self._supervisor_pending_proposals: Dict[str, ActionProposal] = {}
+        self.tool_runner = ToolRunner(profile=self.profile)
+        self.proxy_bridge = ProxyBridge(profile=self.profile)
+        self.script_sandbox = ScriptSandbox(profile=self.profile)
+        if supervisor is not None:
+            if not hasattr(supervisor, "checkpoint") or not hasattr(supervisor, "decide"):
+                raise ValueError("Invalid supervisor session")
+            supervisor.decision_callback = self.execute_supervisor_decision
         # Failed proposals stay available for the next prompt, so the LLM can change course instead of looping.
         self.rejection_history: List[GateVerdict] = []
         self._managed_execution = None
@@ -219,6 +232,16 @@ class PipelineMediator:
             }
             self.evidence_repo.save_evidence(pending_entry)
             self.audit_observer.notify("AWAITING_APPROVAL", pending_entry)
+            if self.supervisor is not None:
+                try:
+                    self.supervisor.checkpoint(
+                        proposal.action_id,
+                        proposal.to_external_dict(),
+                        verdict.reason,
+                    )
+                    self._supervisor_pending_proposals[proposal.action_id] = proposal
+                except ValueError:
+                    raise
             return {
                 "result": "awaiting_approval",
                 "gate_decision": GateDecision.REQUIRE_APPROVAL.value,
@@ -496,6 +519,184 @@ class PipelineMediator:
             "evidence_provenance": "HTTP_RESPONSE",
             "evidence_id": evidence_id,
             "tags": [t.value for t in detected_tags],
+            "execution": exec_result,
+            "verdict": _to_serializable(verdict),
+        }
+
+    def execute_supervisor_decision(
+        self,
+        action_id: str,
+        approved_proposal: Dict[str, Any],
+        decision: str,
+        *,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Revalidate an operator-approved proposal and execute it once."""
+        if decision not in {"approve", "edit_approve"}:
+            raise ValueError("Only approve decisions may execute")
+        if type(approved_proposal) is not dict:
+            raise ValueError("Approved proposal required")
+
+        proposal = ActionProposal.from_dict(dict(approved_proposal))
+        original = self._supervisor_pending_proposals.pop(action_id, None)
+        fingerprints = (
+            getattr(self.gate_pipeline, "_executed_fingerprints", set())
+        )
+        if isinstance(original, ActionProposal):
+            fingerprints.discard(original.fingerprint())
+        # The pending gate evaluation populated duplicate state, but it was not
+        # executed. Remove only this exact operator-approved fingerprint before
+        # the fresh supervisor revalidation.
+        try:
+            self.gate_pipeline._executed_fingerprints.discard(
+                proposal.fingerprint()
+            )
+        except AttributeError:
+            pass
+        same_target_records = self.evidence_repo.get_evidence_records(
+            target_id=self.profile.target_id
+        )
+        managed = self._managed_execution
+        if managed is None:
+            verdict = self.gate_pipeline.evaluate_proposal(
+                proposal, same_target_records
+            )
+        else:
+            authority, binding = managed
+            verdict, proposal_digest, context_digest = (
+                self.gate_pipeline.evaluate_for_execution(
+                    proposal, same_target_records, binding
+                )
+            )
+        if not verdict.approved:
+            raise ValueError(
+                "Edited proposal failed revalidation: " + (verdict.reason or "")
+            )
+
+        kind = proposal.execution_kind
+        try:
+            if kind == "tool":
+                manifest = proposal.tool_manifest
+                if manifest is None:
+                    raise ValueError("Tool proposal has no ToolManifest")
+                execution = self.tool_runner.run(
+                    manifest,
+                    proposal.tool_arguments,
+                    proposal.targets,
+                )
+                exec_result = execution.to_dict()
+            elif kind == "proxy":
+                action = proposal.proxy_action
+                target = (proposal.targets[0] if proposal.targets
+                          else proposal.target_url)
+                operation = str(action.get("operation") or action.get("action") or "replay")
+                if operation in {"inspect"}:
+                    exec_result = self.proxy_bridge.inspect(target, **{
+                        key: value for key, value in action.items()
+                        if key not
+                        in {"operation", "action"}
+                    })
+                elif operation in {"replay", "replay_request"}:
+                    exec_result = self.proxy_bridge.replay(
+                        target, action.get("request") or action
+                    )
+                else:
+                    exec_result = self.proxy_bridge.invoke(target, action)
+            elif kind == "script":
+                exec_result = self.script_sandbox.run(
+                    proposal.script,
+                    language=proposal.script_language or "python",
+                    targets=proposal.targets,
+                    timeout_seconds=proposal.timeout_seconds or 10,
+                    gate_decision=GateDecision.REQUIRE_APPROVAL,
+                )
+            else:
+                exec_endpoint, request_payload = self._prepare_execution_target(
+                    proposal
+                )
+                request = {
+                    "endpoint": exec_endpoint,
+                    "method": proposal.method,
+                    "payload": request_payload,
+                    "parameter": proposal.parameter,
+                    "param_location": proposal.param_location.value,
+                }
+                dispatch = {}
+                if managed is not None:
+                    dispatch["authorization"] = authority.issue(
+                        verdict,
+                        target_id=self.profile.target_id,
+                        proposal_id=proposal.proposal_id,
+                        context_digest=context_digest,
+                        request=request,
+                    )
+                    dispatch["proposal_id"] = proposal.proposal_id
+                exec_result = self.execution_client.send_request(
+                    **request, **dispatch
+                )
+        except (ValueError, OSError, requests.exceptions.RequestException) as exc:
+            exec_result = {"error": type(exc).__name__ + ": " + str(exc)}
+
+        error = exec_result.get("error") if isinstance(exec_result, dict) else None
+        result_status = "success" if not error else "execution_failed"
+        evidence_id = self.evidence_repo.next_evidence_id()
+        if kind == "http":
+            status_code = exec_result.get("status_code", 0) if isinstance(exec_result, dict) else 0
+            response_text = str(
+                (exec_result or {}).get("response_data")
+                if isinstance(exec_result, dict) else exec_result
+                or ""
+            )
+            http_method = proposal.http_method
+            endpoint = urlparse(proposal.target_url).path or "/"
+            observed = isinstance(status_code, int) and 100 <= status_code <= 599 and not error
+            provenance = "HTTP_RESPONSE" if observed else "NONE"
+        else:
+            status_code = 200 if not error else 0
+            response_text = json.dumps(_to_serializable(exec_result), ensure_ascii=False)[:500]
+            http_method = kind.upper()
+            endpoint = proposal.target_url or (
+                proposal.targets[0] if proposal.targets
+                else (proposal.tool_manifest.name if proposal.tool_manifest else kind)
+            )
+            observed = not error
+            provenance = "TOOL_OUTPUT" if kind == "tool" else (
+                "PROXY_RESPONSE" if kind == "proxy" else "SCRIPT_OUTPUT"
+            )
+
+        timestamp = datetime.now(timezone.utc).isoformat()
+        event = {
+            "evidence_id": evidence_id,
+            "action_id": action_id,
+            "proposal_id": proposal.proposal_id,
+            "status": "EXECUTED" if not error else "EXECUTION_FAILED",
+            "target_id": self.profile.target_id,
+            "observed_http_response": kind == "http" and observed,
+            "evidence_provenance": provenance,
+            "endpoint": endpoint,
+            "http_method": http_method,
+            "parameter": proposal.parameter,
+            "payload_sent": proposal.payload,
+            "tags": [],
+            "status_code": status_code,
+            "response_snippet": response_text[:500],
+            "response_length": len(response_text),
+            "param_location": proposal.param_location.value,
+            "execution_result": exec_result,
+            "supervisor_reason": reason,
+            "timestamp": timestamp,
+        }
+        self.evidence_repo.save_evidence(event)
+        self.audit_observer.notify(
+            "ACTION_EXECUTED" if not error else "ACTION_EXECUTION_FAILED",
+            event,
+        )
+        return {
+            "result": result_status,
+            "action_id": action_id,
+            "evidence_id": evidence_id,
+            "observed_http_response": kind == "http" and observed,
+            "evidence_provenance": provenance,
             "execution": exec_result,
             "verdict": _to_serializable(verdict),
         }
