@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from reasoning.llm_adapter import build_configured_provider
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
+from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 
 
 def mount_supervised_workspace(app, broker, guard):
@@ -14,6 +15,8 @@ def mount_supervised_workspace(app, broker, guard):
     run = None
     provider = None
     origin = f"http://127.0.0.1:{broker.port}"
+    supervisor = SupervisorSession()
+    mount_supervisor_api(app, supervisor, guard)
 
     def snapshot():
         return JSONResponse({"run": run.state() if run else None,
