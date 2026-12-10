@@ -15,38 +15,66 @@ For installation, an end-to-end decision-only assessment, report export, and
 the boundary between assessment and managed execution, see the
 [release candidate quickstart](docs/QUICKSTART.md).
 
-## Quick desktop launch
+## Quick Docker lab launch
+
+Install and start Docker Desktop, then run `py main.py` from the repository root.
+The launcher builds and starts the SentinelGate core and Juice Shop target,
+waits for both health checks, and opens `http://127.0.0.1:8000/`.
+The target is available to the host browser only at `http://127.0.0.1:3000`;
+it is not exposed to the LAN. Stop the lab with `py main.py --stop`.
+The runtime configuration volume is retained when stopping.
+
+## Native supervised desktop launch
 
 After installing the requirements once (`python -m pip install -r requirements.txt`),
-run `python main.py` (or `py main.py` on Windows). The authenticated local
-workspace starts on `http://127.0.0.1:8000/` and opens the default browser only
-after the listener has started. On Windows the temporary session token is copied
-to the clipboard when possible; paste it into Unlock workspace, then clear the
-clipboard. The terminal prints the token as a fallback. Clipboard history and sync
-may retain copied values, so use `--no-clipboard` on shared devices. The token is
-not included in the browser URL or sent to the model provider.
+run `py main.py --native` (or `python main.py --native`). The authenticated local
+workspace starts on `http://127.0.0.1:8000/` with the supervised dashboard as the
+landing page and opens the default browser only after the listener has started.
+The short-lived session token is passed in the URL fragment and removed from the
+address bar after the dashboard unlocks; URL fragments are not sent in HTTP
+requests. On Windows the token is also copied to the clipboard when possible.
+Clipboard history and sync may retain copied values, so use `--no-clipboard` on
+shared devices. The terminal prints the token as a fallback.
 
 The default Windows workspace is `%LOCALAPPDATA%/SentinelGate/Workspace` (an
 existing `Phase21Workspace` is reused). Other systems use
 `~/.local/share/SentinelGate/Workspace`. The launcher creates the provider,
 profile and audit directories. It never supplies a default API key or authorizes
-a website. On the first launch, register your authorized policy in the GUI;
-manual evaluation works without a configured provider. Save a reviewed provider
+a website. On the first launch, enter a target URL and confirm that you are
+authorized to review it. The dashboard creates an exact-origin profile pinned
+to the resolved IP address or addresses and only permits its registered,
+read-only HEAD check. After registration, use **Open registered website in a new
+tab** to view the target separately while keeping the dashboard open. The local
+Ollama and cloud-provider settings can be checked
+from the dashboard without returning credentials. Save a reviewed provider
 JSON from LLM connections in the printed `providers/` directory, set its credential
 in the private `.env` next to `main.py` or in your environment, then restart.
 Existing provider configurations load automatically. Use `--workspace PATH`,
 `--port PORT`, `--no-browser` or `--no-clipboard` to override desktop defaults.
-Stop with Ctrl+C. A port conflict fails without opening the browser.
+Stop the native service with Ctrl+C. Docker and native modes both default to
+port 8000; when Docker is running, use `py main.py --native --port 8001` for
+the native service. A port conflict fails without opening the browser.
 
-Docker (`uvicorn main:app`) and the explicit `python -m sentinelgate.service`
-API entry point retain their separate startup behaviour. Direct `main.py`
-execution always selects the offline desktop workspace, even if a demo-mode
-variable was inherited from a previous terminal command.
+The supervised loopback review pins its resolved IP addresses and CIDRs and
+spaces target requests by at least 250 ms per origin. Its optional Roles & Tools
+section accepts role credentials as JSON for the current process only; validated
+manifest files in the workspace `tools/` directory populate the catalog but do
+not grant execution permission. Executed HTTP evidence can be promoted from the
+Activity Feed only with operator-confirmed classification, severity and
+remediation. The HTML and JSON exports include only verified findings linked to
+that evidence and use OWASP WSTG v4.2/CWE mappings.
+
+`py main.py` starts the Docker lab. `py main.py --native` starts the separate
+offline desktop workspace, even if a demo-mode variable was inherited from a
+previous terminal command. Direct `uvicorn main:app` and the explicit
+`python -m sentinelgate.service` API entry point retain their separate startup
+behaviour.
 
 ## Application architecture
 
-`main.py` remains the desktop entry point and the compatibility API for the
-explicit laboratory demo. The decision-only run registry, request limits and
+`main.py` remains the FastAPI application and compatibility API for the
+explicit laboratory demo; its command-line launcher starts Docker by default.
+The decision-only run registry, request limits and
 journal lifecycle live in `sentinelgate/evaluation_api.py`; they receive the
 profile catalog and proposal parser from the application instead of importing
 the demo runtime. `sentinelgate/workbench.py` owns presentation and profile
@@ -234,7 +262,7 @@ not that every application or weakness has been experimentally verified.
 | Local service | Keep the installed offline API on a trusted loopback interface; local clients are not individually authenticated. Do not publish it as a multi-tenant or Internet-facing service. |
 | Extensions | Load only reviewed, trusted Python strategies and adapters. They are not sandboxed. |
 | Evidence and audit | Treat externally supplied evidence as untrusted until its provenance is established. Digests identify recorded inputs, not their authenticity. Restrict access to stored observations. |
-| Coverage | Unsupported specialist categories remain unsupported; fail-closed tests do not establish universal detection accuracy. |
+| Coverage | All 31 taxonomy classes have evidence-only strategies; custom categories require supervisor review. This does not establish universal detection accuracy. |
 
 Keep provider credentials, operator tokens, engagement details and private
 experimental records outside the distribution. Use a dedicated virtual
@@ -520,9 +548,10 @@ with Docker Compose support and start the Docker engine. From the
 repository root, run:
 
 ```powershell
-docker compose up -d --build --wait --wait-timeout 420
+py main.py
 ```
 
+The launcher runs `docker compose up -d --build --wait --wait-timeout 420`.
 Docker waits for the target listener before starting SentinelGate,
 and then waits for the existing application health endpoint.
 A successful command indicates that both configured health checks
@@ -535,8 +564,9 @@ docker compose ps
 ```
 
 The core and target should both report healthy status.
-The target remains on the private assessment network and does
-not require a published host port.
+The target communicates with the core over the private assessment
+network and is published to the host only at `127.0.0.1:3000` for
+manual browser viewing.
 
 A clean default provider configuration can use deterministic mock
 mode without a paid model or external model request. Existing
@@ -545,7 +575,7 @@ explicit operator provider settings are retained.
 To stop the demonstration without requesting volume deletion:
 
 ```powershell
-docker compose down
+py main.py --stop
 ```
 
 Health checks are operational readiness indicators, not security
@@ -571,6 +601,7 @@ The system is engineered with strict decoupling between the pre-execution contro
 
 ```text
 sentinelgate/
+├── launcher.py            # Docker-first CLI; --native starts the local desktop service
 ├── contracts/              # [SHARED] Immutable data contracts (ActionProposal, EvidenceRecord, GateVerdict)
 ├── reasoning/              # [MEMBER 1] LLM Adapter, prompt template, circuit breaker, and proposal parser (Adapter + Command)
 ├── gate/                   # [MEMBER 1] 5-Stage Verification Gate (Chain of Responsibility + Strategy + Factory)
@@ -1109,12 +1140,14 @@ Never use credentials or other secrets as model labels.
 
 ## Docker network security boundary
 
-The default Compose deployment publishes only the SentinelGate
-interface at `http://127.0.0.1:8000`.
+The default Compose deployment publishes the SentinelGate interface at
+`http://127.0.0.1:8000` and the Juice Shop browser UI at
+`http://127.0.0.1:3000`, both on loopback only.
 
-The Juice Shop lab target has no published host port. Its internal
-address is `http://target-app:3000`, reachable by the trusted core
-over the internal assessment network.
+The Juice Shop target's container address is `http://target-app:3000`,
+reachable by the trusted core over the internal assessment network. The
+loopback-only host mapping lets the local browser view the lab; it does not
+make the target available to other machines on the LAN.
 
 Provider connectivity uses a separate bridge network. Only the
 trusted core participates in both networks.
@@ -1129,13 +1162,15 @@ After updating an existing deployment, recreate the containers:
 docker compose up -d --build --force-recreate
 ```
 
-Use SentinelGate's managed assessment interface to interact with the
-target. Direct access through localhost port 3000 is no longer part
-of the default deployment.
+Use the **Open target website in a new tab** action to view the local
+Juice Shop UI while keeping SentinelGate open. Local processes on the host
+can also access port 3000; do not run the intentionally vulnerable target
+on a shared or untrusted machine.
 
 This topology reduces accidental exposure but is not a sandbox for
 arbitrary executable agents. Trusted host administrators may still
-access Docker networks. Provider-side tools, application control
+access Docker networks, and local host processes can access the loopback
+target port. Provider-side tools, application control
 endpoints and network egress require additional enforcement.
 
 Only assess explicitly authorized targets.
@@ -1163,13 +1198,9 @@ The graphical configuration interface saves the selected provider mode
 together with its model and target settings using atomic configuration
 file replacement.
 
-For a native demonstration session in PowerShell:
-
-```powershell
-$env:SENTINELGATE_MODE = "demo"
-$env:LLM_PROVIDER_MODE = "mock"
-py main.py
-```
+The Docker-first launcher starts the demonstration with mock inference by
+default when no provider mode is explicitly configured. The native desktop
+supervisor is a separate offline, loopback-only mode (`py main.py --native`).
 
 To enable live inference, explicitly select `groq` and supply the
 appropriate provider credentials through private configuration.
@@ -1433,8 +1464,12 @@ Existing custom identifiers and legitimate legacy aliases remain
 supported. Previously supported CWE aliases are retained for
 compatibility; the descriptive CWE catalog is not an authorization list.
 
-Recognition does not register a strategy. Unsupported categories
-remain subject to the existing fail-closed execution policy.
+All 31 recognized taxonomy classes resolve to evidence-only strategies.
+These checks accept only cited, same-target empty GET/HEAD observations;
+they do not authorize active test inputs. A custom identifier has no
+strategy and can only reach a supervisor after the common syntax, scope,
+duplicate, citation, and destructive-operation checks pass. Read-only mode
+continues to deny custom EXPLOIT proposals.
 
 Previously stored proposals whose original labels were already
 collapsed cannot be reconstructed reliably from their canonical
@@ -1538,14 +1573,15 @@ in an isolated environment without target access.
 
 ### Built-in specialist denial conformance
 
-The consolidated offline regression applies the public strategy
-conformance harness to all five built-in specialists. Each specialist
-must reject an excluded origin, missing evidence, unrelated evidence,
-insufficient empirical evidence and a previously recorded action.
+The offline regression applies the public strategy conformance harness
+to the five built-in specialists. Separate evidence-only family strategies
+cover the remaining 26 taxonomy classes. Custom categories never receive
+strategy-based approval and require supervisor review after common
+filters pass; read-only mode denies them.
 
-The same regression verifies that every classification-only category
-and an unregistered custom category remain denied. Foreign-target
-evidence is rejected when constructing an offline evaluation run.
+Foreign-target evidence is rejected when constructing an offline
+evaluation run. The taxonomy-family regression uses synthetic evidence
+and does not make HTTP requests.
 
 All candidates use inert synthetic marker data. The test blocks DNS
 resolution and socket connections, retains the existing strategy
@@ -1558,9 +1594,10 @@ live exploit effectiveness or complete safety against arbitrary inputs.
 
 ### Specialist evidence handoff assurance
 
-All five built-in specialists share the same citation integrity and
-evidence coherence checks. The offline handoff regression instruments
-their empirical-evidence hooks with deny-only synthetic reviewers.
+All built-in specialists share the same citation integrity and evidence
+coherence checks. The offline handoff regression instruments the five
+original specialists' empirical-evidence hooks with deny-only synthetic
+reviewers.
 
 The test verifies that only explicitly cited, coherent records reach
 the reviewer. Uncited observations and observations from unrelated
@@ -1716,7 +1753,10 @@ become specialist evidence tags or execution permissions.
 
 These results describe supplied or stored metadata, not independently
 authenticated HTTP responses or confirmed exploitable vulnerabilities.
-Recognized weakness labels without a registered verification strategy remain denied for active testing. Citations and passive findings do not replace specialist verification requirements.
+Taxonomy-family strategies require category-specific cited evidence and
+accept only empty GET/HEAD observations. Custom categories that pass common
+safety filters require supervisor review; read-only mode denies them.
+Passive findings do not themselves grant execution permission.
 
 Transport-specific and cookie checks require additional observation
 metadata and are not inferred from the current contract.
@@ -2431,15 +2471,13 @@ See [Assessment interchange](docs/ASSESSMENT-INTERCHANGE.md) for protocol decisi
 
 ### Supervised header checks in the main workspace
 
-Run `python main.py` and unlock the local workspace at `http://127.0.0.1:8000/`.
-Select an authorized target that permits HEAD and select a configured model under LLM connection.
-Under Run assessment enter one exact in-scope URL per line, then start the header assessment.
-Request a recommendation and inspect the method and URL. Send authorizes one HEAD request.
-Decline records the decision. The model receives the recorded outcome for its next recommendation.
-Refresh recovers the open session while the server is running. Closing writes report.json beside
-journal.jsonl in the folder shown on screen. Server shutdown closes an unfinished assessment.
-This workflow covers the registered header checks. Live provider availability depends on the
-configured credentials and endpoint.
+Run `py main.py --native` and the local supervised dashboard opens and unlocks automatically.
+Confirm the authorization statement for the exact target URL, choose a safety mode and
+provider, then start the read-only header review. Each proposed HEAD check requires
+operator approval. Pause, resume, stop, and provide plain-language feedback from the
+approval center. Download the completed report as HTML or JSON. Server shutdown closes
+an unfinished assessment. This workflow covers only registered, scoped header checks;
+it does not run active probes, external tools, or custom payloads.
 
 Under Tools and evidence, select sarif for a self-contained SARIF 2.1.0 export.
 The importer records the source digest and each inline result's driver name and

@@ -8,6 +8,7 @@ from html import escape
 import re
 
 from contracts.schemas import EvidenceRecord, validate_proposal_report_metadata
+from gate.taxonomy import classify_weakness
 
 _MAX_ROWS = 100
 _RULES = {"APPROVED", "SYNTAX_REJECTED", "SCOPE_REJECTED", "DUPLICATE_ACTION",
@@ -29,6 +30,62 @@ WSTG_CWE_MAP = {
                        "Resolve paths against an allowlisted root and reject traversal."),
     "OPEN_REDIRECT": ("WSTG-CLNT-04", "CWE-601", "MEDIUM",
                       "Allow only registered redirect destinations."),
+    "NOSQL_INJECTION": ("WSTG-INPV-05.6", "CWE-943", "HIGH",
+                        "Use typed query construction and avoid interpreting user input as query operators."),
+    "COMMAND_INJECTION": ("WSTG-INPV-12", "CWE-78", "CRITICAL",
+                          "Avoid shell invocation; pass validated arguments to safe APIs."),
+    "LDAP_INJECTION": ("WSTG-INPV-06", "CWE-90", "HIGH",
+                       "Escape LDAP filter values and use parameterized directory queries."),
+    "XPATH_INJECTION": ("WSTG-INPV-09", "CWE-643", "HIGH",
+                        "Use parameterized XPath APIs and validate input against a strict schema."),
+    "SSTI": ("WSTG-INPV-18", "CWE-1336", "HIGH",
+             "Use logic-less templates and keep untrusted data out of template expressions."),
+    "XXE": ("WSTG-INPV-07", "CWE-611", "HIGH",
+            "Disable external entity resolution and restrict XML parser capabilities."),
+    "CSRF": ("WSTG-SESS-05", "CWE-352", "HIGH",
+             "Require server-validated anti-CSRF tokens and validate request origin."),
+    "CLICKJACKING": ("WSTG-CLNT-09", "CWE-1021", "MEDIUM",
+                     "Set a restrictive frame-ancestors policy or X-Frame-Options."),
+    "CORS_MISCONFIGURATION": ("WSTG-CLNT-07", "CWE-942", "MEDIUM",
+                              "Allow only explicit trusted origins and avoid credentialed wildcard access."),
+    "BROKEN_FUNCTION_LEVEL_AUTHORIZATION": (
+        "WSTG-APIT-01", "CWE-862", "HIGH",
+        "Enforce authorization checks for every function and role at the server boundary.",
+    ),
+    "PRIVILEGE_ESCALATION": ("WSTG-IDNT-01", "CWE-269", "CRITICAL",
+                             "Apply least privilege and authorize every privileged operation."),
+    "AUTHENTICATION_BYPASS": ("WSTG-ATHN-04", "CWE-287", "CRITICAL",
+                              "Enforce authentication consistently on every protected route."),
+    "SESSION_FIXATION": ("WSTG-SESS-03", "CWE-384", "HIGH",
+                         "Rotate session identifiers after authentication and privilege changes."),
+    "LOCAL_FILE_INCLUSION": ("WSTG-INPV-11.1", "CWE-98", "HIGH",
+                             "Resolve files against an allowlisted root and reject user-controlled paths."),
+    "REMOTE_FILE_INCLUSION": ("WSTG-INPV-11.2", "CWE-98", "CRITICAL",
+                              "Prevent user-controlled remote resource inclusion and restrict outbound access."),
+    "UNRESTRICTED_FILE_UPLOAD": ("WSTG-BUSL-08", "CWE-434", "HIGH",
+                                 "Validate file content and store uploads outside executable paths."),
+    "SSRF": ("WSTG-INPV-19", "CWE-918", "HIGH",
+             "Use destination allowlists and block access to internal and link-local networks."),
+    "INSECURE_DESERIALIZATION": ("WSTG-ERRH-01", "CWE-502", "HIGH",
+                                 "Avoid unsafe deserialization and validate signed, typed data."),
+    "HTTP_REQUEST_SMUGGLING": ("WSTG-INPV-15", "CWE-444", "HIGH",
+                               "Normalize request framing consistently across proxies and application servers."),
+    "INFORMATION_DISCLOSURE": ("WSTG-INFO-05", "CWE-200", "MEDIUM",
+                               "Return generic client errors and keep sensitive diagnostics in protected logs."),
+    "SECURITY_MISCONFIGURATION": ("WSTG-CONF-01", "CWE-16", "MEDIUM",
+                                  "Apply a reviewed secure baseline and remove unnecessary services and defaults."),
+    "WEAK_CRYPTOGRAPHY": ("WSTG-CRYP-04", "CWE-327", "HIGH",
+                          "Use current, vetted cryptographic algorithms and managed key rotation."),
+    "INSECURE_TRANSPORT": ("WSTG-CRYP-03", "CWE-319", "HIGH",
+                           "Require authenticated TLS and protect sensitive data in transit."),
+    "RACE_CONDITION": ("WSTG-BUSL-04", "CWE-362", "HIGH",
+                       "Make state transitions atomic and enforce concurrency-safe invariants."),
+    "BUSINESS_LOGIC_FLAW": ("WSTG-BUSL-01", "CWE-840", "MEDIUM",
+                            "Validate business invariants server-side across all workflow transitions."),
+    "UNCONTROLLED_RESOURCE_CONSUMPTION": (
+        "WSTG-BUSL-05", "CWE-400", "HIGH",
+        "Apply bounded resource limits, quotas, and back-pressure to expensive operations.",
+    ),
 }
 WSTG_VERSION = "4.2"
 
@@ -36,7 +93,13 @@ WSTG_VERSION = "4.2"
 def map_verified_finding(vuln_class):
     """Map a declared/verified class to bounded OWASP WSTG and CWE metadata."""
     key = vuln_class.value if hasattr(vuln_class, "value") else str(vuln_class)
-    return WSTG_CWE_MAP.get(key)
+    try:
+        classification = classify_weakness(key)
+    except ValueError:
+        return None
+    if classification.status != "known":
+        return None
+    return WSTG_CWE_MAP.get(classification.identifier.upper())
 
 
 def build_verified_findings_report(findings, evidence_records, *, target_id=None):
@@ -78,9 +141,18 @@ def build_verified_findings_report(findings, evidence_records, *, target_id=None
         if (
             item.get("wstg_category", wstg_category) != wstg_category
             or item.get("cwe_id", cwe_id) != cwe_id
-            or item.get("severity", severity) != severity
         ):
             raise ValueError("Finding classification does not match the verified mapping")
+        severity = item.get("severity", severity)
+        if type(severity) is not str or severity not in {
+            "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"
+        }:
+            raise ValueError("Invalid verified finding severity")
+        remediation = item.get(
+            "remediation_note", item.get("remediation", remediation)
+        )
+        if type(remediation) is not str or not remediation.strip() or len(remediation) > 2000:
+            raise ValueError("Invalid verified finding remediation")
 
         evidence_ids = item.get("evidence_ids")
         if (
@@ -372,6 +444,61 @@ def build_connected_assessment_package(report, journal_path, catalog=None):
 
 def render_assessment_html(report, *, package=None):
     """Static, escaped local report of a validated journal projection."""
+    if "assessment_overview" not in report:
+        rows = []
+        for finding in report.get("findings", []):
+            rows.append(
+                "<tr>"
+                + "".join(
+                    "<td>" + escape(str(finding.get(key, "Unavailable"))) + "</td>"
+                    for key in (
+                        "finding_id",
+                        "target_id",
+                        "vuln_class",
+                        "wstg_version",
+                        "wstg_category",
+                        "cwe_id",
+                        "severity",
+                        "evidence_ids",
+                        "remediation",
+                    )
+                )
+                + "</tr>"
+            )
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+            "<title>SentinelGate verified findings</title>"
+            "<style>body{font:15px/1.5 system-ui,sans-serif;margin:2rem;color:#14283a}"
+            "table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid #ccc;"
+            "padding:.5rem;text-align:left;overflow-wrap:anywhere;max-width:16rem}th{background:#edf2f7}"
+            ".scroll{overflow:auto}</style></head><body>"
+            "<h1>SentinelGate verified findings</h1>"
+            f"<p>OWASP WSTG {escape(str(report.get('wstg_version', 'Unavailable')))}. "
+            "Only explicitly verified findings linked to observed evidence are included.</p>"
+            f"<p>Findings: {escape(str(report.get('finding_count', 0)))}. "
+            "Execution authorized: no.</p>"
+            "<div class='scroll'><table><thead><tr>"
+            + "".join(
+                "<th>" + escape(label) + "</th>"
+                for label in (
+                    "Finding",
+                    "Target",
+                    "Weakness",
+                    "WSTG",
+                    "WSTG category",
+                    "CWE",
+                    "Severity",
+                    "Evidence IDs",
+                    "Remediation",
+                )
+            )
+            + "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table></div></body></html>\n"
+        )
+
     overview = report["assessment_overview"]
 
     def cell(value):
