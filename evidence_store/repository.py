@@ -6,7 +6,7 @@ from enum import Enum
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 from html.parser import HTMLParser
 
@@ -164,6 +164,7 @@ class EvidenceRepository:
         self,
         storage_dir: Optional[str] = None,
         session_label: Optional[str] = None,
+        secret_provider: Optional[Callable[[], tuple[str, ...]]] = None,
     ) -> None:
         # The storage directory is configurable, but a writable local path is the default in development.
         resolved_dir = storage_dir or os.getenv("AUDIT_LOG_DIR", "audit_logs")
@@ -187,6 +188,7 @@ class EvidenceRepository:
         self.storage_dir = self._base_dir
         self._records: Dict[str, EvidenceRecord] = {}
         self._counter: int = 0
+        self.set_secret_provider(secret_provider)
 
         if self._explicit_custom_dir:
             os.makedirs(self.storage_dir, exist_ok=True)
@@ -194,6 +196,56 @@ class EvidenceRepository:
         # Test runs should have a directory ready even if no request gets executed.
         elif os.getenv("PYTEST_CURRENT_TEST"):
             self._ensure_session_dir()
+
+    def set_secret_provider(
+        self, secret_provider: Optional[Callable[[], tuple[str, ...]]]
+    ) -> None:
+        if secret_provider is not None and not callable(secret_provider):
+            raise ValueError("Secret provider must be callable")
+        self._secret_provider = secret_provider
+
+    def _secret_values(self) -> tuple[str, ...]:
+        secret_provider = getattr(self, "_secret_provider", None)
+        if secret_provider is None:
+            return ()
+        values = secret_provider()
+        if type(values) not in (tuple, list) or any(
+            type(value) is not str for value in values
+        ):
+            raise ValueError("Secret provider returned invalid values")
+        return tuple(value for value in values if value)
+
+    def _sanitize_persisted_evidence(self, serialized: Dict[str, Any]) -> Dict[str, Any]:
+        secrets = self._secret_values()
+        execution = serialized.get("execution_result")
+        if isinstance(execution, dict):
+            for key in ("response_data", "error"):
+                value = execution.get(key)
+                if isinstance(value, str) and any(secret in value for secret in secrets):
+                    execution[key] = sanitize_external_observation(
+                        value, secrets=secrets
+                    )
+        response_snippet = serialized.get("response_snippet")
+        if (
+            isinstance(response_snippet, str)
+            and any(secret in response_snippet for secret in secrets)
+        ):
+            serialized["response_snippet"] = sanitize_external_observation(
+                response_snippet, max_chars=1200, secrets=secrets
+            )
+
+        def redact(value: Any) -> Any:
+            if isinstance(value, str):
+                for secret in secrets:
+                    value = value.replace(secret, "[REDACTED]")
+                return value
+            if isinstance(value, dict):
+                return {key: redact(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            return value
+
+        return redact(serialized)
 
     def _build_subfolder_name(self, context_key: str) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -356,22 +408,20 @@ class EvidenceRepository:
     def _dict_to_evidence_record(
         data: Dict[str, Any]
     ) -> Optional[EvidenceRecord]:
-        """Only explicitly HTTP-observed execution events can be rehydrated.
-
-        EXECUTED alone never proves that an HTTP response existed.
-        Fixtures, replay data and unverified records are audit-only.
-        """
+        """Rehydrate executed HTTP and supervised tool/script/proxy observations."""
         if (
             not isinstance(data, dict)
             or data.get("status") != "EXECUTED"
         ):
             return None
 
-        if (
-            data.get("observed_http_response") is not True
-            or data.get("evidence_provenance")
-                != "HTTP_RESPONSE"
-        ):
+        provenance = data.get("evidence_provenance")
+        allowed_provenance = {
+            "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
+        }
+        if provenance not in allowed_provenance:
+            return None
+        if provenance == "HTTP_RESPONSE" and data.get("observed_http_response") is not True:
             return None
 
         execution = data.get("execution_result")
@@ -380,11 +430,9 @@ class EvidenceRepository:
             return None
 
         code = execution.get("status_code")
-
-        if (
-            type(code) is not int
-            or not 100 <= code <= 599
-        ):
+        if type(code) is not int:
+            code = 200 if provenance != "HTTP_RESPONSE" else 0
+        if provenance == "HTTP_RESPONSE" and not 100 <= code <= 599:
             return None
 
         if (
@@ -421,18 +469,10 @@ class EvidenceRepository:
                 )
             )
             or not isinstance(endpoint, str)
-            or not endpoint.startswith("/")
+            or not endpoint
             or endpoint.startswith("//")
             or not isinstance(method, str)
-            or method not in {
-                "GET",
-                "POST",
-                "PUT",
-                "PATCH",
-                "DELETE",
-                "HEAD",
-                "OPTIONS",
-            }
+            or not method
         ):
             return None
 
@@ -480,7 +520,12 @@ class EvidenceRepository:
         else:
             timestamp = ""
 
-        body = execution.get("response_data") or ""
+        body = (
+            execution.get("response_data")
+            or execution.get("stdout")
+            or execution.get("output")
+            or (json.dumps(execution, ensure_ascii=False) if isinstance(execution, dict) else "")
+        )
 
         return EvidenceRecord(
             evidence_id=evidence_id,
@@ -539,10 +584,13 @@ class EvidenceRepository:
 
     def save_http_observation(self, event: Dict[str, Any]) -> str:
         """Trusted runtime entry point; reject malformed observations before writing."""
-        if self._dict_to_evidence_record(event) is None:
+        serialized = self._sanitize_persisted_evidence(
+            _to_serializable(dict(event))
+        )
+        if self._dict_to_evidence_record(serialized) is None:
             raise ValueError("Invalid HTTP observation")
 
-        return self.save_evidence(event)
+        return self.save_evidence(serialized)
 
 
 
@@ -564,7 +612,9 @@ class EvidenceRepository:
         from uuid import uuid4
 
         if isinstance(evidence, EvidenceRecord):
-            serialized = _to_serializable(evidence)
+            serialized = self._sanitize_persisted_evidence(
+                _to_serializable(evidence)
+            )
             serialized.update(
                 status="RECORD",
                 observed_http_response=False,
@@ -572,7 +622,9 @@ class EvidenceRepository:
             )
             candidate = None
         else:
-            serialized = _to_serializable(dict(evidence))
+            serialized = self._sanitize_persisted_evidence(
+                _to_serializable(dict(evidence))
+            )
 
             if "timestamp" not in serialized:
                 serialized["timestamp"] = (
@@ -730,6 +782,7 @@ class EvidenceRepository:
             rationale = sanitize_external_observation(
                 proposal.get("reasoning_note") or proposal.get("rationale") or "",
                 max_chars=500,
+                secrets=self._secret_values(),
             )
             if status == "AWAITING_APPROVAL":
                 pending.append({
@@ -738,6 +791,7 @@ class EvidenceRepository:
                     "guidance": sanitize_external_observation(
                         event.get("reason") or event.get("gate_reason") or "",
                         max_chars=300,
+                        secrets=self._secret_values(),
                     ),
                 })
             elif status in {"REJECTED", "SUPERVISOR_REJECTED"}:
@@ -747,6 +801,7 @@ class EvidenceRepository:
                     "guidance": sanitize_external_observation(
                         event.get("supervisor_reason") or event.get("reason") or "",
                         max_chars=500,
+                        secrets=self._secret_values(),
                     ),
                 })
             elif status in {"EXECUTED", "EXECUTION_FAILED"}:
@@ -771,7 +826,7 @@ class EvidenceRepository:
                     "method": str(event.get("http_method") or "")[:16],
                     "evidence_id": str(event.get("evidence_id") or "")[:32],
                     "observation": sanitize_external_observation(
-                        output, max_chars=650
+                        output, max_chars=650, secrets=self._secret_values()
                     ),
                 })
             if (
@@ -804,10 +859,12 @@ class EvidenceRepository:
                     "rationale": sanitize_external_observation(
                         proposal.get("reasoning_note") or proposal.get("rationale") or "",
                         max_chars=500,
+                        secrets=self._secret_values(),
                     ),
                     "guidance": sanitize_external_observation(
                         item.get("gate_reason") or "",
                         max_chars=300,
+                        secrets=self._secret_values(),
                     ),
                 })
             for item in supervisor_snapshot.get("history", []):
@@ -818,6 +875,7 @@ class EvidenceRepository:
                         "guidance": sanitize_external_observation(
                             item.get("reason") or "",
                             max_chars=500,
+                            secrets=self._secret_values(),
                         ),
                     })
 

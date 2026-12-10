@@ -208,6 +208,7 @@ _EXTERNAL_ALIASES = {
     ),
     "reasoning_note": ("reasoning_note", "rationale", "reasoning"),
     "param_location": ("param_location", "payload_location"),
+    "auth_role": ("auth_role",),
     "target_id": ("target_id",),
     "execution_type": ("execution_type", "execution_kind", "adapter"),
     "tool_manifest": ("tool_manifest", "manifest"),
@@ -1358,6 +1359,7 @@ class ActionProposal:
         script_language: Optional[str] = None,
         targets: Optional[List[str]] = None,
         timeout_seconds: Optional[float] = None,
+        auth_role: str = "anonymous",
     ):
         # Older callers use action_id/target_endpoint, while newer ones use proposal_id/target_url. Accept both.
         resolved_id = proposal_id or action_id or "prop-000"
@@ -1365,6 +1367,14 @@ class ActionProposal:
         resolved_method = (http_method or method or "GET").upper().strip()
         resolved_param = parameter if parameter else (target_parameter or "")
         resolved_note = reasoning_note if reasoning_note else (rationale or "")
+        if type(auth_role) is not str or re.fullmatch(
+            r"[A-Za-z0-9._-]{1,64}", auth_role
+        ) is None:
+            raise ProposalInputError(
+                "INVALID_AUTH_ROLE",
+                "auth_role",
+                "Expected a safe authentication role name.",
+            )
 
         raw_vuln = vulnerability_class if vulnerability_class is not None else vuln_class
         if raw_vuln is None:
@@ -1449,6 +1459,7 @@ class ActionProposal:
         object.__setattr__(self, "param_location", resolved_loc)
         object.__setattr__(self, "param_location_valid", location_valid)
         object.__setattr__(self, "target_id", (str(target_id).strip() or None) if target_id else None)
+        object.__setattr__(self, "auth_role", auth_role)
         object.__setattr__(self, "schema_version", SCHEMA_VERSION)
 
         kind = execution_kind or execution_type or "http"
@@ -1596,6 +1607,8 @@ class ActionProposal:
             "parameter": self.parameter,
             "payload": self.payload,
         }
+        if self.auth_role != "anonymous":
+            canonical_fields["auth_role"] = self.auth_role
         if self.execution_kind != "http":
             canonical_fields.update({
                 "execution_kind": self.execution_kind,
@@ -1626,6 +1639,8 @@ class ActionProposal:
             "target_id": self.target_id,
             "schema_version": self.schema_version,
         }
+        if self.auth_role != "anonymous":
+            data["auth_role"] = self.auth_role
         if self.execution_kind != "http":
             data.update({
                 "execution_type": self.execution_kind,
@@ -1669,6 +1684,7 @@ class ActionProposal:
             param_location=data.get("param_location", ParamLocation.QUERY),
             vulnerability_class=data.get("vulnerability_class"),
             target_id=data.get("target_id"),
+            auth_role=data.get("auth_role", "anonymous"),
             execution_type=data.get("execution_type") or data.get("execution_kind") or "http",
             execution_kind=data.get("execution_kind"),
             tool_manifest=data.get("tool_manifest"),
@@ -1709,7 +1725,7 @@ class ActionProposal:
         if "payload" in normalized and type(normalized["payload"]) not in (str, dict):
             raise ProposalInputError("INVALID_FIELD_TYPE", "payload",
                                      "Expected a string or JSON object.")
-        for field in ("proposal_id", "http_method", "parameter",
+        for field in ("proposal_id", "http_method", "parameter", "auth_role",
                       "reasoning_note", "target_id", "vuln_id", "vuln_class"):
             value = normalized.get(field)
             if value is not None and not isinstance(value, str):
