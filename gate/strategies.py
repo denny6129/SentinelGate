@@ -326,16 +326,37 @@ class StrategyRegistry:
         return decorator
 
     @classmethod
-    def get_strategy(cls, key) -> VerificationStrategy:
+    def _resolve_plugin_id(cls, key) -> str:
+        from gate.taxonomy import classify_weakness
+
         if isinstance(key, VulnClass):
-            plugin_id = key.value.lower() if key != VulnClass.NONE else "none"
+            raw_key = key.value
         else:
-            normalized = normalize_vuln_class(key)
-            plugin_id = (
-                normalized.value.lower()
-                if normalized != VulnClass.NONE
-                else str(key).strip().lower()
-            )
+            raw_key = key
+
+        is_cwe_reference = (
+            type(raw_key) is str
+            and re.fullmatch(r"CWE[ _-]?[0-9]+", raw_key.strip(), re.IGNORECASE)
+        )
+        if is_cwe_reference:
+            classification = None
+        else:
+            try:
+                classification = classify_weakness(raw_key)
+            except ValueError:
+                classification = None
+
+        if classification is not None and classification.status == "known":
+            return classification.identifier
+
+        normalized = normalize_vuln_class(key)
+        if normalized != VulnClass.NONE:
+            return normalized.value.lower()
+        return str(raw_key).strip().lower()
+
+    @classmethod
+    def get_strategy(cls, key) -> VerificationStrategy:
+        plugin_id = cls._resolve_plugin_id(key)
 
         # An unknown label never becomes an implicit generic-allow strategy.
         strat = cls._strategies.get(plugin_id)
@@ -585,3 +606,78 @@ class OpenRedirectVerificationStrategy(VerificationStrategy):
         if not self._REDIRECT_SYNTAX.search(self._build_payload_surface(proposal)):
             return False, f"Open Redirect rejected: '{proposal.payload}' is not a redirect URL."
         return True, "Redirect URL syntax ok."
+
+
+class TaxonomyFamilyVerificationStrategy(VerificationStrategy):
+    """Validate a previously observed category without sending an active test."""
+
+    family = ""
+
+    def _check_empirical_evidence(self, proposal, coherent_records):
+        target_ids = {record.target_id for record in coherent_records}
+        if len(target_ids) != 1 or (
+            proposal.target_id is not None and target_ids != {proposal.target_id}
+        ):
+            return False, "Evidence rejected: citations must belong to one matching target."
+
+        required_tag = f"WEAKNESS_OBSERVED:{self.plugin_id.upper()}"
+        for record in coherent_records:
+            if required_tag in record.all_tags():
+                return True, (
+                    f"{self.plugin_id} observation confirmed by "
+                    f"{record.evidence_id} on the cited target."
+                )
+        return False, (
+            f"{self.plugin_id} rejected: cited evidence lacks {required_tag}."
+        )
+
+    def _check_payload_semantics(self, proposal):
+        parsed = urlparse(proposal.target_url or "")
+        if (
+            proposal.http_method not in {"GET", "HEAD"}
+            or proposal.parameter
+            or proposal.payload
+            or proposal.raw_payload
+            or parsed.query
+        ):
+            return False, (
+                "Taxonomy family checks accept only empty GET/HEAD observations; "
+                "active inputs require human-led review."
+            )
+        return True, "Empty GET/HEAD observation is permitted for review."
+
+
+def _register_taxonomy_family_strategies():
+    from gate.taxonomy import describe_capabilities
+
+    legacy_ids = {
+        "sqli",
+        "xss",
+        "idor",
+        "path_traversal",
+        "open_redirect",
+    }
+    categories = describe_capabilities(())["categories"]
+
+    for category in categories:
+        plugin_id = category["identifier"]
+        if plugin_id in legacy_ids:
+            continue
+
+        strategy_cls = type(
+            "".join(part.title() for part in plugin_id.split("_"))
+            + "FamilyVerificationStrategy",
+            (TaxonomyFamilyVerificationStrategy,),
+            {
+                "plugin_id": plugin_id,
+                "cwe_ids": tuple(category["cwe_ids"]),
+                "required_evidence_tags": frozenset({
+                    f"WEAKNESS_OBSERVED:{plugin_id.upper()}",
+                }),
+                "family": category["family"],
+            },
+        )
+        StrategyRegistry.register(plugin_id)(strategy_cls)
+
+
+_register_taxonomy_family_strategies()

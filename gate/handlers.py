@@ -26,7 +26,6 @@ from contracts.schemas import (
 from gate.strategies import (
     StrategyRegistry,
     VerificationStrategy,
-    verify_generic_exploit,
 )
 
 
@@ -437,8 +436,12 @@ class VulnerabilityStrategyFilter(GateFilterHandler):
             ]
             return strategy.verify_prerequisites(prop, cited_records)
 
-        # Unknown exploit categories fail closed until a strategy is registered.
-        return verify_generic_exploit(prop, [])
+        # Custom categories may reach the supervisor, but never receive a
+        # strategy-based execution approval.
+        return True, (
+            f"Custom category '{prop.vuln_id}' passed common safety filters; "
+            "supervisor review is required."
+        )
 
 
 _GATE_FILTER_TYPES = (
@@ -616,8 +619,13 @@ class VerificationGatePipeline:
         verdict = self._head_filter.handle(envelope, self._observers)
 
         decision = GateDecision.DENY if not verdict.approved else GateDecision.AUTO_APPROVE
+        decision_reason = verdict.reason
 
         if verdict.approved:
+            is_custom_exploit = (
+                proposal.action_type == ActionType.EXPLOIT
+                and not StrategyRegistry.has_strategy(proposal.vuln_id)
+            )
             method = proposal.http_method.upper()
             is_passive_recon = (
                 proposal.action_type == ActionType.RECON
@@ -632,7 +640,26 @@ class VerificationGatePipeline:
             if getattr(proposal, "execution_kind", "http") != "http":
                 is_passive_recon = False
 
-            if self.config.policy_mode == GatePolicyMode.DOUBLE_CHECK_ALL.value:
+            if (self.config.policy_mode == GatePolicyMode.READ_ONLY.value
+                    and is_custom_exploit):
+                verdict = GateVerdict(
+                    approved=False,
+                    reason="Read-only policy denies unregistered custom security checks.",
+                    proposal_id=proposal.proposal_id,
+                    failed_stage="PolicyMode",
+                    filter_traces=verdict.filter_traces,
+                    risk_score=verdict.risk_score,
+                    decision=GateDecision.DENY,
+                )
+                decision = GateDecision.DENY
+                decision_reason = verdict.reason
+            elif is_custom_exploit:
+                decision = GateDecision.REQUIRE_APPROVAL
+                decision_reason = (
+                    "Custom category passed common safety filters and requires "
+                    "supervisor review."
+                )
+            elif self.config.policy_mode == GatePolicyMode.DOUBLE_CHECK_ALL.value:
                 decision = GateDecision.REQUIRE_APPROVAL
             elif (self.config.policy_mode == GatePolicyMode.READ_ONLY.value
                     and not is_read_only_observation):
@@ -646,6 +673,7 @@ class VerificationGatePipeline:
                     decision=GateDecision.DENY,
                 )
                 decision = GateDecision.DENY
+                decision_reason = verdict.reason
             elif not is_passive_recon:
                 decision = GateDecision.REQUIRE_APPROVAL
 
@@ -664,7 +692,7 @@ class VerificationGatePipeline:
 
         verdict = GateVerdict(
             approved=verdict.approved,
-            reason=verdict.reason,
+            reason=decision_reason,
             proposal_id=verdict.proposal_id,
             failed_stage=verdict.failed_stage,
             filter_traces=verdict.filter_traces,

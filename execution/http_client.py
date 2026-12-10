@@ -1,5 +1,7 @@
 """Profile-scoped HTTP execution with independent, pluggable response tag extractors."""
 import re
+import json
+import threading
 import time
 from abc import ABC, abstractmethod
 from http.cookies import SimpleCookie
@@ -166,6 +168,41 @@ class RedirectTagExtractor(TagExtractor):
         return []
 
 
+class ServerErrorTagExtractor(TagExtractor):
+    name = "server_error_5xx"
+
+    def extract(self, status_code, body, headers, endpoint, payload_values, response_length):
+        if 500 <= status_code <= 599:
+            return [FindingTag.SERVER_ERROR_5XX]
+        return []
+
+
+class AuthBoundaryTagExtractor(TagExtractor):
+    name = "auth_boundary"
+
+    _SENSITIVE_PATH = re.compile(r"^/(?:admin|internal|account|profile)(?:/|$)", re.IGNORECASE)
+
+    def extract(
+        self, status_code, body, headers, endpoint, payload_values, response_length
+    ):
+        return self.extract_for_role(
+            status_code, body, headers, endpoint, payload_values, response_length,
+            auth_role="anonymous",
+        )
+
+    def extract_for_role(
+        self, status_code, body, headers, endpoint, payload_values, response_length,
+        *, auth_role,
+    ):
+        path = urlparse(endpoint).path
+        if self._SENSITIVE_PATH.match(path) and (
+            (status_code == 200 and auth_role.casefold() != "admin")
+            or status_code in {401, 403}
+        ):
+            return [FindingTag.AUTH_BYPASS_INDICATOR]
+        return []
+
+
 class FindingTagExtractorRegistry:
     def __init__(self):
         self._extractors: List[TagExtractor] = []
@@ -184,6 +221,7 @@ class FindingTagExtractorRegistry:
         endpoint: str,
         payload_values: List[str],
         response_length: int,
+        auth_role: str = "anonymous",
     ) -> List[FindingTag]:
         tags: List[FindingTag] = []
         seen = set()
@@ -191,7 +229,17 @@ class FindingTagExtractorRegistry:
         for ex in self._extractors:
             if not ex.matches_profile(profile):
                 continue
-            for tag in ex.extract(status_code, body, headers, endpoint, payload_values, response_length):
+            if isinstance(ex, AuthBoundaryTagExtractor):
+                extracted = ex.extract_for_role(
+                    status_code, body, headers, endpoint, payload_values,
+                    response_length, auth_role=auth_role,
+                )
+            else:
+                extracted = ex.extract(
+                    status_code, body, headers, endpoint, payload_values,
+                    response_length,
+                )
+            for tag in extracted:
                 # Different extractors can notice the same issue. Keep one copy of each tag.
                 if tag not in seen:
                     seen.add(tag)
@@ -209,6 +257,8 @@ def _default_registry() -> FindingTagExtractorRegistry:
     registry.register(ObjectIdTagExtractor())
     registry.register(DirectoryListingTagExtractor())
     registry.register(RedirectTagExtractor())
+    registry.register(ServerErrorTagExtractor())
+    registry.register(AuthBoundaryTagExtractor())
     return registry
 
 
@@ -433,6 +483,12 @@ class SessionAuthVault:
     def _normalize_role(cls, config: Dict[str, Any]) -> Dict[str, Any]:
         if type(config) is not dict:
             raise ValueError("Role configuration must be a mapping")
+        allowed_fields = {
+            "headers", "cookies", "bearer_token", "jwt_token", "csrf_token",
+            "csrf_header_name", "csrf_cookie_names",
+        }
+        if set(config) - allowed_fields:
+            raise ValueError("Unsupported role authentication field")
         headers = config.get("headers", {})
         cookies = config.get("cookies", {})
         if type(headers) is not dict or type(cookies) is not dict:
@@ -530,6 +586,7 @@ class SessionAuthVault:
         role = self._roles[self._active_role]
         response_headers = getattr(response, "headers", {}) or {}
         csrf_token = ""
+        json_token = ""
         for name, value in response_headers.items():
             lower_name = name.lower()
             if (
@@ -566,6 +623,24 @@ class SessionAuthVault:
 
         body = getattr(response, "text", "")
         if isinstance(body, str):
+            try:
+                payload = json.loads(body)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                candidates = [payload]
+                for container_name in ("authentication", "data"):
+                    container = payload.get(container_name)
+                    if isinstance(container, dict):
+                        candidates.append(container)
+                for candidate in candidates:
+                    for key in ("token", "access_token", "id_token", "jwt"):
+                        value = candidate.get(key)
+                        if isinstance(value, str) and value and len(value) <= 8192:
+                            json_token = value
+                            break
+                    if json_token:
+                        break
             token_match = re.search(
                 r"""["'](?:csrfToken|csrf_token|xsrfToken|_csrf)["']\s*:\s*["']([^"'<>]{1,2048})["']""",
                 body,
@@ -589,24 +664,35 @@ class SessionAuthVault:
                         csrf_token = attrs.get("content") or attrs.get("value") or ""
                         if csrf_token:
                             break
+        if json_token and not role["bearer_token"]:
+            role["bearer_token"] = json_token
         if csrf_token and not any(char in csrf_token for char in "\r\n\0"):
             role["csrf_token"] = csrf_token
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return unique registered credentials for safe evidence handling."""
+        secrets = set()
+        for role in self._roles.values():
+            secrets.update(role["cookies"].values())
+            secrets.update(role["headers"].values())
+            secrets.update(
+                (role["bearer_token"], role["jwt_token"], role["csrf_token"])
+            )
+        return tuple(sorted(
+            (value for value in secrets if isinstance(value, str) and value),
+            key=len,
+            reverse=True,
+        ))
+
+    @property
+    def available_roles(self) -> tuple[str, ...]:
+        """Return registered role names without exposing their credentials."""
+        return tuple(self._roles)
 
     def redact(self, value: str) -> str:
         if not isinstance(value, str):
             return value
-        secrets = []
-        for role in self._roles.values():
-            secrets.extend(role["cookies"].values())
-            secrets.extend(role["headers"].values())
-            secrets.extend(
-                (role["bearer_token"], role["jwt_token"], role["csrf_token"])
-            )
-        for secret in sorted(
-            {item for item in secrets if isinstance(item, str) and item},
-            key=len,
-            reverse=True,
-        ):
+        for secret in self.secret_values():
             value = value.replace(secret, "[REDACTED]")
         return value
 
@@ -668,6 +754,8 @@ class HTTPClient:
         "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
         "x-original-url", "x-rewrite-url", "upgrade", "te", "trailer",
     })
+    _rate_limit_lock = threading.Lock()
+    _next_request_times: Dict[tuple[str, str, int], float] = {}
 
     def __init__(
         self,
@@ -676,6 +764,7 @@ class HTTPClient:
         session: Optional[requests.Session] = None,
         profile: Optional[TargetProfile] = None,
         auth_vault: Optional[SessionAuthVault] = None,
+        min_request_interval_seconds: float = 0.0,
     ) -> None:
         self.profile = profile or resolve_profile()
         self.target_base_url = (target_base_url or self.profile.base_url).rstrip("/")
@@ -686,7 +775,14 @@ class HTTPClient:
         if not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds < float("inf"):
             raise ValueError("Executor timeout must be a positive finite number")
 
+        if (
+            type(min_request_interval_seconds) not in (int, float)
+            or not 0 <= min_request_interval_seconds < float("inf")
+        ):
+            raise ValueError("Request interval must be a non-negative finite number")
+
         self.timeout_seconds = timeout_seconds
+        self.min_request_interval_seconds = float(min_request_interval_seconds)
         self._session = session if session is not None else requests.Session()
         self.auth_vault = auth_vault or SessionAuthVault()
         if not isinstance(self.auth_vault, SessionAuthVault):
@@ -710,6 +806,18 @@ class HTTPClient:
         self._session.headers.update({"User-Agent": "SentinelGate-Executor/1.0"})
         self._extractor_registry = _default_registry()
         self._execution_boundary = None
+
+    @classmethod
+    def _wait_for_origin_slot(cls, origin: str, interval: float) -> None:
+        if interval <= 0:
+            return
+        with cls._rate_limit_lock:
+            now = time.monotonic()
+            next_request = cls._next_request_times.get(origin, now)
+            delay = max(0.0, next_request - now)
+            cls._next_request_times[origin] = max(now, next_request) + interval
+        if delay:
+            time.sleep(delay)
 
     def set_auth_role(self, role_name: str) -> None:
         """Select a registered identity without copying its credentials to the caller."""
@@ -795,6 +903,7 @@ class HTTPClient:
         payload_values: List[str],
         headers: Optional[Dict[str, str]] = None,
         response_length: int = 0,
+        auth_role: str = "anonymous",
     ) -> List[FindingTag]:
         """Expose standalone tag extraction for tests and API previews."""
         body = response_body or ""
@@ -807,6 +916,7 @@ class HTTPClient:
             endpoint=endpoint,
             payload_values=payload_values,
             response_length=response_length or len(body),
+            auth_role=auth_role,
         )
 
     def send_request(
@@ -819,6 +929,7 @@ class HTTPClient:
         *,
         authorization: Optional[str] = None,
         proposal_id: Optional[str] = None,
+        auth_role: Optional[str] = None,
     ) -> Dict[str, Any]:
         boundary = self._execution_boundary
 
@@ -932,6 +1043,8 @@ class HTTPClient:
         else:
             request_kwargs["params"] = payload_dict or None
 
+        if auth_role is not None:
+            self.auth_vault.set_role(auth_role)
         auth_headers, auth_cookies = self.auth_vault.request_auth()
         if auth_headers:
             request_kwargs["headers"] = {
@@ -964,6 +1077,16 @@ class HTTPClient:
             if getattr(self._session, "verify", True) is False:
                 raise ValueError("Executor TLS verification cannot be disabled")
 
+        target = urlsplit(url)
+        default_port = 443 if target.scheme.lower() == "https" else 80
+        hostname = (target.hostname or "").lower().rstrip(".")
+        try:
+            hostname = ipaddress.ip_address(hostname).compressed
+        except ValueError:
+            pass
+        origin = (target.scheme.lower(), hostname, target.port or default_port)
+        self._wait_for_origin_slot(origin, self.min_request_interval_seconds)
+
         start_perf = time.perf_counter()
 
         try:
@@ -989,6 +1112,7 @@ class HTTPClient:
                 endpoint=url,
                 payload_values=payload_values,
                 response_length=len(body),
+                auth_role=self.auth_vault.active_role,
             )
 
             return {

@@ -38,10 +38,12 @@ class ToolRunner:
         self,
         profile: Optional[TargetProfile] = None,
         *,
+        registry: Optional[Any] = None,
         subprocess_runner=None,
         container_runner=None,
     ) -> None:
         self.profile = profile
+        self.registry = registry
         self.subprocess_runner = subprocess_runner or subprocess.run
         self.container_runner = container_runner
 
