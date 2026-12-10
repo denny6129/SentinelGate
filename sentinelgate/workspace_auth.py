@@ -18,9 +18,13 @@ class WorkspaceAuthentication:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
+            login_request = (
+                path == "/api/v1/supervisor/auth/login"
+                and scope["method"] == "POST"
+            )
             protected = (path == "/ready" or path.startswith("/api/")) and path not in (
                 "/api/v1/workspace/capability", "/api/v1/connected/capability")
-            if protected:
+            if protected and not login_request:
                 headers = Request(scope).headers
                 values = headers.getlist("x-sg-connected-token")
                 allowed = (len(values) == 1 and values[0].isascii()

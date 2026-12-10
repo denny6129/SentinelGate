@@ -1,4 +1,4 @@
-"""Launch the installed decision-only API; the lab console stays opt-in."""
+"""Launch the authenticated local workspace for human-supervised assessments."""
 
 import argparse
 import importlib.util
@@ -8,6 +8,8 @@ import subprocess
 import threading
 import webbrowser
 from pathlib import Path
+
+from sentinelgate.branding import LOGO_SVG
 
 
 def _desktop_workspace():
@@ -68,6 +70,8 @@ def _desktop_ready(port, token, *, open_browser, copy_token):
             print("Clipboard unavailable; use the token printed in the terminal.", flush=True)
     if open_browser:
         url = f"http://127.0.0.1:{port}/"
+        if token:
+            url += "#token=" + token
         try:
             if webbrowser.open(url):
                 return
@@ -194,6 +198,8 @@ def main(argv=None):
         broker.workspace_login = True
         mount_connected_jobs(app, broker, supervised_headers=args.supervised_headers)
         token = broker.token
+        if args.supervised_headers:
+            app.state.supervised_landing = True
         if providers:
             print("Connected-model controls enabled.", flush=True)
         else:
@@ -212,6 +218,33 @@ def main(argv=None):
     if args.managed_backend_status:
         from sentinelgate.workbench import mount_managed_backend_status
         mount_managed_backend_status(app)
+    if args.supervised_headers:
+        def supervised_landing(request):
+            return fastapi.responses.HTMLResponse(
+                (Path(__file__).parent / "assets" / "supervised.html").read_text(
+                    encoding="utf-8"
+                ).replace("__SG_LOGO__", LOGO_SVG),
+                headers={
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Content-Security-Policy": (
+                        "default-src 'none'; script-src 'unsafe-inline'; "
+                        "style-src 'unsafe-inline'; connect-src 'self'; "
+                        "base-uri 'none'; frame-ancestors 'none'"
+                    ),
+                },
+            )
+
+        app.add_route("/", supervised_landing, methods=["GET"])
+        landing_route = app.router.routes.pop()
+        root_index = next(
+            (index for index, route in enumerate(app.router.routes)
+             if getattr(route, "path", None) == "/"),
+            0,
+        )
+        app.router.routes.insert(root_index, landing_route)
     if args.open_browser or args.copy_token:
         # Uvicorn sets started only after binding the listening socket. Never
         # open a browser (or copy a token) for a failed or conflicting launch.

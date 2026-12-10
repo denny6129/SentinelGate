@@ -1,8 +1,8 @@
-# Direct execution opens the independent local workspace. Importing main:app
-# (including Docker and tests) keeps the existing API startup path unchanged.
+# Direct execution opens the authenticated local dashboard. Importing main:app
+# keeps the ASGI startup path unchanged.
 if __name__ == "__main__":
-    from sentinelgate.service import launch_desktop
-    raise SystemExit(launch_desktop())
+    from sentinelgate.launcher import main as launch
+    raise SystemExit(launch())
 
 import json
 import os
@@ -867,7 +867,24 @@ def health_check() -> Dict[str, Any]:
 
 
 @app.get("/", response_class=HTMLResponse)
-def serve_gui_dashboard() -> str:
+def serve_gui_dashboard():
+    if getattr(app.state, "supervised_landing", False):
+        return HTMLResponse(
+            (ROOT_DIR / "sentinelgate" / "assets" / "supervised.html").read_text(
+                encoding="utf-8"
+            ).replace("__SG_LOGO__", LOGO_SVG),
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": (
+                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; connect-src 'self'; "
+                    "base-uri 'none'; frame-ancestors 'none'"
+                ),
+            },
+        )
     return _GUI_HTML
 
 

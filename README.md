@@ -15,45 +15,41 @@ For installation, an end-to-end decision-only assessment, report export, and
 the boundary between assessment and managed execution, see the
 [release candidate quickstart](docs/QUICKSTART.md).
 
-## Quick Docker lab launch
+## Single local dashboard
 
-Install and start Docker Desktop, then run `py main.py` from the repository root.
-The launcher builds and starts the SentinelGate core and Juice Shop target,
-waits for both health checks, and opens `http://127.0.0.1:8000/`.
-The target is available to the host browser only at `http://127.0.0.1:3000`;
-it is not exposed to the LAN. Stop the lab with `py main.py --stop`.
-The runtime configuration volume is retained when stopping.
+After installing requirements (`python -m pip install -r requirements.txt`), run
+`py main.py` (or `python main.py`). This starts the authenticated SentinelGate
+dashboard on `http://127.0.0.1:8000/` and opens it in your browser. The legacy
+console is no longer the default website. The dashboard includes Docker target
+controls, target registration and opening, the Ollama connection check, and the
+human approval workflow.
+If port 8000 is already occupied, the launcher selects an available local port
+from 8001 through 8010 and prints the URL.
 
-## Native supervised desktop launch
-
-After installing the requirements once (`python -m pip install -r requirements.txt`),
-run `py main.py --native` (or `python main.py --native`). The authenticated local
-workspace starts on `http://127.0.0.1:8000/` with the supervised dashboard as the
-landing page and opens the default browser only after the listener has started.
-The short-lived session token is passed in the URL fragment and removed from the
-address bar after the dashboard unlocks; URL fragments are not sent in HTTP
-requests. On Windows the token is also copied to the clipboard when possible.
-Clipboard history and sync may retain copied values, so use `--no-clipboard` on
-shared devices. The terminal prints the token as a fallback.
+The assessment gate runs as the local host process; the intentionally vulnerable
+Juice Shop target runs in Docker and is published only on host loopback at
+`http://127.0.0.1:3000`. Sign in with the short-lived session token printed in
+the terminal (and copied to the clipboard on Windows when possible). Clipboard
+history and sync may retain copied values; use `--no-clipboard` on shared devices.
+The dashboard's **Check Docker** and **Start Juice Shop** buttons verify Docker
+Desktop and start only the target container. The target-open link appears after
+the target is healthy. **Test AI Connection** checks the selected provider without
+starting an assessment or contacting the target.
 
 The default Windows workspace is `%LOCALAPPDATA%/SentinelGate/Workspace` (an
 existing `Phase21Workspace` is reused). Other systems use
 `~/.local/share/SentinelGate/Workspace`. The launcher creates the provider,
 profile and audit directories. It never supplies a default API key or authorizes
-a website. On the first launch, enter a target URL and confirm that you are
-authorized to review it. The dashboard creates an exact-origin profile pinned
-to the resolved IP address or addresses and only permits its registered,
-read-only HEAD check. After registration, use **Open registered website in a new
-tab** to view the target separately while keeping the dashboard open. The local
-Ollama and cloud-provider settings can be checked
-from the dashboard without returning credentials. Save a reviewed provider
-JSON from LLM connections in the printed `providers/` directory, set its credential
-in the private `.env` next to `main.py` or in your environment, then restart.
-Existing provider configurations load automatically. Use `--workspace PATH`,
-`--port PORT`, `--no-browser` or `--no-clipboard` to override desktop defaults.
-Stop the native service with Ctrl+C. Docker and native modes both default to
-port 8000; when Docker is running, use `py main.py --native --port 8001` for
-the native service. A port conflict fails without opening the browser.
+a website. On the first launch, configure the local target in the dashboard and
+confirm authorization for that exact origin. Choose **Double-Check Every Step**
+to require approval for every proposed action. The dashboard pins the resolved
+address for the run and provides the target-open link after registration. Ollama
+is preselected; set the model name to one installed locally and use **Test AI
+Connection** before starting the review. Cloud-provider options are also available
+for later API testing; credentials are configured by environment-variable name,
+not pasted into the page. Use `--port PORT`, `--no-browser` or `--no-clipboard`
+to override desktop defaults. Stop the dashboard with Ctrl+C and stop Compose
+services with `py main.py --stop`.
 
 The supervised loopback review pins its resolved IP addresses and CIDRs and
 spaces target requests by at least 250 ms per origin. Its optional Roles & Tools
@@ -64,16 +60,17 @@ Activity Feed only with operator-confirmed classification, severity and
 remediation. The HTML and JSON exports include only verified findings linked to
 that evidence and use OWASP WSTG v4.2/CWE mappings.
 
-`py main.py` starts the Docker lab. `py main.py --native` starts the separate
-offline desktop workspace, even if a demo-mode variable was inherited from a
-previous terminal command. Direct `uvicorn main:app` and the explicit
+`py main.py` is the single dashboard entry point, even if a demo-mode variable
+was inherited from a previous terminal command. `--native` remains a
+backwards-compatible alias. Direct `uvicorn main:app` and the explicit
 `python -m sentinelgate.service` API entry point retain their separate startup
 behaviour.
 
 ## Application architecture
 
 `main.py` remains the FastAPI application and compatibility API for the
-explicit laboratory demo; its command-line launcher starts Docker by default.
+explicit laboratory demo; its command-line launcher starts the authenticated
+local dashboard by default.
 The decision-only run registry, request limits and
 journal lifecycle live in `sentinelgate/evaluation_api.py`; they receive the
 profile catalog and proposal parser from the application instead of importing
@@ -544,35 +541,31 @@ audit persistence, managed observations and experimental evaluation.
 ## Local lab startup and readiness
 
 For the bundled authorized demonstration lab, install Docker Desktop
-with Docker Compose support and start the Docker engine. From the
-repository root, run:
+with Docker Compose support and start the Docker engine. Start the dashboard:
 
 ```powershell
 py main.py
 ```
 
-The launcher runs `docker compose up -d --build --wait --wait-timeout 420`.
-Docker waits for the target listener before starting SentinelGate,
-and then waits for the existing application health endpoint.
-A successful command indicates that both configured health checks
-have passed.
-
-Open the local dashboard at `http://127.0.0.1:8000`.
+After signing in, use **Check Docker** and **Start Juice Shop** in the dashboard.
+The start action runs Compose for `target-app` only and waits for its health check.
+When the target is healthy, use **Open Juice Shop in a new tab**. It is published
+only on host loopback at `127.0.0.1:3000`; it is not exposed to the LAN.
 
 ```powershell
-docker compose ps
+docker compose ps target-app
 ```
 
-The core and target should both report healthy status.
-The target communicates with the core over the private assessment
-network and is published to the host only at `127.0.0.1:3000` for
-manual browser viewing.
+The Juice Shop target should report healthy status. The native SentinelGate gate
+communicates with the local Ollama provider on the host; the target remains
+isolated in its Docker network.
 
 A clean default provider configuration can use deterministic mock
 mode without a paid model or external model request. Existing
 explicit operator provider settings are retained.
 
-To stop the demonstration without requesting volume deletion:
+To stop the dashboard, press Ctrl+C in its terminal. To stop Compose services
+without requesting volume deletion:
 
 ```powershell
 py main.py --stop
@@ -601,7 +594,7 @@ The system is engineered with strict decoupling between the pre-execution contro
 
 ```text
 sentinelgate/
-├── launcher.py            # Docker-first CLI; --native starts the local desktop service
+├── launcher.py            # Single authenticated dashboard entry point
 ├── contracts/              # [SHARED] Immutable data contracts (ActionProposal, EvidenceRecord, GateVerdict)
 ├── reasoning/              # [MEMBER 1] LLM Adapter, prompt template, circuit breaker, and proposal parser (Adapter + Command)
 ├── gate/                   # [MEMBER 1] 5-Stage Verification Gate (Chain of Responsibility + Strategy + Factory)
@@ -1198,9 +1191,9 @@ The graphical configuration interface saves the selected provider mode
 together with its model and target settings using atomic configuration
 file replacement.
 
-The Docker-first launcher starts the demonstration with mock inference by
-default when no provider mode is explicitly configured. The native desktop
-supervisor is a separate offline, loopback-only mode (`py main.py --native`).
+The dashboard defaults to local Ollama settings and has a provider connection
+check. The Docker core's legacy console is not used by the normal `py main.py`
+workflow; the human-supervised browser workflow runs in the local dashboard.
 
 To enable live inference, explicitly select `groq` and supply the
 appropriate provider credentials through private configuration.
@@ -2469,15 +2462,43 @@ boundary are unchanged.
 
 See [Assessment interchange](docs/ASSESSMENT-INTERCHANGE.md) for protocol decisions, operator reviews, tool imports and model response compatibility in the assessment workbench.
 
-### Supervised header checks in the main workspace
+### Human-supervised local Ollama assessment
 
-Run `py main.py --native` and the local supervised dashboard opens and unlocks automatically.
-Confirm the authorization statement for the exact target URL, choose a safety mode and
-provider, then start the read-only header review. Each proposed HEAD check requires
-operator approval. Pause, resume, stop, and provide plain-language feedback from the
-approval center. Download the completed report as HTML or JSON. Server shutdown closes
-an unfinished assessment. This workflow covers only registered, scoped header checks;
-it does not run active probes, external tools, or custom payloads.
+The browser supervisor supports a multi-turn assessment: the model proposes an action,
+the gate checks it, the operator approves or rejects it, and the resulting observation
+is supplied as context for the next model turn. Select **Double-Check Every Step** to
+require an operator decision for every proposed action. The dashboard gate runs on
+the host and manages the deliberately vulnerable Juice Shop target in Docker:
+
+1. Start Docker Desktop and Ollama. Confirm the model you intend to use is installed
+   (`ollama list`) and Ollama is reachable at `http://127.0.0.1:11434`.
+2. In the repository, start the dashboard:
+
+   ```powershell
+   py main.py
+   ```
+
+   Keep this terminal open. Use the local session token printed there if the browser
+   asks you to unlock the workspace.
+3. Use **Check Docker**, then **Start Juice Shop**. Wait for the target status to
+   show ready; open it with the dashboard's target link if desired.
+4. Leave optional roles and tool manifests empty for this first run. Set the target
+   to `http://127.0.0.1:3000`, confirm authorization for that exact local target,
+   select **Double-Check Every Step**, choose **Local AI (Ollama)**, enter an
+   installed model name, and keep the provider URL at `http://127.0.0.1:11434/v1`.
+   Test the AI connection, then start the supervised review.
+5. Inspect each proposal before acting. Approve only requests you intend to make to
+   this local Juice Shop; reject anything outside `127.0.0.1:3000`. After approval,
+   check the activity/evidence display before deciding on the next proposal. Pause or
+   stop the run at any time, and download the report when it finishes.
+6. Stop the dashboard with Ctrl+C, then use **Stop Juice Shop** in the dashboard
+   or run `py main.py --stop` to stop Compose services.
+
+The native runner pins the target origin and resolved address for the run, limits
+recommendation steps, and records the operator decisions and observations. The
+included loopback integration tests exercise approval, rejection, and report behavior;
+they do not replace a live test with the user's installed Ollama model. This procedure
+is specifically for the local lab and does not authorize testing other targets.
 
 Under Tools and evidence, select sarif for a self-contained SARIF 2.1.0 export.
 The importer records the source digest and each inline result's driver name and

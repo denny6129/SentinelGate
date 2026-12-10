@@ -35,6 +35,12 @@
     .sg-brand-mark{color:var(--brand);flex:none}.header-actions{justify-content:flex-end}
     .pill{display:inline-flex;align-items:center;gap:.4rem;border:1px solid var(--line);border-radius:99px;background:var(--surface);padding:.35rem .7rem;font-size:.9rem;font-weight:700}
     .pill.good{color:var(--good)}.dot{width:.55rem;height:.55rem;border-radius:50%;background:#20a36f}
+    .pill[data-tone=success]{color:var(--good);border-color:var(--good)}
+    .pill[data-tone=warning]{color:var(--warn);border-color:var(--warn)}
+    .pill[data-tone=error]{color:var(--danger);border-color:var(--danger)}
+    .status[data-tone=success]{color:var(--good)}
+    .status[data-tone=warning]{color:var(--warn)}
+    .status[data-tone=error]{color:var(--danger)}
     section,.card{background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:1.25rem;margin:1rem 0;box-shadow:0 6px 24px var(--shadow)}
     .step{color:var(--brand);font-size:.78rem;letter-spacing:.1em;text-transform:uppercase;font-weight:800}
     #setup{border-top:3px solid var(--ai);border-left:3px solid var(--ai)}
@@ -55,6 +61,7 @@
     button.secondary{background:var(--surface-raised);color:var(--text);border-color:var(--line)}
     button.danger{background:var(--danger);color:var(--danger-ink)}
     #start,#approve,#verify-form button[type=submit],.login-submit{background:var(--start);color:var(--start-ink)}
+    #docker-start{background:var(--start);color:var(--start-ink)}
     #recommend,#edit-approve,#test-provider,#test-provider-setup,.promote-finding{background:var(--ai);color:var(--ai-ink)}
     #pause,#resume{background:var(--warn);color:var(--warn-ink)}
     #stop,#reject{background:var(--danger);color:var(--danger-ink)}
@@ -90,6 +97,7 @@
     .help-wrap:hover .tooltip,.help-button:focus-visible+.tooltip,.help-wrap[data-open="true"] .tooltip{visibility:visible;opacity:1}
     .help-wrap[data-dismissed="true"] .tooltip{visibility:hidden;opacity:0}
     .help-wrap[data-open="true"] .tooltip{pointer-events:auto}
+    .header-actions .tooltip{left:auto;right:0;transform:none}
     .compact-details{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
     .compact-details summary{cursor:pointer;font-weight:750}
     .compact-details textarea{min-height:6rem}
@@ -149,6 +157,23 @@
   </section>
 
   <main id="workspace" hidden>
+    <section id="local-lab" aria-labelledby="local-lab-heading">
+      <div class="heading-row"><h2 id="local-lab-heading" data-i18n="labHeading">Local Docker lab</h2>
+        <span class="help-wrap"><button class="help-button" type="button" data-help="labHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="labHelp"></span></span>
+      </div>
+      <p class="muted" data-i18n="labDescription">Check Docker Desktop and manage the local Juice Shop target from this dashboard.</p>
+      <div class="statusbar">
+        <span id="docker-engine-status" class="pill" data-tone="warning" data-i18n="dockerNotChecked">Docker · not checked</span>
+        <span id="docker-target-status" class="pill" data-tone="warning" data-i18n="targetNotChecked">Target · not checked</span>
+      </div>
+      <p id="docker-message" class="status" role="status" aria-live="polite" data-tone="info" data-i18n="dockerPrompt">Check Docker before starting the lab target.</p>
+      <div class="actions">
+        <button id="docker-check" class="secondary" type="button" data-i18n="dockerCheck">Check Docker</button>
+        <button id="docker-start" type="button" data-i18n="dockerStart">Start Juice Shop</button>
+        <button id="docker-stop" class="danger" type="button" data-i18n="dockerStop">Stop Juice Shop</button>
+        <a id="docker-open-target" class="target-link" href="http://127.0.0.1:3000/" target="_blank" rel="noopener noreferrer" hidden data-i18n="dockerOpenTarget">Open Juice Shop in a new tab</a>
+      </div>
+    </section>
     <div class="statusbar" data-i18n-aria="sessionStatus">
       <span class="pill good"><span class="dot"></span><span data-i18n="gateActive">Gate Active · strict scope checks</span></span>
       <span id="brain-status" class="pill" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
@@ -391,7 +416,29 @@ const I18N={
     gateActive:'Gate Active · strict scope checks',brainNotChecked:'AI Brain Status · not checked',brainChecking:'AI Brain Status · checking…',
     brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
     testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
-    dashboardReady:'Workspace unlocked.',step1:'Step 1 · Target URL & Safety Modes',targetHeading:'Choose the page to review',
+    dashboardReady:'Workspace unlocked.',
+    labHeading:'Local Docker lab',labHelp:'Check Docker Desktop and start or stop only the Juice Shop target container.',
+    labDescription:'Check Docker Desktop and manage the local Juice Shop target from this dashboard.',
+    dockerNotChecked:'Docker · not checked',targetNotChecked:'Target · not checked',
+    dockerCheck:'Check Docker',dockerStart:'Start Juice Shop',dockerStop:'Stop Juice Shop',
+    dockerOpenTarget:'Open Juice Shop in a new tab',dockerPrompt:'Check Docker before starting the lab target.',
+    dockerChecking:'Checking Docker Desktop…',dockerStarting:'Starting the Juice Shop target…',
+    dockerStopping:'Stopping the Juice Shop target…',dockerEngineOnline:'Docker · available',
+    dockerEngineOffline:'Docker · unavailable',targetReady:'Target · ready',
+    targetStopped:'Target · stopped',targetUnhealthy:'Target · starting or unhealthy',
+    dockerCliMissing:'Docker CLI was not found. Install Docker Desktop and try again.',
+    dockerCheckTimeout:'Docker status check timed out.',
+    dockerEngineUnavailable:'Docker Desktop is installed, but its engine is unavailable.',
+    dockerRemoteContext:'The selected Docker context is not local. Select Docker Desktop and try again.',
+    dockerComposeStatusFailed:'Docker is available, but target status could not be checked.',
+    dockerInvalidContainerId:'Docker returned an invalid target container ID.',
+    dockerTargetCheckFailed:'Docker target health could not be checked.',
+    dockerCheckFailed:'The Docker check failed.',
+    dockerStartFailed:'The Juice Shop target could not be started. Check Docker Desktop.',
+    dockerStopFailed:'The Juice Shop target could not be stopped.',
+    dockerTargetNotReady:'Docker started, but the Juice Shop target is not healthy yet.',
+    dockerStopUnconfirmed:'Docker did not confirm that the Juice Shop target stopped.',
+    step1:'Step 1 · Target URL & Safety Modes',targetHeading:'Choose the page to review',
     targetSectionHelp:'Set the one page this review may observe and choose how much approval the AI needs.',
     targetIntro:'The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.',
     targetLabel:'Target URL',targetHelp:'Enter the exact web page you are authorized to review. Only this registered scope can be observed.',
@@ -505,7 +552,29 @@ const I18N={
     brainChecking:'Stato AI · verifica in corso…',brainConnected:'Stato AI · connesso',
     brainDisconnected:'Stato AI · non connesso',testConnection:'Verifica connessione AI',
     testHelp:'Invia una breve verifica al provider AI selezionato. Non avvia una revisione né contatta la pagina obiettivo.',
-    dashboardReady:'Workspace sbloccato.',step1:'Passaggio 1 · URL obiettivo e modalità di sicurezza',
+    dashboardReady:'Workspace sbloccato.',
+    labHeading:'Lab Docker locale',labHelp:'Verifica Docker Desktop e avvia o arresta solo il container Juice Shop.',
+    labDescription:'Verifica Docker Desktop e gestisci il target locale Juice Shop da questa dashboard.',
+    dockerNotChecked:'Docker · non verificato',targetNotChecked:'Target · non verificato',
+    dockerCheck:'Verifica Docker',dockerStart:'Avvia Juice Shop',dockerStop:'Arresta Juice Shop',
+    dockerOpenTarget:'Apri Juice Shop in una nuova scheda',dockerPrompt:'Verifica Docker prima di avviare il target del lab.',
+    dockerChecking:'Verifica di Docker Desktop…',dockerStarting:'Avvio del target Juice Shop…',
+    dockerStopping:'Arresto del target Juice Shop…',dockerEngineOnline:'Docker · disponibile',
+    dockerEngineOffline:'Docker · non disponibile',targetReady:'Target · pronto',
+    targetStopped:'Target · arrestato',targetUnhealthy:'Target · avvio in corso o non integro',
+    dockerCliMissing:'Docker CLI non trovato. Installa Docker Desktop e riprova.',
+    dockerCheckTimeout:'Verifica dello stato Docker scaduta.',
+    dockerEngineUnavailable:'Docker Desktop è installato, ma il motore non è disponibile.',
+    dockerRemoteContext:'Il contesto Docker selezionato non è locale. Seleziona Docker Desktop e riprova.',
+    dockerComposeStatusFailed:'Docker è disponibile, ma non è stato possibile verificare lo stato del target.',
+    dockerInvalidContainerId:'Docker ha restituito un ID container non valido.',
+    dockerTargetCheckFailed:'Non è stato possibile verificare lo stato del target Docker.',
+    dockerCheckFailed:'Verifica Docker non riuscita.',
+    dockerStartFailed:'Impossibile avviare il target Juice Shop. Controlla Docker Desktop.',
+    dockerStopFailed:'Impossibile arrestare il target Juice Shop.',
+    dockerTargetNotReady:'Docker è avviato, ma il target Juice Shop non è ancora integro.',
+    dockerStopUnconfirmed:'Docker non ha confermato l’arresto del target Juice Shop.',
+    step1:'Passaggio 1 · URL obiettivo e modalità di sicurezza',
     targetHeading:'Scegli la pagina da esaminare',
     targetSectionHelp:'Imposta l’unica pagina che questa revisione può osservare e scegli quante approvazioni richiede l’AI.',
     targetIntro:'Il runner web supporta obiettivi lab, staging, LAN e pubblici esplicitamente autorizzati. Ogni proposta passa dal gate; le richieste attive attendono l’approvazione dell’operatore.',
@@ -610,6 +679,7 @@ const I18N={
 let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
 let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
 let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama';
+let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
 function findingTagLabel(tag){
   const keys={
@@ -634,10 +704,80 @@ function applyTranslations(){
   $('mode-status').textContent=t('safetyPrefix')+t({
     balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
   }[runState?.policy_mode||'balanced']);
-  $('brain-status').textContent=t('brainNotChecked');
+  $('brain-status').textContent=t(brainStatusKey);
+  $('brain-status').dataset.tone=brainTone;
+  if(dockerState)renderDockerStatus(dockerState,dockerActionName);
   if(queueState)renderQueue();
 }
-function setStatus(message){$('login-status').textContent=message;$('workspace-status').textContent=message;}
+function setStatus(message,tone='info'){
+  for(const id of ['login-status','workspace-status']){
+    $(id).textContent=message;
+    $(id).dataset.tone=tone;
+  }
+}
+function setPillStatus(element,message,tone){
+  element.textContent=message;
+  element.dataset.tone=tone;
+}
+function renderDockerStatus(result,action){
+  dockerState=result;
+  dockerActionName=action;
+  setPillStatus(
+    $('docker-engine-status'),
+    t(result.engine_ok?'dockerEngineOnline':'dockerEngineOffline'),
+    result.engine_ok?'success':'error'
+  );
+  const targetKey=result.target_ready?'targetReady':
+    result.target_state==='stopped'?'targetStopped':
+    result.target_state==='unknown'?'targetNotChecked':'targetUnhealthy';
+  const targetTone=result.target_ready?'success':
+    result.target_state==='stopped'?'warning':'error';
+  setPillStatus($('docker-target-status'),t(targetKey),targetTone);
+  $('docker-open-target').hidden=!result.target_ready;
+  const messageKeys={
+    DOCKER_CLI_MISSING:'dockerCliMissing',
+    DOCKER_CHECK_TIMEOUT:'dockerCheckTimeout',
+    DOCKER_ENGINE_UNAVAILABLE:'dockerEngineUnavailable',
+    DOCKER_REMOTE_CONTEXT:'dockerRemoteContext',
+    DOCKER_COMPOSE_STATUS_FAILED:'dockerComposeStatusFailed',
+    DOCKER_INVALID_CONTAINER_ID:'dockerInvalidContainerId',
+    DOCKER_TARGET_CHECK_FAILED:'dockerTargetCheckFailed',
+    DOCKER_TARGET_START_FAILED:'dockerStartFailed',
+    DOCKER_TARGET_STOP_FAILED:'dockerStopFailed',
+    DOCKER_TARGET_NOT_READY:'dockerTargetNotReady',
+    DOCKER_TARGET_STOP_UNCONFIRMED:'dockerStopUnconfirmed',
+    TARGET_READY:'targetReady',
+    TARGET_STOPPED:'targetStopped'
+  };
+  const messageKey=messageKeys[result.code];
+  const message=messageKey?t(messageKey):(result.message||t('dockerCheckFailed'));
+  const tone=!result.ok?'error':
+    result.target_ready?'success':
+    action==='stop'||result.target_state==='stopped'?'warning':'error';
+  $('docker-message').textContent=message;
+  $('docker-message').dataset.tone=tone;
+}
+async function dockerAction(action){
+  if(busy)return;
+  setBusy(true);
+  const progressKey={check:'dockerChecking',start:'dockerStarting',stop:'dockerStopping'}[action];
+  $('docker-message').textContent=t(progressKey);
+  $('docker-message').dataset.tone='warning';
+  setStatus(t(progressKey),'warning');
+  try{
+    const result=await api('/api/v1/supervisor/lab/docker',{action});
+    renderDockerStatus(result,action);
+    setStatus($('docker-message').textContent,$('docker-message').dataset.tone);
+  }catch(error){
+    renderDockerStatus({
+      ok:false,engine_ok:false,target_state:'unknown',target_health:'unknown',
+      target_ready:false,code:'DOCKER_ENGINE_UNAVAILABLE'
+    },action);
+    $('docker-message').textContent=friendlyError(error);
+    $('docker-message').dataset.tone='error';
+    setStatus(friendlyError(error),'error');
+  }finally{setBusy(false);}
+}
 function friendlyError(error){
   const messages={
     WORKSPACE_ACCESS_DENIED:'gateDenied',TARGET_AUTHORIZATION_REQUIRED:'authorizationRequired',
@@ -647,7 +787,8 @@ function friendlyError(error){
     TARGET_URL_OUT_OF_SCOPE:'outOfScope',LOGIN_INVALID:'loginInvalid',
     LOOPBACK_TARGET_REQUIRED:'loopbackTargetOnly',
     SUPERVISOR_ALREADY_STARTED:'supervisorAlreadyStarted',
-    SUPERVISOR_START_FAILED:'supervisorStartFailed'
+    SUPERVISOR_START_FAILED:'supervisorStartFailed',
+    INVALID_DOCKER_ACTION:'dockerCheckFailed'
   };
   return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
 }
@@ -662,7 +803,7 @@ async function api(path,body){
 }
 function setBusy(value){
   busy=value;
-  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop'])
+  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop'])
     if($(id))$(id).disabled=value;
   $('test-provider').disabled=value||!token;
   $('test-provider-setup').disabled=value||!token;
@@ -829,16 +970,25 @@ async function refresh(){
 async function testProvider(){
   if(busy)return;
   setBusy(true);
+  brainStatusKey='brainChecking';
+  brainTone='warning';
   $('brain-status').textContent=t('brainChecking');
+  $('brain-status').dataset.tone='warning';
   try{
     const result=await api('/api/v1/supervisor/test-provider',{
       ...providerConfig(),target_url:$('target-url').value.trim()
     });
-    $('brain-status').textContent=t(result.ok?'brainConnected':'brainDisconnected');
-    setStatus(result.message||t(result.ok?'providerOk':'providerNotOk'));
+    brainStatusKey=result.ok?'brainConnected':'brainDisconnected';
+    brainTone=result.ok?'success':'error';
+    $('brain-status').textContent=t(brainStatusKey);
+    $('brain-status').dataset.tone=brainTone;
+    setStatus(result.message||t(result.ok?'providerOk':'providerNotOk'),result.ok?'success':'error');
   }catch(error){
+    brainStatusKey='brainDisconnected';
+    brainTone='error';
     $('brain-status').textContent=t('brainDisconnected');
-    setStatus(friendlyError(error));
+    $('brain-status').dataset.tone='error';
+    setStatus(friendlyError(error),'error');
   }finally{setBusy(false);if(queueState)renderQueue();}
 }
 async function command(name,extra={}){
@@ -863,12 +1013,13 @@ async function command(name,extra={}){
     }
     $('reason').value='';
     await refresh();
-    setStatus(t('updated'));
-  }catch(error){setStatus(friendlyError(error))}
+    setStatus(t('updated'),'success');
+  }catch(error){setStatus(friendlyError(error),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 }
 async function unlockWorkspace(candidate){
   $('login-status').textContent=t('loginChecking');
+  $('login-status').dataset.tone='warning';
   const response=await fetch('/api/v1/supervisor/auth/login',{
     method:'POST',headers:{'Accept':'application/json','Content-Type':'application/json'},
     cache:'no-store',body:JSON.stringify({token:candidate})
@@ -883,7 +1034,7 @@ async function unlockWorkspace(candidate){
   $('login-view').hidden=true;
   $('workspace').hidden=false;
   $('logout-wrap').hidden=false;
-  setStatus(t('connected'));
+  setStatus(t('connected'),'success');
 }
 $('login').addEventListener('submit',async event=>{
   event.preventDefault();
@@ -897,6 +1048,7 @@ $('login').addEventListener('submit',async event=>{
     token='';
     sessionStorage.removeItem('sg_workspace_token');
     $('login-status').textContent=error.message==='LOGIN_INVALID'?t('loginInvalid'):t('loginFailed');
+    $('login-status').dataset.tone='error';
   }finally{setBusy(false);if(queueState)renderQueue();}
 });
 $('show-token').onclick=()=>{
@@ -907,9 +1059,14 @@ $('show-token').onclick=()=>{
 $('logout').onclick=()=>{
   sessionStorage.removeItem('sg_workspace_token');
   token='';setupData=null;queueState=null;runState=null;
+  dockerState=null;dockerActionName='check';brainStatusKey='brainNotChecked';brainTone='warning';
   $('workspace').hidden=true;$('login-view').hidden=false;$('logout-wrap').hidden=true;
   $('registered-target-actions').hidden=true;$('registered-target-link').removeAttribute('href');
-  $('login-status').textContent=t('loginPrompt');$('token').value='';$('token').type='password';
+  $('docker-open-target').hidden=true;
+  $('docker-engine-status').textContent=t('dockerNotChecked');$('docker-engine-status').dataset.tone='warning';
+  $('docker-target-status').textContent=t('targetNotChecked');$('docker-target-status').dataset.tone='warning';
+  $('brain-status').textContent=t('brainNotChecked');$('brain-status').dataset.tone='warning';
+  $('login-status').textContent=t('loginPrompt');$('login-status').dataset.tone='info';$('token').value='';$('token').type='password';
   $('show-token').textContent=t('show');$('token').focus();
 };
 $('start-form').addEventListener('submit',async event=>{
@@ -927,9 +1084,9 @@ $('start-form').addEventListener('submit',async event=>{
     if(rolesText){
       let roles;
       try{roles=JSON.parse(rolesText);}
-      catch(error){setStatus(t('invalidRolesJson'));return;}
+      catch(error){setStatus(t('invalidRolesJson'),'error');return;}
       if(!roles||Array.isArray(roles)||typeof roles!=='object'){
-        setStatus(t('invalidRolesJson'));return;
+        setStatus(t('invalidRolesJson'),'error');return;
       }
       body.roles=roles;
     }
@@ -937,9 +1094,9 @@ $('start-form').addEventListener('submit',async event=>{
     if(toolManifestsText){
       let toolManifests;
       try{toolManifests=JSON.parse(toolManifestsText);}
-      catch(error){setStatus(t('invalidToolManifestsJson'));return;}
+      catch(error){setStatus(t('invalidToolManifestsJson'),'error');return;}
       if(!Array.isArray(toolManifests)){
-        setStatus(t('invalidToolManifestsJson'));return;
+        setStatus(t('invalidToolManifestsJson'),'error');return;
       }
       body.tool_manifests=toolManifests;
     }
@@ -950,13 +1107,16 @@ $('start-form').addEventListener('submit',async event=>{
     $('tool-manifests-json').value='';
     $('setup').hidden=true;
     await refresh();
-    setStatus(t('reviewStarted'));
-  }catch(error){setStatus(friendlyError(error))}
+    setStatus(t('reviewStarted'),'success');
+  }catch(error){setStatus(friendlyError(error),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 });
 $('local-choice').onclick=()=>selectProvider('ollama');
 $('cloud-choice').onclick=()=>selectProvider('cloud');
 $('max-steps').oninput=()=>{$('steps-value').value=$('max-steps').value;};
+$('docker-check').onclick=()=>dockerAction('check');
+$('docker-start').onclick=()=>dockerAction('start');
+$('docker-stop').onclick=()=>dockerAction('stop');
 $('test-provider').onclick=testProvider;
 $('test-provider-setup').onclick=testProvider;
 $('approve').onclick=()=>command('send');
@@ -987,8 +1147,8 @@ $('verify-form').addEventListener('submit',async event=>{
     });
     $('verify-dialog').close();
     await refresh();
-    setStatus(t('findingPromoted'));
-  }catch(error){setStatus(t('findingPromotionFailed'))}
+    setStatus(t('findingPromoted'),'success');
+  }catch(error){setStatus(t('findingPromotionFailed'),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 });
 document.querySelectorAll('[data-note]').forEach(button=>{
@@ -999,23 +1159,23 @@ $('edit-approve').onclick=async()=>{
   if(!pending)return;
   let editedProposal;
   try{editedProposal=JSON.parse($('proposal-editor').value);}
-  catch(error){setStatus(t('invalidProposalJson'));return;}
+  catch(error){setStatus(t('invalidProposalJson'),'error');return;}
   if(!editedProposal||Array.isArray(editedProposal)||typeof editedProposal!=='object'){
-    setStatus(t('invalidProposalJson'));return;
+    setStatus(t('invalidProposalJson'),'error');return;
   }
   if(editedProposal.action_id!==pending.action_id){
-    setStatus(t('actionIdImmutable'));return;
+    setStatus(t('actionIdImmutable'),'error');return;
   }
   const executionKind=editedProposal.execution_kind||editedProposal.execution_type||'http';
   if(executionKind==='tool'){
     try{
       const toolArguments=JSON.parse($('tool-arguments-editor').value||'{}');
       if(!toolArguments||Array.isArray(toolArguments)||typeof toolArguments!=='object'){
-        setStatus(t('invalidToolArgumentsJson'));return;
+        setStatus(t('invalidToolArgumentsJson'),'error');return;
       }
       editedProposal.tool_arguments=toolArguments;
     }
-    catch(error){setStatus(t('invalidToolArgumentsJson'));return;}
+    catch(error){setStatus(t('invalidToolArgumentsJson'),'error');return;}
   }
   if(executionKind==='script'){
     editedProposal.script=$('script-editor').value;
@@ -1037,7 +1197,7 @@ async function downloadReport(format){
     link.download='sentinelgate-wstg-report.'+format;
     link.click();
     setTimeout(()=>URL.revokeObjectURL(link.href),1000);
-  }catch(error){setStatus(t('reportFailed'))}
+  }catch(error){setStatus(t('reportFailed'),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 }
 $('download-html').onclick=()=>downloadReport('html');
@@ -1088,7 +1248,7 @@ document.addEventListener('keydown',event=>{
   wrapper.querySelector('.help-button').setAttribute('aria-expanded','false');
 });
 window.setInterval(()=>{
-  if(token&&!busy&&!$('live').hidden)refresh().catch(()=>setStatus(t('couldNotRefresh')));
+  if(token&&!busy&&!$('live').hidden)refresh().catch(()=>setStatus(t('couldNotRefresh'),'error'));
 },3000);
 const fragment=new URLSearchParams(location.hash.slice(1));
 const fragmentToken=fragment.get('token');
@@ -1100,10 +1260,15 @@ applyTranslations();
 selectProvider('ollama');
 const savedToken=sessionStorage.getItem('sg_workspace_token');
 if(savedToken){
+  setBusy(true);
   unlockWorkspace(savedToken).catch(()=>{
     token='';sessionStorage.removeItem('sg_workspace_token');
     $('login-view').hidden=false;$('workspace').hidden=true;$('logout-wrap').hidden=true;
-    $('login-status').textContent=t('loginPrompt');
+    $('login-status').textContent=t('loginFailed');
+    $('login-status').dataset.tone='error';
+  }).finally(()=>{
+    setBusy(false);
+    if(queueState)renderQueue();
   });
 }
 </script>

@@ -46,7 +46,7 @@ services:
       target-app:
         condition: service_healthy
 
-  # Local lab target; intentionally has no published host port.
+  # Local lab target; host access is restricted to this machine's loopback.
   target-app:
     healthcheck:
       test: ["CMD", "/nodejs/bin/node", "-e", "const s=require('net').connect(3000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));s.setTimeout(3000,()=>{s.destroy();process.exit(1)});"]
@@ -56,6 +56,8 @@ services:
       start_period: 60s
     image: bkimminich/juice-shop@sha256:877fc77b12d72b42e486eb09b6b1711cc56514306d92006b284e7e7cf076a809
     container_name: target-app
+    ports:
+      - "127.0.0.1:3000:3000"
     cap_drop:
       - ALL
     security_opt:

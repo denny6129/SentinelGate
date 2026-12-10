@@ -470,7 +470,6 @@
       <button class="secondary" id="themeBtn" onclick="toggleTheme()" data-i18n="btnTheme">Theme: Dark</button>
       <button class="secondary" id="langBtn" onclick="toggleLanguage()" data-i18n="btnLang">Lingua: IT</button>
       <button class="secondary" onclick="toggleAllHelp()" data-i18n="btnGuide">Show Field Guide</button>
-      <button class="secondary" onclick="openSelectedTarget()" data-i18n="btnOpenTarget">Open Target App</button>
       <button class="danger" onclick="clearAllPageOutputs()" data-i18n="btnResetAll">Reset All Panels</button>
     </div>
   </div>
@@ -545,6 +544,10 @@
         <div class="inline-help" style="margin-top:12px;">
           <strong>Active authorized target policy</strong>
           <pre id="targetPolicyDetails" style="white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 monospace;margin-top:7px;">Loading server policy...</pre>
+          <div id="target-browser-actions" hidden style="margin-top:10px;">
+            <p data-i18n="targetOpenHint">Target selected. Open the website in a new tab to view it while keeping SentinelGate open.</p>
+            <button class="secondary" type="button" onclick="openSelectedTarget()" data-i18n="btnOpenTarget">Open target website in a new tab</button>
+          </div>
         </div>
 
         <div class="label-row">
@@ -834,7 +837,8 @@
         btnThemeLight: 'Theme: Light',
         btnLang: 'Lingua: IT',
         btnGuide: 'Toggle Field Guide',
-        btnOpenTarget: 'Open Target App',
+        btnOpenTarget: 'Open target website in a new tab',
+        targetOpenHint: 'Target selected. Open the website in a new tab to view it while keeping SentinelGate open.',
         btnResetAll: 'Reset All Panels',
         btnSync: 'Sync',
         btnCancel: 'Cancel',
@@ -928,7 +932,8 @@
         btnThemeLight: 'Tema: Chiaro',
         btnLang: 'Language: EN',
         btnGuide: 'Mostra Guida Campi',
-        btnOpenTarget: 'Apri WebApp Target',
+        btnOpenTarget: 'Apri il sito target in una nuova scheda',
+        targetOpenHint: 'Obiettivo selezionato. Apri il sito in una nuova scheda lasciando aperto SentinelGate.',
         btnResetAll: 'Pulisci Pannelli',
         btnSync: 'Sincronizza',
         btnCancel: 'Annulla',
@@ -1125,6 +1130,8 @@
         : [];
 
       selectedTargetPolicy = policy;
+      document.getElementById('target-browser-actions').hidden =
+        policy.authorized !== true;
 
       selectedManualRoutes = surface.filter(route =>
         route &&
@@ -1272,9 +1279,13 @@
       const localOrigin = policy.docker_container
         ? (policy.allowed_origins || []).find(origin => {
             try {
-              return ['localhost', '127.0.0.1'].includes(
-                new URL(origin).hostname
-              );
+              return new URL(origin).hostname === '127.0.0.1';
+            } catch (error) {
+              return false;
+            }
+          }) || (policy.allowed_origins || []).find(origin => {
+            try {
+              return new URL(origin).hostname === 'localhost';
             } catch (error) {
               return false;
             }

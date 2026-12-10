@@ -7,12 +7,19 @@ venv/
 .pytest_cache/
 .env
 .env.*
+*.log
+*.sqlite
+*.sqlite3
+*.db
+/report.json
+/report.html
+/reports/
 .vscode/
 .idea/
 .DS_Store
 audit_logs/
 
 # Python package build metadata
-/*.egg-info/
+*.egg-info/
 /build/
 /dist/

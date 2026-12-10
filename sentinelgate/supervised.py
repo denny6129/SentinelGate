@@ -46,9 +46,11 @@ def observe(profile, url):
 
 class Assessment:
     def __init__(self, profile, catalog, folder, model, model_info=None, objective=None,
-                 policy_mode="balanced"):
+                 policy_mode="balanced", max_steps=None):
         if policy_mode not in {"balanced", "double_check_all", "read_only"}:
             raise ValueError("Invalid policy mode")
+        if max_steps is not None and (type(max_steps) is not int or not 1 <= max_steps <= 16):
+            raise ValueError("max_steps must be an integer from 1 to 16")
         self.share_pages = objective is not None
         self.policy_mode = policy_mode
         if objective is None:
@@ -65,6 +67,7 @@ class Assessment:
             exact_request(profile, url)
         if len(set(catalog.values())) != len(catalog):
             raise ValueError("Duplicate catalog destination")
+        self.max_steps = max_steps if max_steps is not None else 2 * len(catalog) + 2
         self.profile, self.catalog, self.folder, self.model = profile, dict(catalog), folder, model
         self.pending = list(catalog)
         self.selection = None
@@ -77,7 +80,7 @@ class Assessment:
         folder.mkdir(mode=0o700, exist_ok=False)
         self.record("OPENED", target=profile.target_id, catalog=self.catalog, model=model_info,
                     objective=self.objective, request_budget=len(catalog),
-                    policy_mode=self.policy_mode)
+                    policy_mode=self.policy_mode, max_steps=self.max_steps)
 
     def record(self, kind, **fields):
         row = dict(event=kind, time=datetime.now(timezone.utc).isoformat(), **fields)
@@ -102,7 +105,7 @@ class Assessment:
             return
         self.selection = None
         self.turns += 1
-        if self.turns > 2 * len(self.catalog) + 2:
+        if self.turns > self.max_steps:
             self.finish("BUDGET_EXHAUSTED")
             return
         outcomes = [event["feedback"] for event in self.history if event["event"] == "OUTCOME"]

@@ -1,4 +1,4 @@
-"""Authenticated workbench access to the registered HEAD assessment."""
+"""Authenticated browser workflow for human-supervised assessments."""
 import copy
 import hashlib
 import hmac
@@ -6,9 +6,11 @@ import html
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import re
 import socket
+import subprocess
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -25,6 +27,211 @@ from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 
 _LOGGER = logging.getLogger(__name__)
+_REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _run_docker_command(*arguments, timeout):
+    return subprocess.run(
+        ["docker", *arguments],
+        cwd=_REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _is_local_docker_endpoint(endpoint):
+    if type(endpoint) is not str:
+        return False
+    if endpoint.startswith(("npipe://", "unix://")):
+        return True
+    try:
+        parsed = urlsplit(endpoint)
+        return (
+            parsed.scheme in {"tcp", "http", "https"}
+            and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        )
+    except ValueError:
+        return False
+
+
+def _docker_context_is_local():
+    context = os.environ.get("DOCKER_CONTEXT", "").strip()
+    endpoint = os.environ.get("DOCKER_HOST", "").strip()
+    if endpoint and not context:
+        return _is_local_docker_endpoint(endpoint)
+
+    arguments = ["context", "inspect", "--format", "{{json .Endpoints.docker}}"]
+    if context:
+        arguments.append(context)
+    inspected = _run_docker_command(*arguments, timeout=8)
+    if inspected.returncode != 0:
+        return False
+    try:
+        details = json.loads(inspected.stdout)
+    except (TypeError, ValueError):
+        return False
+    return type(details) is dict and _is_local_docker_endpoint(details.get("Host"))
+
+
+def _docker_lab_result(
+    code,
+    message,
+    *,
+    ok=False,
+    engine_ok=False,
+    engine_version=None,
+    target_state="unknown",
+    target_health="unknown",
+    target_ready=False,
+):
+    return {
+        "ok": ok,
+        "engine_ok": engine_ok,
+        "engine_version": engine_version,
+        "target_state": target_state,
+        "target_health": target_health,
+        "target_ready": target_ready,
+        "code": code,
+        "message": message,
+    }
+
+
+def _docker_lab_status():
+    try:
+        local_context = _docker_context_is_local()
+    except FileNotFoundError:
+        return _docker_lab_result(
+            "DOCKER_CLI_MISSING",
+            "Docker CLI not found. Install Docker Desktop and start it.",
+        )
+    except subprocess.TimeoutExpired:
+        return _docker_lab_result("DOCKER_CHECK_TIMEOUT", "Docker status check timed out.")
+    except OSError:
+        return _docker_lab_result(
+            "DOCKER_ENGINE_UNAVAILABLE", "Docker Desktop could not be checked."
+        )
+    if not local_context:
+        return _docker_lab_result(
+            "DOCKER_REMOTE_CONTEXT",
+            "The selected Docker context is not local. Select Docker Desktop and try again.",
+        )
+
+    try:
+        engine = _run_docker_command(
+            "info", "--format", "{{.ServerVersion}}", timeout=8
+        )
+    except FileNotFoundError:
+        return _docker_lab_result(
+            "DOCKER_CLI_MISSING",
+            "Docker CLI not found. Install Docker Desktop and start it.",
+        )
+    except subprocess.TimeoutExpired:
+        return _docker_lab_result("DOCKER_CHECK_TIMEOUT", "Docker status check timed out.")
+    except OSError:
+        return _docker_lab_result(
+            "DOCKER_ENGINE_UNAVAILABLE", "Docker Desktop could not be checked."
+        )
+
+    if engine.returncode != 0:
+        return _docker_lab_result(
+            "DOCKER_ENGINE_UNAVAILABLE",
+            "Docker Desktop is installed, but its engine is not available.",
+        )
+
+    try:
+        listing = _run_docker_command(
+            "compose", "ps", "-q", "target-app", timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _docker_lab_result(
+            "DOCKER_COMPOSE_STATUS_FAILED",
+            "Docker is available, but Compose target status could not be checked.",
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+        )
+    if listing.returncode != 0:
+        return _docker_lab_result(
+            "DOCKER_COMPOSE_STATUS_FAILED",
+            "Docker is available, but Compose target status could not be checked.",
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+        )
+
+    container_id = listing.stdout.strip().splitlines()
+    if not container_id:
+        return _docker_lab_result(
+            "TARGET_STOPPED",
+            "Docker is ready. The Juice Shop target is stopped.",
+            ok=True,
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+            target_state="stopped",
+        )
+    if len(container_id) != 1 or not re.fullmatch(r"[a-fA-F0-9]{12,64}", container_id[0]):
+        return _docker_lab_result(
+            "DOCKER_INVALID_CONTAINER_ID",
+            "Docker returned an invalid target container ID.",
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+        )
+
+    try:
+        details = _run_docker_command(
+            "inspect",
+            "--format",
+            "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+            container_id[0],
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _docker_lab_result(
+            "DOCKER_TARGET_CHECK_FAILED",
+            "Docker target health could not be checked.",
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+        )
+    if details.returncode != 0:
+        return _docker_lab_result(
+            "DOCKER_TARGET_CHECK_FAILED",
+            "Docker target health could not be checked.",
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+        )
+
+    state, separator, health = details.stdout.strip().partition(" ")
+    valid_states = {"created", "dead", "exited", "paused", "removing", "restarting", "running"}
+    if not separator or state not in valid_states:
+        return _docker_lab_result(
+            "DOCKER_TARGET_CHECK_FAILED",
+            "Docker returned an invalid target health status.",
+            engine_ok=True,
+            engine_version=engine.stdout.strip(),
+        )
+    target_ready = state == "running" and health in {"healthy", "none"}
+    if target_ready:
+        message = "Docker and the Juice Shop target are ready."
+    elif state == "running":
+        message = "Docker is ready. The Juice Shop target is still starting or unhealthy."
+    else:
+        message = "Docker is ready. The Juice Shop target is stopped."
+    return _docker_lab_result(
+        (
+            "TARGET_READY" if target_ready
+            else "TARGET_STOPPED" if state in {"created", "dead", "exited"}
+            else "DOCKER_TARGET_NOT_READY"
+        ),
+        message,
+        ok=True,
+        engine_ok=True,
+        engine_version=engine.stdout.strip(),
+        target_state=(
+            "stopped" if state in {"created", "dead", "exited"} else state
+        ),
+        target_health=health or "unknown",
+        target_ready=target_ready,
+    )
 
 
 def _browser_target_profile(target_url):
@@ -580,6 +787,91 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             close = getattr(getattr(client, "client", None), "close", None)
             if callable(close):
                 close()
+
+    @app.post("/api/v1/supervisor/lab/docker")
+    def control_lab_docker(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if type(body) is not dict or set(body) != {"action"}:
+            raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
+        action = body.get("action")
+        if type(action) is not str or action not in {"check", "start", "stop"}:
+            raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
+
+        if action == "check":
+            result = _docker_lab_status()
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+        preflight = _docker_lab_status()
+        if not preflight["engine_ok"]:
+            return JSONResponse(preflight, headers={"Cache-Control": "no-store"})
+
+        command = (
+            ("compose", "up", "-d", "--wait", "--wait-timeout", "420", "target-app")
+            if action == "start"
+            else ("compose", "stop", "target-app")
+        )
+        timeout = 450 if action == "start" else 60
+        try:
+            process = _run_docker_command(*command, timeout=timeout)
+        except FileNotFoundError:
+            result = _docker_lab_result(
+                "DOCKER_CLI_MISSING",
+                "Docker CLI not found. Install Docker Desktop and start it.",
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except subprocess.TimeoutExpired:
+            result = _docker_lab_result(
+                "DOCKER_CHECK_TIMEOUT",
+                "The Docker operation timed out. Check Docker Desktop and try again.",
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except OSError:
+            result = _docker_lab_result(
+                "DOCKER_ENGINE_UNAVAILABLE",
+                "The Docker operation could not be completed.",
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+        if process.returncode != 0:
+            result = _docker_lab_status()
+            result.update({
+                "ok": False,
+                "code": (
+                    "DOCKER_TARGET_START_FAILED"
+                    if action == "start" else "DOCKER_TARGET_STOP_FAILED"
+                ),
+                "message": (
+                    "The Juice Shop target could not be started. Check Docker Desktop."
+                    if action == "start"
+                    else "The Juice Shop target could not be stopped."
+                ),
+            })
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+        result = _docker_lab_status()
+        if action == "start" and not result["target_ready"]:
+            result.update({
+                "ok": False,
+                "code": "DOCKER_TARGET_NOT_READY",
+                "message": "Docker started, but the Juice Shop target is not healthy yet.",
+            })
+        elif action == "stop" and result["target_state"] != "stopped":
+            result.update({
+                "ok": False,
+                "code": "DOCKER_TARGET_STOP_UNCONFIRMED",
+                "message": "Docker did not confirm that the Juice Shop target stopped.",
+            })
+        else:
+            result["ok"] = True
+            result["message"] = (
+                "Docker and the Juice Shop target are ready."
+                if action == "start"
+                else "The Juice Shop target is stopped."
+            )
+            result["code"] = "TARGET_READY" if action == "start" else "TARGET_STOPPED"
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/start")
     def start_supervisor(request: Request, body: object = Body(...)):

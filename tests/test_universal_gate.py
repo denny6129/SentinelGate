@@ -1559,39 +1559,33 @@ class TestPolicyAndConnectedUI:
 
 
 class TestLauncherAndUX:
-    def test_main_launcher_starts_compose_and_opens_dashboard(self, monkeypatch):
-        from pathlib import Path
-        from types import SimpleNamespace
-        from sentinelgate import launcher
+    def test_main_launcher_opens_supervised_dashboard_by_default(self, monkeypatch):
+        from sentinelgate import launcher, service
 
         calls = []
-        opened = []
+        monkeypatch.setattr(launcher, "_available_local_port", lambda *_args, **_kwargs: 8000)
         monkeypatch.setattr(
-            launcher.subprocess,
-            "run",
-            lambda command, **kwargs: calls.append((command, kwargs))
-            or SimpleNamespace(returncode=0),
+            service, "launch_desktop",
+            lambda arguments: calls.append(arguments) or 0,
         )
-        monkeypatch.setattr(
-            launcher.webbrowser,
-            "open",
-            lambda url: opened.append(url) or True,
-        )
-
         assert launcher.main([]) == 0
-        assert calls == [(
-            [
-                "docker", "compose", "up", "-d", "--build", "--wait",
-                "--wait-timeout", "420",
-            ],
-            {
-                "cwd": Path(__file__).resolve().parents[1],
-                "check": False,
-            },
-        )]
-        assert opened == ["http://127.0.0.1:8000/"]
+        assert calls == [["--port", "8000"]]
+        assert launcher.main(["--port", "8001", "--no-browser"]) == 0
+        assert calls[-1] == ["--port", "8001", "--no-browser"]
 
-    def test_main_launcher_can_stop_compose_or_opt_into_native(self, monkeypatch):
+    def test_main_launcher_uses_next_local_port_when_default_is_busy(self, monkeypatch):
+        from sentinelgate import launcher, service
+
+        calls = []
+        monkeypatch.setattr(launcher, "_available_local_port", lambda *_args, **_kwargs: 8001)
+        monkeypatch.setattr(
+            service, "launch_desktop",
+            lambda arguments: calls.append(arguments) or 0,
+        )
+        assert launcher.main([]) == 0
+        assert calls == [["--port", "8001"]]
+
+    def test_main_launcher_can_stop_compose_or_keep_native_alias(self, monkeypatch):
         from types import SimpleNamespace
         from sentinelgate import launcher, service
 
@@ -1602,7 +1596,6 @@ class TestLauncherAndUX:
             lambda command, **kwargs: compose_calls.append(command)
             or SimpleNamespace(returncode=0),
         )
-        monkeypatch.setattr(launcher.webbrowser, "open", lambda url: True)
         assert launcher.main(["--stop"]) == 0
         assert compose_calls == [["docker", "compose", "down"]]
 
@@ -1775,8 +1768,11 @@ class TestLauncherAndUX:
         markup = (ROOT / "sentinelgate" / "assets" / "supervised.html").read_text(encoding="utf-8")
         for label in (
             "Gate Active", "AI Brain Status", "Test AI Connection",
+            "Local Docker lab", "Check Docker", "Start Juice Shop",
+            "Stop Juice Shop", "Open Juice Shop in a new tab",
             "Double-Check Every Step", "Balanced Auto-Pilot", "Read-Only Observer",
             "Approve &amp; Run", "Download Report (HTML)",
+            ".status[data-tone=error]", 'id="docker-engine-status"',
             "Download Report (JSON)", "history.replaceState",
             'id="theme-toggle"', 'id="lang-toggle"', 'sg_theme', 'sg_lang',
             'data-help="loginHelp"', 'data-help="targetHelp"',
@@ -1795,6 +1791,108 @@ class TestLauncherAndUX:
             "edit_approve:'edit_approve'",
         ):
             assert label in markup
+
+
+class TestSupervisedDockerControls:
+    def test_authenticated_controls_check_start_and_stop_only_lab_target(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from fastapi import FastAPI
+        from sentinelgate import supervised_workspace as workspace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        broker = ConnectedJobs(
+            workspace=tmp_path, provider_path=None, env_file=None, port=8000,
+            profiles=lambda: {},
+        )
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+        running = {"target": False}
+        calls = []
+        monkeypatch.delenv("DOCKER_HOST", raising=False)
+        monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            if command[1:3] == ["context", "inspect"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='{"Host":"npipe:////./pipe/dockerDesktopLinuxEngine"}',
+                    stderr="",
+                )
+            if command[:3] == ["docker", "info", "--format"]:
+                return SimpleNamespace(returncode=0, stdout="28.0.0\n", stderr="")
+            if command[1:4] == ["compose", "up", "-d"]:
+                running["target"] = True
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if command[1:3] == ["compose", "stop"]:
+                running["target"] = False
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if command[1:4] == ["compose", "ps", "-q"]:
+                container_id = "a" * 64 if running["target"] else ""
+                return SimpleNamespace(returncode=0, stdout=container_id, stderr="")
+            if command[1] == "inspect":
+                state = "running healthy" if running["target"] else "exited none"
+                return SimpleNamespace(returncode=0, stdout=state, stderr="")
+            raise AssertionError("Unexpected Docker command: " + repr(command))
+
+        monkeypatch.setattr(workspace.subprocess, "run", fake_run)
+
+        with TestClient(app, base_url=ORIGIN) as unauthenticated:
+            denied = unauthenticated.post(
+                "/api/v1/supervisor/lab/docker", json={"action": "check"}
+            )
+        assert denied.status_code == 403
+
+        with _authenticated_client(app, broker) as client:
+            initial = client.post(
+                "/api/v1/supervisor/lab/docker", json={"action": "check"}
+            )
+            assert initial.status_code == 200
+            assert initial.json()["engine_ok"] is True
+            assert initial.json()["target_state"] == "stopped"
+            assert initial.json()["target_ready"] is False
+
+            started = client.post(
+                "/api/v1/supervisor/lab/docker", json={"action": "start"}
+            )
+            assert started.status_code == 200
+            assert started.json()["target_ready"] is True
+            assert started.json()["target_health"] == "healthy"
+
+            stopped = client.post(
+                "/api/v1/supervisor/lab/docker", json={"action": "stop"}
+            )
+            assert stopped.status_code == 200
+            assert stopped.json()["target_state"] == "stopped"
+
+            invalid = client.post(
+                "/api/v1/supervisor/lab/docker", json={"action": ["start"]}
+            )
+            assert invalid.status_code == 400
+            calls_before_remote_start = len(calls)
+            monkeypatch.setenv("DOCKER_HOST", "tcp://198.51.100.10:2375")
+            remote = client.post(
+                "/api/v1/supervisor/lab/docker", json={"action": "start"}
+            )
+            assert remote.status_code == 200
+            assert remote.json()["code"] == "DOCKER_REMOTE_CONTEXT"
+            assert len(calls) == calls_before_remote_start
+
+        assert any(
+            command == [
+                "docker", "compose", "up", "-d", "--wait",
+                "--wait-timeout", "420", "target-app",
+            ]
+            for command, _ in calls
+        )
+        assert any(
+            command == ["docker", "compose", "stop", "target-app"]
+            for command, _ in calls
+        )
+        assert all(kwargs["cwd"] == workspace._REPOSITORY_ROOT for _, kwargs in calls)
+        assert all(kwargs["timeout"] <= 450 for _, kwargs in calls)
 
 
 class TestBrowserSupervisorIntegration:
