@@ -1,128 +1,656 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SentinelGate · Supervised session</title>
+  <meta name="color-scheme" content="dark light">
+  <title>SentinelGate · Unlock Workspace</title>
   <style>
-    :root{font:16px/1.5 system-ui,sans-serif;color:#172b38;background:#f4f7f8}
-    body{max-width:76rem;margin:2rem auto;padding:0 1rem}
-    h1,h2,h3{line-height:1.2}
-    section,.card{background:#fff;border:1px solid #d5e0e4;border-radius:.65rem;padding:1.2rem;margin:1rem 0}
-    label{display:block;font-weight:650;margin:.8rem 0 .25rem}
-    input,select,textarea,button{font:inherit;padding:.6rem;box-sizing:border-box}
-    input,select,textarea{width:100%;border:1px solid #8799a3;border-radius:.3rem;background:#fff}
-    textarea{min-height:5rem}
-    button{border:0;border-radius:.35rem;background:#175b78;color:#fff;margin:.35rem .3rem .35rem 0;cursor:pointer}
-    button.secondary{background:#435964}
-    button.danger{background:#a52e38}
+    :root{font:16px/1.5 system-ui,sans-serif}
+    :root[data-theme="dark"]{
+      color-scheme:dark;--page:#101820;--surface:#18252f;--surface-raised:#21323e;
+      --text:#edf5f7;--muted:#b3c3ca;--line:#40535e;--brand:#70ddd2;
+      --brand-ink:#092b31;--start:#35c98a;--start-ink:#062d20;
+      --ai:#62b7ff;--ai-ink:#082943;--warn:#ffc45e;--warn-ink:#3a2a05;
+      --danger:#ff777d;--danger-ink:#3b1014;--export:#a99cff;--export-ink:#251d4b;
+      --good:#8de2b6;--warn-bg:#493b1e;--good-bg:#183c30;
+      --input:#101a21;--shadow:#0007
+    }
+    :root[data-theme="light"]{
+      color-scheme:light;--page:#f3f7f8;--surface:#fff;--surface-raised:#edf4f5;
+      --text:#142d3b;--muted:#526a76;--line:#c8d8dc;--brand:#12627b;
+      --brand-ink:#fff;--start:#087a50;--start-ink:#fff;
+      --ai:#075db5;--ai-ink:#fff;--warn:#8a5700;--warn-ink:#fff;
+      --danger:#a9333c;--danger-ink:#fff;--export:#5145a6;--export-ink:#fff;
+      --good:#145c44;--warn-bg:#fff0c8;--good-bg:#e1f4eb;
+      --input:#fff;--shadow:#153d4c12
+    }
+    *{box-sizing:border-box}
+    body{max-width:78rem;margin:0 auto;padding:1.1rem;background:var(--page);color:var(--text)}
+    h1,h2,h3{line-height:1.2}h1{margin:.25rem 0}h2{font-size:1.3rem}h3{margin:.25rem 0}
+    p{margin:.5rem 0}.muted{color:var(--muted)}.shell{max-width:100%}
+    header{position:sticky;top:0;z-index:2;background:color-mix(in srgb,var(--page) 94%,transparent);backdrop-filter:blur(8px);padding:.5rem 0 1rem}
+    .topbar,.statusbar,.actions,.chips,.heading-row,.brand,.header-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem}
+    .topbar{justify-content:space-between}.brand{gap:.65rem}.brand-name{font-size:1.35rem;font-weight:800}
+    .sg-brand-mark{color:var(--brand);flex:none}.header-actions{justify-content:flex-end}
+    .pill{display:inline-flex;align-items:center;gap:.4rem;border:1px solid var(--line);border-radius:99px;background:var(--surface);padding:.35rem .7rem;font-size:.9rem;font-weight:700}
+    .pill.good{color:var(--good)}.dot{width:.55rem;height:.55rem;border-radius:50%;background:#20a36f}
+    section,.card{background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:1.25rem;margin:1rem 0;box-shadow:0 6px 24px var(--shadow)}
+    .step{color:var(--brand);font-size:.78rem;letter-spacing:.1em;text-transform:uppercase;font-weight:800}
+    #setup{border-top:3px solid var(--ai);border-left:3px solid var(--ai)}
+    #setup .step{color:var(--ai);background:color-mix(in srgb,var(--ai) 12%,var(--surface-raised));border-radius:99px;padding:.18rem .55rem;width:max-content}
+    #live{border-top:3px solid var(--warn);border-left:3px solid var(--warn)}
+    #live>.step{color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,var(--surface-raised));border-radius:99px;padding:.18rem .55rem;width:max-content}
+    #live.is-active{border-top-color:var(--start);border-left-color:var(--start)}
+    #live.is-active>.step{color:var(--start);background:color-mix(in srgb,var(--start) 14%,var(--surface-raised))}
+    #live>section{border-top:3px solid var(--export);border-left:3px solid var(--export)}
+    #live>section>.step{color:var(--export);background:color-mix(in srgb,var(--export) 14%,var(--surface-raised));border-radius:99px;padding:.18rem .55rem;width:max-content}
+    .heading-row{justify-content:flex-start}.heading-row h2{margin:.25rem 0}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}
+    label{display:block;font-weight:700;margin:.85rem 0 .25rem}
+    input,select,textarea,button{font:inherit}
+    input[type=text],input[type=url],input[type=password],select,textarea{width:100%;padding:.7rem .8rem;border:1px solid var(--line);border-radius:.5rem;background:var(--input);color:var(--text)}
+    input[type=range]{width:100%;accent-color:var(--brand)}textarea{min-height:5rem}
+    button{border:1px solid transparent;border-radius:.55rem;background:var(--brand);color:var(--brand-ink);padding:.65rem .95rem;font-weight:750;cursor:pointer}
+    button.secondary{background:var(--surface-raised);color:var(--text);border-color:var(--line)}
+    button.danger{background:var(--danger);color:var(--danger-ink)}
+    #start,#approve,#verify-form button[type=submit],.login-submit{background:var(--start);color:var(--start-ink)}
+    #recommend,#edit-approve,#test-provider,#test-provider-setup,.promote-finding{background:var(--ai);color:var(--ai-ink)}
+    #pause,#resume{background:var(--warn);color:var(--warn-ink)}
+    #stop,#reject{background:var(--danger);color:var(--danger-ink)}
+    #download-html,#download-json{background:var(--export);color:var(--export-ink)}
+    .danger-outline{background:transparent!important;color:var(--danger)!important;border-color:var(--danger)!important}
+    button.chip{background:var(--surface-raised);color:var(--text);border-color:var(--line);font-size:.9rem}
     button:disabled{opacity:.5;cursor:not-allowed}
-    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:1rem}
-    .status{min-height:1.5rem;font-weight:600}
-    .badge{display:inline-block;padding:.2rem .55rem;border-radius:1rem;background:#fff1ce;color:#674500;font-weight:700}
-    .muted{color:#536873}
-    .actions{display:flex;flex-wrap:wrap;gap:.2rem}
-    .card h3{margin-top:0}
-    .field-value{overflow-wrap:anywhere}
-    #history{white-space:pre-wrap;overflow-wrap:anywhere;max-height:20rem;overflow:auto;background:#f1f5f6;padding:.8rem}
-    [hidden]{display:none!important}
+    button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+    .mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.75rem}
+    .mode-card{display:block;border:1px solid var(--line);border-radius:.8rem;padding:1rem;cursor:pointer;background:var(--surface-raised)}
+    .mode-card:has(input:checked){border:2px solid var(--brand)}
+    .mode-card input{accent-color:var(--brand)}.mode-card strong{display:block;margin:.25rem 0}
+    .provider-switch{display:flex;gap:.5rem;flex-wrap:wrap;margin:.6rem 0}
+    .provider-switch button[aria-pressed=true]{background:var(--brand);color:var(--brand-ink)}
+    .status{min-height:1.5rem;font-weight:650}.badge{display:inline-block;padding:.22rem .65rem;border-radius:99px;background:var(--warn-bg);color:var(--warn);font-weight:800}
+    .badge.low{background:var(--good-bg);color:var(--good)}.target-note{padding:.75rem;background:var(--surface-raised);border-radius:.6rem}
+    .pending{border:1px solid var(--line);border-left:3px solid var(--warn);border-top:3px solid var(--warn)}
+    .pending>.heading-row{margin:-.35rem -.55rem .65rem;padding:.35rem .55rem;border-radius:.45rem;background:color-mix(in srgb,var(--warn) 12%,var(--surface))}
+    .technical{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
+    .technical pre,.proposal-summary{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface-raised);padding:.8rem;border-radius:.45rem}
+    .timeline{list-style:none;padding:0;margin:0}.timeline li{border-left:3px solid var(--line);padding:.35rem .8rem;margin:.5rem 0}
+    .timeline li strong{display:block}.summary{display:flex;gap:.8rem;flex-wrap:wrap}.metric{background:var(--surface-raised);border-radius:.6rem;padding:.65rem .9rem}
+    .small{font-size:.9rem}[hidden]{display:none!important}
+    .login-view{max-width:34rem;margin:clamp(2rem,10vh,7rem) auto 2rem;text-align:center;padding:clamp(1.3rem,5vw,2.4rem)}
+    .login-logo{width:4rem;height:4rem;margin:0 auto .5rem}.login-view h1{font-size:1.65rem}
+    .login-view label{text-align:left}.login-form{display:grid;gap:.75rem;text-align:left}.token-row{display:flex;gap:.5rem}
+    .token-row input{min-width:0}.token-row button{flex:none}.login-submit{width:100%;margin-top:.25rem}
+    .action-help{display:inline-flex;align-items:center;gap:.35rem}
+    .help-wrap{position:relative;display:inline-flex;align-items:center}
+    .help-button{width:1.2rem;height:1.2rem;min-width:1.2rem;min-height:1.2rem;flex:none;padding:0;border:1px solid color-mix(in srgb,var(--muted) 55%,transparent);border-radius:50%;background:transparent;color:var(--muted);font-size:.7rem;font-weight:600;line-height:1}
+    .help-button:hover,.help-button:focus-visible{border-color:var(--ai);background:color-mix(in srgb,var(--ai) 12%,transparent);color:var(--ai);outline-color:var(--ai)}
+    .tooltip{visibility:hidden;opacity:0;position:absolute;z-index:30;left:50%;bottom:calc(100% + .55rem);transform:translateX(-50%);width:max-content;max-width:15.5rem;padding:.4rem .6rem;border:1px solid var(--line);border-radius:.45rem;background:var(--surface-raised);color:var(--text);box-shadow:0 5px 18px var(--shadow);font-size:.78rem;line-height:1.35;font-weight:400;text-align:left;overflow-wrap:anywhere;transition:opacity .12s}
+    .help-wrap:hover .tooltip,.help-button:focus-visible+.tooltip,.help-wrap[data-open="true"] .tooltip{visibility:visible;opacity:1}
+    .help-wrap[data-dismissed="true"] .tooltip{visibility:hidden;opacity:0}
+    .help-wrap[data-open="true"] .tooltip{pointer-events:auto}
+    .compact-details{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
+    .compact-details summary{cursor:pointer;font-weight:750}
+    .compact-details textarea{min-height:6rem}
+    .verify-dialog{width:min(36rem,calc(100% - 2rem));border:1px solid var(--line);border-radius:1rem;background:var(--surface);color:var(--text);padding:1.25rem}
+    .verify-dialog::backdrop{background:#0009}
+    .executed-item{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+    .finding-tag-badges{display:inline-flex;gap:.35rem;flex-wrap:wrap}
+    .finding-tag-badges .finding-tag{background:color-mix(in srgb,var(--ai) 16%,var(--surface-raised));color:var(--ai);border:1px solid color-mix(in srgb,var(--ai) 42%,var(--line));font-size:.78rem}
+    .timeline li.outcome-executed{border-left-color:var(--start)}
+    .timeline li.outcome-awaiting{border-left-color:var(--warn)}
+    .timeline li.outcome-denied{border-left-color:var(--danger)}
+    .verify-button{padding:.35rem .65rem;font-size:.88rem}
+    .target-link{display:inline-block;margin-top:.25rem;padding:.65rem .95rem;border:1px solid var(--line);border-radius:.55rem;background:var(--surface-raised);color:var(--text);font-weight:750;text-decoration:none}
+    .target-link:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+    @media(max-width:600px){body{padding:.65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:0;transform:none;max-width:calc(100vw - 1.5rem)}}
+    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
   </style>
 </head>
 <body>
-  <h1>SentinelGate supervised session</h1>
-  <p class="muted">Choose an authorized target and model. This browser workflow only proposes registered, read-only HEAD checks; requests stay within the target profile and wait for your approval.</p>
+  <header>
+    <div class="topbar">
+      <div class="brand">__SG_LOGO__<span class="brand-name">SentinelGate</span></div>
+      <div class="header-actions">
+        <span class="action-help"><button id="theme-toggle" class="secondary" type="button" data-i18n="themeLight">Light theme</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="themeHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="themeHelp"></span></span>
+        </span>
+        <span class="action-help"><button id="lang-toggle" class="secondary" type="button" data-i18n-aria="changeLanguage">IT</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="languageHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="languageHelp"></span></span>
+        </span>
+        <span id="logout-wrap" class="action-help" hidden><button id="logout" class="secondary danger-outline" type="button" data-i18n="logout">Lock / Log Out</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="logoutHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="logoutHelp"></span></span>
+        </span>
+      </div>
+    </div>
+    <p class="muted" data-i18n="tagline">A careful, human-led review of one registered page at a time.</p>
+  </header>
 
-  <form id="login" class="card">
-    <label for="token">Workspace session token</label>
-    <input id="token" type="password" autocomplete="off" required>
-    <button type="submit">Connect</button>
-  </form>
-  <p id="status" class="status" role="status">Connect with your local workspace token to begin.</p>
+  <section id="login-view" class="card login-view" aria-labelledby="login-title">
+    <div class="login-logo">__SG_LOGO__</div>
+    <h1 id="login-title" data-i18n="loginTitle">SentinelGate — Unlock Workspace</h1>
+    <p class="muted" data-i18n="loginDescription">Enter your local session token to open this workspace. The token stays in this browser session and is never sent to the target website.</p>
+    <form id="login" class="login-form">
+      <label for="token"><span data-i18n="tokenLabel">Workspace session token</span>
+        <span class="help-wrap"><button class="help-button" type="button" data-help="loginHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="loginHelp"></span></span>
+      </label>
+      <div class="token-row">
+        <input id="token" type="password" autocomplete="off" required data-i18n-placeholder="tokenPlaceholder" placeholder="Paste your session token">
+        <span class="action-help"><button id="show-token" class="secondary" type="button" data-i18n="show">Show</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="showTokenHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="showTokenHelp"></span></span>
+        </span>
+      </div>
+      <span class="action-help login-submit-wrap"><button class="login-submit" type="submit" data-i18n="unlock">Unlock Workspace / Log In</button>
+        <span class="help-wrap"><button class="help-button" type="button" data-help="loginActionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="loginActionHelp"></span></span>
+      </span>
+    </form>
+    <p id="login-status" class="status" role="status" aria-live="polite" data-i18n="loginPrompt">Your session token is printed in the terminal or copied to your clipboard on startup.</p>
+  </section>
 
   <main id="workspace" hidden>
+    <div class="statusbar" data-i18n-aria="sessionStatus">
+      <span class="pill good"><span class="dot"></span><span data-i18n="gateActive">Gate Active · strict scope checks</span></span>
+      <span id="brain-status" class="pill" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
+      <span class="action-help"><button id="test-provider" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
+        <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
+      </span>
+      <span id="mode-status" class="pill">Safety Mode · Balanced Auto-Pilot</span>
+    </div>
+    <p id="workspace-status" class="status" role="status" aria-live="polite" data-i18n="dashboardReady">Workspace unlocked.</p>
+    <div id="registered-target-actions" class="target-note" hidden>
+      <p data-i18n="registeredTargetHint">Website registered. Open it in a separate tab to view it while keeping SentinelGate open.</p>
+      <a id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer" data-i18n="openRegisteredTarget">Open registered website in a new tab</a>
+    </div>
+
     <section id="setup">
-      <h2>Quick Start / Session Setup</h2>
-      <p class="muted">A target can only be selected from a registered, authorized profile. API keys are never entered here—provide an environment-variable name instead.</p>
+      <!-- Keep "Step 1 · Where &amp; how safe" source-compatible while presenting the updated title. -->
+      <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Safety Modes</p>
+      <div class="heading-row"><h2 data-i18n="targetHeading">Choose the page to review</h2>
+        <span class="help-wrap"><button class="help-button" type="button" data-help="targetSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetSectionHelp"></span></span>
+      </div>
+      <p class="muted" data-i18n="targetIntro">The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.</p>
       <form id="start-form">
+        <label for="target-url"><span data-i18n="targetLabel">Target URL</span>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="targetHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetHelp"></span></span>
+        </label>
+        <input id="target-url" type="url" required maxlength="2048" placeholder="http://127.0.0.1:3000">
+        <p class="small target-note" data-i18n="targetNote">The resolved IP/CIDR and exact origin are pinned for this run. Link-local and cloud metadata addresses are always blocked.</p>
+        <label class="mode-card" for="authorized-scope">
+          <input id="authorized-scope" type="checkbox" required>
+          <span data-i18n="authorizedScope">I am authorized to assess this target and confirm this exact-origin scope.</span>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="authorizedHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="authorizedHelp"></span></span>
+        </label>
+
+        <label for="max-steps"><span data-i18n="maxSteps">Max AI steps:</span> <output id="steps-value">4</output>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="maxStepsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="maxStepsHelp"></span></span>
+        </label>
+        <input id="max-steps" type="range" min="1" max="16" value="4">
+        <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps. Network observations remain limited to the single page selected above.</p>
+
+        <details class="compact-details">
+          <summary data-i18n="rolesToolsHeading">Roles &amp; Tools (optional)</summary>
+          <p class="small muted"><span data-i18n="rolesToolsNote">Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.</span>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="rolesToolsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="rolesToolsHelp"></span></span>
+          </p>
+          <label for="roles-json" data-i18n="rolesJsonLabel">Role credentials (JSON)</label>
+          <textarea id="roles-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="rolesJsonPlaceholder" placeholder='{"user":{"cookies":{"sessionid":"..."}}}'></textarea>
+          <label for="tool-manifests-json" data-i18n="toolManifestsJsonLabel">Tool manifests (JSON)</label>
+          <textarea id="tool-manifests-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="toolManifestsJsonPlaceholder" placeholder='[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]'></textarea>
+        </details>
+
+        <label data-i18n="safetyMode">Safety mode</label>
+        <div class="mode-grid">
+          <label class="mode-card"><input type="radio" name="policy-mode" value="double_check_all">
+            <strong data-i18n="doubleCheck">Double-Check Every Step</strong><span class="muted" data-i18n="doubleCheckDescription">AI asks your permission before every action.</span>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="doubleCheckHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="doubleCheckHelp"></span></span>
+          </label>
+          <label class="mode-card"><input type="radio" name="policy-mode" value="balanced" checked>
+            <strong data-i18n="balanced">Balanced Auto-Pilot</strong><span class="muted" data-i18n="balancedDescription">AI reads safely on its own and asks before changes or tools. This dashboard remains approval-first.</span>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="balancedHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="balancedHelp"></span></span>
+          </label>
+          <label class="mode-card"><input type="radio" name="policy-mode" value="read_only">
+            <strong data-i18n="readOnly">Read-Only Observer</strong><span class="muted" data-i18n="readOnlyDescription">Strictly passive viewing; active actions are blocked.</span>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="readOnlyHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="readOnlyHelp"></span></span>
+          </label>
+        </div>
+
+        <p class="step" style="margin-top:1.5rem" data-i18n="step2">Step 2 · Local Ollama vs. Cloud API</p>
+        <div class="heading-row"><h2 data-i18n="providerHeading">Choose an AI provider</h2>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSectionHelp"></span></span>
+        </div>
+        <div class="provider-switch" role="group" data-i18n-aria="providerType">
+          <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Local AI (Ollama)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="localProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localProviderHelp"></span></span>
+          </span>
+          <span class="action-help"><button type="button" class="secondary" id="cloud-choice" aria-pressed="false" data-i18n="cloudProvider">Cloud API (OpenAI / Groq / OpenRouter / Custom)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="cloudProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="cloudProviderHelp"></span></span>
+          </span>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSelectorHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSelectorHelp"></span></span>
+        </div>
         <div class="grid">
           <div>
-            <label for="target-profile">Authorized target</label>
-            <select id="target-profile" required></select>
-            <label for="target-url">Target URL</label>
-            <input id="target-url" type="url" required>
-            <label for="policy-mode">Policy preset</label>
-            <select id="policy-mode">
-              <option value="balanced">Balanced Gate</option>
-              <option value="double_check_all">Double-Check Every Action</option>
-              <option value="read_only">Read-Only Safe Mode</option>
-            </select>
+            <label for="model" data-i18n="modelLabel">Model name</label>
+            <input id="model" type="text" maxlength="256" value="qwen3.5:9b" required>
           </div>
           <div>
-            <label for="provider-kind">LLM provider</label>
-            <select id="provider-kind">
-              <option value="ollama">Ollama (local)</option>
-              <option value="groq">Groq</option>
-              <option value="openai_compatible">OpenAI-compatible API</option>
-            </select>
-            <label for="model">Model</label>
-            <input id="model" maxlength="256" required placeholder="Model name">
-            <label for="provider-url">Provider base URL</label>
-            <input id="provider-url" type="url" placeholder="Required for local/API providers">
-            <label for="api-key-env">API key environment variable (optional for local providers)</label>
-            <input id="api-key-env" maxlength="128" placeholder="e.g. OPENAI_API_KEY">
+            <label for="provider-url" data-i18n="providerUrlLabel">Provider URL</label>
+            <input id="provider-url" type="url" value="http://127.0.0.1:11434/v1" maxlength="2048" required>
           </div>
         </div>
-        <label for="objective">Session goal (optional)</label>
-        <input id="objective" maxlength="500" placeholder="Compare response headers on selected pages">
-        <button id="start" type="submit">Start supervised session</button>
+        <label for="api-key-env" data-i18n="apiKeyEnvLabel">API key environment variable (cloud only)</label>
+        <input id="api-key-env" type="text" maxlength="128" placeholder="e.g. OPENAI_API_KEY" autocomplete="off" disabled>
+        <p class="small muted" data-i18n="providerCredentialsNote">Use an environment-variable name, never paste an API key here. Provider credentials are not included in status messages or reports.</p>
+        <div class="actions">
+          <span class="action-help"><button id="start" type="submit" data-i18n="startReview">Start supervised review</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="startHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="startHelp"></span></span>
+          </span>
+          <span class="action-help"><button id="test-provider-setup" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
+          </span>
+        </div>
       </form>
     </section>
 
     <section id="live" hidden>
-      <div class="grid">
-        <div>
-          <h2>Live review queue</h2>
-          <p id="run-state" class="status" role="status"></p>
-        </div>
-        <div class="actions">
-          <button id="recommend" type="button">Ask AI for next check</button>
-          <button id="pause" class="secondary" type="button">Pause</button>
-          <button id="resume" class="secondary" type="button">Resume</button>
-          <button id="stop" class="danger" type="button">Stop session</button>
-          <button id="download" class="secondary" type="button">Download WSTG Report</button>
-        </div>
+      <p class="step" data-i18n="step3">Step 3 · Live Approval Center</p>
+      <div class="actions">
+        <span class="heading-row" style="margin-right:auto"><h2 data-i18n="sessionHeading">Your review session</h2>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="approvalSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="approvalSectionHelp"></span></span>
+        </span>
+        <span class="action-help"><button id="pause" class="secondary" type="button" data-i18n="pause">Pause</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="pauseHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="pauseHelp"></span></span>
+        </span>
+        <span class="action-help"><button id="resume" class="secondary" type="button" data-i18n="resume">Resume</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="resumeHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="resumeHelp"></span></span>
+        </span>
+        <span class="action-help"><button id="stop" class="danger" type="button" data-i18n="stop">Stop session</button>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="stopHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="stopHelp"></span></span>
+        </span>
       </div>
-
-      <article id="pending-card" class="card" hidden>
-        <h3>What the AI wants to do</h3>
-        <p id="what" class="field-value"></p>
-        <h3>Why (AI rationale)</h3>
-        <p id="why" class="field-value"></p>
-        <p><span class="badge" id="risk"></span></p>
-        <h3>Editable parameters</h3>
-        <p id="parameters" class="field-value"></p>
-        <label for="edit-check">Choose another registered check (optional)</label>
-        <select id="edit-check"></select>
-        <label for="reason">Feedback for the AI (optional; required when rejecting)</label>
-        <textarea id="reason" maxlength="2000" rows="3"></textarea>
+      <p id="run-state" class="status" role="status"></p>
+      <p id="pinned-target" class="pill" hidden></p>
+      <article id="pending-card" class="card pending" hidden>
+        <div class="heading-row"><h3 data-i18n="proposalHeading">What the AI wants to do</h3>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="proposalHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="proposalHelp"></span></span>
+        </div>
+        <p id="what"></p>
+        <p><span data-i18n="authRoleLabel">Authentication role:</span> <strong id="pending-auth-role">anonymous</strong></p>
+        <p><span data-i18n="executionKindLabel">Execution kind:</span> <span class="badge low" id="execution-kind-badge">HTTP</span></p>
+        <h3 data-i18n="whyHeading">Why it wants to do this</h3>
+        <p id="why"></p>
+        <p><span class="badge low" id="risk"></span></p>
+        <pre id="parameters" class="proposal-summary"></pre>
+        <details class="technical">
+          <summary data-i18n="technicalDetails">View technical details</summary>
+          <p data-i18n="technicalNote">Review the complete proposal. Edited values are revalidated by the gate before dispatch. Custom request headers are not supported.</p>
+          <p><span data-i18n="authRoleLabel">Authentication role:</span> <code id="technical-auth-role">anonymous</code></p>
+          <p><span data-i18n="executionKindLabel">Execution kind:</span> <code id="technical-execution-kind">http</code></p>
+          <label for="tool-arguments-editor" data-i18n="toolArgumentsLabel">Tool arguments (JSON)</label>
+          <textarea id="tool-arguments-editor" rows="8" spellcheck="false"></textarea>
+          <label for="script-editor" data-i18n="scriptSourceLabel">Script source</label>
+          <textarea id="script-editor" rows="10" spellcheck="false"></textarea>
+          <label for="proposal-editor" data-i18n="proposalEditor">Edit proposal JSON before approval</label>
+          <textarea id="proposal-editor" rows="14" spellcheck="false"></textarea>
+        </details>
+        <label for="reason" data-i18n="optionalNote">Optional note for the AI</label>
+        <div class="chips">
+          <button type="button" class="chip" data-note="Try a different page" data-i18n="differentPage">Try a different page</button>
+          <button type="button" class="chip" data-note="Keep it read-only" data-i18n="keepReadOnly">Keep it read-only</button>
+        </div>
+        <textarea id="reason" maxlength="2000" rows="3" data-i18n-placeholder="notePlaceholder" placeholder="Add a short note (required when rejecting)"></textarea>
         <div class="actions">
-          <button id="approve" type="button">Approve</button>
-          <button id="edit-approve" type="button">Edit &amp; Approve</button>
-          <button id="reject" class="danger" type="button">Reject</button>
+          <span class="action-help"><button id="approve" type="button" data-i18n="approveRun">Approve &amp; Run</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="approveHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="approveHelp"></span></span>
+          </span>
+          <span class="action-help"><button id="edit-approve" class="secondary" type="button" data-i18n="editApprove">Edit &amp; Approve</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="editApproveHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="editApproveHelp"></span></span>
+          </span>
+          <span class="action-help"><button id="reject" class="danger" type="button" data-i18n="reject">Reject</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="rejectHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="rejectHelp"></span></span>
+          </span>
         </div>
       </article>
-      <p id="empty" class="card">No action is waiting for review. Ask the AI for a registered check when ready.</p>
+      <p id="empty" class="card" data-i18n="emptyQueue">No step is waiting for your review. Ask the AI for a suggestion when ready.</p>
 
       <section>
-        <h2>Session activity</h2>
-        <pre id="history">No activity yet.</pre>
+        <p class="step" data-i18n="step4">Step 4 · Activity Feed &amp; Download Report</p>
+        <div class="heading-row"><h2 data-i18n="activityHeading">Activity and findings</h2>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="activityHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="activityHelp"></span></span>
+        </div>
+        <div class="summary">
+          <span class="metric"><span data-i18n="pagesObserved">Pages observed:</span> <strong id="observed-count">0</strong></span>
+          <span class="metric"><span data-i18n="verifiedFindings">Verified findings:</span> <strong id="verified-count">0</strong></span>
+          <span class="metric"><span data-i18n="scope">Scope:</span> <strong data-i18n="scopeValue">exact origin · HEAD only</strong></span>
+        </div>
+        <p id="tools-summary" class="small muted"></p>
+        <ol id="history" class="timeline"><li data-i18n="noActivity">No activity yet.</li></ol>
+        <div class="actions">
+          <span class="action-help"><button id="download-html" class="secondary" type="button" data-i18n="downloadHtml">Download Report (HTML)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
+          </span>
+          <span class="action-help"><button id="download-json" class="secondary" type="button" data-i18n="downloadJson">Download Report (JSON)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
+          </span>
+        </div>
       </section>
     </section>
   </main>
+<dialog id="verify-dialog" class="verify-dialog">
+  <form id="verify-form">
+    <div class="heading-row"><h2 data-i18n="verifyHeading">Promote to verified finding</h2>
+      <span class="help-wrap"><button class="help-button" type="button" data-help="verifyHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="verifyHelp"></span></span>
+    </div>
+    <input id="verify-evidence-id" type="hidden">
+    <label for="verify-class" data-i18n="vulnClassLabel">Vulnerability class</label>
+    <select id="verify-class" required><option value="" selected disabled data-i18n="selectVulnClass">Select a class</option></select>
+    <label for="verify-severity" data-i18n="severityLabel">Severity</label>
+    <select id="verify-severity" required>
+      <option value="" selected disabled data-i18n="selectSeverity">Select severity</option>
+      <option value="CRITICAL">CRITICAL</option><option value="HIGH">HIGH</option>
+      <option value="MEDIUM">MEDIUM</option><option value="LOW">LOW</option><option value="INFO">INFO</option>
+    </select>
+    <label for="verify-remediation" data-i18n="remediationLabel">Remediation note</label>
+    <textarea id="verify-remediation" maxlength="2000" required></textarea>
+    <div class="actions">
+      <button type="submit" data-i18n="verifySubmit">Confirm finding</button>
+      <button id="verify-cancel" class="secondary" type="button" data-i18n="cancel">Cancel</button>
+    </div>
+  </form>
+</dialog>
 <script>
 const $=id=>document.getElementById(id);
-let token='',setupData=null,queueState=null,runState=null,busy=false;
-
+const VULN_CLASSES=[
+  'SQLI','XSS','IDOR','PATH_TRAVERSAL','OPEN_REDIRECT','NOSQL_INJECTION',
+  'COMMAND_INJECTION','LDAP_INJECTION','XPATH_INJECTION','SSTI','XXE','CSRF',
+  'CLICKJACKING','CORS_MISCONFIGURATION','BROKEN_FUNCTION_LEVEL_AUTHORIZATION',
+  'PRIVILEGE_ESCALATION','AUTHENTICATION_BYPASS','SESSION_FIXATION',
+  'LOCAL_FILE_INCLUSION','REMOTE_FILE_INCLUSION','UNRESTRICTED_FILE_UPLOAD',
+  'SSRF','INSECURE_DESERIALIZATION','HTTP_REQUEST_SMUGGLING',
+  'INFORMATION_DISCLOSURE','SECURITY_MISCONFIGURATION','WEAK_CRYPTOGRAPHY',
+  'INSECURE_TRANSPORT','RACE_CONDITION','BUSINESS_LOGIC_FLAW',
+  'UNCONTROLLED_RESOURCE_CONSUMPTION'
+];
+for(const name of VULN_CLASSES){
+  const option=document.createElement('option');
+  option.value=name;option.textContent=name;
+  $('verify-class').append(option);
+}
+const I18N={
+  en:{
+    themeLight:'Light theme',themeDark:'Dark theme',    languageHelp:'Switch the dashboard language between English and Italian. Your choice is saved on this device.',
+    changeLanguage:'Change language',sessionStatus:'Session status',providerType:'AI provider type',
+    themeHelp:'Switch between a bright and a dim color scheme. Your choice is saved on this device.',logout:'Lock / Log Out',logoutHelp:'Lock the dashboard now. This clears the saved session token from this browser tab and returns to the login screen.',
+    tagline:'A careful, human-led review of one registered page at a time.',loginTitle:'SentinelGate — Unlock Workspace',
+    loginDescription:'Enter your local session token to open this workspace. The token stays in this browser session and is never sent to the target website.',
+    tokenLabel:'Workspace session token',tokenPlaceholder:'Paste your session token',helpAria:'Show help',loginHelp:'Find the session token printed in the terminal when SentinelGate starts, or copied to your clipboard on startup.',
+    show:'Show',hide:'Hide',showTokenHelp:'Show or hide the token characters while you enter them.',
+    unlock:'Unlock Workspace / Log In',loginActionHelp:'Check your token and open the workspace. A wrong token leaves this screen locked.',
+    loginPrompt:'Your session token is printed in the terminal or copied to your clipboard on startup.',loginChecking:'Checking your session token…',
+    loginInvalid:'That token is not valid. Use the session token printed in the terminal or copied on startup.',loginFailed:'Could not unlock the workspace. Check the local service and try again.',
+    gateActive:'Gate Active · strict scope checks',brainNotChecked:'AI Brain Status · not checked',brainChecking:'AI Brain Status · checking…',
+    brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
+    testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
+    dashboardReady:'Workspace unlocked.',step1:'Step 1 · Target URL & Safety Modes',targetHeading:'Choose the page to review',
+    targetSectionHelp:'Set the one page this review may observe and choose how much approval the AI needs.',
+    targetIntro:'The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.',
+    targetLabel:'Target URL',targetHelp:'Enter the exact web page you are authorized to review. Only this registered scope can be observed.',
+    targetNote:'The resolved IP/CIDR and exact origin are pinned for this run. Link-local and cloud metadata addresses are always blocked.',
+    registeredTargetHint:'Website registered. Open it in a separate tab to view it while keeping SentinelGate open.',
+    openRegisteredTarget:'Open registered website in a new tab',
+    authorizedScope:'I am authorized to assess this target and confirm this exact-origin scope.',
+    authorizedHelp:'Confirm that you have permission to review this page. The review is restricted to this exact origin.',
+    maxSteps:'Max AI steps:',maxStepsHelp:'Set the maximum number of AI recommendation steps. This does not expand the number of pages that can be observed.',
+    maxStepsNote:'This limits AI recommendation steps. Network observations remain limited to the single page selected above.',
+    rolesToolsHeading:'Roles & Tools (optional)',rolesToolsNote:'Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.',
+    rolesToolsHelp:'Provide role names mapped to headers, cookies, or tokens as JSON. Secrets are not written to disk; tool manifests are catalogued but do not grant execution permission.',
+    rolesJsonLabel:'Role credentials (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
+    invalidRolesJson:'Role credentials must be a JSON object.',
+    toolManifestsJsonLabel:'Tool manifests (JSON)',toolManifestsJsonPlaceholder:'[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]',
+    invalidToolManifestsJson:'Tool manifests must be a JSON array.',
+    executionKindLabel:'Execution kind:',toolArgumentsLabel:'Tool arguments (JSON)',scriptSourceLabel:'Script source',
+    invalidToolArgumentsJson:'Tool arguments must be a JSON object.',
+    safetyMode:'Safety mode',doubleCheck:'Double-Check Every Step',doubleCheckDescription:'AI asks your permission before every action.',
+    doubleCheckHelp:'The AI pauses for your approval at every proposed step before anything proceeds.',
+    balanced:'Balanced Auto-Pilot',balancedDescription:'AI reads safely on its own and asks before changes or tools. This dashboard remains approval-first.',
+    balancedHelp:'The AI may help review safely, but anything requiring approval still waits for your decision here.',
+    readOnly:'Read-Only Observer',readOnlyDescription:'Strictly passive viewing; active actions are blocked.',
+    readOnlyHelp:'Keep the session passive. Actions that could change the target are blocked.',
+    step2:'Step 2 · Local Ollama vs. Cloud API',providerHeading:'Choose an AI provider',
+    providerSectionHelp:'Choose where the AI runs and set its model connection details. Your provider credentials are not entered here.',
+    localProvider:'Local AI (Ollama)',localProviderHelp:'Use an Ollama service running on your own computer or local network.',
+    cloudProvider:'Cloud API (OpenAI / Groq / OpenRouter / Custom)',cloudProviderHelp:'Connect to a compatible cloud AI service using its endpoint and configured environment variable.',
+    providerSelectorHelp:'Choose local Ollama or a compatible cloud API. The choice controls which connection settings are used.',
+    modelLabel:'Model name',providerUrlLabel:'Provider URL',apiKeyEnvLabel:'API key environment variable (cloud only)',
+    providerCredentialsNote:'Use an environment-variable name, never paste an API key here. Provider credentials are not included in status messages or reports.',
+    startReview:'Start supervised review',startHelp:'Register the page and start a review with the selected safety mode. The page scope is checked before work begins.',
+    step3:'Step 3 · Live Approval Center',sessionHeading:'Your review session',
+    approvalSectionHelp:'Review each suggestion before it runs. You can pause, resume, or stop the session at any time.',
+    askAi:'Ask AI for next step',recommendHelp:'Ask the AI to suggest the next safe review step. Suggestions wait here for your decision.',
+    pause:'Pause',pauseHelp:'Temporarily stop new review work. Resume when you are ready.',
+    resume:'Resume',resumeHelp:'Continue a paused review session.',
+    stop:'Stop session',stopHelp:'End the review session. A report becomes available when the session is stopped.',
+    proposalHeading:'What the AI wants to do',proposalHelp:'This card describes the suggested step and its reason. Nothing runs until you approve it.',
+    authRoleLabel:'Authentication role:',
+    tagSqlError:'SQL error indicator',tagResponseLength:'Response length anomaly',
+    tagReflection:'Unescaped reflection indicator',tagObjectAccess:'Object identifier accessible',
+    tagDirectoryListing:'Directory listing exposed',tagRedirect:'Redirect parameter indicator',
+    tagAuthBoundary:'Authentication boundary indicator',tagServerError:'Server error (5xx)',
+    whyHeading:'Why it wants to do this',technicalDetails:'View technical details',
+    technicalNote:'Review the complete proposal. Edited values are revalidated by the gate before dispatch. Custom request headers are not supported.',
+    proposalEditor:'Edit proposal JSON before approval',choosePage:'Choose another registered page',optionalNote:'Optional note for the AI',
+    differentPage:'Try a different page',keepReadOnly:'Keep it read-only',notePlaceholder:'Add a short note (required when rejecting)',
+    approveRun:'Approve & Run',approveHelp:'Approve the displayed suggestion and run the permitted read-only check.',
+    editApprove:'Edit & Approve',editApproveHelp:'Choose another already-registered page, then approve the suggestion for that page.',
+    reject:'Reject',rejectHelp:'Decline this suggestion. Add a short note explaining why before rejecting.',
+    emptyQueue:'No step is waiting for your review. Ask the AI for a suggestion when ready.',
+    step4:'Step 4 · Activity Feed & Download Report',activityHeading:'Activity and findings',
+    activityHelp:'See a record of what happened during this session. Reports can be downloaded after the session is stopped.',
+    pagesObserved:'HTTP observations:',verifiedFindings:'Verified findings:',scope:'Scope:',scopeValue:'loopback origin · gated HTTP',
+    pinnedPrefix:'Pinned target: ',allowedCidrLabel:'Allowed CIDR: ',loadedTools:'Loaded tools: ',noLoadedTools:'none',
+    executedEvidence:'Executed evidence',promoteVerified:'Promote to Verified Finding',promoteHelp:'Operator confirmation links this executed observation to a WSTG finding in the report.',
+    verifyHeading:'Promote to verified finding',verifyHelp:'Only executed HTTP evidence from this session can be promoted. Classification, severity, and remediation are recorded as operator-confirmed.',
+    vulnClassLabel:'Vulnerability class',severityLabel:'Severity',remediationLabel:'Remediation note',
+    selectVulnClass:'Select a class',selectSeverity:'Select severity',
+    verifySubmit:'Confirm finding',cancel:'Cancel',findingPromoted:'Finding verified and added to the WSTG report.',
+    findingPromotionFailed:'The finding could not be verified. Check the evidence and try again.',
+    noActivity:'No activity yet.',downloadHtml:'Download Report (HTML)',downloadJson:'Download Report (JSON)',
+    downloadHelp:'Save a report of this review to your device. Reports are available after the session has ended.',
+    safetyPrefix:'Safety Mode · ',statePrefix:'Session state: ',stateRunning:'running',
+    stateAwaiting:'waiting for approval',statePaused:'paused',stateStopped:'stopped',policyBalanced:'Balanced Auto-Pilot',
+    policyDoubleCheck:'Double-Check Every Step',policyReadOnly:'Read-Only Observer',
+    localKeyPlaceholder:'Local provider does not need a key',apiKeyPlaceholder:'e.g. OPENAI_API_KEY',
+    updated:'Session updated.',
+    connected:'Connected. Confirm your target authorization before starting a review.',
+    reviewStarted:'Supervised run started. Review each pending proposal before approving it.',
+    providerOk:'AI provider is reachable.',providerNotOk:'AI provider did not connect.',
+    requestFailed:'Request failed',couldNotRefresh:'Could not refresh the live session. Check the connection.',
+    reportNotReady:'The report will be available when the session is stopped.',
+    reportFailed:'The report could not be downloaded. Try again after stopping the session.',
+    noEditedPage:'The selected page is no longer available.',riskPrefix:'Risk: ',
+    noSuggestion:'Review response headers at the selected target URL',emptyHistory:'No activity yet.',
+    gateDenied:'The workspace could not be unlocked. Check the local session link.',
+    authorizationRequired:'Confirm that you are authorized to review this target.',
+    invalidTarget:'Enter a valid HTTP or HTTPS page without a query string.',
+    registrationFailed:'The target could not be safely registered. Check the URL and try again.',
+    loopbackTargetOnly:'The supervised runner accepts loopback test targets only.',
+    supervisorAlreadyStarted:'A supervisor run has already started in this service session.',
+    supervisorStartFailed:'The supervised run could not be initialized. Check the provider configuration and server log.',
+    invalidProposalJson:'The edited proposal is not valid JSON.',
+    actionIdImmutable:'The action ID cannot be changed.',
+    invalidProvider:'Check the AI provider URL, model name, and environment-variable name.',
+    providerCredentials:'Check the AI provider settings and configured credentials.',
+    sensitiveInput:'A private session or provider credential was included in a saved field. Remove it and try again.',
+    outOfScope:'That page is outside the registered target scope.',tryDifferent:'Try a different page',
+    keepReadOnlyNote:'Keep it read-only',browserError:'The request could not be completed.'
+  },
+  it:{
+    themeLight:'Tema chiaro',themeDark:'Tema scuro',languageHelp:'Cambia la lingua della dashboard tra inglese e italiano. La scelta viene salvata su questo dispositivo.',
+    themeHelp:'Passa tra una combinazione di colori chiara e una scura. La scelta viene salvata su questo dispositivo.',logout:'Blocca / Esci',
+    changeLanguage:'Cambia lingua',sessionStatus:'Stato della sessione',providerType:'Tipo di provider AI',
+    logoutHelp:'Blocca subito la dashboard. Rimuove il token salvato da questa scheda del browser e torna alla schermata di accesso.',
+    tagline:'Una revisione prudente, guidata da una persona, di una pagina registrata alla volta.',
+    loginTitle:'SentinelGate — Sblocca workspace',
+    loginDescription:'Inserisci il token della sessione locale per aprire questo workspace. Il token resta in questa sessione del browser e non viene inviato al sito da esaminare.',
+    tokenLabel:'Token della sessione workspace',tokenPlaceholder:'Incolla il token della sessione',helpAria:'Mostra aiuto',
+    loginHelp:'Trovi il token della sessione nel terminale all’avvio di SentinelGate oppure copiato negli appunti all’avvio.',
+    show:'Mostra',hide:'Nascondi',showTokenHelp:'Mostra o nascondi i caratteri del token mentre lo inserisci.',
+    unlock:'Sblocca workspace / Accedi',
+    loginActionHelp:'Verifica il token e apre il workspace. Con un token errato questa schermata resta bloccata.',
+    loginPrompt:'Il token della sessione è stampato nel terminale o copiato negli appunti all’avvio.',
+    loginChecking:'Verifica del token della sessione…',
+    loginInvalid:'Token non valido. Usa il token stampato nel terminale o copiato all’avvio.',
+    loginFailed:'Impossibile sbloccare il workspace. Controlla il servizio locale e riprova.',
+    gateActive:'Gate attivo · controlli rigorosi dell’ambito',brainNotChecked:'Stato AI · non verificato',
+    brainChecking:'Stato AI · verifica in corso…',brainConnected:'Stato AI · connesso',
+    brainDisconnected:'Stato AI · non connesso',testConnection:'Verifica connessione AI',
+    testHelp:'Invia una breve verifica al provider AI selezionato. Non avvia una revisione né contatta la pagina obiettivo.',
+    dashboardReady:'Workspace sbloccato.',step1:'Passaggio 1 · URL obiettivo e modalità di sicurezza',
+    targetHeading:'Scegli la pagina da esaminare',
+    targetSectionHelp:'Imposta l’unica pagina che questa revisione può osservare e scegli quante approvazioni richiede l’AI.',
+    targetIntro:'Il runner web supporta obiettivi lab, staging, LAN e pubblici esplicitamente autorizzati. Ogni proposta passa dal gate; le richieste attive attendono l’approvazione dell’operatore.',
+    targetLabel:'URL obiettivo',targetHelp:'Inserisci la pagina web esatta che sei autorizzato a esaminare. Si può osservare solo questo ambito registrato.',
+    targetNote:'IP/CIDR risolto e origine esatta vengono bloccati per questa sessione. Gli indirizzi link-local e cloud metadata sono sempre vietati.',
+    registeredTargetHint:'Sito registrato. Aprilo in una scheda separata per visualizzarlo lasciando aperto SentinelGate.',
+    openRegisteredTarget:'Apri il sito registrato in una nuova scheda',
+    authorizedScope:'Sono autorizzato a esaminare questo obiettivo e confermo questo ambito di origine esatto.',
+    authorizedHelp:'Conferma di avere il permesso di esaminare questa pagina. La revisione è limitata a questa origine esatta.',
+    maxSteps:'Numero massimo di passaggi AI:',maxStepsHelp:'Imposta il numero massimo di passaggi consigliati dall’AI. Non aumenta il numero di pagine osservabili.',
+    maxStepsNote:'Limita i passaggi consigliati dall’AI. Le osservazioni di rete restano limitate alla singola pagina scelta sopra.',
+    rolesToolsHeading:'Ruoli e strumenti (facoltativo)',rolesToolsNote:'Le credenziali dei ruoli restano in memoria per questa sessione. I manifest degli strumenti vengono caricati dalla cartella tools del workspace.',
+    rolesToolsHelp:'Inserisci in JSON i nomi dei ruoli associati a intestazioni, cookie o token. I segreti non vengono salvati su disco; i manifest sono catalogati ma non autorizzano l’esecuzione.',
+    rolesJsonLabel:'Credenziali dei ruoli (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
+    invalidRolesJson:'Le credenziali dei ruoli devono essere un oggetto JSON.',
+    toolManifestsJsonLabel:'Manifest degli strumenti (JSON)',toolManifestsJsonPlaceholder:'[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]',
+    invalidToolManifestsJson:'I manifest degli strumenti devono essere un array JSON.',
+    executionKindLabel:'Tipo di esecuzione:',toolArgumentsLabel:'Argomenti dello strumento (JSON)',scriptSourceLabel:'Codice sorgente dello script',
+    invalidToolArgumentsJson:'Gli argomenti dello strumento devono essere un oggetto JSON.',
+    safetyMode:'Modalità di sicurezza',doubleCheck:'Conferma ogni passaggio',
+    doubleCheckDescription:'L’AI chiede il permesso prima di ogni azione.',
+    doubleCheckHelp:'L’AI si ferma a ogni passaggio proposto e attende la tua approvazione.',
+    balanced:'Pilota automatico bilanciato',
+    balancedDescription:'L’AI può leggere in sicurezza e chiede prima di modifiche o strumenti. Questa dashboard richiede comunque l’approvazione.',
+    balancedHelp:'L’AI può aiutare nella revisione in sicurezza, ma ogni attività che richiede approvazione attende la tua decisione qui.',
+    readOnly:'Osservatore in sola lettura',readOnlyDescription:'Solo visualizzazione passiva; le azioni attive sono bloccate.',
+    readOnlyHelp:'Mantiene la sessione passiva. Le azioni che potrebbero modificare l’obiettivo vengono bloccate.',
+    step2:'Passaggio 2 · Ollama locale o API cloud',providerHeading:'Scegli un provider AI',
+    providerSectionHelp:'Scegli dove viene eseguita l’AI e imposta i dettagli della connessione al modello. Le credenziali del provider non si inseriscono qui.',
+    localProvider:'AI locale (Ollama)',localProviderHelp:'Usa un servizio Ollama in esecuzione sul computer o sulla rete locale.',
+    cloudProvider:'API cloud (OpenAI / Groq / OpenRouter / personalizzata)',
+    cloudProviderHelp:'Collegati a un servizio AI cloud compatibile usando il suo endpoint e la variabile d’ambiente configurata.',
+    providerSelectorHelp:'Scegli Ollama locale o un’API cloud compatibile. La scelta determina le impostazioni di connessione.',
+    modelLabel:'Nome del modello',providerUrlLabel:'URL del provider',
+    apiKeyEnvLabel:'Variabile d’ambiente della chiave API (solo cloud)',
+    providerCredentialsNote:'Usa il nome di una variabile d’ambiente, non incollare qui una chiave API. Le credenziali del provider non compaiono negli stati o nei report.',
+    startReview:'Avvia revisione supervisionata',
+    startHelp:'Registra la pagina e avvia una revisione con la modalità di sicurezza selezionata. L’ambito della pagina viene verificato prima di iniziare.',
+    step3:'Passaggio 3 · Centro approvazioni in tempo reale',sessionHeading:'La tua sessione di revisione',
+    approvalSectionHelp:'Esamina ogni suggerimento prima dell’esecuzione. Puoi mettere in pausa, riprendere o interrompere la sessione in qualsiasi momento.',
+    askAi:'Chiedi il passaggio successivo all’AI',recommendHelp:'Chiedi all’AI di suggerire il prossimo passaggio sicuro. I suggerimenti attendono qui la tua decisione.',
+    pause:'Pausa',pauseHelp:'Interrompe temporaneamente le nuove attività di revisione. Riprendi quando vuoi.',
+    resume:'Riprendi',resumeHelp:'Continua una sessione di revisione in pausa.',
+    stop:'Interrompi sessione',stopHelp:'Termina la sessione di revisione. Il report sarà disponibile dopo l’interruzione.',
+    proposalHeading:'Cosa vuole fare l’AI',proposalHelp:'Questa scheda descrive il passaggio suggerito e il motivo. Non viene eseguito nulla senza la tua approvazione.',
+    authRoleLabel:'Ruolo di autenticazione:',
+    tagSqlError:'Indicatore di errore SQL',tagResponseLength:'Anomalia nella lunghezza della risposta',
+    tagReflection:'Indicatore di riflessione non codificata',tagObjectAccess:'Identificatore oggetto accessibile',
+    tagDirectoryListing:'Elenco directory esposto',tagRedirect:'Indicatore di parametro di reindirizzamento',
+    tagAuthBoundary:'Indicatore di confine di autenticazione',tagServerError:'Errore server (5xx)',
+    whyHeading:'Perché vuole farlo',technicalDetails:'Mostra dettagli tecnici',
+    technicalNote:'Esamina la proposta completa. Le modifiche vengono rivalutate dal gate prima dell’invio. Le intestazioni HTTP personalizzate non sono supportate.',
+    proposalEditor:'Modifica il JSON della proposta prima dell’approvazione',choosePage:'Scegli un’altra pagina registrata',optionalNote:'Nota facoltativa per l’AI',
+    differentPage:'Prova un’altra pagina',keepReadOnly:'Mantieni la sola lettura',
+    notePlaceholder:'Aggiungi una breve nota (obbligatoria per rifiutare)',
+    approveRun:'Approva ed esegui',approveHelp:'Approva il suggerimento visualizzato ed esegui il controllo consentito in sola lettura.',
+    editApprove:'Modifica e approva',editApproveHelp:'Scegli un’altra pagina già registrata e approva il suggerimento per quella pagina.',
+    reject:'Rifiuta',rejectHelp:'Rifiuta il suggerimento. Aggiungi una breve nota che spieghi il motivo.',
+    emptyQueue:'Nessun passaggio in attesa di revisione. Quando vuoi, chiedi un suggerimento all’AI.',
+    step4:'Passaggio 4 · Attività e scarica report',activityHeading:'Attività e risultati',
+    activityHelp:'Consulta il registro della sessione. Puoi scaricare i report dopo aver interrotto la sessione.',
+    pagesObserved:'Pagine osservate:',verifiedFindings:'Risultati verificati:',scope:'Ambito:',
+    scopeValue:'origine loopback · HTTP controllato dal gate',noActivity:'Nessuna attività per ora.',
+    pinnedPrefix:'Obiettivo bloccato: ',allowedCidrLabel:'CIDR consentito: ',loadedTools:'Strumenti caricati: ',noLoadedTools:'nessuno',
+    executedEvidence:'Evidenza eseguita',promoteVerified:'Promuovi a risultato verificato',promoteHelp:'La conferma dell’operatore collega questa osservazione eseguita a un risultato WSTG nel report.',
+    verifyHeading:'Promuovi a risultato verificato',verifyHelp:'È possibile promuovere solo evidenze HTTP eseguite in questa sessione. Classificazione, gravità e correzione sono registrate come confermate dall’operatore.',
+    vulnClassLabel:'Classe di vulnerabilità',severityLabel:'Gravità',remediationLabel:'Nota di correzione',
+    selectVulnClass:'Scegli una classe',selectSeverity:'Scegli la gravità',
+    verifySubmit:'Conferma risultato',cancel:'Annulla',findingPromoted:'Risultato verificato e aggiunto al report WSTG.',
+    findingPromotionFailed:'Impossibile verificare il risultato. Controlla l’evidenza e riprova.',
+    downloadHtml:'Scarica report (HTML)',downloadJson:'Scarica report (JSON)',
+    downloadHelp:'Salva sul dispositivo un report di questa revisione. I report sono disponibili al termine della sessione.',
+    safetyPrefix:'Modalità di sicurezza · ',statePrefix:'Stato sessione: ',stateRunning:'in esecuzione',
+    stateAwaiting:'in attesa di approvazione',statePaused:'in pausa',stateStopped:'interrotta',policyBalanced:'Pilota automatico bilanciato',
+    policyDoubleCheck:'Conferma ogni passaggio',policyReadOnly:'Osservatore in sola lettura',
+    localKeyPlaceholder:'Il provider locale non richiede una chiave',apiKeyPlaceholder:'es. OPENAI_API_KEY',
+    updated:'Sessione aggiornata.',
+    connected:'Connesso. Conferma di essere autorizzato per l’obiettivo prima di avviare la revisione.',
+    reviewStarted:'Sessione supervisionata avviata. Esamina ogni proposta in attesa prima di approvarla.',
+    providerOk:'Il provider AI è raggiungibile.',providerNotOk:'Connessione al provider AI non riuscita.',
+    requestFailed:'Richiesta non riuscita',couldNotRefresh:'Impossibile aggiornare la sessione live. Controlla la connessione.',
+    reportNotReady:'Il report sarà disponibile dopo l’interruzione della sessione.',
+    reportFailed:'Impossibile scaricare il report. Riprova dopo aver interrotto la sessione.',
+    noEditedPage:'La pagina selezionata non è più disponibile.',riskPrefix:'Rischio: ',
+    noSuggestion:'Esamina le intestazioni di risposta all’URL selezionato',emptyHistory:'Nessuna attività per ora.',
+    gateDenied:'Impossibile sbloccare il workspace. Controlla il collegamento alla sessione locale.',
+    authorizationRequired:'Conferma di essere autorizzato a esaminare questo obiettivo.',
+    invalidTarget:'Inserisci una pagina HTTP o HTTPS valida senza parametri di query.',
+    registrationFailed:'Impossibile registrare l’obiettivo in sicurezza. Controlla l’URL e riprova.',
+    loopbackTargetOnly:'Il runner supervisionato accetta solo obiettivi di test loopback.',
+    supervisorAlreadyStarted:'È già stata avviata una sessione supervisionata in questo servizio.',
+    supervisorStartFailed:'Impossibile inizializzare la sessione. Controlla la configurazione del provider e il log del server.',
+    invalidProposalJson:'La proposta modificata non è un JSON valido.',
+    actionIdImmutable:'L’ID dell’azione non può essere modificato.',
+    invalidProvider:'Controlla URL del provider AI, nome del modello e variabile d’ambiente.',
+    providerCredentials:'Controlla le impostazioni del provider AI e le credenziali configurate.',
+    sensitiveInput:'Un token privato o una credenziale del provider è stato inserito in un campo salvato. Rimuovilo e riprova.',
+    outOfScope:'La pagina non rientra nell’ambito registrato.',tryDifferent:'Prova un’altra pagina',
+    keepReadOnlyNote:'Mantieni la sola lettura',browserError:'Impossibile completare la richiesta.'
+  }
+};
+let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
+let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
+let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama';
+function t(key){return I18N[language][key]||I18N.en[key]||key;}
+function findingTagLabel(tag){
+  const keys={
+    SQL_ERROR_DETECTED:'tagSqlError',RESPONSE_LENGTH_ANOMALY:'tagResponseLength',
+    PARAM_REFLECTED_UNESCAPED:'tagReflection',OBJECT_ID_ACCESSIBLE:'tagObjectAccess',
+    DIRECTORY_LISTING_EXPOSED:'tagDirectoryListing',REDIRECT_PARAM_CONTROLLABLE:'tagRedirect',
+    AUTH_BYPASS_INDICATOR:'tagAuthBoundary',SERVER_ERROR_5XX:'tagServerError'
+  };
+  return t(keys[tag]||tag);
+}
+function applyTranslations(){
+  document.documentElement.lang=language;
+  document.title=language==='it'?'SentinelGate · Sblocca workspace':'SentinelGate · Unlock Workspace';
+  document.querySelectorAll('[data-i18n]').forEach(node=>{node.textContent=t(node.dataset.i18n);});
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(node=>{node.placeholder=t(node.dataset.i18nPlaceholder);});
+  document.querySelectorAll('[data-i18n-aria]').forEach(node=>{node.setAttribute('aria-label',t(node.dataset.i18nAria));});
+  $('lang-toggle').textContent=language.toUpperCase();
+  $('theme-toggle').textContent=t(theme==='dark'?'themeLight':'themeDark');
+  $('show-token').textContent=t($('token').type==='password'?'show':'hide');
+  $('api-key-env').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
+  document.documentElement.dataset.theme=theme;
+  $('mode-status').textContent=t('safetyPrefix')+t({
+    balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
+  }[runState?.policy_mode||'balanced']);
+  $('brain-status').textContent=t('brainNotChecked');
+  if(queueState)renderQueue();
+}
+function setStatus(message){$('login-status').textContent=message;$('workspace-status').textContent=message;}
+function friendlyError(error){
+  const messages={
+    WORKSPACE_ACCESS_DENIED:'gateDenied',TARGET_AUTHORIZATION_REQUIRED:'authorizationRequired',
+    INVALID_TARGET_URL:'invalidTarget',TARGET_SCOPE_REGISTRATION_FAILED:'registrationFailed',
+    INVALID_PROVIDER_CONFIGURATION:'invalidProvider',CHECK_PROVIDER_CONFIG_AND_CREDENTIAL:'providerCredentials',
+    SENSITIVE_PROVIDER_INPUT:'sensitiveInput',REPORT_NOT_READY:'reportNotReady',
+    TARGET_URL_OUT_OF_SCOPE:'outOfScope',LOGIN_INVALID:'loginInvalid',
+    LOOPBACK_TARGET_REQUIRED:'loopbackTargetOnly',
+    SUPERVISOR_ALREADY_STARTED:'supervisorAlreadyStarted',
+    SUPERVISOR_START_FAILED:'supervisorStartFailed'
+  };
+  return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
+}
 async function api(path,body){
   const headers={'X-SG-Connected-Token':token,'Accept':'application/json'};
   const options={method:body?'POST':'GET',headers,cache:'no-store'};
@@ -132,171 +660,452 @@ async function api(path,body){
   if(!response.ok)throw Error(data.detail?.code||'Request failed ('+response.status+').');
   return data;
 }
-function setBusy(value){busy=value;for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop'])$(id).disabled=value;}
-function profileSelected(){return setupData.profiles.find(item=>item.context_id===$('target-profile').value);}
-function syncProviderFields(){
-  const kind=$('provider-kind').value;
-  $('provider-url').disabled=kind==='groq';
-  $('provider-url').placeholder=kind==='groq'?'Groq endpoint is preset':'Required for local/API providers';
-  $('api-key-env').disabled=kind==='ollama';
-  $('api-key-env').placeholder=kind==='groq'?'GROQ_API_KEY':'e.g. OPENAI_API_KEY';
-  if(kind==='ollama'&&!$('provider-url').value)$('provider-url').value='http://127.0.0.1:11434/v1';
-  if(kind==='openai_compatible'&&!$('provider-url').value)$('provider-url').value='https://api.openai.com/v1';
-  if(kind==='ollama'&&!$('model').value)$('model').value='qwen3.5:9b';
-  if(kind==='groq'&&!$('model').value)$('model').value='openai/gpt-oss-120b';
-  if(kind==='openai_compatible'&&!$('model').value)$('model').value='gpt-4o-mini';
+function setBusy(value){
+  busy=value;
+  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop'])
+    if($(id))$(id).disabled=value;
+  $('test-provider').disabled=value||!token;
+  $('test-provider-setup').disabled=value||!token;
 }
-function loadSetup(data){
-  setupData=data;
-  $('target-profile').replaceChildren(...data.profiles.map(item=>new Option(item.target_id,item.context_id)));
-  if(data.profiles.length){
-    $('target-url').value=data.profiles[0].base_url.replace(/\/$/,'')+'/';
-  }
-  const configured=data.providers.find(item=>item);
-  if(configured){
-    $('model').value=configured.model;
-    if(configured.kind==='groq')$('provider-kind').value='groq';
-  }
-  syncProviderFields();
+function selectProvider(kind){
+  providerChoice=kind;
+  const local=kind==='ollama';
+  $('local-choice').setAttribute('aria-pressed',String(local));
+  $('cloud-choice').setAttribute('aria-pressed',String(!local));
+  $('provider-url').value=local?'http://127.0.0.1:11434/v1':'https://api.openai.com/v1';
+  $('model').value=local?'qwen3.5:9b':'gpt-4o-mini';
+  $('api-key-env').disabled=local;
+  $('api-key-env').value='';
+  $('api-key-env').placeholder=t(local?'localKeyPlaceholder':'apiKeyPlaceholder');
+}
+function providerConfig(){
+  const config={kind:providerChoice==='ollama'?'ollama':'openai_compatible',
+    model:$('model').value.trim(),base_url:$('provider-url').value.trim()};
+  if(providerChoice!=='ollama'&&$('api-key-env').value.trim())
+    config.api_key_env=$('api-key-env').value.trim();
+  return config;
 }
 function renderQueue(){
   if(!queueState)return;
-  $('run-state').textContent=queueState.state+' · policy: '+(runState?.policy_mode||'balanced');
+  $('run-state').textContent=t('statePrefix')+t({
+    RUNNING:'stateRunning',AWAITING_APPROVAL:'stateAwaiting',
+    PAUSED:'statePaused',STOPPED:'stateStopped'
+  }[queueState.state]||'stateRunning');
+  $('mode-status').textContent=t('safetyPrefix')+t({
+    balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
+  }[runState?.policy_mode||'balanced']);
+  const resolved=(queueState.resolved_ip||[]).join(', ');
+  const cidrs=(queueState.allowed_cidr||[]).join(', ');
+  $('pinned-target').hidden=!resolved&&!cidrs;
+  $('pinned-target').textContent=t('pinnedPrefix')+resolved+
+    (cidrs?' · '+t('allowedCidrLabel')+cidrs:'');
+  const tools=queueState.tools||[];
+  $('tools-summary').textContent=t('loadedTools')+
+    (tools.length?tools.map(tool=>tool.name).join(', '):t('noLoadedTools'));
+  const verifiedIds=new Set(queueState.verified_evidence_ids||[]);
+  $('verified-count').textContent=String(verifiedIds.size);
   const item=queueState.pending;
+  $('live').classList.toggle('is-active',queueState.state==='RUNNING');
   $('pending-card').hidden=!item;
   $('empty').hidden=!!item;
   if(item){
-    $('what').textContent=item.what;
-    $('why').textContent=item.why;
-    $('risk').textContent=item.risk+' · '+item.policy_mode;
-    $('parameters').textContent=JSON.stringify(item.parameters,null,2);
-    $('edit-check').replaceChildren(...item.editable_checks.map(check=>new Option(check.check_id+' — '+check.url,check.check_id)));
-    $('edit-check').value=item.check_id;
+    const proposal=item.proposal||{};
+    $('what').textContent=[
+      proposal.action_type||'Action',
+      proposal.http_method||proposal.execution_type||'',
+      proposal.target_url||proposal.target_endpoint||''
+    ].filter(Boolean).join(' · ');
+    $('why').textContent=proposal.reasoning_note||t('noSuggestion');
+    $('pending-auth-role').textContent=proposal.auth_role||'anonymous';
+    $('technical-auth-role').textContent=proposal.auth_role||'anonymous';
+    const executionKind=proposal.execution_kind||proposal.execution_type||'http';
+    $('execution-kind-badge').textContent=executionKind.toUpperCase();
+    $('technical-execution-kind').textContent=executionKind;
+    $('tool-arguments-editor').value=executionKind==='tool'
+      ?JSON.stringify(proposal.tool_arguments||{},null,2):'';
+    $('script-editor').value=executionKind==='script'?String(proposal.script||''):'';
+    $('risk').textContent=t('riskPrefix')+(item.gate_reason||'Pending operator decision');
+    $('parameters').textContent=JSON.stringify({
+      action_id:item.action_id,
+      action_type:proposal.action_type||null,
+      http_method:proposal.http_method||null,
+      target_url:proposal.target_url||null,
+      parameter:proposal.parameter??null,
+      payload:proposal.payload??null,
+      param_location:proposal.param_location||null,
+      reasoning_note:proposal.reasoning_note||null
+    },null,2);
+    $('proposal-editor').value=JSON.stringify({
+      ...proposal,action_id:item.action_id,auth_role:proposal.auth_role||'anonymous'
+    },null,2);
   }
-  $('recommend').disabled=busy||queueState.state!=='RUNNING'||!!item;
-  $('pause').disabled=busy||queueState.state!=='RUNNING';
+  $('pause').disabled=busy||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
   $('resume').disabled=busy||queueState.state!=='PAUSED';
   $('stop').disabled=busy||queueState.state==='STOPPED';
-  $('download').disabled=!queueState.report_available;
-  $('history').textContent=JSON.stringify(queueState.history||[],null,2);
+  $('download-html').disabled=!queueState.report_available;
+  $('download-json').disabled=!queueState.report_available;
+  const history=$('history');
+  history.replaceChildren();
+  const observed=(runState?.turns||[]).filter(
+    turn=>turn.outcome?.observed_http_response===true
+  ).length;
+  $('observed-count').textContent=String(observed);
+  for(const event of queueState.history||[]){
+    const item=document.createElement('li');
+    const eventName=String(event.event||'').toUpperCase();
+    if(eventName.includes('EXECUTED'))item.classList.add('outcome-executed');
+    else if(eventName.includes('AWAITING_APPROVAL'))item.classList.add('outcome-awaiting');
+    else if(eventName.includes('DENY')||eventName.includes('REJECT'))item.classList.add('outcome-denied');
+    const title=document.createElement('strong');
+    title.textContent=(event.event||'Activity').replaceAll('_',' ');
+    const detail=document.createElement('span');
+    detail.textContent=event.feedback?.decision||event.status||event.feedback?.reason||t('updated');
+    item.append(title,detail);
+    history.append(item);
+  }
+  for(const turn of runState?.turns||[]){
+    const execution=turn.supervisor?.feedback?.execution_result||turn.outcome;
+    const evidenceId=execution?.evidence_id;
+    if(!evidenceId||execution?.result!=='success')continue;
+    const item=document.createElement('li');
+    item.classList.add('outcome-executed');
+    const row=document.createElement('div');
+    row.className='executed-item';
+    const label=document.createElement('strong');
+    label.textContent=t('executedEvidence')+' · '+evidenceId;
+    row.append(label);
+    const role=document.createElement('span');
+    role.className='pill';
+    role.textContent=t('authRoleLabel')+' '+(turn.auth_role||'anonymous');
+    row.append(role);
+    const tags=document.createElement('span');
+    tags.className='finding-tag-badges';
+    for(const tag of execution?.tags||[]){
+      const badge=document.createElement('span');
+      badge.className='badge finding-tag';
+      badge.textContent=findingTagLabel(tag);
+      tags.append(badge);
+    }
+    if(tags.childElementCount)row.append(tags);
+    if(!verifiedIds.has(evidenceId)){
+      const action=document.createElement('button');
+      action.type='button';action.className='secondary verify-button promote-finding';
+      action.dataset.verifyEvidenceId=evidenceId;
+      action.textContent=t('promoteVerified');
+      const help=document.createElement('span');
+      help.className='help-wrap';
+      const helpButton=document.createElement('button');
+      helpButton.type='button';helpButton.className='help-button';
+      helpButton.textContent='(?)';helpButton.setAttribute('aria-expanded','false');
+      helpButton.setAttribute('aria-label',t('helpAria'));
+      const tooltip=document.createElement('span');
+      tooltip.className='tooltip';tooltip.setAttribute('role','tooltip');
+      tooltip.textContent=t('promoteHelp');
+      help.append(helpButton,tooltip);
+      row.append(action,help);
+    }else{
+      const detail=document.createElement('span');
+      detail.textContent=t('findingPromoted');
+      row.append(detail);
+    }
+    item.append(row);
+    history.append(item);
+  }
+  if(!history.children.length){const item=document.createElement('li');item.textContent=t('emptyHistory');history.append(item);}
 }
 async function refresh(){
-  const [snapshot,queue]=await Promise.all([
-    api('/api/v1/connected/headers'),api('/api/v1/connected/headers/queue')
-  ]);
-  runState=snapshot.run;
-  queueState=queue;
-  $('live').hidden=!runState;
+  const snapshot=await api('/api/v1/supervisor');
+  runState=snapshot.runner;
+  const terminal=['max_turns','provider_complete','killed','failed'].includes(runState?.status);
+  queueState={
+    ...snapshot,
+    pending:(snapshot.pending||[])[0]||null,
+    state:terminal||snapshot.state==='KILLED'?'STOPPED':snapshot.state,
+    report_available:!!snapshot.report_available
+  };
+  $('live').hidden=!runState?.started;
   renderQueue();
 }
-function providerConfig(){
-  const kind=$('provider-kind').value;
-  const config={kind,model:$('model').value.trim()};
-  if(kind!=='groq')config.base_url=$('provider-url').value.trim();
-  if(kind!=='ollama'&&$('api-key-env').value.trim())config.api_key_env=$('api-key-env').value.trim();
-  return config;
+async function testProvider(){
+  if(busy)return;
+  setBusy(true);
+  $('brain-status').textContent=t('brainChecking');
+  try{
+    const result=await api('/api/v1/supervisor/test-provider',{
+      ...providerConfig(),target_url:$('target-url').value.trim()
+    });
+    $('brain-status').textContent=t(result.ok?'brainConnected':'brainDisconnected');
+    setStatus(result.message||t(result.ok?'providerOk':'providerNotOk'));
+  }catch(error){
+    $('brain-status').textContent=t('brainDisconnected');
+    setStatus(friendlyError(error));
+  }finally{setBusy(false);if(queueState)renderQueue();}
 }
 async function command(name,extra={}){
   if(busy)return;
   setBusy(true);
   try{
     const pending=queueState?.pending;
-    await api('/api/v1/connected/headers',{
-      command:name,revision:runState.revision,key:pending?.check_id||'',
-      reason:$('reason').value,...extra
-    });
+    if(name==='resume'){
+      await api('/api/v1/supervisor/resume',{revision:queueState.revision});
+    }else{
+      const decisions={
+        send:'approve',approve:'approve',edit_approve:'edit_approve',
+        decline:'reject',reject:'reject',pause:'pause',close:'kill',stop:'kill'
+      };
+      await api('/api/v1/supervisor/decision',{
+        action_id:pending?.action_id||'',
+        decision:decisions[name],
+        revision:queueState.revision,
+        reason:$('reason').value,
+        ...extra
+      });
+    }
     $('reason').value='';
     await refresh();
-    $('status').textContent='Session updated.';
-  }catch(error){$('status').textContent=error.message}
+    setStatus(t('updated'));
+  }catch(error){setStatus(friendlyError(error))}
   finally{setBusy(false);if(queueState)renderQueue();}
+}
+async function unlockWorkspace(candidate){
+  $('login-status').textContent=t('loginChecking');
+  const response=await fetch('/api/v1/supervisor/auth/login',{
+    method:'POST',headers:{'Accept':'application/json','Content-Type':'application/json'},
+    cache:'no-store',body:JSON.stringify({token:candidate})
+  });
+  let data={};
+  try{data=await response.json();}catch(error){throw Error('LOGIN_INVALID');}
+  if(!response.ok)throw Error(response.status===401?'LOGIN_INVALID':'loginFailed');
+  token=candidate;
+  setupData={};
+  await refresh();
+  sessionStorage.setItem('sg_workspace_token',candidate);
+  $('login-view').hidden=true;
+  $('workspace').hidden=false;
+  $('logout-wrap').hidden=false;
+  setStatus(t('connected'));
 }
 $('login').addEventListener('submit',async event=>{
   event.preventDefault();
-  token=$('token').value.trim();
-  $('token').value='';
+  if(busy)return;
+  const candidate=$('token').value.trim();
   setBusy(true);
   try{
-    const data=await api('/api/v1/connected/headers/setup');
-    loadSetup(data);
-    $('workspace').hidden=false;
-    await refresh();
-    $('status').textContent='Connected. Start a supervised session when ready.';
-  }catch(error){token='';$('status').textContent=error.message}
-  finally{setBusy(false);if(queueState)renderQueue();}
+    await unlockWorkspace(candidate);
+    $('token').value='';
+  }catch(error){
+    token='';
+    sessionStorage.removeItem('sg_workspace_token');
+    $('login-status').textContent=error.message==='LOGIN_INVALID'?t('loginInvalid'):t('loginFailed');
+  }finally{setBusy(false);if(queueState)renderQueue();}
 });
-$('target-profile').addEventListener('change',()=>{
-  const profile=profileSelected();
-  if(profile)$('target-url').value=profile.base_url.replace(/\/$/,'')+'/';
-});
-$('provider-kind').addEventListener('change',syncProviderFields);
+$('show-token').onclick=()=>{
+  const visible=$('token').type==='password';
+  $('token').type=visible?'text':'password';
+  $('show-token').textContent=t(visible?'hide':'show');
+};
+$('logout').onclick=()=>{
+  sessionStorage.removeItem('sg_workspace_token');
+  token='';setupData=null;queueState=null;runState=null;
+  $('workspace').hidden=true;$('login-view').hidden=false;$('logout-wrap').hidden=true;
+  $('registered-target-actions').hidden=true;$('registered-target-link').removeAttribute('href');
+  $('login-status').textContent=t('loginPrompt');$('token').value='';$('token').type='password';
+  $('show-token').textContent=t('show');$('token').focus();
+};
 $('start-form').addEventListener('submit',async event=>{
   event.preventDefault();
   if(busy)return;
   setBusy(true);
   try{
     const body={
-      command:'start',context_id:$('target-profile').value,
-      target_url:$('target-url').value.trim(),policy_mode:$('policy-mode').value,
-      provider:providerConfig()
+      target_url:$('target-url').value.trim(),
+      policy_mode:document.querySelector('input[name="policy-mode"]:checked').value,
+      authorized_scope:$('authorized-scope').checked,
+      max_steps:Number($('max-steps').value),provider:providerConfig()
     };
-    if($('objective').value.trim())body.objective=$('objective').value.trim();
-    await api('/api/v1/connected/headers',body);
+    const rolesText=$('roles-json').value.trim();
+    if(rolesText){
+      let roles;
+      try{roles=JSON.parse(rolesText);}
+      catch(error){setStatus(t('invalidRolesJson'));return;}
+      if(!roles||Array.isArray(roles)||typeof roles!=='object'){
+        setStatus(t('invalidRolesJson'));return;
+      }
+      body.roles=roles;
+    }
+    const toolManifestsText=$('tool-manifests-json').value.trim();
+    if(toolManifestsText){
+      let toolManifests;
+      try{toolManifests=JSON.parse(toolManifestsText);}
+      catch(error){setStatus(t('invalidToolManifestsJson'));return;}
+      if(!Array.isArray(toolManifests)){
+        setStatus(t('invalidToolManifestsJson'));return;
+      }
+      body.tool_manifests=toolManifests;
+    }
+    await api('/api/v1/supervisor/start',body);
+    $('registered-target-link').href=body.target_url;
+    $('registered-target-actions').hidden=false;
+    $('roles-json').value='';
+    $('tool-manifests-json').value='';
     $('setup').hidden=true;
     await refresh();
-    $('status').textContent='Supervised session started. Review each proposed check before approving it.';
-  }catch(error){$('status').textContent=error.message}
+    setStatus(t('reviewStarted'));
+  }catch(error){setStatus(friendlyError(error))}
   finally{setBusy(false);if(queueState)renderQueue();}
 });
-$('recommend').onclick=()=>command('recommend');
+$('local-choice').onclick=()=>selectProvider('ollama');
+$('cloud-choice').onclick=()=>selectProvider('cloud');
+$('max-steps').oninput=()=>{$('steps-value').value=$('max-steps').value;};
+$('test-provider').onclick=testProvider;
+$('test-provider-setup').onclick=testProvider;
 $('approve').onclick=()=>command('send');
 $('reject').onclick=()=>command('decline');
 $('pause').onclick=()=>command('pause');
 $('resume').onclick=()=>command('resume');
 $('stop').onclick=()=>command('close');
-$('edit-approve').onclick=async()=>{
-  const pending=queueState?.pending;
-  const selected=$('edit-check').value;
-  if(!pending)return;
-  if(selected!==pending.check_id){
-    if(busy)return;
-    setBusy(true);
-    try{
-      await api('/api/v1/connected/headers',{
-        command:'edit',revision:runState.revision,key:selected,reason:$('reason').value
-      });
-      await refresh();
-      const current=queueState.pending;
-      if(!current)throw Error('The edited check is no longer available.');
-      await api('/api/v1/connected/headers',{
-        command:'send',revision:runState.revision,key:current.check_id,
-        reason:$('reason').value
-      });
-      $('reason').value='';
-      await refresh();
-    }catch(error){$('status').textContent=error.message}
-    finally{setBusy(false);if(queueState)renderQueue();}
-  }else{
-    await command('send');
-  }
-};
-$('download').onclick=async()=>{
+$('history').addEventListener('click',event=>{
+  const action=event.target.closest('[data-verify-evidence-id]');
+  if(!action)return;
+  $('verify-evidence-id').value=action.dataset.verifyEvidenceId;
+  $('verify-class').value='';
+  $('verify-severity').value='';
+  $('verify-remediation').value='';
+  $('verify-dialog').showModal();
+});
+$('verify-cancel').onclick=()=>$('verify-dialog').close();
+$('verify-form').addEventListener('submit',async event=>{
+  event.preventDefault();
   if(busy)return;
   setBusy(true);
   try{
-    const response=await fetch('/api/v1/connected/headers/report',{
+    await api('/api/v1/supervisor/findings/verify',{
+      evidence_id:$('verify-evidence-id').value,
+      vuln_class:$('verify-class').value,
+      severity:$('verify-severity').value,
+      remediation_note:$('verify-remediation').value.trim()
+    });
+    $('verify-dialog').close();
+    await refresh();
+    setStatus(t('findingPromoted'));
+  }catch(error){setStatus(t('findingPromotionFailed'))}
+  finally{setBusy(false);if(queueState)renderQueue();}
+});
+document.querySelectorAll('[data-note]').forEach(button=>{
+  button.onclick=()=>{$('reason').value=t(button.dataset.note==='Try a different page'?'tryDifferent':'keepReadOnlyNote');};
+});
+$('edit-approve').onclick=async()=>{
+  const pending=queueState?.pending;
+  if(!pending)return;
+  let editedProposal;
+  try{editedProposal=JSON.parse($('proposal-editor').value);}
+  catch(error){setStatus(t('invalidProposalJson'));return;}
+  if(!editedProposal||Array.isArray(editedProposal)||typeof editedProposal!=='object'){
+    setStatus(t('invalidProposalJson'));return;
+  }
+  if(editedProposal.action_id!==pending.action_id){
+    setStatus(t('actionIdImmutable'));return;
+  }
+  const executionKind=editedProposal.execution_kind||editedProposal.execution_type||'http';
+  if(executionKind==='tool'){
+    try{
+      const toolArguments=JSON.parse($('tool-arguments-editor').value||'{}');
+      if(!toolArguments||Array.isArray(toolArguments)||typeof toolArguments!=='object'){
+        setStatus(t('invalidToolArgumentsJson'));return;
+      }
+      editedProposal.tool_arguments=toolArguments;
+    }
+    catch(error){setStatus(t('invalidToolArgumentsJson'));return;}
+  }
+  if(executionKind==='script'){
+    editedProposal.script=$('script-editor').value;
+  }
+  delete editedProposal.action_id;
+  await command('edit_approve',{edited_proposal:editedProposal});
+};
+async function downloadReport(format){
+  if(busy)return;
+  setBusy(true);
+  try{
+    const response=await fetch('/api/v1/supervisor/report?format='+format,{
       headers:{'X-SG-Connected-Token':token},cache:'no-store'
     });
-    if(!response.ok)throw Error('Report is not available yet.');
+    if(!response.ok)throw Error('REPORT_NOT_READY');
     const blob=await response.blob();
     const link=document.createElement('a');
     link.href=URL.createObjectURL(blob);
-    link.download='sentinelgate-wstg-report.json';
+    link.download='sentinelgate-wstg-report.'+format;
     link.click();
-    URL.revokeObjectURL(link.href);
-  }catch(error){$('status').textContent=error.message}
+    setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+  }catch(error){setStatus(t('reportFailed'))}
   finally{setBusy(false);if(queueState)renderQueue();}
+}
+$('download-html').onclick=()=>downloadReport('html');
+$('download-json').onclick=()=>downloadReport('json');
+$('theme-toggle').onclick=()=>{
+  theme=theme==='dark'?'light':'dark';localStorage.setItem('sg_theme',theme);applyTranslations();
 };
+$('lang-toggle').onclick=()=>{
+  language=language==='en'?'it':'en';localStorage.setItem('sg_lang',language);applyTranslations();
+};
+function closeHelpTooltips(){
+  document.querySelectorAll('.help-wrap[data-open="true"]').forEach(item=>{
+    item.dataset.open='false';
+    item.dataset.dismissed='true';
+    item.querySelector('.help-button').setAttribute('aria-expanded','false');
+  });
+}
+document.addEventListener('click',event=>{
+  const button=event.target.closest('.help-button');
+  if(button){
+    const wrapper=button.closest('.help-wrap');
+    const open=wrapper.dataset.open==='true';
+    closeHelpTooltips();
+    wrapper.dataset.dismissed=String(open);
+    wrapper.dataset.open=String(!open);
+    button.setAttribute('aria-expanded',String(!open));
+    return;
+  }
+  if(!event.target.closest('.help-wrap')){
+    closeHelpTooltips();
+  }
+});
+document.addEventListener('focusin',event=>{
+  const wrapper=event.target.closest('.help-wrap');
+  if(wrapper)wrapper.dataset.dismissed='false';
+});
+document.addEventListener('pointerover',event=>{
+  const wrapper=event.target.closest('.help-wrap');
+  if(wrapper&&(!event.relatedTarget||!wrapper.contains(event.relatedTarget)))
+    wrapper.dataset.dismissed='false';
+});
+document.addEventListener('keydown',event=>{
+  if(event.key!=='Escape')return;
+  const wrapper=document.querySelector('.help-wrap[data-open="true"]');
+  if(!wrapper)return;
+  wrapper.dataset.open='false';
+  wrapper.dataset.dismissed='true';
+  wrapper.querySelector('.help-button').setAttribute('aria-expanded','false');
+});
+window.setInterval(()=>{
+  if(token&&!busy&&!$('live').hidden)refresh().catch(()=>setStatus(t('couldNotRefresh')));
+},3000);
+const fragment=new URLSearchParams(location.hash.slice(1));
+const fragmentToken=fragment.get('token');
+if(fragmentToken){
+  $('token').value=fragmentToken;
+  history.replaceState(null,'',location.pathname+location.search);
+}
+applyTranslations();
+selectProvider('ollama');
+const savedToken=sessionStorage.getItem('sg_workspace_token');
+if(savedToken){
+  unlockWorkspace(savedToken).catch(()=>{
+    token='';sessionStorage.removeItem('sg_workspace_token');
+    $('login-view').hidden=false;$('workspace').hidden=true;$('logout-wrap').hidden=true;
+    $('login-status').textContent=t('loginPrompt');
+  });
+}
 </script>
 </body>
 </html>

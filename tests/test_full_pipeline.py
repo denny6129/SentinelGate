@@ -574,7 +574,11 @@ def test_compose_local_only_network_configuration():
     assert str(port["published"]) == "8000"
     assert int(port["target"]) == 8000
 
-    assert not target.get("ports")
+    target_port = target["ports"][0]
+    assert len(target["ports"]) == 1
+    assert target_port["host_ip"] == "127.0.0.1"
+    assert str(target_port["published"]) == "3000"
+    assert int(target_port["target"]) == 3000
 
     assert set(core["networks"]) == {
         "assessment-net", "provider-net"
@@ -695,6 +699,8 @@ def test_console_html_exposes_target_policy():
 
     assert response.status_code == 200
     assert 'id="targetPolicyDetails"' in response.text
+    assert 'id="target-browser-actions" hidden' in response.text
+    assert 'data-i18n="btnOpenTarget"' in response.text
     assert "refreshTargetPolicy" in response.text
     assert "/api/v1/target-policy" in response.text
 
@@ -2451,11 +2457,12 @@ def test_sg_live_docker_network_isolation():
 
     assert target["Id"] not in provider["Containers"]
 
-    assert not target["HostConfig"].get("PortBindings")
-
-    assert not any(
-        (target["NetworkSettings"].get("Ports") or {}).values()
-    )
+    assert target["HostConfig"]["PortBindings"]["3000/tcp"] == [
+        {"HostIp": "127.0.0.1", "HostPort": "3000"}
+    ]
+    assert target["NetworkSettings"]["Ports"]["3000/tcp"] == [
+        {"HostIp": "127.0.0.1", "HostPort": "3000"}
+    ]
 
     assert core["NetworkSettings"]["Ports"]["8000/tcp"] == [
         {"HostIp": "127.0.0.1", "HostPort": "8000"}

@@ -204,7 +204,7 @@ class SupervisorSession:
         })
 
 
-def mount_supervisor_api(app, session: SupervisorSession, guard):
+def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_extra=None):
     """Mount authenticated one-use operator decisions on a FastAPI application."""
     from fastapi import Body, HTTPException, Request
     from fastapi.responses import JSONResponse
@@ -215,10 +215,25 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
 
+    get_session = session if callable(session) else lambda: session
+
     @app.get("/api/v1/supervisor")
     def snapshot(request: Request):
         guard(request)
-        return no_store(session.snapshot())
+        result = get_session().snapshot()
+        for pending in result.get("pending", []):
+            proposal = pending.get("proposal")
+            if isinstance(proposal, dict):
+                proposal.setdefault("auth_role", "anonymous")
+        for event in result.get("history", []):
+            proposal = event.get("proposal")
+            if isinstance(proposal, dict):
+                proposal.setdefault("auth_role", "anonymous")
+        if snapshot_extra is not None:
+            extra = snapshot_extra()
+            if type(extra) is dict:
+                result.update(extra)
+        return no_store(result)
 
     @app.post("/api/v1/supervisor/checkpoint")
     def checkpoint(request: Request, body: dict = Body(...)):
@@ -226,10 +241,11 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
         if not isinstance(body, dict) or set(body) != {"action_id", "proposal", "gate_reason"}:
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_CHECKPOINT"})
         try:
-            item = session.checkpoint(
+            active_session = get_session()
+            item = active_session.checkpoint(
                 body["action_id"], body["proposal"], body["gate_reason"]
             )
-            return no_store(session.snapshot())
+            return no_store(active_session.snapshot())
         except ValueError as exc:
             raise HTTPException(409, detail={"code": "INVALID_SUPERVISOR_STATE",
                                              "reason": str(exc)}) from None
@@ -243,7 +259,7 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
         if not required.issubset(body) or set(body) - required - {"edited_proposal", "reason"}:
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_DECISION"})
         try:
-            return no_store(session.decide(
+            return no_store(get_session().decide(
                 body["action_id"],
                 body["decision"],
                 body["revision"],
@@ -260,7 +276,7 @@ def mount_supervisor_api(app, session: SupervisorSession, guard):
         if not isinstance(body, dict) or set(body) != {"revision"}:
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_RESUME"})
         try:
-            return no_store(session.resume(body["revision"]))
+            return no_store(get_session().resume(body["revision"]))
         except ValueError as exc:
             raise HTTPException(409, detail={"code": "INVALID_SUPERVISOR_RESUME",
                                              "reason": str(exc)}) from None

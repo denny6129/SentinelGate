@@ -1,15 +1,149 @@
 """Authenticated workbench access to the registered HEAD assessment."""
+import copy
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import logging
 import secrets
 import re
+import socket
+import threading
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Body, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from reasoning.llm_adapter import build_configured_provider
+from sentinelgate.branding import LOGO_SVG
+from contracts.schemas import TargetProfile
+from reasoning.llm_adapter import ILLMProvider, build_configured_provider
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _browser_target_profile(target_url):
+    """Create an exact-origin, DNS-pinned profile for one read-only browser session."""
+    if type(target_url) is not str or len(target_url) > 2048 or not target_url.isascii():
+        raise ValueError("Invalid target URL")
+    origin = TargetProfile._origin(target_url)
+    if origin is None or any(ord(char) < 33 or ord(char) == 127 for char in target_url):
+        raise ValueError("Invalid target URL")
+    parsed = urlsplit(target_url)
+    if ("?" in target_url or "#" in target_url or parsed.query or parsed.fragment
+            or parsed.username is not None or parsed.password is not None):
+        raise ValueError("Target URLs cannot include credentials, query strings, or fragments")
+    path = parsed.path or "/"
+    if not re.fullmatch(r"/[A-Za-z0-9._~/-]*", path):
+        raise ValueError("Target path contains unsupported characters")
+    if any(part in {".", ".."} for part in path.split("/")):
+        raise ValueError("Target path cannot contain dot segments")
+
+    host = parsed.hostname.lower().rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        literal = ipaddress.ip_address(host)
+        addresses = [literal]
+    except ValueError:
+        try:
+            answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not 1 <= len(answers) <= 64:
+                raise ValueError("Invalid DNS answer count")
+            addresses = []
+            for family, _, _, _, sockaddr in answers:
+                if family not in (socket.AF_INET, socket.AF_INET6):
+                    raise ValueError("Invalid DNS address family")
+                address = ipaddress.ip_address(sockaddr[0])
+                if (family == socket.AF_INET6 and sockaddr[3]) or getattr(address, "scope_id", None):
+                    raise ValueError("Scoped target addresses are not supported")
+                addresses.append(address)
+        except (OSError, ValueError, TypeError, IndexError):
+            raise ValueError("Target hostname could not be resolved safely") from None
+    unique_addresses = sorted(set(addresses), key=lambda address: (address.version, int(address)))
+    if not unique_addresses:
+        raise ValueError("Target hostname did not resolve")
+    blocked_ranges = (
+        ipaddress.ip_network("169.254.0.0/16"),
+        ipaddress.ip_network("fe80::/10"),
+    )
+    if any(address.is_link_local or any(address in network for network in blocked_ranges)
+           for address in unique_addresses):
+        raise ValueError("Link-local and cloud metadata addresses are prohibited")
+    ranges = frozenset(
+        str(ipaddress.ip_network(
+            f"{address}/{32 if address.version == 4 else 128}", strict=True
+        ))
+        for address in unique_addresses
+    )
+    target_id = "browser-" + hashlib.sha256(
+        (origin + "\n" + "\n".join(sorted(ranges))).encode("ascii")
+    ).hexdigest()[:24]
+    profile = TargetProfile(
+        target_id=target_id,
+        base_url=origin,
+        allowed_hosts=frozenset({host}),
+        allowed_schemes=frozenset({parsed.scheme.lower()}),
+        allowed_ports=frozenset({port}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        authorized=True,
+        allowed_origins=frozenset({origin}),
+        scope_description="Operator-confirmed exact-origin browser session; read-only HEAD requests only.",
+        allowed_ip_cidrs=ranges,
+    )
+    normalized_url = target_url if parsed.path else urlunsplit(
+        (parsed.scheme, parsed.netloc, "/", "", "")
+    )
+    from sentinelgate.supervised import exact_request
+    exact_request(profile, normalized_url)
+    return profile, normalized_url
+
+
+def _browser_supervisor_profile(target_url):
+    """Create a pinned profile for an explicitly authorized interactive target."""
+    profile, normalized_url = _browser_target_profile(target_url)
+    profile = replace(
+        profile,
+        allowed_methods=frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}),
+        max_payload_length=1024,
+        scope_description="Operator-confirmed exact-origin authorized web assessment; active proposals require gate review.",
+    )
+    return profile, normalized_url
+
+
+class _SupervisedScopeProvider(ILLMProvider):
+    """Constrain browser-launched providers to supported supervised execution kinds."""
+
+    def __init__(self, provider):
+        self._provider = provider
+
+    def model_identity(self):
+        return self._provider.model_identity()
+
+    def _checked(self, proposal):
+        if proposal is not None and proposal.execution_kind not in {
+            "http", "tool", "script", "proxy"
+        }:
+            raise ValueError("Unsupported browser supervisor execution kind")
+        return proposal
+
+    def generate_proposal(self, context_evidence, rejection_history=None):
+        return self._checked(
+            self._provider.generate_proposal(context_evidence, rejection_history)
+        )
+
+    def generate_supervised_proposal(
+        self, context_evidence, rejection_history=None, **kwargs
+    ):
+        return self._checked(
+            self._provider.generate_supervised_proposal(
+                context_evidence, rejection_history, **kwargs
+            )
+        )
 
 
 def _browser_provider_config(value):
@@ -84,6 +218,37 @@ def _browser_provider_config(value):
     return config
 
 
+def _browser_provider_scope(target_profile, provider_config):
+    """Keep the provider transport independent while allowing local Ollama on loopback."""
+    endpoint = provider_config.get("base_url", "https://api.groq.com/openai/v1")
+    provider_origin = TargetProfile._origin(endpoint)
+    target_origin = TargetProfile._origin(target_profile.base_url)
+    if provider_origin is None or target_origin is None or provider_origin == target_origin:
+        raise ValueError("Provider and target must use different origins")
+    provider_host = urlsplit(endpoint).hostname or ""
+    target_host = urlsplit(target_profile.base_url).hostname or ""
+    try:
+        both_loopback = (
+            (provider_host == "localhost" or ipaddress.ip_address(provider_host).is_loopback)
+            and (target_host == "localhost" or ipaddress.ip_address(target_host).is_loopback)
+        )
+    except ValueError:
+        both_loopback = provider_host == target_host == "localhost"
+    if provider_host.casefold() == target_host.casefold() and not both_loopback:
+        raise ValueError("Provider and target hostnames must be separate")
+    return TargetProfile(
+        target_id="provider-transport",
+        base_url="https://provider-scope.invalid",
+        allowed_hosts=frozenset({"provider-scope.invalid"}),
+        allowed_schemes=frozenset({"https"}),
+        allowed_ports=frozenset({443}),
+        allowed_methods=frozenset({"GET"}),
+        authorized=True,
+        allowed_origins=frozenset({"https://provider-scope.invalid"}),
+        allowed_ip_cidrs=frozenset({"192.0.2.1/32"}),
+    )
+
+
 def mount_supervisor_dashboard(app, supervisor, *, guard=None):
     """Mount the live supervisor API and dashboard on any FastAPI app."""
     if not isinstance(supervisor, SupervisorSession):
@@ -96,11 +261,12 @@ def mount_supervisor_dashboard(app, supervisor, *, guard=None):
     mount_supervisor_api(app, supervisor, local_guard)
 
     @app.get("/supervisor", response_class=HTMLResponse)
+    @app.get("/supervised", response_class=HTMLResponse)
     def supervisor_ui():
         return HTMLResponse(
             (Path(__file__).parent / "assets" / "supervised.html").read_text(
                 encoding="utf-8"
-            ),
+            ).replace("__SG_LOGO__", LOGO_SVG),
             headers={
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
@@ -121,6 +287,26 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     lock = broker.lock
     run = None
     provider = None
+    supervisor_lock = threading.RLock()
+    supervisor_runtime = {
+        "started": False,
+        "status": "idle",
+        "turns": [],
+        "policy_mode": None,
+        "target_id": None,
+        "resolved_ip": [],
+        "allowed_cidr": [],
+        "tools": [],
+        "error": None,
+    }
+    supervisor_runner = None
+    supervisor_repository = None
+    supervisor_profile = None
+    supervisor_http_client = None
+    supervisor_provider = None
+    supervisor_auth_vault = None
+    supervisor_tool_registry = None
+    supervisor_thread = None
     origin = f"http://127.0.0.1:{broker.port}"
     supervisor = supervisor or getattr(broker, "supervisor_session", None)
     if supervisor is None:
@@ -128,14 +314,71 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     if not isinstance(supervisor, SupervisorSession):
         raise ValueError("Expected a SupervisorSession")
     broker.supervisor_session = supervisor
-    mount_supervisor_api(app, supervisor, guard)
+
+    def supervisor_snapshot_extra():
+        with supervisor_lock:
+            runtime = copy.deepcopy(supervisor_runtime)
+            if supervisor_runner is not None:
+                runtime["status"] = supervisor_runner.status
+                runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
+            runtime["turn_count"] = len(runtime["turns"])
+            runtime["report_available"] = bool(
+                runtime["started"]
+                and supervisor_thread is not None
+                and not supervisor_thread.is_alive()
+                and supervisor_repository is not None
+                and supervisor_profile is not None
+            )
+            activity = []
+            for turn in runtime["turns"]:
+                outcome = turn.get("outcome") or {}
+                feedback = (
+                    (turn.get("supervisor") or {}).get("feedback") or {}
+                )
+                execution = feedback.get("execution_result") or outcome
+                tags = execution.get("tags", [])
+                activity.append({
+                    "turn": turn.get("turn"),
+                    "proposal_id": turn.get("proposal_id"),
+                    "auth_role": turn.get("auth_role", "anonymous"),
+                    "tags": [tag for tag in tags if isinstance(tag, str)],
+                    "result": execution.get("result"),
+                    "evidence_id": execution.get("evidence_id"),
+                })
+            verified_evidence_ids = set()
+            if supervisor_repository is not None:
+                for event in supervisor_repository.get_all_evidences():
+                    if (
+                        event.get("finding_verified") is True
+                        and event.get("verification_status") == "VERIFIED"
+                    ):
+                        verified_evidence_ids.update(
+                            item for item in event.get("evidence_ids", [])
+                            if isinstance(item, str)
+                        )
+            return {
+                "runner": runtime,
+                "runner_status": runtime["status"],
+                "turn_count": runtime["turn_count"],
+                "report_available": runtime["report_available"],
+                "resolved_ip": list(runtime["resolved_ip"]),
+                "allowed_cidr": list(runtime["allowed_cidr"]),
+                "tools": copy.deepcopy(runtime["tools"]),
+                "verified_evidence_ids": sorted(verified_evidence_ids),
+                "activity": activity,
+            }
+
+    mount_supervisor_api(
+        app, lambda: supervisor, guard, snapshot_extra=supervisor_snapshot_extra
+    )
 
     @app.get("/supervisor", response_class=HTMLResponse)
+    @app.get("/supervised", response_class=HTMLResponse)
     def supervisor_ui():
         return HTMLResponse(
             (Path(__file__).parent / "assets" / "supervised.html").read_text(
                 encoding="utf-8"
-            ),
+            ).replace("__SG_LOGO__", LOGO_SVG),
             headers={
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
@@ -147,6 +390,28 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "base-uri 'none'; frame-ancestors 'none'"
                 ),
             },
+        )
+
+    @app.post("/api/v1/supervisor/auth/login")
+    def workspace_login(request: Request, body: object = Body(...)):
+        if (request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
+                or request.headers.getlist("origin") not in ([], [origin])
+                or request.headers.get("sec-fetch-site", "same-origin")
+                not in ("same-origin", "none")):
+            raise HTTPException(403, detail="Workspace login must come from this local browser.")
+        submitted = body.get("token") if type(body) is dict else None
+        active_token = getattr(broker, "token", None)
+        if (type(submitted) is not str or not submitted.isascii()
+                or type(active_token) is not str
+                or not hmac.compare_digest(submitted, active_token)):
+            return JSONResponse(
+                {"detail": "Invalid workspace token. Check the token printed in the terminal or copied to your clipboard."},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {"authenticated": True},
+            headers={"Cache-Control": "no-store"},
         )
 
     def snapshot():
@@ -218,20 +483,515 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             }, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/connected/headers/report")
-    def report(request: Request):
+    def report(request: Request, format: str = "json"):
         guard(request)
+        if format not in {"json", "html"}:
+            raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
         with lock:
             if run is None or not run.closed:
                 raise HTTPException(409, detail={"code": "REPORT_NOT_READY"})
             report_path = run.folder / "report.json"
             if report_path.is_symlink() or not report_path.is_file():
                 raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
-            return FileResponse(
-                report_path,
-                media_type="application/json",
-                filename="sentinelgate-wstg-report.json",
-                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+            if format == "json":
+                return FileResponse(
+                    report_path,
+                    media_type="application/json",
+                    filename="sentinelgate-wstg-report.json",
+                    headers=headers,
+                )
+            try:
+                report_data = json.loads(report_path.read_text(encoding="utf-8"))
+                report_text = json.dumps(report_data, ensure_ascii=False, indent=2)
+            except (OSError, ValueError, UnicodeError):
+                raise HTTPException(503, detail={"code": "REPORT_UNAVAILABLE"}) from None
+            return HTMLResponse(
+                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>SentinelGate assessment report</title>"
+                "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:70rem;"
+                "margin:2rem auto;padding:0 1rem;color:#172b38}pre{white-space:pre-wrap;"
+                "overflow-wrap:anywhere;background:#f3f6f7;padding:1rem;border-radius:.5rem}</style>"
+                "<h1>SentinelGate assessment report</h1><p>Read-only registered HEAD observations.</p>"
+                "<pre>" + html.escape(report_text) + "</pre></html>",
+                headers={**headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.html"'},
             )
+
+    @app.post("/api/v1/supervisor/test-provider")
+    def test_provider(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        try:
+            if type(body) is not dict:
+                raise ValueError("Invalid provider check")
+            target_url = body.get("target_url")
+            provider_body = {key: value for key, value in body.items() if key != "target_url"}
+            config = _browser_provider_config(provider_body)
+            target_profile = None
+            active_target = getattr(broker, "supervised_target", None)
+            if active_target:
+                target_profile = broker.profiles().get(active_target)
+            if target_profile is None and type(target_url) is str:
+                target_profile, _ = _browser_target_profile(target_url)
+            if target_profile is None:
+                raise ValueError("Target URL is required for a provider check")
+            provider_profile = _browser_provider_scope(target_profile, config)
+            credential = None
+            if config.get("credential_env"):
+                credential = _provider_key(config, broker.env_file)
+            elif config.get("api_key_env"):
+                credential = _provider_key(
+                    {"credential_env": config["api_key_env"]}, broker.env_file
+                )
+                config["kind"] = "api"
+            client = build_configured_provider(
+                config, profile=provider_profile, credential=credential
+            )
+        except (ValueError, OSError, RuntimeError, TypeError):
+            return JSONResponse(
+                {"ok": False, "message": "Provider settings or credentials are incomplete or invalid."},
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            client.client.models.list()
+            return JSONResponse(
+                {"ok": True, "message": "AI provider is reachable and accepted the connection check."},
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            from reasoning.llm_adapter import _classify_provider_exception
+            failure = _classify_provider_exception(exc)
+            messages = {
+                "PROVIDER_AUTH": "The provider rejected the configured credentials.",
+                "PROVIDER_TIMEOUT": "The provider did not respond before the connection check timed out.",
+                "PROVIDER_CONNECTION": "Could not connect to the configured AI provider.",
+                "PROVIDER_RATE_LIMIT": "The provider is reachable but is currently rate-limiting requests.",
+                "PROVIDER_UNAVAILABLE": "The provider is temporarily unavailable.",
+            }
+            return JSONResponse(
+                {"ok": False, "message": messages.get(
+                    failure.code, "The AI provider connection check failed."
+                )},
+                headers={"Cache-Control": "no-store"},
+            )
+        finally:
+            close = getattr(getattr(client, "client", None), "close", None)
+            if callable(close):
+                close()
+
+    @app.post("/api/v1/supervisor/start")
+    def start_supervisor(request: Request, body: object = Body(...)):
+        nonlocal supervisor
+        nonlocal supervisor_runner, supervisor_repository, supervisor_profile
+        nonlocal supervisor_http_client, supervisor_provider, supervisor_thread
+        nonlocal supervisor_auth_vault, supervisor_tool_registry
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        required = {
+            "target_url", "authorized_scope", "policy_mode", "provider", "max_steps"
+        }
+        if (
+            type(body) is not dict
+            or not required.issubset(body)
+            or set(body) - required - {"roles", "tool_manifests"}
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_START"})
+        if "roles" in body and type(body["roles"]) is not dict:
+            raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_ROLES"})
+        if "tool_manifests" in body and type(body["tool_manifests"]) is not list:
+            raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_TOOL_MANIFESTS"})
+        try:
+            from execution.http_client import SessionAuthVault
+            auth_vault = SessionAuthVault(roles=body.get("roles"))
+        except (ValueError, TypeError):
+            raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_ROLES"}) from None
+        if body["authorized_scope"] is not True:
+            raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
+        policy_mode = body["policy_mode"]
+        if (
+            type(policy_mode) is not str
+            or policy_mode not in {"balanced", "double_check_all", "read_only"}
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_POLICY_MODE"})
+        max_turns = body["max_steps"]
+        if type(max_turns) is not int or not 1 <= max_turns <= 16:
+            raise HTTPException(400, detail={"code": "INVALID_MAX_STEPS"})
+
+        try:
+            profile, target_url = _browser_supervisor_profile(body["target_url"])
+        except (ValueError, OSError, TypeError):
+            raise HTTPException(
+                400, detail={"code": "TARGET_SCOPE_REJECTED"}
+            ) from None
+
+        with supervisor_lock:
+            if supervisor_thread is not None:
+                if supervisor_thread.is_alive():
+                    raise HTTPException(
+                        409, detail={"code": "SUPERVISOR_ALREADY_STARTED"}
+                    )
+                supervisor = SupervisorSession()
+                broker.supervisor_session = supervisor
+                supervisor_runner = None
+                supervisor_repository = None
+                supervisor_profile = None
+                supervisor_http_client = None
+                supervisor_provider = None
+                supervisor_auth_vault = None
+                supervisor_tool_registry = None
+                supervisor_thread = None
+                supervisor_runtime.update({
+                    "started": False,
+                    "status": "idle",
+                    "turns": [],
+                    "policy_mode": None,
+                    "target_id": None,
+                    "resolved_ip": [],
+                    "allowed_cidr": [],
+                    "tools": [],
+                    "error": None,
+                })
+            else:
+                current = supervisor.snapshot()
+                if (
+                    supervisor_runtime["started"]
+                    or current["state"] != "RUNNING"
+                    or current["pending"]
+                    or current["history"]
+                ):
+                    raise HTTPException(
+                        409, detail={"code": "SUPERVISOR_ALREADY_STARTED"}
+                    )
+            supervisor_runtime["started"] = True
+            supervisor_runtime["status"] = "starting"
+            supervisor_runtime["policy_mode"] = policy_mode
+            supervisor_runtime["target_id"] = profile.target_id
+
+        run_dir = broker.root / ("sg-" + secrets.token_hex(16))
+        target_client = None
+        model_provider = None
+        try:
+            provider_input = body["provider"]
+            if provider_input == {"kind": "mock"}:
+                provider_config = {"kind": "mock"}
+                provider_profile = profile
+                credential = None
+            else:
+                provider_config = _browser_provider_config(provider_input)
+                provider_profile = _browser_provider_scope(profile, provider_config)
+                credential = None
+                if provider_config.get("credential_env"):
+                    credential = _provider_key(provider_config, broker.env_file)
+                elif provider_config.get("api_key_env"):
+                    credential = _provider_key(
+                        {"credential_env": provider_config["api_key_env"]},
+                        broker.env_file,
+                    )
+            if credential and any(
+                credential in value
+                for value in (
+                    target_url,
+                    provider_config.get("model", ""),
+                    provider_config.get("base_url", ""),
+                )
+            ):
+                raise ValueError("Sensitive provider input")
+            model_provider = build_configured_provider(
+                provider_config,
+                profile=provider_profile,
+                credential=credential,
+            )
+            if hasattr(model_provider, "max_output_tokens"):
+                model_provider.max_output_tokens = 2048
+
+            from evidence_store.audit_observer import AuditObserver
+            from evidence_store.repository import EvidenceRepository
+            from execution.http_client import HTTPClient
+            from execution.tool_registry import ToolRegistry
+            from gate.handlers import GatePolicyConfig, VerificationGatePipeline
+            from mediator.pipeline_mediator import PipelineMediator
+            from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
+
+            run_dir.mkdir(mode=0o700, exist_ok=False)
+            if run_dir.is_symlink() or run_dir.resolve() != run_dir:
+                raise ValueError("Unsafe supervisor report directory")
+            repository = EvidenceRepository(storage_dir=str(run_dir / "evidence"))
+            tool_directory = broker.root.parent / "tools"
+            if tool_directory.is_symlink():
+                raise ValueError("Unsafe workspace tools directory")
+            tool_registry = ToolRegistry(include_defaults=False)
+            if tool_directory.exists():
+                if not tool_directory.is_dir():
+                    raise ValueError("Workspace tools path must be a directory")
+                tool_registry.load_directory(str(tool_directory))
+            from contracts.schemas import ToolManifest
+            for raw_manifest in body.get("tool_manifests", []):
+                if type(raw_manifest) is not dict:
+                    raise ValueError("Tool manifest must be a JSON object")
+                manifest = ToolManifest.from_dict(raw_manifest)
+                tool_registry.register(manifest)
+            tool_catalog = [
+                {
+                    "name": manifest.name,
+                    "manifest_id": manifest.manifest_id,
+                    "kind": manifest.kind,
+                    "read_only": manifest.read_only,
+                }
+                for manifest in tool_registry.manifests.values()
+            ]
+            allowed_cidrs = sorted(profile.allowed_ip_cidrs)
+            resolved_ips = sorted(
+                str(ipaddress.ip_network(cidr, strict=True).network_address)
+                for cidr in allowed_cidrs
+            )
+            observer = AuditObserver()
+            target_client = HTTPClient(
+                profile=profile,
+                target_base_url=profile.base_url,
+                timeout_seconds=5.0,
+                auth_vault=auth_vault,
+                min_request_interval_seconds=0.25,
+            )
+            gate = VerificationGatePipeline(
+                config=GatePolicyConfig.from_profile(
+                    profile, policy_mode=policy_mode
+                ),
+                observers=[observer],
+            )
+            mediator = PipelineMediator(
+                target_client,
+                repository,
+                observer,
+                gate_pipeline=gate,
+                llm_provider=model_provider,
+                profile=profile,
+                managed_execution=True,
+                supervisor=supervisor,
+                tool_registry=tool_registry,
+            )
+            restricted_provider = _SupervisedScopeProvider(model_provider)
+            mediator.llm_provider = restricted_provider
+            runner = SupervisedAssessmentRunner(
+                restricted_provider,
+                mediator,
+                supervisor,
+                repository,
+                tool_registry=tool_registry,
+                max_turns=max_turns,
+            )
+
+            with supervisor_lock:
+                supervisor_runner = runner
+                supervisor_repository = repository
+                supervisor_profile = profile
+                supervisor_http_client = target_client
+                supervisor_provider = model_provider
+                supervisor_auth_vault = auth_vault
+                supervisor_tool_registry = tool_registry
+                supervisor_runtime["status"] = "running"
+                supervisor_runtime["resolved_ip"] = resolved_ips
+                supervisor_runtime["allowed_cidr"] = allowed_cidrs
+                supervisor_runtime["tools"] = tool_catalog
+
+            def run_supervised_assessment():
+                try:
+                    Path(repository.storage_dir).mkdir(
+                        mode=0o700, parents=True, exist_ok=True
+                    )
+                    result = runner.run()
+                    with supervisor_lock:
+                        supervisor_runtime["status"] = result["status"]
+                        supervisor_runtime["turns"] = copy.deepcopy(result["turns"])
+                except Exception as exc:
+                    _LOGGER.exception("Supervised loopback assessment failed")
+                    runner.status = "failed"
+                    with supervisor_lock:
+                        supervisor_runtime["status"] = "failed"
+                        supervisor_runtime["error"] = type(exc).__name__
+                finally:
+                    for resource in (target_client, model_provider):
+                        close = getattr(
+                            getattr(resource, "_session", None), "close", None
+                        )
+                        if not callable(close):
+                            close = getattr(
+                                getattr(resource, "client", None), "close", None
+                            )
+                        if callable(close):
+                            close()
+
+            supervisor_thread = threading.Thread(
+                target=run_supervised_assessment,
+                name="sentinelgate-supervisor-runner",
+                daemon=True,
+            )
+            supervisor_thread.start()
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            if target_client is not None:
+                close = getattr(getattr(target_client, "_session", None), "close", None)
+                if callable(close):
+                    close()
+            if model_provider is not None:
+                close = getattr(getattr(model_provider, "client", None), "close", None)
+                if callable(close):
+                    close()
+            with supervisor_lock:
+                supervisor_runtime["started"] = False
+                supervisor_runtime["status"] = "failed"
+                supervisor_runtime["error"] = type(exc).__name__
+            raise HTTPException(
+                400, detail={"code": "SUPERVISOR_START_FAILED"}
+            ) from None
+
+        result = supervisor.snapshot()
+        result.update(supervisor_snapshot_extra())
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/supervisor/findings/verify")
+    def verify_supervisor_finding(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        required_fields = {
+            "evidence_id", "vuln_class", "severity", "remediation_note"
+        }
+        if type(body) is not dict or set(body) != required_fields:
+            raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
+
+        evidence_id = body["evidence_id"]
+        vuln_class = body["vuln_class"]
+        severity = body["severity"]
+        remediation_note = body["remediation_note"]
+        if (
+            type(evidence_id) is not str
+            or re.fullmatch(r"ev-[0-9]{3,9}", evidence_id) is None
+            or type(vuln_class) is not str
+            or not vuln_class.strip()
+            or len(vuln_class) > 128
+            or type(severity) is not str
+            or severity not in {"INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+            or type(remediation_note) is not str
+            or not remediation_note.strip()
+            or len(remediation_note) > 2000
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
+
+        from reporting.assessment_report import map_verified_finding
+
+        with supervisor_lock:
+            repository = supervisor_repository
+            profile = supervisor_profile
+            auth_vault = supervisor_auth_vault
+            if repository is None or profile is None or auth_vault is None:
+                raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            records = repository.get_evidence_records(target_id=profile.target_id)
+            if not any(record.evidence_id == evidence_id for record in records):
+                raise HTTPException(404, detail={"code": "EXECUTED_EVIDENCE_NOT_FOUND"})
+            for event in repository.get_all_evidences():
+                if (
+                    event.get("finding_verified") is True
+                    and evidence_id in event.get("evidence_ids", [])
+                ):
+                    raise HTTPException(409, detail={"code": "EVIDENCE_ALREADY_VERIFIED"})
+
+            mapped = map_verified_finding(vuln_class.strip())
+            if mapped is None:
+                raise HTTPException(400, detail={"code": "UNSUPPORTED_VULN_CLASS"})
+            safe_remediation = auth_vault.redact(remediation_note.strip())
+            finding_id = "finding-" + secrets.token_urlsafe(16)
+            repository.save_evidence({
+                "status": "FINDING_VERIFIED",
+                "finding_id": finding_id,
+                "finding_verified": True,
+                "verified": True,
+                "verification_status": "VERIFIED",
+                "target_id": profile.target_id,
+                "vuln_class": vuln_class.strip().upper(),
+                "wstg_category": mapped[0],
+                "cwe_id": mapped[1],
+                "severity": severity,
+                "remediation_note": safe_remediation,
+                "evidence_id": evidence_id,
+                "evidence_ids": [evidence_id],
+            })
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "finding_id": finding_id,
+                "evidence_id": evidence_id,
+                "wstg_category": mapped[0],
+                "cwe_id": mapped[1],
+                "severity": severity,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/v1/supervisor/report")
+    def supervisor_report(request: Request, format: str = "json"):
+        guard(request)
+        if format not in {"json", "html"}:
+            raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
+        with supervisor_lock:
+            if supervisor_thread is None or supervisor_thread.is_alive():
+                raise HTTPException(409, detail={"code": "REPORT_NOT_READY"})
+            repository = supervisor_repository
+            profile = supervisor_profile
+        if repository is None or profile is None:
+            raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+
+        from reporting.assessment_report import (
+            build_verified_findings_report,
+            render_assessment_html,
+        )
+
+        findings = []
+        for event in repository.get_all_evidences():
+            if event.get("target_id") != profile.target_id:
+                continue
+            if not (
+                event.get("finding_verified") is True
+                or event.get("verification_status") == "VERIFIED"
+            ):
+                continue
+            findings.append({
+                "finding_id": event.get("finding_id"),
+                "verified": True,
+                "vuln_class": event.get("vuln_class") or event.get("weakness"),
+                "evidence_ids": event.get("evidence_ids"),
+                "target_id": event.get("target_id"),
+                **{
+                    key: event[key]
+                    for key in (
+                        "wstg_category", "cwe_id", "severity", "remediation_note"
+                    )
+                    if event.get(key) is not None
+                },
+            })
+        report_data = build_verified_findings_report(
+            findings,
+            repository.get_evidence_records(target_id=profile.target_id),
+            target_id=profile.target_id,
+        )
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if format == "json":
+            return JSONResponse(
+                report_data,
+                headers={
+                    **headers,
+                    "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.json"',
+                },
+            )
+        return HTMLResponse(
+            render_assessment_html(report_data),
+            headers={
+                **headers,
+                "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.html"',
+            },
+        )
 
     @app.get("/api/v1/connected/headers")
     def current(request: Request):
@@ -258,11 +1018,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     }
                 )
                 browser_start = (
-                    {"command", "context_id", "provider", "target_url", "policy_mode"}
+                    {"command", "provider", "target_url", "policy_mode"}
                     <= set(body)
                     and not set(body) - {
                         "command", "context_id", "provider", "target_url",
-                        "objective", "policy_mode",
+                        "objective", "policy_mode", "authorized_scope", "max_steps",
                     }
                 )
                 if not legacy_start and not browser_start:
@@ -277,27 +1037,82 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 policy_mode = body.get("policy_mode", "balanced")
                 if policy_mode not in {"balanced", "double_check_all", "read_only"}:
                     raise HTTPException(400, detail={"code": "INVALID_POLICY_MODE"})
-                profile = broker.profiles().get(str(body["context_id"]))
-                if not profile or not profile.authorized:
-                    raise HTTPException(400, detail={"code": "SELECT_AUTHORIZED_TARGET_AND_PROVIDER"})
+                credential = None
                 if browser_start:
                     url = body["target_url"]
-                    if type(url) is not str or broker.token in url or not profile.is_url_allowed(url):
-                        raise HTTPException(400, detail={"code": "TARGET_URL_OUT_OF_SCOPE"})
-                    urls = [url]
+                    if type(url) is not str or broker.token in url:
+                        raise HTTPException(400, detail={"code": "INVALID_TARGET_URL"})
                     try:
                         config = _browser_provider_config(body["provider"])
-                    except (ValueError, TypeError):
+                        if config.get("credential_env") or config.get("api_key_env"):
+                            credential_config = dict(config)
+                            credential_config["credential_env"] = config.get(
+                                "credential_env", config.get("api_key_env")
+                            )
+                            credential = _provider_key(credential_config, broker.env_file)
+                    except (ValueError, TypeError, OSError):
                         raise HTTPException(400, detail={"code": "INVALID_PROVIDER_CONFIGURATION"}) from None
+                    persisted_values = [
+                        url,
+                        options.get("objective", ""),
+                        config.get("model", ""),
+                        config.get("base_url", ""),
+                    ]
+                    if any(
+                        secret and any(secret in value for value in persisted_values)
+                        for secret in (broker.token, credential)
+                    ):
+                        raise HTTPException(400, detail={"code": "SENSITIVE_PROVIDER_INPUT"})
+                    profile = broker.profiles().get(str(body.get("context_id", "")))
+                    if body.get("authorized_scope") is True or not profile or not profile.authorized or not profile.is_url_allowed(url):
+                        if body.get("authorized_scope") is not True:
+                            raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
+                        try:
+                            requested_profile, url = _browser_target_profile(url)
+                            profile = broker.profiles().get(requested_profile.target_id)
+                            if profile is None:
+                                registration = getattr(broker, "register_profile", None)
+                                if registration is None:
+                                    raise ValueError("Target profile registration is disabled")
+                                registered = registration({
+                                    "version": 1,
+                                    "target_id": requested_profile.target_id,
+                                    "base_url": requested_profile.base_url,
+                                    "authorized": True,
+                                    "allowed_origins": sorted(requested_profile.allowed_origins),
+                                    "allowed_methods": ["GET", "HEAD"],
+                                    "max_payload_length": 1,
+                                    "allowed_ip_cidrs": sorted(requested_profile.allowed_ip_cidrs),
+                                    "scope_description": requested_profile.scope_description,
+                                })
+                                profile = broker.profiles()[registered["profile"]["target_id"]]
+                            elif (
+                                profile.base_url != requested_profile.base_url
+                                or profile.allowed_hosts != requested_profile.allowed_hosts
+                                or profile.allowed_schemes != requested_profile.allowed_schemes
+                                or profile.allowed_ports != requested_profile.allowed_ports
+                                or profile.authorized is not True
+                                or profile.allowed_origins != requested_profile.allowed_origins
+                                or profile.allowed_ip_cidrs != requested_profile.allowed_ip_cidrs
+                                or profile.allowed_methods != frozenset({"GET", "HEAD"})
+                            ):
+                                raise ValueError("Registered browser profile has changed")
+                        except HTTPException:
+                            raise
+                        except (ValueError, OSError, RuntimeError, TypeError):
+                            raise HTTPException(400, detail={"code": "TARGET_SCOPE_REGISTRATION_FAILED"}) from None
+                    urls = [url]
                 else:
+                    profile = broker.profiles().get(str(body["context_id"]))
+                    if not profile or not profile.authorized:
+                        raise HTTPException(400, detail={"code": "SELECT_AUTHORIZED_TARGET_AND_PROVIDER"})
                     urls = body["urls"]
                     config = broker.providers.get(str(body["provider_id"]))
                 if type(urls) is not list or not 1 <= len(urls) <= 16 or any(
                         type(url) is not str or broker.token in url for url in urls):
                     raise HTTPException(400, detail={"code": "INVALID_URL_LIST"})
-                credential = None
                 try:
-                    if config.get("credential_env") or config.get("api_key_env"):
+                    if credential is None and (config.get("credential_env") or config.get("api_key_env")):
                         credential_config = dict(config)
                         credential_config["credential_env"] = config.get(
                             "credential_env", config.get("api_key_env")
@@ -305,18 +1120,22 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         credential = _provider_key(credential_config, broker.env_file)
                     elif config.get("kind") == "openai-compatible":
                         raise ValueError("Provider credential reference is required")
+                    provider_profile = _browser_provider_scope(profile, config)
                     client = build_configured_provider(
-                        config, profile=profile, credential=credential
+                        config, profile=provider_profile, credential=credential
                     )
                     client.max_output_tokens = 2048
                 except (ValueError, OSError, RuntimeError, TypeError):
                     raise HTTPException(400, detail={"code": "CHECK_PROVIDER_CONFIG_AND_CREDENTIAL"}) from None
                 try:
+                    max_steps = body.get("max_steps", 2 * len(urls) + 2)
+                    if type(max_steps) is not int or not 1 <= max_steps <= 16:
+                        raise HTTPException(400, detail={"code": "INVALID_MAX_STEPS"})
                     run = Assessment(profile, {f"check-{i}": u for i, u in enumerate(urls, 1)},
                                      broker.root / ("headers-" + secrets.token_hex(16)),
                                      lambda messages: _model_text(client, messages)[0],
                                      {"provider": config["kind"], "model": config["model"]},
-                                     policy_mode=policy_mode, **options)
+                                     policy_mode=policy_mode, max_steps=max_steps, **options)
                 except Exception as exc:
                     client.client.close()
                     if isinstance(exc, ValueError):

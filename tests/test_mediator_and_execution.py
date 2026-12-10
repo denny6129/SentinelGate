@@ -7630,13 +7630,14 @@ def test_sg_desktop_launch_defaults_and_browser_url(tmp_path, monkeypatch):
     assert '--workspace-login' in calls[0]
     assert '--managed-backend-status' in calls[0]
     assert '--allow-profile-registration' in calls[0]
+    assert '--supervised-headers' in calls[0]
     assert '--open-browser' in calls[0]
     assert '--copy-token' not in calls[0]
     assert calls[0][calls[0].index('--port') + 1] == '8000'
     urls = []
     monkeypatch.setattr(service.webbrowser, 'open', lambda url: urls.append(url) or True)
     service._desktop_ready(8001, 'private-test-token', open_browser=True, copy_token=False)
-    assert urls == ['http://127.0.0.1:8001/']
+    assert urls == ['http://127.0.0.1:8001/#token=private-test-token']
     assert service.launch_desktop(['--no-browser', '--no-clipboard']) == 0
     assert '--open-browser' not in calls[1]
 
@@ -7666,7 +7667,7 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
     opener = build_opener(ProxyHandler({}))
     log = tmp_path / 'startup.log'
     with log.open('wb') as stream:
-        process = subprocess.Popen([sys.executable, str(root / 'main.py'),
+        process = subprocess.Popen([sys.executable, str(root / 'main.py'), '--native',
                                     '--workspace', str(workspace), '--port', str(port),
                                     '--no-browser', '--no-clipboard'], cwd=tmp_path,
                                    env=env, stdout=stream, stderr=subprocess.STDOUT)
@@ -7691,6 +7692,10 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
             assert health['mode'] == 'offline' and health['execution_enabled'] is False
             assert health['context_count'] == 0
             assert all((workspace / name).is_dir() for name in ('profiles', 'audit', 'providers'))
+            for path in ('/', '/supervised'):
+                with opener.open(origin + path, timeout=2) as response:
+                    dashboard = response.read().decode('utf-8')
+                    assert response.status == 200 and 'Step 1 · Where &amp; how safe' in dashboard
             headers = {'x-sg-connected-token': token, 'Origin': origin}
             route = origin + '/api/v1/connected/providers'
             with pytest.raises(HTTPError) as denied:

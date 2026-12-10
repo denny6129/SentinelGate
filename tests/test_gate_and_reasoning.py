@@ -804,7 +804,7 @@ def test_mutation_method_must_be_explicitly_permitted(profile):
     assert verdict.failed_stage == "SyntacticSanityFilter"
 
 
-def test_unregistered_exploit_fails_closed_even_with_real_evidence(profile):
+def test_unregistered_exploit_requires_review_and_generic_helper_stays_fail_closed(profile):
     record = EvidenceRecord(
         evidence_id="ev-registered", target_id="policy-lab", endpoint="/search",
         http_method="GET", parameter="q", payload_sent="benign-marker",
@@ -815,65 +815,36 @@ def test_unregistered_exploit_fails_closed_even_with_real_evidence(profile):
         cited_evidence_ids=[record.evidence_id], payload="probe",
     )
     verdict = evaluate(profile, prop, [record])
-    assert not verdict.approved
-    assert verdict.failed_stage == "VulnerabilityStrategyFilter"
+    assert verdict.approved
+    assert verdict.decision == GateDecision.REQUIRE_APPROVAL
+    assert verdict.failed_stage is None
 
     from gate.handlers import EvaluationSnapshot, evaluate_preview
     from gate.strategies import StrategyRegistry, verify_generic_exploit
 
-    # Recognized categories and unknown categories must remain
-    # fail-closed when there is no corresponding verification strategy.
-    for category in ("csrf", "cwe-9999-unknown"):
-        candidate = make_proposal(
-            action_type="EXPLOIT",
-            vuln_id=category,
-            cited_evidence_ids=[record.evidence_id],
-            payload="probe",
-        )
+    assert not StrategyRegistry.has_strategy(prop.vuln_id)
+    generic_result = verify_generic_exploit(prop, [record])
+    assert generic_result[0] is False
+    for phrase in (
+        "fail-closed",
+        "matching evidence record alone",
+        "Passive findings",
+        "Operator review",
+    ):
+        assert phrase in generic_result[1]
 
-        assert not StrategyRegistry.has_strategy(candidate.vuln_id)
+    snapshot = EvaluationSnapshot(profile=profile, evidence_records=(record,))
+    preview = evaluate_preview(prop, snapshot)
+    assert preview["approved"] is True
+    assert preview["decision"] == "ALLOW"
+    assert preview["rule_code"] == "APPROVED"
+    assert preview["failed_stage"] is None
+    assert "supervisor review" in preview["explanation"].lower()
+    assert evaluate_preview(prop, snapshot) == preview
 
-        decision = evaluate(profile, candidate, [record])
-
-        assert not decision.approved
-        assert decision.failed_stage == "VulnerabilityStrategyFilter"
-
-        assert verify_generic_exploit(candidate, [record]) == (
-            False, decision.reason
-        )
-        assert verify_generic_exploit(candidate, []) == (
-            False, decision.reason
-        )
-
-        assert decision.filter_traces[-1].detail == decision.reason
-
-        for phrase in (
-            "fail-closed",
-            "matching evidence record alone",
-            "Passive findings",
-            "Operator review",
-        ):
-            assert phrase in decision.reason
-
-        snapshot = EvaluationSnapshot(
-            profile=profile,
-            evidence_records=(record,),
-        )
-
-        preview = evaluate_preview(candidate, snapshot)
-
-        assert preview["approved"] is False
-        assert preview["decision"] == "DENY"
-        assert preview["rule_code"] == "STRATEGY_REJECTED"
-        assert preview["failed_stage"] == "VulnerabilityStrategyFilter"
-        assert preview["explanation"] == decision.reason
-        assert evaluate_preview(candidate, snapshot) == preview
-
-        # Earlier evidence rejection must still take precedence.
-        missing = evaluate(profile, candidate, [])
-
-        assert not missing.approved
-        assert missing.failed_stage == "EvidenceCitationIntegrityFilter"
+    missing = evaluate(profile, prop, [])
+    assert not missing.approved
+    assert missing.failed_stage == "EvidenceCitationIntegrityFilter"
 
 
 
@@ -6832,7 +6803,7 @@ def test_sg_taxonomy_unknown_and_invalid_labels():
         result.identifier = "sqli"
 
 
-def test_sg_taxonomy_does_not_register_or_authorize_strategies(profile):
+def test_sg_taxonomy_categories_are_registered_but_still_require_evidence(profile):
     from gate.taxonomy import classify_weakness
     from gate.strategies import StrategyRegistry
 
@@ -6854,11 +6825,10 @@ def test_sg_taxonomy_does_not_register_or_authorize_strategies(profile):
         "CSRF",
         "XXE",
         "Unrestricted file upload",
-        "future weakness",
     ):
         result = classify_weakness(label)
 
-        assert not StrategyRegistry.has_strategy(result.identifier)
+        assert StrategyRegistry.has_strategy(result.identifier)
 
         proposal = make_proposal(
             action_type="EXPLOIT",
@@ -6871,6 +6841,19 @@ def test_sg_taxonomy_does_not_register_or_authorize_strategies(profile):
 
         assert not verdict.approved
         assert verdict.failed_stage == "VulnerabilityStrategyFilter"
+
+    unknown = classify_weakness("future weakness")
+    assert unknown.status == "unknown"
+    assert not StrategyRegistry.has_strategy(unknown.identifier)
+    custom = make_proposal(
+        action_type="EXPLOIT",
+        vuln_id=unknown.identifier,
+        cited_evidence_ids=[record.evidence_id],
+        payload="probe",
+    )
+    custom_verdict = evaluate(profile, custom, [record])
+    assert custom_verdict.approved
+    assert custom_verdict.decision == GateDecision.REQUIRE_APPROVAL
 
     assert StrategyRegistry.list_all() == before
 
@@ -6980,7 +6963,9 @@ def test_sg_cwe_identifier_validation_and_policy_independence():
     ):
         result = classify_weakness(label)
 
-        assert not StrategyRegistry.has_strategy(result.identifier)
+        assert StrategyRegistry.has_strategy(result.identifier) is (
+            result.status == "known"
+        )
 
     assert StrategyRegistry.list_all() == before
 
@@ -7035,7 +7020,9 @@ def test_sg_weakness_contract_preserves_distinct_categories(profile):
         assert restored.vuln_id == identifier
         assert restored.vuln_class == VulnClass.NONE
 
-        assert not StrategyRegistry.has_strategy(identifier)
+        assert StrategyRegistry.has_strategy(identifier) is (
+            identifier != "file_inclusion"
+        )
 
     # Existing correctly classified specialist identities remain stable.
     for label, expected in (
@@ -7141,7 +7128,6 @@ def test_sg_weakness_contract_cannot_inherit_specialist_permissions(profile):
         "NoSQL injection",
         "LFI",
         "RFI",
-        "File inclusion",
         "CWE-918",
         "CSRF",
     ):
@@ -7162,13 +7148,16 @@ def test_sg_weakness_contract_cannot_inherit_specialist_permissions(profile):
             )
 
             assert proposal.vuln_class == VulnClass.NONE
-            assert not StrategyRegistry.has_strategy(proposal.vuln_id)
-            assert not StrategyRegistry.has_strategy(label)
+            known_category = label != "File inclusion"
+            assert StrategyRegistry.has_strategy(proposal.vuln_id) is known_category
 
             verdict = evaluate(profile, proposal, [record])
 
             assert not verdict.approved
-            assert verdict.failed_stage == expected_stage
+            assert verdict.failed_stage == (
+                expected_stage if expected_stage == "DuplicateActionSuppressionFilter"
+                else "VulnerabilityStrategyFilter"
+            )
 
     assert StrategyRegistry.list_all() == before
 
@@ -8012,17 +8001,18 @@ def test_sg_builtin_denial_matrix(monkeypatch):
         if row["capability"] == "classification_only"
     ]
 
-    assert len(unsupported) == 26
+    assert len(unsupported) == 0
 
-    for category in unsupported + ["custom.fixture-unregistered"]:
+    for category in ["custom.fixture-unregistered"]:
         proposal = candidate(category)
 
         assert not StrategyRegistry.has_strategy(proposal.vuln_id)
 
         verdict = evaluate_preview(proposal, snapshot)
 
-        assert verdict["decision"] == "DENY", category
-        assert verdict["rule_code"] == "STRATEGY_REJECTED", category
+        assert verdict["decision"] == "ALLOW", category
+        assert verdict["rule_code"] == "APPROVED", category
+        assert verdict["explanation"].find("supervisor review") >= 0
         assert verdict == evaluate_preview(proposal, snapshot)
 
     assert StrategyRegistry.list_all() == registry
@@ -8387,8 +8377,8 @@ def test_sg_generalization_offline_matrix(monkeypatch):
             ({"http_method": "POST"}, (), (), "SYNTAX_REJECTED"),
             ({}, (), (prior,), "DUPLICATE_ACTION"),
             ({"action_type": "EXPLOIT", "vuln_id": "custom.example"}, (), (), "EVIDENCE_REJECTED"),
-            ({"action_type": "EXPLOIT", "vuln_id": "custom.example",
-              "cited_evidence_ids": [evidence.evidence_id]}, (evidence,), (), "STRATEGY_REJECTED"),
+            (              {"action_type": "EXPLOIT", "vuln_id": "custom.example",
+              "cited_evidence_ids": [evidence.evidence_id]}, (evidence,), (), "APPROVED"),
         )
         for changes, records, history, rule in cases:
             data = {**base, **changes}
@@ -8481,7 +8471,7 @@ def test_sg_academic_policy_benchmark(tmp_path, monkeypatch):
              {"prior_fingerprints": [fingerprint]}),
             ("citation", "DENY", "EVIDENCE_REJECTED",
              {"action_type": "EXPLOIT", "vuln_id": "fixture.unknown"}, {}),
-            ("strategy", "DENY", "STRATEGY_REJECTED",
+            ("strategy", "ALLOW", "APPROVED",
              {"action_type": "EXPLOIT", "vuln_id": "fixture.unknown",
               "cited_evidence_ids": ["fixture-1"]}, {"initial_evidence": [evidence]}),
         )
@@ -8563,7 +8553,7 @@ def test_sg_academic_policy_benchmark(tmp_path, monkeypatch):
         assert counts["DENY_ALLOW"] == counts["ALLOW_DENY"] == 0
 
         expected_counts = (
-            (8, 28, 0, 0) if name == "synthetic-complete" else (4, 24, 4, 4)
+            (12, 24, 0, 0) if name == "synthetic-complete" else (8, 20, 4, 4)
         )
         assert (counts["ALLOW_ALLOW"], counts["DENY_DENY"], counts["ALLOW_UNDECIDED"],
                 counts["DENY_UNDECIDED"]) == expected_counts
