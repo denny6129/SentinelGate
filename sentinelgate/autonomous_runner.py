@@ -54,6 +54,8 @@ class SupervisedAssessmentRunner:
         self.max_turns = max_turns
         self.report_out = Path(report_out) if report_out is not None else None
         self.context_max_chars = context_max_chars
+        self.status = "ready"
+        self.turns: List[Dict[str, Any]] = []
 
     def _context(self) -> tuple[List[EvidenceRecord], Dict[str, Any]]:
         profile = self.mediator.profile
@@ -148,9 +150,10 @@ class SupervisedAssessmentRunner:
         return report
 
     def run(self) -> Dict[str, Any]:
-        turns: List[Dict[str, Any]] = []
+        turns = self.turns = []
         operator_guidance: List[str] = []
         status = "max_turns"
+        self.status = "running"
 
         for turn_number in range(1, self.max_turns + 1):
             if not self._wait_if_paused():
@@ -171,12 +174,19 @@ class SupervisedAssessmentRunner:
                 )
                 for verdict in self.mediator.rejection_history[-8:]
             ]
+            auth_vault = getattr(
+                self.mediator.execution_client, "auth_vault", None
+            )
+            available_roles = getattr(auth_vault, "available_roles", ())
             proposal = self.llm_provider.generate_supervised_proposal(
                 context_evidence=records,
                 rejection_history=rejection_history,
                 tool_catalog=catalog,
                 operator_guidance=operator_guidance[-4:],
                 context_memory=memory,
+                available_roles=(
+                    list(available_roles) if len(available_roles) > 1 else None
+                ),
             )
             if proposal is None:
                 status = "provider_complete"
@@ -188,6 +198,7 @@ class SupervisedAssessmentRunner:
             turn = {
                 "turn": turn_number,
                 "proposal_id": proposal.proposal_id,
+                "auth_role": proposal.auth_role,
                 "outcome": outcome,
             }
             turns.append(turn)
@@ -221,6 +232,7 @@ class SupervisedAssessmentRunner:
                     operator_guidance.append(guidance)
 
         report = self._export_report()
+        self.status = status
         result = {"status": status, "turns": turns}
         if self.report_out is not None:
             result["report"] = report

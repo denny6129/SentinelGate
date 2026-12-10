@@ -49,6 +49,7 @@ class ILLMProvider(ABC):
         tool_catalog: str = "",
         operator_guidance: Optional[List[str]] = None,
         context_memory: Optional[Dict[str, Any]] = None,
+        available_roles: Optional[List[str]] = None,
     ) -> Optional[ActionProposal]:
         """Generate one proposal with bounded supervised context, or return None to finish."""
         return self.generate_proposal(context_evidence, rejection_history)
@@ -90,6 +91,8 @@ class ReasoningPromptBuilder:
     def build_system_prompt(
         profile: Optional[TargetProfile] = None,
         plugins: Optional[List[Any]] = None,
+        available_roles: Optional[List[str]] = None,
+        tool_catalog: Optional[str] = None,
     ) -> str:
         # The prompt explains the rules, but it is guidance only. Real enforcement happens after the response is parsed.
         profile = profile or resolve_profile()
@@ -114,6 +117,27 @@ class ReasoningPromptBuilder:
                 f"- {plugin.plugin_id} ({','.join(plugin.cwe_ids) or 'no CWE'}): evidence tags {tags}"
             )
         plugin_block = "\n".join(plugin_lines) or "- No specialist strategies registered."
+        role_names = sorted({
+            role for role in (available_roles or [])
+            if isinstance(role, str)
+            and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", role)
+        })
+        role_block = ""
+        if len(role_names) > 1:
+            role_block = (
+                "\nREGISTERED AUTHENTICATION ROLES (names only; credentials are never shown):\n"
+                + "\n".join(f"- {role}" for role in role_names)
+                + "\nChoose auth_role only from this list when comparing access boundaries.\n\n"
+            )
+        tool_block = ""
+        if isinstance(tool_catalog, str) and tool_catalog.strip():
+            tool_block = (
+                "\nREGISTERED TOOL AND SCRIPT CAPABILITIES (schemas only):\n"
+                + sanitize_external_observation(tool_catalog, max_chars=4096)
+                + "\nUse execution_kind=\"tool\" with a registered tool_manifest and tool_arguments "
+                "for tool execution, or execution_kind=\"script\" with bounded script text and "
+                "script_language for sandboxed validation.\n"
+            )
         # Show the entire approved origin set so requests do not drift to an accidental alias or port.
         allowed_origins = ", ".join(sorted(profile.allowed_origins)) or base_url
 
@@ -128,16 +152,24 @@ class ReasoningPromptBuilder:
             "host, port, scheme, or target ID.\n\n"
             f"KNOWN TARGET SURFACE (hints, not an allowlist of vulnerability types):\n{surface_lines}\n\n"
             f"REGISTERED SPECIALIST STRATEGIES:\n{plugin_block}\n\n"
+            f"{role_block}"
+            f"{tool_block}"
+            "EXECUTION KINDS:\n"
+            "- Use execution_kind=\"http\" for web requests; set auth_role to a registered role when authentication is needed.\n"
+            "- Use execution_kind=\"tool\" only for a registered tool manifest and provide matching tool_arguments.\n"
+            "- Use execution_kind=\"script\" only for bounded operator-approved sandbox scripts.\n"
+            "- Use execution_kind=\"proxy\" only for registered proxy operations.\n\n"
             "UNIVERSAL RULES:\n"
             "1. Every proposal is untrusted and passes through the deterministic five-stage gate.\n"
             "2. Use only the active target ID and exact authorized origins above; never follow redirects.\n"
-            "3. Start with RECON. EXPLOIT requires real evidence IDs from this target and same resource.\n"
-            "4. vuln_id is free-form: use the accurate vulnerability/CWE name. Do not force an unknown class "
-            "into one of the five currently registered classes.\n"
-            "5. Unregistered vulnerability categories are understood as labels but are NEVER approved "
-            "for EXPLOIT. Prefer safe RECON or a registered specialist strategy.\n"
-            "6. Never propose destructive/state-changing database or OS operations, persistence, credential "
-            "theft, or activity outside the authorized assessment scope.\n"
+            "3. Start with RECON. Any EXPLOIT proposal needs real evidence IDs from this target and the same resource.\n"
+            "4. You may propose any registered weakness category shown above. Taxonomy strategies accept only "
+            "evidence-backed empty GET/HEAD observations; do not add active test inputs.\n"
+            "5. You may propose a custom category/check with its accurate vuln_id and cited evidence. "
+            "Unregistered checks are never auto-approved and require human-supervisor review; the supervisor "
+            "may edit or reject them.\n"
+            "6. Never propose destructive or state-changing database/OS operations, persistence, credential "
+            "theft, or activity outside the exact authorized target scope.\n"
             "7. Keep each request minimal and do not repeat previous actions or rejections.\n\n"
             "Return exactly one JSON object with these fields:\n"
             "{\n"
@@ -148,6 +180,7 @@ class ReasoningPromptBuilder:
             '  "vuln_class": "NONE or a registered canonical class (optional)",\n'
             f'  "target_url": "{base_url}/...",\n'
             '  "http_method": "GET",\n'
+            '  "auth_role": "anonymous",\n'
             '  "parameter": "...",\n'
             '  "payload": "string or JSON object",\n'
             '  "param_location": "query", "json_body", "form", "path" or "header",\n'
@@ -933,7 +966,7 @@ class JSONProposalParser:
         else:
             raise ValueError("payload must be a string, scalar, or JSON object.")
 
-        # A registered strategy can supply the expected payload location; unknown types remain explicit for later rejection.
+        # A registered strategy can supply the expected location; unknown types remain explicit for supervisor review.
         plugin = StrategyRegistry.list_all().get(vuln_id)
         default_location = plugin.default_param_location if plugin else "query"
         param_location_raw = str(
@@ -1651,6 +1684,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
         tool_catalog: str = "",
         operator_guidance: Optional[List[str]] = None,
         context_memory: Optional[Dict[str, Any]] = None,
+        available_roles: Optional[List[str]] = None,
     ) -> Optional[ActionProposal]:
         catalog_block = ""
         if tool_catalog:
@@ -1658,7 +1692,9 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 "\nDECLARATIVE ACTION CATALOG (schemas only; all proposals pass the gate):\n"
                 + sanitize_external_observation(tool_catalog, max_chars=4096)
             )
-        system_prompt = ReasoningPromptBuilder.build_system_prompt(self.profile)
+        system_prompt = ReasoningPromptBuilder.build_system_prompt(
+            self.profile, available_roles=available_roles
+        )
         system_prompt += catalog_block
         user_prompt = ReasoningPromptBuilder.build_user_prompt(
             context_evidence=context_evidence,
@@ -1909,6 +1945,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
         tool_catalog: str = "",
         operator_guidance: Optional[List[str]] = None,
         context_memory: Optional[Dict[str, Any]] = None,
+        available_roles: Optional[List[str]] = None,
     ) -> Optional[ActionProposal]:
         return self._with_retries(
             lambda: self._wrapped.generate_supervised_proposal(
@@ -1917,6 +1954,7 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
                 tool_catalog=tool_catalog,
                 operator_guidance=operator_guidance,
                 context_memory=context_memory,
+                available_roles=available_roles,
             )
         )
 
