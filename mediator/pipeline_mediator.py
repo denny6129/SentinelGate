@@ -80,6 +80,7 @@ class PipelineMediator:
         *,
         managed_execution: bool = False,
         supervisor: Optional[Any] = None,
+        tool_registry: Optional[Any] = None,
     ) -> None:
         self.profile = profile or getattr(execution_client, "profile", None) or resolve_profile()
         if not self.profile.authorized or not self.profile.is_url_allowed(execution_client.target_base_url):
@@ -89,6 +90,8 @@ class PipelineMediator:
         # All components below participate in the same request cycle. The gate remains the only path to execution.
         self.execution_client = execution_client
         self.evidence_repo = evidence_repo
+        if callable(getattr(self.evidence_repo, "set_secret_provider", None)):
+            self.evidence_repo.set_secret_provider(self._auth_secret_values)
         self.audit_observer = audit_observer
         self.gate_pipeline = gate_pipeline or VerificationGatePipeline(
             config=GatePolicyConfig.from_profile(self.profile),
@@ -107,7 +110,7 @@ class PipelineMediator:
         self.llm_provider = llm_provider
         self.supervisor = supervisor
         self._supervisor_pending_proposals: Dict[str, ActionProposal] = {}
-        self.tool_runner = ToolRunner(profile=self.profile)
+        self.tool_runner = ToolRunner(profile=self.profile, registry=tool_registry)
         self.proxy_bridge = ProxyBridge(profile=self.profile)
         self.script_sandbox = ScriptSandbox(profile=self.profile)
         if supervisor is not None:
@@ -119,6 +122,12 @@ class PipelineMediator:
         self._managed_execution = None
         if managed_execution:
             self._configure_managed_execution()
+
+    def _auth_secret_values(self) -> tuple[str, ...]:
+        executor = getattr(self, "execution_client", None)
+        vault = getattr(executor, "auth_vault", None)
+        secret_values = getattr(vault, "secret_values", None)
+        return secret_values() if callable(secret_values) else ()
 
     def _configure_managed_execution(self):
         executor, gate, profile = (
@@ -392,7 +401,7 @@ class PipelineMediator:
                 request["param_location"] = proposal.param_location
 
             exec_result = self.execution_client.send_request(
-                **request, **dispatch
+                **request, **dispatch, auth_role=proposal.auth_role
             )
 
         except (
@@ -662,7 +671,7 @@ class PipelineMediator:
                     )
                     dispatch["proposal_id"] = proposal.proposal_id
                 exec_result = self.execution_client.send_request(
-                    **request, **dispatch
+                    **request, **dispatch, auth_role=proposal.auth_role
                 )
         except (ValueError, OSError, requests.exceptions.RequestException) as exc:
             exec_result = {"error": type(exc).__name__ + ": " + str(exc)}
@@ -694,6 +703,18 @@ class PipelineMediator:
                 "PROXY_RESPONSE" if kind == "proxy" else "SCRIPT_OUTPUT"
             )
 
+        response_tags = []
+        raw_response_tags = (
+            exec_result.get("tags", [])
+            if kind == "http" and isinstance(exec_result, dict)
+            else []
+        )
+        if isinstance(raw_response_tags, (list, tuple)):
+            for raw_tag in raw_response_tags:
+                try:
+                    response_tags.append(FindingTag(raw_tag).value)
+                except (TypeError, ValueError):
+                    continue
         timestamp = datetime.now(timezone.utc).isoformat()
         event = {
             "evidence_id": evidence_id,
@@ -707,7 +728,7 @@ class PipelineMediator:
             "http_method": http_method,
             "parameter": proposal.parameter,
             "payload_sent": proposal.payload,
-            "tags": [],
+            "tags": response_tags,
             "status_code": status_code,
             "response_snippet": response_text[:500],
             "response_length": len(response_text),
@@ -727,6 +748,7 @@ class PipelineMediator:
             "evidence_id": evidence_id,
             "observed_http_response": kind == "http" and observed,
             "evidence_provenance": provenance,
+            "tags": response_tags,
             "execution": exec_result,
             "verdict": _to_serializable(verdict),
         }
@@ -758,7 +780,9 @@ class PipelineMediator:
             replace(
                 record,
                 response_snippet=sanitize_external_observation(
-                    record.response_snippet, max_chars=500
+                    record.response_snippet,
+                    max_chars=500,
+                    secrets=self._auth_secret_values(),
                 ),
             )
             for record in context_records
