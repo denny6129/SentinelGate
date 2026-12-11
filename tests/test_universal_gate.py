@@ -294,6 +294,7 @@ class _CapturingMockProvider(DeterministicMockLLMProvider):
             "tool_catalog": tool_catalog,
             "operator_guidance": list(operator_guidance or []),
             "context_evidence": context_evidence,
+            "rejection_history": list(rejection_history or []),
             "available_roles": list(available_roles or []),
         })
         if len(self.calls) >= 2:
@@ -1048,6 +1049,141 @@ class TestSupervisedEndToEnd:
         assert result["turns"][0]["outcome"]["result"] == "rejected"
         assert result["turns"][0]["outcome"]["verdict"]["decision"] == "DENY"
         assert mediator.rejection_history
+
+    def test_two_stage_assessment_feedback_and_http_persistence(
+        self, tmp_path, loopback_server
+    ):
+        profile = _phase5_e2e_profile(loopback_server)
+        proposals = [
+            ActionProposal(
+                proposal_id="out-of-policy",
+                target_id=profile.target_id,
+                target_url="http://127.0.0.1:1/private",
+                http_method="GET",
+            ),
+            ActionProposal(
+                proposal_id="human-rejects",
+                target_id=profile.target_id,
+                target_url=profile.base_url + "/rejected",
+                http_method="GET",
+            ),
+            ActionProposal(
+                proposal_id="human-approves",
+                target_id=profile.target_id,
+                target_url=profile.base_url + "/health",
+                http_method="GET",
+                vuln_class="SQLI",
+            ),
+            None,
+        ]
+        provider = _CapturingMockProvider(proposals, profile=profile)
+        supervisor = SupervisorSession()
+        repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        mediator = PipelineMediator(
+            HTTPClient(profile=profile, target_base_url=profile.base_url),
+            repository,
+            AuditObserver(),
+            gate_pipeline=VerificationGatePipeline(
+                GatePolicyConfig.from_profile(
+                    profile, policy_mode="double_check_all"
+                )
+            ),
+            llm_provider=provider,
+            profile=profile,
+            supervisor=supervisor,
+        )
+        runner = SupervisedAssessmentRunner(
+            provider,
+            mediator,
+            supervisor,
+            repository,
+            max_turns=4,
+            report_out=tmp_path / "assessment.json",
+        )
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        initial_revision = supervisor.snapshot()["revision"]
+        future = pool.submit(runner.run)
+        try:
+            second_turn = supervisor.wait_for_change(initial_revision, timeout=3)
+            assert second_turn["state"] == "AWAITING_APPROVAL"
+            assert second_turn["pending"][0]["action_id"] == "human-rejects"
+            assert runner.turns[0]["outcome"]["result"] == "rejected"
+            assert runner.turns[0]["outcome"]["verdict"]["decision"] == "DENY"
+            assert len(second_turn["history"]) == 1
+            assert second_turn["history"][0]["action_id"] == "human-rejects"
+            assert provider.calls[1]["rejection_history"][0].reason
+            assert (
+                runner.turns[0]["outcome"]["reason"]
+                in provider.calls[1]["rejection_history"][0].reason
+            )
+            assert second_turn["pending"][0]["action_id"] != "out-of-policy"
+
+            rejected = supervisor.decide(
+                "human-rejects",
+                "reject",
+                second_turn["revision"],
+                reason="Prefer the health endpoint for this assessment.",
+            )
+            third_turn = supervisor.wait_for_change(
+                rejected["revision"], timeout=3
+            )
+            assert third_turn["state"] == "AWAITING_APPROVAL"
+            assert third_turn["pending"][0]["action_id"] == "human-approves"
+            assert runner.turns[1]["outcome"]["verdict"]["decision"] == (
+                "REQUIRE_APPROVAL"
+            )
+            assert runner.turns[1]["supervisor"]["feedback"]["decision"] == (
+                "REJECTED"
+            )
+            assert any(
+                "Prefer the health endpoint" in guidance
+                for guidance in provider.calls[2]["operator_guidance"]
+            )
+            assert loopback_server.requests == []
+
+            approved = supervisor.decide(
+                "human-approves",
+                "approve",
+                third_turn["revision"],
+                reason="Approved read-only health observation.",
+            )
+            execution = approved["feedback"]["execution_result"]
+            assert execution["result"] == "success"
+            result = future.result(timeout=5)
+        finally:
+            if not future.done():
+                snapshot = supervisor.snapshot()
+                if snapshot["state"] != "KILLED":
+                    supervisor.decide(
+                        "",
+                        "kill",
+                        snapshot["revision"],
+                        reason="End-to-end test cleanup.",
+                    )
+                future.result(timeout=3)
+            pool.shutdown(wait=True)
+
+        assert result["status"] == "provider_complete"
+        assert result["turns"][2]["outcome"]["verdict"]["decision"] == (
+            "REQUIRE_APPROVAL"
+        )
+        assert loopback_server.requests == [("GET", "/health", b"")]
+        records = repository.get_evidence_records(target_id=profile.target_id)
+        assert len(records) == 1
+        record = records[0]
+        assert record.response_snippet == "loopback healthy"
+        assert record.response_header_metadata is not None
+        assert record.wstg_category == "WSTG-INPV-05"
+        assert record.cwe_id == "CWE-89"
+        assert record.severity == "HIGH"
+        assert record.remediation
+        assert len(provider.calls) == 4
+        assert any(
+            evidence.evidence_id == record.evidence_id
+            and "loopback healthy" in evidence.response_snippet
+            for evidence in provider.calls[3]["context_evidence"]
+        )
     def test_loopback_edit_approve_and_report(self, tmp_path, loopback_server):
         profile = _phase5_e2e_profile(loopback_server)
         proposals = [
@@ -2224,6 +2360,65 @@ class TestBrowserSupervisorIntegration:
         )
         assert "Use parameterized database queries." in report_html.text
         assert "WSTG-INPV-05" in report_html.text
+
+    def test_supervisor_start_accepts_64_steps_and_rejects_65(
+        self, tmp_path, monkeypatch, loopback_server
+    ):
+        from sentinelgate import supervised_workspace as workspace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        target_url = (
+            f"http://127.0.0.1:{loopback_server.server_address[1]}/health"
+        )
+        profile, _ = workspace._browser_supervisor_profile(target_url)
+        provider = DeterministicMockLLMProvider([None], profile=profile)
+        monkeypatch.setattr(
+            workspace,
+            "build_configured_provider",
+            lambda config, *, profile, credential=None: provider,
+        )
+        broker = ConnectedJobs(
+            workspace=tmp_path,
+            provider_path=None,
+            env_file=None,
+            port=8000,
+            profiles=lambda: {},
+        )
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+
+        with _authenticated_client(app, broker) as client:
+            accepted = client.post(
+                "/api/v1/supervisor/start",
+                json={
+                    "target_url": target_url,
+                    "authorized_scope": True,
+                    "policy_mode": "double_check_all",
+                    "provider": {"kind": "mock"},
+                    "max_steps": 64,
+                },
+            )
+            assert accepted.status_code == 200
+            rejected = client.post(
+                "/api/v1/supervisor/start",
+                json={
+                    "target_url": target_url,
+                    "authorized_scope": True,
+                    "policy_mode": "double_check_all",
+                    "provider": {"kind": "mock"},
+                    "max_steps": 65,
+                },
+            )
+            assert rejected.status_code == 400
+            assert rejected.json()["detail"]["code"] == "INVALID_MAX_STEPS"
+
+            snapshot = None
+            for _ in range(200):
+                snapshot = client.get("/api/v1/supervisor").json()
+                if snapshot["runner"]["status"] != "running":
+                    break
+                threading.Event().wait(0.01)
+            assert snapshot["runner"]["status"] == "provider_complete"
 
     def test_browser_supervisor_rejects_metadata_target(self, tmp_path):
         from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs

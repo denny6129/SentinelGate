@@ -679,6 +679,7 @@ class PipelineMediator:
         error = exec_result.get("error") if isinstance(exec_result, dict) else None
         result_status = "success" if not error else "execution_failed"
         evidence_id = self.evidence_repo.next_evidence_id()
+        header_metadata = None
         if kind == "http":
             status_code = exec_result.get("status_code", 0) if isinstance(exec_result, dict) else 0
             response_text = str(
@@ -690,6 +691,12 @@ class PipelineMediator:
             endpoint = urlparse(proposal.target_url).path or "/"
             observed = isinstance(status_code, int) and 100 <= status_code <= 599 and not error
             provenance = "HTTP_RESPONSE" if observed else "NONE"
+            if observed:
+                header_metadata = normalize_response_header_metadata(
+                    exec_result.pop("response_header_metadata", None)
+                )
+                if header_metadata is not None:
+                    exec_result["response_header_metadata"] = header_metadata
         else:
             status_code = 200 if not error else 0
             response_text = json.dumps(_to_serializable(exec_result), ensure_ascii=False)[:500]
@@ -716,6 +723,7 @@ class PipelineMediator:
                 except (TypeError, ValueError):
                     continue
         timestamp = datetime.now(timezone.utc).isoformat()
+        finding_map = map_verified_finding(proposal.vuln_class)
         event = {
             "evidence_id": evidence_id,
             "action_id": action_id,
@@ -733,11 +741,21 @@ class PipelineMediator:
             "response_snippet": response_text[:500],
             "response_length": len(response_text),
             "param_location": proposal.param_location.value,
+            "vuln_id": proposal.vuln_id,
+            "response_header_metadata": header_metadata,
+            "wstg_category": finding_map[0] if finding_map else None,
+            "cwe_id": finding_map[1] if finding_map else None,
+            "severity": finding_map[2] if finding_map else None,
+            "remediation": finding_map[3] if finding_map else None,
+            "proposal_metadata": proposal.report_metadata(),
             "execution_result": exec_result,
             "supervisor_reason": reason,
             "timestamp": timestamp,
         }
-        self.evidence_repo.save_evidence(event)
+        if kind == "http" and observed:
+            self.evidence_repo.save_http_observation(event)
+        else:
+            self.evidence_repo.save_evidence(event)
         self.audit_observer.notify(
             "ACTION_EXECUTED" if not error else "ACTION_EXECUTION_FAILED",
             event,

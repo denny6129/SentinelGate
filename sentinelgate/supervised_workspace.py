@@ -909,7 +909,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         ):
             raise HTTPException(400, detail={"code": "INVALID_POLICY_MODE"})
         max_turns = body["max_steps"]
-        if type(max_turns) is not int or not 1 <= max_turns <= 16:
+        if type(max_turns) is not int or not 1 <= max_turns <= 64:
             raise HTTPException(400, detail={"code": "INVALID_MAX_STEPS"})
 
         try:

@@ -548,6 +548,10 @@ class EvidenceRepository:
             param_location=str(
                 data.get("param_location") or ""
             ),
+            wstg_category=data.get("wstg_category"),
+            cwe_id=data.get("cwe_id"),
+            severity=data.get("severity"),
+            remediation=data.get("remediation"),
         )
 
 

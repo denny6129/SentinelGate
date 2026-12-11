@@ -26,6 +26,7 @@ class SupervisedAssessmentRunner:
         max_turns: int = 10,
         report_out: Optional[os.PathLike | str] = None,
         context_max_chars: int = 6000,
+        snippet_max_chars: int = 1500,
     ) -> None:
         if not isinstance(llm_provider, ILLMProvider):
             raise TypeError("Expected an ILLMProvider")
@@ -39,6 +40,8 @@ class SupervisedAssessmentRunner:
             raise ValueError("max_turns must be a positive integer")
         if type(context_max_chars) is not int or context_max_chars < 512:
             raise ValueError("context_max_chars must be at least 512")
+        if type(snippet_max_chars) is not int or snippet_max_chars < 128:
+            raise ValueError("snippet_max_chars must be at least 128")
         if tool_registry is not None and not callable(
             getattr(tool_registry, "render_prompt_catalog", None)
         ):
@@ -54,6 +57,7 @@ class SupervisedAssessmentRunner:
         self.max_turns = max_turns
         self.report_out = Path(report_out) if report_out is not None else None
         self.context_max_chars = context_max_chars
+        self.snippet_max_chars = snippet_max_chars
         self.status = "ready"
         self.turns: List[Dict[str, Any]] = []
 
@@ -66,7 +70,7 @@ class SupervisedAssessmentRunner:
         used_chars = 0
         for record in reversed(records):
             safe_snippet = sanitize_external_observation(
-                record.response_snippet, max_chars=500
+                record.response_snippet, max_chars=self.snippet_max_chars
             )
             cost = len(safe_snippet) + len(record.endpoint) + 128
             if bounded and used_chars + cost > self.context_max_chars:
@@ -225,6 +229,12 @@ class SupervisedAssessmentRunner:
                     break
                 continue
             elif outcome.get("result") == "rejected":
+                guidance = sanitize_external_observation(
+                    outcome.get("reason", ""), max_chars=500
+                )
+                if guidance:
+                    operator_guidance.append(guidance)
+            else:
                 guidance = sanitize_external_observation(
                     outcome.get("reason", ""), max_chars=500
                 )
