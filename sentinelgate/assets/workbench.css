@@ -33,3 +33,9 @@ button[data-action="utility"] {--action-bg:#46596b}
 #headers-panel .session-context p {margin:.3em 0;overflow-wrap:anywhere}
 #other-assessments>summary {cursor:pointer;padding:12px 0}
 #headers-panel #headers-gate:not(:empty) {padding:10px 0;font-weight:600}
+
+#connected-status[data-state="RUNNING"] {border-left:3px solid var(--accent);padding-left:10px}
+#connected-status[data-state="INTERRUPTED"] {border-left:3px solid var(--amber);padding-left:10px;color:var(--amber)}
+#connected-status[data-state="FAILED"] {border-left:3px solid var(--red);padding-left:10px;color:var(--red)}
+#connected-status[data-state="COMPLETED"] {border-left:3px solid #16685c;padding-left:10px;color:#16685c}
+html[data-theme="dark"] #connected-status[data-state="COMPLETED"] {color:#8de1c6}

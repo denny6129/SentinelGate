@@ -41,6 +41,9 @@
     .status[data-tone=success]{color:var(--good)}
     .status[data-tone=warning]{color:var(--warn)}
     .status[data-tone=error]{color:var(--danger)}
+    #run-state[data-state=INTERRUPTED]{color:var(--warn);font-weight:800}
+    #run-state[data-state=FAILED]{color:var(--danger);font-weight:800}
+    #run-state[data-state=COMPLETED]{color:var(--good);font-weight:800}
     section,.card{background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:1.25rem;margin:1rem 0;box-shadow:0 6px 24px var(--shadow)}
     .step{color:var(--brand);font-size:.78rem;letter-spacing:.1em;text-transform:uppercase;font-weight:800}
     #setup{border-top:3px solid var(--ai);border-left:3px solid var(--ai)}
@@ -80,6 +83,10 @@
     .badge.low{background:var(--good-bg);color:var(--good)}.target-note{padding:.75rem;background:var(--surface-raised);border-radius:.6rem}
     .pending{border:1px solid var(--line);border-left:3px solid var(--warn);border-top:3px solid var(--warn)}
     .pending>.heading-row{margin:-.35rem -.55rem .65rem;padding:.35rem .55rem;border-radius:.45rem;background:color-mix(in srgb,var(--warn) 12%,var(--surface))}
+    .mandatory-review{border-left:3px solid var(--warn);padding:.55rem .75rem;background:var(--warn-bg);color:var(--warn-ink);font-weight:750}
+    .historical-report{display:flex;align-items:center;justify-content:space-between;gap:.65rem;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:.6rem 0}
+    .historical-report-actions{display:flex;gap:.4rem;flex-wrap:wrap}
+    .historical-report-actions button{padding:.4rem .65rem}
     .technical{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
     .technical pre,.proposal-summary{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface-raised);padding:.8rem;border-radius:.45rem}
     .timeline{list-style:none;padding:0;margin:0}.timeline li{border-left:3px solid var(--line);padding:.35rem .8rem;margin:.5rem 0}
@@ -189,7 +196,6 @@
     </div>
 
     <section id="setup">
-      <!-- Keep "Step 1 · Where &amp; how safe" source-compatible while presenting the updated title. -->
       <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Safety Modes</p>
       <div class="heading-row"><h2 data-i18n="targetHeading">Choose the page to review</h2>
         <span class="help-wrap"><button class="help-button" type="button" data-help="targetSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetSectionHelp"></span></span>
@@ -210,7 +216,7 @@
         <label for="max-steps"><span data-i18n="maxSteps">Max AI steps:</span> <output id="steps-value">4</output>
           <span class="help-wrap"><button class="help-button" type="button" data-help="maxStepsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="maxStepsHelp"></span></span>
         </label>
-        <input id="max-steps" type="range" min="1" max="16" value="4">
+        <input id="max-steps" type="range" min="1" max="64" value="4">
         <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps. Network observations remain limited to the single page selected above.</p>
 
         <details class="compact-details">
@@ -308,7 +314,7 @@
         <pre id="parameters" class="proposal-summary"></pre>
         <details class="technical">
           <summary data-i18n="technicalDetails">View technical details</summary>
-          <p data-i18n="technicalNote">Review the complete proposal. Edited values are revalidated by the gate before dispatch. Custom request headers are not supported.</p>
+          <p data-i18n="technicalNote">Review the complete proposal, including its method, URL/path, headers and payload. Edited values are revalidated before dispatch.</p>
           <p><span data-i18n="authRoleLabel">Authentication role:</span> <code id="technical-auth-role">anonymous</code></p>
           <p><span data-i18n="executionKindLabel">Execution kind:</span> <code id="technical-execution-kind">http</code></p>
           <label for="tool-arguments-editor" data-i18n="toolArgumentsLabel">Tool arguments (JSON)</label>
@@ -318,6 +324,7 @@
           <label for="proposal-editor" data-i18n="proposalEditor">Edit proposal JSON before approval</label>
           <textarea id="proposal-editor" rows="14" spellcheck="false"></textarea>
         </details>
+        <p id="approval-status" class="mandatory-review" role="status" data-i18n="mandatoryReview">Mandatory human review: this proposal cannot be dispatched until you approve it.</p>
         <label for="reason" data-i18n="optionalNote">Optional note for the AI</label>
         <div class="chips">
           <button type="button" class="chip" data-note="Try a different page" data-i18n="differentPage">Try a different page</button>
@@ -346,9 +353,14 @@
         <div class="summary">
           <span class="metric"><span data-i18n="pagesObserved">Pages observed:</span> <strong id="observed-count">0</strong></span>
           <span class="metric"><span data-i18n="verifiedFindings">Verified findings:</span> <strong id="verified-count">0</strong></span>
-          <span class="metric"><span data-i18n="scope">Scope:</span> <strong data-i18n="scopeValue">exact origin · HEAD only</strong></span>
+          <span class="metric"><span data-i18n="scope">Scope:</span> <strong data-i18n="scopeValue">exact origin · policy-gated methods</strong></span>
         </div>
         <p id="tools-summary" class="small muted"></p>
+        <section id="historical-reports" class="card" aria-labelledby="historical-reports-heading">
+          <h3 id="historical-reports-heading" data-i18n="historicalReportsHeading">Previous session reports</h3>
+          <p id="historical-reports-status" class="status" role="status" data-i18n="historicalReportsLoading">Loading saved session records…</p>
+          <ol id="historical-report-list" class="timeline"></ol>
+        </section>
         <ol id="history" class="timeline"><li data-i18n="noActivity">No activity yet.</li></ol>
         <div class="actions">
           <span class="action-help"><button id="download-html" class="secondary" type="button" data-i18n="downloadHtml">Download Report (HTML)</button>
@@ -447,8 +459,8 @@ const I18N={
     openRegisteredTarget:'Open registered website in a new tab',
     authorizedScope:'I am authorized to assess this target and confirm this exact-origin scope.',
     authorizedHelp:'Confirm that you have permission to review this page. The review is restricted to this exact origin.',
-    maxSteps:'Max AI steps:',maxStepsHelp:'Set the maximum number of AI recommendation steps. This does not expand the number of pages that can be observed.',
-    maxStepsNote:'This limits AI recommendation steps. Network observations remain limited to the single page selected above.',
+    maxSteps:'Max AI steps:',maxStepsHelp:'Set the maximum number of AI recommendation steps, up to 64. This does not expand the number of pages that can be observed.',
+    maxStepsNote:'This limits AI recommendation steps to at most 64. Network observations remain limited to the authorized scope.',
     rolesToolsHeading:'Roles & Tools (optional)',rolesToolsNote:'Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.',
     rolesToolsHelp:'Provide role names mapped to headers, cookies, or tokens as JSON. Secrets are not written to disk; tool manifests are catalogued but do not grant execution permission.',
     rolesJsonLabel:'Role credentials (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
@@ -484,7 +496,8 @@ const I18N={
     tagDirectoryListing:'Directory listing exposed',tagRedirect:'Redirect parameter indicator',
     tagAuthBoundary:'Authentication boundary indicator',tagServerError:'Server error (5xx)',
     whyHeading:'Why it wants to do this',technicalDetails:'View technical details',
-    technicalNote:'Review the complete proposal. Edited values are revalidated by the gate before dispatch. Custom request headers are not supported.',
+    technicalNote:'Review the complete proposal, including its method, URL/path, headers and payload. Edited values are revalidated before dispatch.',
+    mandatoryReview:'Mandatory human review: this proposal cannot be dispatched until you approve it.',
     proposalEditor:'Edit proposal JSON before approval',choosePage:'Choose another registered page',optionalNote:'Optional note for the AI',
     differentPage:'Try a different page',keepReadOnly:'Keep it read-only',notePlaceholder:'Add a short note (required when rejecting)',
     approveRun:'Approve & Run',approveHelp:'Approve the displayed suggestion and run the permitted read-only check.',
@@ -493,7 +506,11 @@ const I18N={
     emptyQueue:'No step is waiting for your review. Ask the AI for a suggestion when ready.',
     step4:'Step 4 · Activity Feed & Download Report',activityHeading:'Activity and findings',
     activityHelp:'See a record of what happened during this session. Reports can be downloaded after the session is stopped.',
-    pagesObserved:'HTTP observations:',verifiedFindings:'Verified findings:',scope:'Scope:',scopeValue:'loopback origin · gated HTTP',
+    pagesObserved:'HTTP observations:',verifiedFindings:'Verified findings:',scope:'Scope:',scopeValue:'exact origin · policy-gated methods',
+    historicalReportsHeading:'Previous session reports',historicalReportsLoading:'Loading saved session records…',
+    historicalReportsEmpty:'No saved session reports were found.',historicalReportsFailed:'Saved session reports are unavailable.',
+    historicalReportRun:'Run',historicalReportStatus:'Status',historicalReportTurns:'steps',historicalReportObservations:'HTTP observations',
+    historicalReportDownloadJson:'JSON',historicalReportDownloadHtml:'HTML',
     pinnedPrefix:'Pinned target: ',allowedCidrLabel:'Allowed CIDR: ',loadedTools:'Loaded tools: ',noLoadedTools:'none',
     executedEvidence:'Executed evidence',promoteVerified:'Promote to Verified Finding',promoteHelp:'Operator confirmation links this executed observation to a WSTG finding in the report.',
     verifyHeading:'Promote to verified finding',verifyHelp:'Only executed HTTP evidence from this session can be promoted. Classification, severity, and remediation are recorded as operator-confirmed.',
@@ -503,8 +520,10 @@ const I18N={
     findingPromotionFailed:'The finding could not be verified. Check the evidence and try again.',
     noActivity:'No activity yet.',downloadHtml:'Download Report (HTML)',downloadJson:'Download Report (JSON)',
     downloadHelp:'Save a report of this review to your device. Reports are available after the session has ended.',
-    safetyPrefix:'Safety Mode · ',statePrefix:'Session state: ',stateRunning:'running',
-    stateAwaiting:'waiting for approval',statePaused:'paused',stateStopped:'stopped',policyBalanced:'Balanced Auto-Pilot',
+    safetyPrefix:'Safety Mode · ',statePrefix:'Session state: ',stateRunning:'RUNNING',
+    stateAwaiting:'AWAITING APPROVAL',statePaused:'PAUSED',stateStopped:'STOPPED',
+    stateInterrupted:'INTERRUPTED',stateFailed:'FAILED',stateCompleted:'COMPLETED',stateNotStarted:'NOT STARTED',
+    policyBalanced:'Balanced Auto-Pilot',
     policyDoubleCheck:'Double-Check Every Step',policyReadOnly:'Read-Only Observer',
     localKeyPlaceholder:'Local provider does not need a key',apiKeyPlaceholder:'e.g. OPENAI_API_KEY',
     updated:'Session updated.',
@@ -515,7 +534,7 @@ const I18N={
     reportNotReady:'The report will be available when the session is stopped.',
     reportFailed:'The report could not be downloaded. Try again after stopping the session.',
     noEditedPage:'The selected page is no longer available.',riskPrefix:'Risk: ',
-    noSuggestion:'Review response headers at the selected target URL',emptyHistory:'No activity yet.',
+    noSuggestion:'Review this proposal against the pinned target and policy.',emptyHistory:'No activity yet.',
     gateDenied:'The workspace could not be unlocked. Check the local session link.',
     authorizationRequired:'Confirm that you are authorized to review this target.',
     invalidTarget:'Enter a valid HTTP or HTTPS page without a query string.',
@@ -584,8 +603,8 @@ const I18N={
     openRegisteredTarget:'Apri il sito registrato in una nuova scheda',
     authorizedScope:'Sono autorizzato a esaminare questo obiettivo e confermo questo ambito di origine esatto.',
     authorizedHelp:'Conferma di avere il permesso di esaminare questa pagina. La revisione è limitata a questa origine esatta.',
-    maxSteps:'Numero massimo di passaggi AI:',maxStepsHelp:'Imposta il numero massimo di passaggi consigliati dall’AI. Non aumenta il numero di pagine osservabili.',
-    maxStepsNote:'Limita i passaggi consigliati dall’AI. Le osservazioni di rete restano limitate alla singola pagina scelta sopra.',
+    maxSteps:'Numero massimo di passaggi AI:',maxStepsHelp:'Imposta il numero massimo di passaggi consigliati dall’AI, fino a 64. Non aumenta il numero di pagine osservabili.',
+    maxStepsNote:'Limita i passaggi consigliati dall’AI a un massimo di 64. Le osservazioni di rete restano nell’ambito autorizzato.',
     rolesToolsHeading:'Ruoli e strumenti (facoltativo)',rolesToolsNote:'Le credenziali dei ruoli restano in memoria per questa sessione. I manifest degli strumenti vengono caricati dalla cartella tools del workspace.',
     rolesToolsHelp:'Inserisci in JSON i nomi dei ruoli associati a intestazioni, cookie o token. I segreti non vengono salvati su disco; i manifest sono catalogati ma non autorizzano l’esecuzione.',
     rolesJsonLabel:'Credenziali dei ruoli (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
@@ -626,7 +645,8 @@ const I18N={
     tagDirectoryListing:'Elenco directory esposto',tagRedirect:'Indicatore di parametro di reindirizzamento',
     tagAuthBoundary:'Indicatore di confine di autenticazione',tagServerError:'Errore server (5xx)',
     whyHeading:'Perché vuole farlo',technicalDetails:'Mostra dettagli tecnici',
-    technicalNote:'Esamina la proposta completa. Le modifiche vengono rivalutate dal gate prima dell’invio. Le intestazioni HTTP personalizzate non sono supportate.',
+    technicalNote:'Esamina la proposta completa, inclusi metodo, URL/percorso, intestazioni e payload. Le modifiche vengono rivalutate prima dell’invio.',
+    mandatoryReview:'Revisione umana obbligatoria: la proposta non può essere inviata senza la tua approvazione.',
     proposalEditor:'Modifica il JSON della proposta prima dell’approvazione',choosePage:'Scegli un’altra pagina registrata',optionalNote:'Nota facoltativa per l’AI',
     differentPage:'Prova un’altra pagina',keepReadOnly:'Mantieni la sola lettura',
     notePlaceholder:'Aggiungi una breve nota (obbligatoria per rifiutare)',
@@ -637,7 +657,11 @@ const I18N={
     step4:'Passaggio 4 · Attività e scarica report',activityHeading:'Attività e risultati',
     activityHelp:'Consulta il registro della sessione. Puoi scaricare i report dopo aver interrotto la sessione.',
     pagesObserved:'Pagine osservate:',verifiedFindings:'Risultati verificati:',scope:'Ambito:',
-    scopeValue:'origine loopback · HTTP controllato dal gate',noActivity:'Nessuna attività per ora.',
+    scopeValue:'origine esatta · metodi controllati dalla politica',noActivity:'Nessuna attività per ora.',
+    historicalReportsHeading:'Report delle sessioni precedenti',historicalReportsLoading:'Caricamento dei dati salvati…',
+    historicalReportsEmpty:'Nessun report di sessione salvato.',historicalReportsFailed:'I report salvati non sono disponibili.',
+    historicalReportRun:'Sessione',historicalReportStatus:'Stato',historicalReportTurns:'passaggi',historicalReportObservations:'osservazioni HTTP',
+    historicalReportDownloadJson:'JSON',historicalReportDownloadHtml:'HTML',
     pinnedPrefix:'Obiettivo bloccato: ',allowedCidrLabel:'CIDR consentito: ',loadedTools:'Strumenti caricati: ',noLoadedTools:'nessuno',
     executedEvidence:'Evidenza eseguita',promoteVerified:'Promuovi a risultato verificato',promoteHelp:'La conferma dell’operatore collega questa osservazione eseguita a un risultato WSTG nel report.',
     verifyHeading:'Promuovi a risultato verificato',verifyHelp:'È possibile promuovere solo evidenze HTTP eseguite in questa sessione. Classificazione, gravità e correzione sono registrate come confermate dall’operatore.',
@@ -647,8 +671,10 @@ const I18N={
     findingPromotionFailed:'Impossibile verificare il risultato. Controlla l’evidenza e riprova.',
     downloadHtml:'Scarica report (HTML)',downloadJson:'Scarica report (JSON)',
     downloadHelp:'Salva sul dispositivo un report di questa revisione. I report sono disponibili al termine della sessione.',
-    safetyPrefix:'Modalità di sicurezza · ',statePrefix:'Stato sessione: ',stateRunning:'in esecuzione',
-    stateAwaiting:'in attesa di approvazione',statePaused:'in pausa',stateStopped:'interrotta',policyBalanced:'Pilota automatico bilanciato',
+    safetyPrefix:'Modalità di sicurezza · ',statePrefix:'Stato sessione: ',stateRunning:'IN ESECUZIONE',
+    stateAwaiting:'IN ATTESA DI APPROVAZIONE',statePaused:'IN PAUSA',stateStopped:'FERMATA',
+    stateInterrupted:'INTERROTTA',stateFailed:'FALLITA',stateCompleted:'COMPLETATA',stateNotStarted:'NON AVVIATA',
+    policyBalanced:'Pilota automatico bilanciato',
     policyDoubleCheck:'Conferma ogni passaggio',policyReadOnly:'Osservatore in sola lettura',
     localKeyPlaceholder:'Il provider locale non richiede una chiave',apiKeyPlaceholder:'es. OPENAI_API_KEY',
     updated:'Sessione aggiornata.',
@@ -659,6 +685,7 @@ const I18N={
     reportNotReady:'Il report sarà disponibile dopo l’interruzione della sessione.',
     reportFailed:'Impossibile scaricare il report. Riprova dopo aver interrotto la sessione.',
     noEditedPage:'La pagina selezionata non è più disponibile.',riskPrefix:'Rischio: ',
+    noSuggestion:'Esamina questa proposta rispetto all’obiettivo e alla politica bloccati.',
     noSuggestion:'Esamina le intestazioni di risposta all’URL selezionato',emptyHistory:'Nessuna attività per ora.',
     gateDenied:'Impossibile sbloccare il workspace. Controlla il collegamento alla sessione locale.',
     authorizationRequired:'Conferma di essere autorizzato a esaminare questo obiettivo.',
@@ -679,6 +706,7 @@ const I18N={
 let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
 let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
 let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama';
+let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
 function findingTagLabel(tag){
@@ -826,12 +854,71 @@ function providerConfig(){
     config.api_key_env=$('api-key-env').value.trim();
   return config;
 }
+function renderHistoricalReports(){
+  const list=$('historical-report-list');
+  list.replaceChildren();
+  if(!historicalReports)return;
+  if(!historicalReports.length){
+    $('historical-reports-status').textContent=t('historicalReportsEmpty');
+    return;
+  }
+  $('historical-reports-status').textContent='';
+  for(const report of historicalReports){
+    const item=document.createElement('li');
+    item.className='historical-report';
+    const summary=document.createElement('span');
+    summary.textContent=t('historicalReportRun')+' '+report.run_id+' · '+report.status+
+      ' · '+report.turn_count+' '+t('historicalReportTurns')+
+      ' · '+report.observation_count+' '+t('historicalReportObservations');
+    item.append(summary);
+    if(report.report_available){
+      const actions=document.createElement('span');
+      actions.className='historical-report-actions';
+      for(const format of ['json','html']){
+        const button=document.createElement('button');
+        button.type='button';
+        button.className='secondary';
+        button.dataset.reportId=report.run_id;
+        button.dataset.reportFormat=format;
+        button.textContent=t(format==='json'
+          ?'historicalReportDownloadJson':'historicalReportDownloadHtml');
+        actions.append(button);
+      }
+      item.append(actions);
+    }
+    list.append(item);
+  }
+}
+async function loadHistoricalReports(){
+  try{
+    const result=await api('/api/v1/supervisor/reports');
+    if(!Array.isArray(result.reports)||result.reports.length>100||
+      !result.reports.every(report=>report&&/^[0-9a-f]{32}$/.test(report.run_id)&&
+        ['RUNNING','INTERRUPTED','FAILED','COMPLETED'].includes(report.status)&&
+        Number.isSafeInteger(report.turn_count)&&report.turn_count>=0&&
+        Number.isSafeInteger(report.observation_count)&&report.observation_count>=0&&
+        typeof report.report_available==='boolean'))
+      throw Error('Invalid saved report catalog');
+    historicalReports=result.reports;
+    renderHistoricalReports();
+  }catch(error){
+    historicalReports=[];
+    $('historical-reports-status').textContent=t('historicalReportsFailed')+
+      ' '+friendlyError(error);
+    $('historical-report-list').replaceChildren();
+  }
+}
 function renderQueue(){
   if(!queueState)return;
-  $('run-state').textContent=t('statePrefix')+t({
-    RUNNING:'stateRunning',AWAITING_APPROVAL:'stateAwaiting',
-    PAUSED:'statePaused',STOPPED:'stateStopped'
-  }[queueState.state]||'stateRunning');
+  const displayState=queueState.state==='AWAITING_APPROVAL'||queueState.state==='PAUSED'
+    ?queueState.state:(runState?.session_state||queueState.state);
+  const stateKey={
+    RUNNING:'stateRunning',AWAITING_APPROVAL:'stateAwaiting',PAUSED:'statePaused',
+    STOPPED:'stateStopped',INTERRUPTED:'stateInterrupted',FAILED:'stateFailed',
+    COMPLETED:'stateCompleted',NOT_STARTED:'stateNotStarted'
+  }[displayState]||'stateNotStarted';
+  $('run-state').dataset.state=displayState;
+  $('run-state').textContent=t('statePrefix')+t(stateKey);
   $('mode-status').textContent=t('safetyPrefix')+t({
     balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
   }[runState?.policy_mode||'balanced']);
@@ -862,9 +949,6 @@ function renderQueue(){
     const executionKind=proposal.execution_kind||proposal.execution_type||'http';
     $('execution-kind-badge').textContent=executionKind.toUpperCase();
     $('technical-execution-kind').textContent=executionKind;
-    $('tool-arguments-editor').value=executionKind==='tool'
-      ?JSON.stringify(proposal.tool_arguments||{},null,2):'';
-    $('script-editor').value=executionKind==='script'?String(proposal.script||''):'';
     $('risk').textContent=t('riskPrefix')+(item.gate_reason||'Pending operator decision');
     $('parameters').textContent=JSON.stringify({
       action_id:item.action_id,
@@ -876,20 +960,29 @@ function renderQueue(){
       param_location:proposal.param_location||null,
       reasoning_note:proposal.reasoning_note||null
     },null,2);
-    $('proposal-editor').value=JSON.stringify({
-      ...proposal,action_id:item.action_id,auth_role:proposal.auth_role||'anonymous'
-    },null,2);
+    if(pendingEditorActionId!==item.action_id){
+      pendingEditorActionId=item.action_id;
+      $('tool-arguments-editor').value=executionKind==='tool'
+        ?JSON.stringify(proposal.tool_arguments||{},null,2):'';
+      $('script-editor').value=executionKind==='script'?String(proposal.script||''):'';
+      $('proposal-editor').value=JSON.stringify({
+        ...proposal,action_id:item.action_id,auth_role:proposal.auth_role||'anonymous'
+      },null,2);
+      $('reason').value='';
+    }
   }
-  $('pause').disabled=busy||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
+  const terminal=['INTERRUPTED','FAILED','COMPLETED'].includes(runState?.session_state);
+  $('pause').disabled=busy||terminal||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
   $('resume').disabled=busy||queueState.state!=='PAUSED';
-  $('stop').disabled=busy||queueState.state==='STOPPED';
+  $('stop').disabled=busy||terminal||queueState.state==='STOPPED';
   $('download-html').disabled=!queueState.report_available;
   $('download-json').disabled=!queueState.report_available;
   const history=$('history');
   history.replaceChildren();
-  const observed=(runState?.turns||[]).filter(
-    turn=>turn.outcome?.observed_http_response===true
-  ).length;
+  const observed=Number.isSafeInteger(runState?.observation_count)
+    ?runState.observation_count:(runState?.turns||[]).filter(
+      turn=>turn.outcome?.observed_http_response===true
+    ).length;
   $('observed-count').textContent=String(observed);
   for(const event of queueState.history||[]){
     const item=document.createElement('li');
@@ -953,19 +1046,22 @@ function renderQueue(){
     history.append(item);
   }
   if(!history.children.length){const item=document.createElement('li');item.textContent=t('emptyHistory');history.append(item);}
+  renderHistoricalReports();
 }
 async function refresh(){
   const snapshot=await api('/api/v1/supervisor');
   runState=snapshot.runner;
-  const terminal=['max_turns','provider_complete','killed','failed'].includes(runState?.status);
+  const terminal=['max_turns','provider_complete','killed','failed'].includes(runState?.status)||
+    ['INTERRUPTED','FAILED','COMPLETED'].includes(runState?.session_state);
   queueState={
     ...snapshot,
     pending:(snapshot.pending||[])[0]||null,
-    state:terminal||snapshot.state==='KILLED'?'STOPPED':snapshot.state,
+    state:snapshot.state==='KILLED'?'STOPPED':snapshot.state,
     report_available:!!snapshot.report_available
   };
   $('live').hidden=!runState?.started;
   renderQueue();
+  if(historicalReports===null||terminal)await loadHistoricalReports();
 }
 async function testProvider(){
   if(busy)return;
@@ -1011,7 +1107,6 @@ async function command(name,extra={}){
         ...extra
       });
     }
-    $('reason').value='';
     await refresh();
     setStatus(t('updated'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}
@@ -1059,6 +1154,7 @@ $('show-token').onclick=()=>{
 $('logout').onclick=()=>{
   sessionStorage.removeItem('sg_workspace_token');
   token='';setupData=null;queueState=null;runState=null;
+  pendingEditorActionId=null;historicalReports=null;
   dockerState=null;dockerActionName='check';brainStatusKey='brainNotChecked';brainTone='warning';
   $('workspace').hidden=true;$('login-view').hidden=false;$('logout-wrap').hidden=true;
   $('registered-target-actions').hidden=true;$('registered-target-link').removeAttribute('href');
@@ -1183,11 +1279,14 @@ $('edit-approve').onclick=async()=>{
   delete editedProposal.action_id;
   await command('edit_approve',{edited_proposal:editedProposal});
 };
-async function downloadReport(format){
+async function downloadReport(format,runId=null){
   if(busy)return;
   setBusy(true);
   try{
-    const response=await fetch('/api/v1/supervisor/report?format='+format,{
+    const path=runId
+      ?'/api/v1/supervisor/reports/'+encodeURIComponent(runId)+'?format='+format
+      :'/api/v1/supervisor/report?format='+format;
+    const response=await fetch(path,{
       headers:{'X-SG-Connected-Token':token},cache:'no-store'
     });
     if(!response.ok)throw Error('REPORT_NOT_READY');
@@ -1202,6 +1301,10 @@ async function downloadReport(format){
 }
 $('download-html').onclick=()=>downloadReport('html');
 $('download-json').onclick=()=>downloadReport('json');
+$('historical-report-list').addEventListener('click',event=>{
+  const button=event.target.closest('[data-report-id][data-report-format]');
+  if(button)downloadReport(button.dataset.reportFormat,button.dataset.reportId);
+});
 $('theme-toggle').onclick=()=>{
   theme=theme==='dark'?'light':'dark';localStorage.setItem('sg_theme',theme);applyTranslations();
 };

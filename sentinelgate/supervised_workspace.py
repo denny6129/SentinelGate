@@ -13,6 +13,7 @@ import socket
 import subprocess
 import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -28,6 +29,21 @@ from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 
 _LOGGER = logging.getLogger(__name__)
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+_SUPERVISOR_ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _supervisor_session_state(status, *, running=False, report_available=False):
+    if status == "failed":
+        return "FAILED"
+    if status in {"killed", "interrupted"}:
+        return "INTERRUPTED"
+    if status in {"max_turns", "provider_complete", "completed"} or report_available:
+        return "COMPLETED"
+    if running:
+        return "RUNNING"
+    if status == "idle":
+        return "NOT_STARTED"
+    return "INTERRUPTED"
 
 
 def _run_docker_command(*arguments, timeout):
@@ -505,6 +521,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "allowed_cidr": [],
         "tools": [],
         "error": None,
+        "run_id": None,
+        "observation_count": 0,
     }
     supervisor_runner = None
     supervisor_repository = None
@@ -514,6 +532,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     supervisor_auth_vault = None
     supervisor_tool_registry = None
     supervisor_thread = None
+    supervisor_run_dir = None
+    supervisor_archive_metadata = None
     origin = f"http://127.0.0.1:{broker.port}"
     supervisor = supervisor or getattr(broker, "supervisor_session", None)
     if supervisor is None:
@@ -522,6 +542,101 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         raise ValueError("Expected a SupervisorSession")
     broker.supervisor_session = supervisor
 
+    def persist_supervisor_archive(run_dir, metadata):
+        destination = run_dir / "supervisor-session.json"
+        temporary = run_dir / ".supervisor-session.json.tmp"
+        if destination.is_symlink() or temporary.is_symlink():
+            raise OSError("Unsafe supervisor archive metadata path")
+        temporary.write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(destination)
+
+    def supervisor_archive_reports():
+        root = Path(broker.root)
+        if root.is_symlink() or not root.is_dir() or root.resolve() != root:
+            raise OSError("Unsafe supervisor archive directory")
+        reports = []
+        for run_dir in root.iterdir():
+            match = re.fullmatch(r"sg-([0-9a-f]{32})", run_dir.name)
+            if not match or run_dir.is_symlink() or not run_dir.is_dir():
+                continue
+            run_id = match.group(1)
+            metadata_path = run_dir / "supervisor-session.json"
+            report_path = run_dir / "sentinelgate-wstg-report.json"
+            if metadata_path.is_symlink() or report_path.is_symlink():
+                _LOGGER.error("Unsafe supervisor archive file for run %s", run_id)
+                reports.append({
+                    "run_id": run_id,
+                    "status": "FAILED",
+                    "turn_count": 0,
+                    "observation_count": 0,
+                    "report_available": False,
+                })
+                continue
+            report_available = report_path.is_file()
+            metadata = {}
+            if metadata_path.is_file():
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    _LOGGER.exception(
+                        "Could not read supervisor archive metadata for run %s",
+                        run_id,
+                    )
+                if (
+                    type(metadata) is not dict
+                    or metadata.get("version") != 1
+                    or metadata.get("run_id") != run_id
+                ):
+                    _LOGGER.error(
+                        "Invalid supervisor archive metadata for run %s", run_id
+                    )
+                    metadata = {}
+            if not metadata and not report_available:
+                continue
+            target_id = metadata.get("target_id")
+            observation_count = metadata.get("observation_count", 0)
+            turn_count = metadata.get("turn_count", 0)
+            if type(observation_count) is not int or observation_count < 0:
+                observation_count = 0
+            if type(turn_count) is not int or turn_count < 0:
+                turn_count = 0
+            evidence_dir = run_dir / "evidence"
+            if evidence_dir.is_dir() and not evidence_dir.is_symlink():
+                from evidence_store.repository import EvidenceRepository
+
+                repository = EvidenceRepository(storage_dir=str(evidence_dir))
+                observation_count = max(
+                    observation_count,
+                    len(repository.get_evidence_records(
+                        target_id=target_id if isinstance(target_id, str) else None
+                    )),
+                )
+            status = metadata.get("status", "")
+            is_current_run = supervisor_run_dir == run_dir
+            current_thread = is_current_run and supervisor_thread is not None
+            session_state = _supervisor_session_state(
+                status,
+                running=bool(current_thread and supervisor_thread.is_alive()),
+                report_available=report_available,
+            )
+            reports.append({
+                "run_id": run_id,
+                "target_id": target_id if isinstance(target_id, str) else None,
+                "status": session_state,
+                "turn_count": turn_count,
+                "observation_count": observation_count,
+                "report_available": report_available,
+                "created_at": metadata.get("created_at"),
+            })
+        return sorted(
+            reports,
+            key=lambda item: item.get("created_at") or "",
+            reverse=True,
+        )[:100]
+
     def supervisor_snapshot_extra():
         with supervisor_lock:
             runtime = copy.deepcopy(supervisor_runtime)
@@ -529,12 +644,37 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
             runtime["turn_count"] = len(runtime["turns"])
+            runtime["observation_count"] = sum(
+                1 for turn in runtime["turns"]
+                if (turn.get("outcome") or {}).get("observed_http_response") is True
+            )
+            if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
+                if (
+                    supervisor_archive_metadata.get("turn_count") != runtime["turn_count"]
+                    or supervisor_archive_metadata.get("observation_count")
+                    != runtime["observation_count"]
+                    or supervisor_archive_metadata.get("status") != runtime["status"]
+                ):
+                    supervisor_archive_metadata.update({
+                        "status": runtime["status"],
+                        "turn_count": runtime["turn_count"],
+                        "observation_count": runtime["observation_count"],
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    persist_supervisor_archive(
+                        supervisor_run_dir, supervisor_archive_metadata
+                    )
             runtime["report_available"] = bool(
                 runtime["started"]
                 and supervisor_thread is not None
                 and not supervisor_thread.is_alive()
                 and supervisor_repository is not None
                 and supervisor_profile is not None
+            )
+            runtime["session_state"] = _supervisor_session_state(
+                runtime["status"],
+                running=bool(supervisor_thread and supervisor_thread.is_alive()),
+                report_available=runtime["report_available"],
             )
             activity = []
             for turn in runtime["turns"]:
@@ -574,6 +714,38 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "verified_evidence_ids": sorted(verified_evidence_ids),
                 "activity": activity,
             }
+
+    def build_supervisor_report_data(repository, profile):
+        from reporting.assessment_report import build_verified_findings_report
+
+        findings = []
+        for event in repository.get_all_evidences():
+            if event.get("target_id") != profile.target_id:
+                continue
+            if not (
+                event.get("finding_verified") is True
+                or event.get("verification_status") == "VERIFIED"
+            ):
+                continue
+            findings.append({
+                "finding_id": event.get("finding_id"),
+                "verified": True,
+                "vuln_class": event.get("vuln_class") or event.get("weakness"),
+                "evidence_ids": event.get("evidence_ids"),
+                "target_id": event.get("target_id"),
+                **{
+                    key: event[key]
+                    for key in (
+                        "wstg_category", "cwe_id", "severity", "remediation_note"
+                    )
+                    if event.get(key) is not None
+                },
+            })
+        return build_verified_findings_report(
+            findings,
+            repository.get_evidence_records(target_id=profile.target_id),
+            target_id=profile.target_id,
+        )
 
     mount_supervisor_api(
         app, lambda: supervisor, guard, snapshot_extra=supervisor_snapshot_extra
@@ -667,7 +839,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 ), {})
                 proposal = {
                     "check_id": key,
-                    "what": "Review response headers at the selected target URL",
+                    "what": "Review the registered observation at the selected target URL",
                     "why": event.get("rationale", "The AI selected this registered observation."),
                     "risk": "Read-only HEAD request",
                     "policy_mode": state["policy_mode"],
@@ -720,7 +892,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:70rem;"
                 "margin:2rem auto;padding:0 1rem;color:#172b38}pre{white-space:pre-wrap;"
                 "overflow-wrap:anywhere;background:#f3f6f7;padding:1rem;border-radius:.5rem}</style>"
-                "<h1>SentinelGate assessment report</h1><p>Read-only registered HEAD observations.</p>"
+                "<h1>SentinelGate assessment report</h1><p>Read-only registered observations.</p>"
                 "<pre>" + html.escape(report_text) + "</pre></html>",
                 headers={**headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.html"'},
             )
@@ -879,6 +1051,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         nonlocal supervisor_runner, supervisor_repository, supervisor_profile
         nonlocal supervisor_http_client, supervisor_provider, supervisor_thread
         nonlocal supervisor_auth_vault, supervisor_tool_registry
+        nonlocal supervisor_run_dir, supervisor_archive_metadata
         guard(request)
         if request.headers.getlist("origin") != [origin]:
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
@@ -935,6 +1108,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_auth_vault = None
                 supervisor_tool_registry = None
                 supervisor_thread = None
+                supervisor_run_dir = None
+                supervisor_archive_metadata = None
                 supervisor_runtime.update({
                     "started": False,
                     "status": "idle",
@@ -945,6 +1120,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "allowed_cidr": [],
                     "tools": [],
                     "error": None,
+                    "run_id": None,
+                    "observation_count": 0,
                 })
             else:
                 current = supervisor.snapshot()
@@ -1010,6 +1187,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             run_dir.mkdir(mode=0o700, exist_ok=False)
             if run_dir.is_symlink() or run_dir.resolve() != run_dir:
                 raise ValueError("Unsafe supervisor report directory")
+            supervisor_run_dir = run_dir
+            now = datetime.now(timezone.utc).isoformat()
+            supervisor_archive_metadata = {
+                "version": 1,
+                "run_id": run_dir.name[3:],
+                "target_id": profile.target_id,
+                "policy_mode": policy_mode,
+                "status": "starting",
+                "turn_count": 0,
+                "observation_count": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+            persist_supervisor_archive(run_dir, supervisor_archive_metadata)
             repository = EvidenceRepository(storage_dir=str(run_dir / "evidence"))
             tool_directory = broker.root.parent / "tools"
             if tool_directory.is_symlink():
@@ -1099,6 +1290,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_runtime["resolved_ip"] = resolved_ips
                 supervisor_runtime["allowed_cidr"] = allowed_cidrs
                 supervisor_runtime["tools"] = tool_catalog
+                supervisor_runtime["run_id"] = run_dir.name[3:]
+                supervisor_archive_metadata.update({
+                    "status": "running",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                })
+                persist_supervisor_archive(run_dir, supervisor_archive_metadata)
 
             def run_supervised_assessment():
                 try:
@@ -1109,6 +1306,23 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     with supervisor_lock:
                         supervisor_runtime["status"] = result["status"]
                         supervisor_runtime["turns"] = copy.deepcopy(result["turns"])
+                        supervisor_runtime["observation_count"] = sum(
+                            1 for turn in result["turns"]
+                            if (turn.get("outcome") or {}).get(
+                                "observed_http_response"
+                            ) is True
+                        )
+                        supervisor_archive_metadata.update({
+                            "status": result["status"],
+                            "turn_count": len(result["turns"]),
+                            "observation_count": supervisor_runtime[
+                                "observation_count"
+                            ],
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        })
+                        persist_supervisor_archive(
+                            run_dir, supervisor_archive_metadata
+                        )
                     supervisor.record_event(
                         "EXECUTION_OUTCOME",
                         status=result["status"],
@@ -1120,6 +1334,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     with supervisor_lock:
                         supervisor_runtime["status"] = "failed"
                         supervisor_runtime["error"] = type(exc).__name__
+                        supervisor_archive_metadata.update({
+                            "status": "failed",
+                            "turn_count": len(runner.turns),
+                            "observation_count": sum(
+                                1 for turn in runner.turns
+                                if (turn.get("outcome") or {}).get(
+                                    "observed_http_response"
+                                ) is True
+                            ),
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        })
+                        persist_supervisor_archive(
+                            run_dir, supervisor_archive_metadata
+                        )
                     supervisor.record_event(
                         "EXECUTION_OUTCOME",
                         status="failed",
@@ -1162,6 +1390,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_runtime["started"] = False
                 supervisor_runtime["status"] = "failed"
                 supervisor_runtime["error"] = type(exc).__name__
+                if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
+                    supervisor_archive_metadata.update({
+                        "status": "failed",
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    persist_supervisor_archive(
+                        supervisor_run_dir, supervisor_archive_metadata
+                    )
             raise HTTPException(
                 400, detail={"code": "SUPERVISOR_START_FAILED"}
             ) from None
@@ -1237,6 +1473,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "evidence_id": evidence_id,
                 "evidence_ids": [evidence_id],
             })
+            if supervisor_run_dir is not None:
+                from reporting.assessment_report import persist_verified_findings_report
+
+                persist_verified_findings_report(
+                    build_supervisor_report_data(repository, profile),
+                    supervisor_run_dir / "sentinelgate-wstg-report.json",
+                )
 
         return JSONResponse(
             {
@@ -1250,11 +1493,79 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.get("/api/v1/supervisor/report")
-    def supervisor_report(request: Request, format: str = "json"):
+    @app.get("/api/v1/supervisor/reports")
+    def supervisor_reports(request: Request):
+        guard(request)
+        try:
+            reports = supervisor_archive_reports()
+        except OSError:
+            _LOGGER.exception("Could not list supervised assessment reports")
+            raise HTTPException(
+                503, detail={"code": "SUPERVISOR_REPORT_CATALOG_UNAVAILABLE"}
+            ) from None
+        return JSONResponse(
+            {"reports": reports},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/v1/supervisor/reports/{run_id}")
+    def historical_supervisor_report(request: Request, run_id: str, format: str = "json"):
         guard(request)
         if format not in {"json", "html"}:
             raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
+        if _SUPERVISOR_ARCHIVE_ID.fullmatch(run_id) is None:
+            raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+        root = Path(broker.root)
+        if root.is_symlink() or not root.is_dir() or root.resolve() != root:
+            raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+        run_dir = root / ("sg-" + run_id)
+        report_path = run_dir / "sentinelgate-wstg-report.json"
+        if (
+            run_dir.is_symlink()
+            or not run_dir.is_dir()
+            or report_path.is_symlink()
+            or not report_path.is_file()
+        ):
+            raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+        try:
+            report_data = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            _LOGGER.exception(
+                "Could not read historical supervisor report %s", run_id
+            )
+            raise HTTPException(
+                503, detail={"code": "REPORT_UNAVAILABLE"}
+            ) from None
+        if type(report_data) is not dict:
+            raise HTTPException(503, detail={"code": "REPORT_UNAVAILABLE"})
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": (
+                'attachment; filename="sentinelgate-wstg-report.'
+                + format + '"'
+            ),
+        }
+        if format == "json":
+            return FileResponse(
+                report_path,
+                media_type="application/json",
+                filename="sentinelgate-wstg-report.json",
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        from reporting.assessment_report import render_assessment_html
+
+        return HTMLResponse(render_assessment_html(report_data), headers=headers)
+
+    @app.get("/api/v1/supervisor/report")
+    def supervisor_report(
+        request: Request, format: str = "json", run_id: str | None = None
+    ):
+        guard(request)
+        if format not in {"json", "html"}:
+            raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
+        if run_id is not None:
+            return historical_supervisor_report(request, run_id, format)
         with supervisor_lock:
             if supervisor_thread is None or supervisor_thread.is_alive():
                 raise HTTPException(409, detail={"code": "REPORT_NOT_READY"})
@@ -1263,39 +1574,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if repository is None or profile is None:
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
 
-        from reporting.assessment_report import (
-            build_verified_findings_report,
-            render_assessment_html,
-        )
+        from reporting.assessment_report import render_assessment_html
 
-        findings = []
-        for event in repository.get_all_evidences():
-            if event.get("target_id") != profile.target_id:
-                continue
-            if not (
-                event.get("finding_verified") is True
-                or event.get("verification_status") == "VERIFIED"
-            ):
-                continue
-            findings.append({
-                "finding_id": event.get("finding_id"),
-                "verified": True,
-                "vuln_class": event.get("vuln_class") or event.get("weakness"),
-                "evidence_ids": event.get("evidence_ids"),
-                "target_id": event.get("target_id"),
-                **{
-                    key: event[key]
-                    for key in (
-                        "wstg_category", "cwe_id", "severity", "remediation_note"
-                    )
-                    if event.get(key) is not None
-                },
-            })
-        report_data = build_verified_findings_report(
-            findings,
-            repository.get_evidence_records(target_id=profile.target_id),
-            target_id=profile.target_id,
-        )
+        report_data = build_supervisor_report_data(repository, profile)
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
         if format == "json":
             return JSONResponse(
