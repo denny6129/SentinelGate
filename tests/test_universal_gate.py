@@ -2110,12 +2110,13 @@ class TestLauncherAndUX:
         markup = (ROOT / "sentinelgate" / "assets" / "supervised.html").read_text(encoding="utf-8")
         for label in (
             "Gate Active", "AI Brain Status", "Test AI Connection",
-            "Local Docker lab", "Check Docker", "Start Target",
+            "Optional: Local Docker Sandbox (127.0.0.1:3000)",
+            "Check Docker", "Start Target",
             "Stop Target", "Open Target in a new tab",
-            "startTarget:'Start Target'",
-            "startTargetOrigin:'Start Target ({origin})'",
-            "startTarget:'Avvia target'",
-            "startTargetOrigin:'Avvia target ({origin})'",
+            "startTarget:'Start Assessment'",
+            "startTargetOrigin:'Start Assessment ({origin})'",
+            "startTarget:'Avvia valutazione'",
+            "startTargetOrigin:'Avvia valutazione ({origin})'",
             "target.protocol==='http:'||target.protocol==='https:'",
             "$('start').textContent=origin",
             "$('target-url').addEventListener('input',updateStartTargetLabel)",

@@ -46,9 +46,11 @@ _LOCAL_LLM_MODEL_DIRS = (
 )
 
 
-def _discover_local_llm_files():
+def _discover_local_llm_files(*, windows=None):
     executables = {}
     models = {}
+    if windows is None:
+        windows = os.name == "nt"
     directories = list(_LOCAL_LLM_EXECUTABLE_DIRS)
     directories.extend(
         Path(item) for item in os.environ.get("PATH", "").split(os.pathsep) if item
@@ -56,7 +58,11 @@ def _discover_local_llm_files():
     for directory in directories:
         try:
             for path in directory.glob("llama-server*"):
-                if path.is_file() and path.stem.casefold().startswith("llama-server"):
+                if (
+                    path.is_file()
+                    and path.stem.casefold().startswith("llama-server")
+                    and _is_local_llm_executable(path, windows=windows)
+                ):
                     resolved = path.resolve()
                     executables[str(resolved)] = str(resolved)
         except (OSError, RuntimeError):
@@ -65,7 +71,11 @@ def _discover_local_llm_files():
     if located:
         path = Path(located)
         try:
-            if path.is_file() and path.stem.casefold().startswith("llama-server"):
+            if (
+                path.is_file()
+                and path.stem.casefold().startswith("llama-server")
+                and _is_local_llm_executable(path, windows=windows)
+            ):
                 resolved = path.resolve()
                 executables[str(resolved)] = str(resolved)
         except (OSError, RuntimeError):
@@ -85,9 +95,27 @@ def _discover_local_llm_files():
     )
 
 
+def _is_local_llm_executable(path, *, windows=None):
+    suffix = Path(path).suffix.casefold()
+    if suffix == ".dll":
+        return False
+    if windows is None:
+        windows = os.name == "nt"
+    return not windows or suffix == ".exe"
+
+
+def _redacted_failure_reason(exc):
+    error_name = type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_name):
+        error_name = "unexpected error"
+    return f"Assessment stopped because of {error_name}."
+
+
 def _supervisor_session_state(status, *, running=False, report_available=False):
     if status == "failed":
         return "FAILED"
+    if status == "terminated":
+        return "TERMINATED"
     if status in {"killed", "interrupted"}:
         return "INTERRUPTED"
     if status in {"max_turns", "provider_complete", "completed"} or report_available:
@@ -301,6 +329,140 @@ def _docker_lab_status():
         target_health=health or "unknown",
         target_ready=target_ready,
     )
+
+
+def _runtime_target_is_healthy():
+    connection = http.client.HTTPConnection("127.0.0.1", 3000, timeout=0.3)
+    try:
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        response.read(1024)
+        return 200 <= response.status < 400
+    except (http.client.HTTPException, OSError):
+        return False
+    finally:
+        connection.close()
+
+
+def _runtime_container_status(container):
+    try:
+        details = _run_docker_command(
+            "inspect",
+            "--format",
+            '{{json .State}}|{{json (index .HostConfig.PortBindings "3000/tcp")}}',
+            container,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable"
+    if details.returncode != 0:
+        return "unavailable"
+    try:
+        state_json, bindings_json = details.stdout.strip().split("|", 1)
+        state = json.loads(state_json)
+        bindings = json.loads(bindings_json) or []
+    except (ValueError, TypeError):
+        return "unavailable"
+    published_to_loopback = (
+        type(bindings) is list
+        and any(
+            type(binding) is dict
+            and binding.get("HostIp") == "127.0.0.1"
+            and binding.get("HostPort") == "3000"
+            for binding in bindings
+        )
+    )
+    if not published_to_loopback:
+        return None
+    status = state.get("Status") if type(state) is dict else None
+    if status == "running":
+        health = state.get("Health")
+        health_status = health.get("Status") if type(health) is dict else None
+        if health_status == "healthy":
+            return "healthy"
+        if health_status in (None, "none") and _runtime_target_is_healthy():
+            return "healthy"
+        return "running"
+    if status in {"created", "dead", "exited"}:
+        return "stopped"
+    return "unavailable"
+
+
+def _runtime_docker_status():
+    docker_result = _docker_lab_status()
+    if not docker_result["engine_ok"]:
+        return {
+            "available": False,
+            "target_app": "unavailable",
+            "target_url": "http://127.0.0.1:3000",
+            "engine_version": docker_result["engine_version"],
+            "code": docker_result["code"],
+            "message": docker_result["message"],
+        }
+
+    def result_for(target_state):
+        messages = {
+            "healthy": "Docker and the target are ready.",
+            "running": "Docker is ready. The target is starting or unhealthy.",
+            "stopped": "Docker is ready. The target is stopped.",
+            "unavailable": "Docker target health could not be checked.",
+        }
+        codes = {
+            "healthy": "TARGET_READY",
+            "running": "DOCKER_TARGET_NOT_READY",
+            "stopped": "TARGET_STOPPED",
+            "unavailable": "DOCKER_TARGET_CHECK_FAILED",
+        }
+        return {
+            "available": True,
+            "target_app": target_state,
+            "target_url": "http://127.0.0.1:3000",
+            "engine_version": docker_result["engine_version"],
+            "code": codes[target_state],
+            "message": messages[target_state],
+        }
+
+    try:
+        host_containers = _run_docker_command(
+            "ps", "-a", "--filter", "name=sentinelgate-host-target",
+            "--format", "{{.Names}}", timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        host_containers = None
+    if host_containers is None or host_containers.returncode != 0:
+        return {
+            "available": True,
+            "target_app": "unavailable",
+            "target_url": "http://127.0.0.1:3000",
+            "engine_version": docker_result["engine_version"],
+            "code": "DOCKER_TARGET_CHECK_FAILED",
+            "message": "Docker target health could not be checked.",
+        }
+    if "sentinelgate-host-target" in host_containers.stdout.splitlines():
+        target_state = _runtime_container_status("sentinelgate-host-target")
+        return result_for(target_state or "unavailable")
+
+    try:
+        compose_containers = _run_docker_command(
+            "compose", "ps", "-a", "-q", "target-app", timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        compose_containers = None
+    if compose_containers is None or compose_containers.returncode != 0:
+        return {
+            "available": True,
+            "target_app": "unavailable",
+            "target_url": "http://127.0.0.1:3000",
+            "engine_version": docker_result["engine_version"],
+            "code": "DOCKER_COMPOSE_STATUS_FAILED",
+            "message": "Docker is available, but target status could not be checked.",
+        }
+    container_ids = compose_containers.stdout.strip().splitlines()
+    if len(container_ids) == 1 and re.fullmatch(r"[a-fA-F0-9]{12,64}", container_ids[0]):
+        target_state = _runtime_container_status(container_ids[0])
+        if target_state is not None:
+            return result_for(target_state)
+    return result_for("stopped")
 
 
 def _browser_target_profile(target_url):
@@ -673,6 +835,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "allowed_cidr": [],
         "tools": [],
         "error": None,
+        "failure_reason": None,
         "run_id": None,
         "observation_count": 0,
     }
@@ -695,6 +858,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "port": None,
         "model_path": None,
         "model": None,
+        "served_model_id": None,
         "endpoint_url": None,
         "error": None,
     }
@@ -710,6 +874,67 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         with llm_lock:
             process = managed_llm_process
             result = dict(managed_llm_info)
+            if process is None:
+                for port in (1235, 11434):
+                    for path in ("/v1/models", "/api/tags", "/health"):
+                        connection = http.client.HTTPConnection(
+                            "127.0.0.1", port, timeout=0.2
+                        )
+                        try:
+                            connection.request("GET", path)
+                            response = connection.getresponse()
+                            if response.status != 200:
+                                continue
+                            body = response.read(65536)
+                            data = json.loads(body) if path != "/health" else {}
+                            models = (
+                                data.get("data", [])
+                                if type(data) is dict and path == "/v1/models"
+                                else data.get("models", [])
+                                if type(data) is dict and path == "/api/tags"
+                                else []
+                            )
+                            served_model_id = next(
+                                (
+                                    item["id"]
+                                    for item in models
+                                    if path == "/v1/models"
+                                    and type(item) is dict
+                                    and type(item.get("id")) is str
+                                    and item["id"]
+                                ),
+                                None,
+                            )
+                            model = next(
+                                (
+                                    item.get("id", item.get("name"))
+                                    for item in models
+                                    if type(item) is dict
+                                    and type(item.get("id", item.get("name"))) is str
+                                    and item.get("id", item.get("name"))
+                                ),
+                                "local-model",
+                            )
+                            return {
+                                "status": "ready",
+                                "pid": None,
+                                "port": port,
+                                "model_path": None,
+                                "model": model,
+                                "served_model_id": served_model_id,
+                                "endpoint_url": f"http://127.0.0.1:{port}/v1",
+                                "error": None,
+                            }
+                        except (
+                            http.client.HTTPException,
+                            OSError,
+                            ValueError,
+                            TypeError,
+                        ):
+                            continue
+                        finally:
+                            connection.close()
+                return result
             if process is not None:
                 exit_code = process.poll()
                 if exit_code is not None:
@@ -724,10 +949,18 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         response = connection.getresponse()
                         data = json.loads(response.read(65536)) if response.status == 200 else {}
                         models = data.get("data", []) if type(data) is dict else []
-                        if any(
-                            type(item) is dict and item.get("id") == result["model"]
-                            for item in models
-                        ):
+                        served_model_id = next(
+                            (
+                                item["id"]
+                                for item in models
+                                if type(item) is dict
+                                and type(item.get("id")) is str
+                                and item["id"]
+                            ),
+                            None,
+                        )
+                        result["served_model_id"] = served_model_id
+                        if served_model_id == result["model"]:
                             result["status"] = "ready"
                         else:
                             result["status"] = "starting"
@@ -738,22 +971,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             return result
 
     def runtime_snapshot():
-        docker_result = _docker_lab_status()
-        if not docker_result["engine_ok"] or docker_result["code"] == "DOCKER_COMPOSE_STATUS_FAILED":
-            target_state = "unavailable"
-        elif docker_result["target_state"] == "stopped":
-            target_state = "stopped"
-        elif docker_result["target_state"] == "running":
-            target_state = (
-                "healthy" if docker_result["target_health"] == "healthy" else "running"
-            )
-        else:
-            target_state = "unavailable"
+        docker_result = _runtime_docker_status()
         executables, models = _discover_local_llm_files()
         return {
             "docker": {
-                "available": docker_result["engine_ok"],
-                "target_app": target_state,
+                "available": docker_result["available"],
+                "target_app": docker_result["target_app"],
+                "target_url": docker_result["target_url"],
                 "engine_version": docker_result["engine_version"],
                 "code": docker_result["code"],
                 "message": docker_result["message"],
@@ -800,6 +1024,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "port": None,
                 "model_path": None,
                 "model": None,
+                "served_model_id": None,
                 "endpoint_url": None,
                 "error": None,
             })
@@ -1076,22 +1301,78 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         action = body["action"]
         if type(action) is not str or action not in {"start", "stop"}:
             raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
-        command = (
-            ["docker", "compose", "up", "-d", "target-app"]
-            if action == "start"
-            else ["docker", "compose", "stop", "target-app"]
-        )
+        commands = []
+        if action == "start":
+            commands.append(["docker", "compose", "stop", "target-app"])
+        commands.append([
+            "docker", "ps", "-a", "--filter",
+            "name=sentinelgate-host-target", "--format", "{{.Names}} {{.State}}",
+        ])
         try:
-            process = subprocess.run(
-                command,
-                cwd=_REPOSITORY_ROOT,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                shell=False,
-            )
+            for command in commands:
+                process = subprocess.run(
+                    command,
+                    cwd=_REPOSITORY_ROOT,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                    shell=False,
+                )
+                if process.returncode != 0:
+                    break
+                if command[1:3] == ["ps", "-a"]:
+                    container_found = any(
+                        line.split(maxsplit=1)[0] == "sentinelgate-host-target"
+                        for line in process.stdout.splitlines()
+                        if line.strip()
+                    )
+                    if container_found:
+                        remove = subprocess.run(
+                            ["docker", "rm", "-f", "sentinelgate-host-target"],
+                            cwd=_REPOSITORY_ROOT,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                            check=False,
+                            shell=False,
+                        )
+                        if remove.returncode != 0:
+                            process = remove
+                            break
+                if action == "start" and command[1:3] == ["ps", "-a"]:
+                    process = subprocess.run(
+                        [
+                            "docker", "run", "-d", "--name", "sentinelgate-host-target",
+                            "-p", "127.0.0.1:3000:3000", "--cap-drop", "ALL",
+                            "--security-opt", "no-new-privileges:true",
+                            "bkimminich/juice-shop@sha256:877fc77b12d72b42e486eb09b6b1711cc56514306d92006b284e7e7cf076a809",
+                        ],
+                        cwd=_REPOSITORY_ROOT,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        check=False,
+                        shell=False,
+                    )
+                    if process.returncode != 0:
+                        break
+                elif action == "stop" and command[1:3] == ["ps", "-a"]:
+                    process = subprocess.run(
+                        ["docker", "compose", "stop", "target-app"],
+                        cwd=_REPOSITORY_ROOT,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                        shell=False,
+                    )
+                    if process.returncode != 0:
+                        break
         except FileNotFoundError:
             result = runtime_snapshot()
             result["docker"].update({
@@ -1104,7 +1385,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             result = runtime_snapshot()
             result["docker"].update({
                 "ok": False,
-                "error": "The Docker operation timed out after 60 seconds.",
+                "error": "The Docker operation timed out.",
                 "diagnostic": str(exc)[:1000],
             })
             return JSONResponse(result, status_code=504, headers={"Cache-Control": "no-store"})
@@ -1176,6 +1457,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if (
             not executable.is_file()
             or not executable.stem.casefold().startswith("llama-server")
+            or not _is_local_llm_executable(executable)
         ):
             raise HTTPException(400, detail={"code": "INVALID_LLAMA_SERVER_EXECUTABLE"})
         if not model.is_file() or model.suffix.casefold() != ".gguf":
@@ -1218,6 +1500,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "port": port,
                     "model_path": str(model),
                     "model": alias,
+                    "served_model_id": None,
                     "endpoint_url": f"http://127.0.0.1:{port}/v1",
                     "error": str(exc)[:1000],
                 })
@@ -1232,6 +1515,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "port": port,
                 "model_path": str(model),
                 "model": alias,
+                "served_model_id": None,
                 "endpoint_url": f"http://127.0.0.1:{port}/v1",
                 "error": None,
             })
@@ -1644,6 +1928,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "allowed_cidr": [],
                     "tools": [],
                     "error": None,
+                    "failure_reason": None,
                     "run_id": None,
                     "observation_count": 0,
                 })
@@ -1856,9 +2141,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     with supervisor_lock:
                         supervisor_runtime["status"] = "failed"
                         supervisor_runtime["error"] = type(exc).__name__
+                        supervisor_runtime["failure_reason"] = (
+                            _redacted_failure_reason(exc)
+                        )
                         supervisor_archive_metadata.update({
                             "status": "failed",
                             "turn_count": len(runner.turns),
+                            "failure_reason": _redacted_failure_reason(exc),
                             "observation_count": sum(
                                 1 for turn in runner.turns
                                 if (turn.get("outcome") or {}).get(
@@ -1912,6 +2201,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_runtime["started"] = False
                 supervisor_runtime["status"] = "failed"
                 supervisor_runtime["error"] = type(exc).__name__
+                supervisor_runtime["failure_reason"] = (
+                    _redacted_failure_reason(exc)
+                )
                 if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
                     supervisor_archive_metadata.update({
                         "status": "failed",

@@ -33,6 +33,14 @@
     .topbar,.statusbar,.actions,.chips,.heading-row,.brand,.header-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem}
     .topbar{justify-content:space-between}.brand{gap:.65rem}.brand-name{font-size:1.35rem;font-weight:800}
     .sg-brand-mark{color:var(--brand);flex:none}.header-actions{justify-content:flex-end}
+    .progress-nav{flex:1;min-width:min(100%,32rem);margin:0 1rem}
+    .progress-list{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.3rem;list-style:none;padding:0;margin:0}
+    .progress-item{display:flex;align-items:center;gap:.35rem;color:var(--muted);font-size:.76rem;font-weight:750}
+    .progress-number{display:grid;place-items:center;width:1.7rem;height:1.7rem;flex:none;border:1px solid var(--line);border-radius:50%;background:var(--surface);font-size:.8rem}
+    .progress-item[aria-current=step]{color:var(--brand)}
+    .progress-item[aria-current=step] .progress-number{border-color:var(--brand);background:var(--brand);color:var(--brand-ink)}
+    .progress-item.is-complete{color:var(--good)}
+    .progress-item.is-complete .progress-number{border-color:var(--good);color:var(--good)}
     .pill{display:inline-flex;align-items:center;gap:.4rem;border:1px solid var(--line);border-radius:99px;background:var(--surface);padding:.35rem .7rem;font-size:.9rem;font-weight:700}
     .pill.good{color:var(--good)}.dot{width:.55rem;height:.55rem;border-radius:50%;background:#20a36f}
     .pill[data-tone=success]{color:var(--good);border-color:var(--good)}
@@ -45,15 +53,25 @@
     #run-state[data-state=FAILED]{color:var(--danger);font-weight:800}
     #run-state[data-state=COMPLETED]{color:var(--good);font-weight:800}
     section,.card{background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:1.25rem;margin:1rem 0;box-shadow:0 6px 24px var(--shadow)}
+    .workflow-block{border:2px solid var(--line);margin:2rem 0;padding:clamp(1rem,3vw,1.6rem);box-shadow:0 10px 30px var(--shadow)}
+    #setup.workflow-block{border-color:var(--brand)}
+    #ai-setup.workflow-block{border-color:var(--ai)}
+    #governance.workflow-block{border-color:var(--start)}
+    #live.workflow-block{border-color:var(--warn)}
+    #reports.workflow-block{border-color:var(--export)}
+    .block-description{margin:.45rem 0 1.15rem;color:var(--muted)}
+    .workflow-block>.step{display:inline-flex;align-items:center;border:1px solid currentColor;border-radius:999px;padding:.3rem .8rem;font-size:.82rem;letter-spacing:.1em;font-weight:850}
+    .section-divider{border:0;border-top:2px solid var(--line);margin:1.5rem 0}
+    .inner-section{margin:0;padding:0;border:0;border-radius:0;box-shadow:none;background:transparent}
+    .failure-reason{padding:.75rem 1rem;border:1px solid var(--danger);border-radius:.6rem;background:color-mix(in srgb,var(--danger) 12%,var(--surface));color:var(--danger);font-weight:700}
+    .recovery-actions{margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--line)}
+    #new-assessment,#new-assessment-reports{background:var(--brand);color:var(--brand-ink);font-weight:850}
     .step{color:var(--brand);font-size:.78rem;letter-spacing:.1em;text-transform:uppercase;font-weight:800}
-    #setup{border-top:3px solid var(--ai);border-left:3px solid var(--ai)}
-    #setup .step{color:var(--ai);background:color-mix(in srgb,var(--ai) 12%,var(--surface-raised));border-radius:99px;padding:.18rem .55rem;width:max-content}
-    #live{border-top:3px solid var(--warn);border-left:3px solid var(--warn)}
-    #live>.step{color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,var(--surface-raised));border-radius:99px;padding:.18rem .55rem;width:max-content}
-    #live.is-active{border-top-color:var(--start);border-left-color:var(--start)}
-    #live.is-active>.step{color:var(--start);background:color-mix(in srgb,var(--start) 14%,var(--surface-raised))}
-    #live>section{border-top:3px solid var(--export);border-left:3px solid var(--export)}
-    #live>section>.step{color:var(--export);background:color-mix(in srgb,var(--export) 14%,var(--surface-raised));border-radius:99px;padding:.18rem .55rem;width:max-content}
+    #setup>.step{color:var(--brand)}
+    #ai-setup>.step{color:var(--ai)}
+    #governance>.step{color:var(--start)}
+    #live>.step{color:var(--warn)}
+    #reports>.step{color:var(--export)}
     .heading-row{justify-content:flex-start}.heading-row h2{margin:.25rem 0}
     .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}
     label{display:block;font-weight:700;margin:.85rem 0 .25rem}
@@ -65,7 +83,7 @@
     button.danger{background:var(--danger);color:var(--danger-ink)}
     #start,#approve,#verify-form button[type=submit],.login-submit{background:var(--start);color:var(--start-ink)}
     #docker-start{background:var(--start);color:var(--start-ink)}
-    #recommend,#edit-approve,#test-provider,#test-provider-setup,.promote-finding{background:var(--ai);color:var(--ai-ink)}
+    #recommend,#edit-approve,#test-provider,.promote-finding{background:var(--ai);color:var(--ai-ink)}
     #pause,#resume{background:var(--warn);color:var(--warn-ink)}
     #stop,#reject{background:var(--danger);color:var(--danger-ink)}
     #download-html,#download-json{background:var(--export);color:var(--export-ink)}
@@ -119,7 +137,8 @@
     .verify-button{padding:.35rem .65rem;font-size:.88rem}
     .target-link{display:inline-block;margin-top:.25rem;padding:.65rem .95rem;border:1px solid var(--line);border-radius:.55rem;background:var(--surface-raised);color:var(--text);font-weight:750;text-decoration:none}
     .target-link:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
-    @media(max-width:600px){body{padding:.65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:0;transform:none;max-width:calc(100vw - 1.5rem)}}
+    @media(max-width:700px){.progress-nav{order:3;flex-basis:100%;margin:.5rem 0 0}.progress-item{justify-content:center;flex-direction:column;text-align:center;font-size:.66rem}.progress-item .progress-label{max-width:4.5rem}}
+    @media(max-width:600px){body{padding:.65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:auto;right:0;transform:none;max-width:calc(100vw - 1.5rem)}}
     @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
   </style>
 </head>
@@ -127,6 +146,15 @@
   <header>
     <div class="topbar">
       <div class="brand">__SG_LOGO__<span class="brand-name">SentinelGate</span></div>
+      <nav class="progress-nav" aria-label="Assessment steps">
+        <ol class="progress-list">
+          <li class="progress-item" data-progress-step="1" aria-current="step"><span class="progress-number">1</span><span class="progress-label" data-i18n="progress1">Target</span></li>
+          <li class="progress-item" data-progress-step="2"><span class="progress-number">2</span><span class="progress-label" data-i18n="progress2">AI setup</span></li>
+          <li class="progress-item" data-progress-step="3"><span class="progress-number">3</span><span class="progress-label" data-i18n="progress3">Policy</span></li>
+          <li class="progress-item" data-progress-step="4"><span class="progress-number">4</span><span class="progress-label" data-i18n="progress4">Approval</span></li>
+          <li class="progress-item" data-progress-step="5"><span class="progress-number">5</span><span class="progress-label" data-i18n="progress5">Reports</span></li>
+        </ol>
+      </nav>
       <div class="header-actions">
         <span class="action-help"><button id="theme-toggle" class="secondary" type="button" data-i18n="themeLight">Light theme</button>
           <span class="help-wrap"><button class="help-button" type="button" data-help="themeHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="themeHelp"></span></span>
@@ -139,7 +167,6 @@
         </span>
       </div>
     </div>
-    <p class="muted" data-i18n="tagline">A careful, human-led review of one registered page at a time.</p>
   </header>
 
   <section id="login-view" class="card login-view" aria-labelledby="login-title">
@@ -164,44 +191,20 @@
   </section>
 
   <main id="workspace" hidden>
-    <section id="local-lab" aria-labelledby="local-lab-heading">
-      <div class="heading-row"><h2 id="local-lab-heading" data-i18n="labHeading">Local Docker lab</h2>
-        <span class="help-wrap"><button class="help-button" type="button" data-help="labHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="labHelp"></span></span>
-      </div>
-      <p class="muted" data-i18n="labDescription">Check Docker Desktop and manage the local target from this dashboard.</p>
-      <div class="statusbar">
-        <span id="docker-engine-status" class="pill" data-tone="warning" data-i18n="dockerNotChecked">Docker · not checked</span>
-        <span id="docker-target-status" class="pill" data-tone="warning" data-i18n="targetNotChecked">Target · not checked</span>
-      </div>
-      <p id="docker-message" class="status" role="status" aria-live="polite" data-tone="info" data-i18n="dockerPrompt">Check Docker before starting the lab target.</p>
-      <div class="actions">
-        <button id="docker-check" class="secondary" type="button" data-i18n="dockerCheck">Check Docker</button>
-        <button id="docker-start" type="button" data-i18n="runtimeStartTarget">Start Local Target</button>
-        <button id="docker-stop" class="danger" type="button" data-i18n="runtimeStopTarget">Stop Local Target</button>
-        <a id="docker-open-target" class="target-link" href="http://127.0.0.1:3000/" target="_blank" rel="noopener noreferrer" hidden data-i18n="dockerOpenTarget">Open Target in a new tab</a>
-      </div>
-    </section>
-    <div class="statusbar" data-i18n-aria="sessionStatus">
-      <span class="pill good"><span class="dot"></span><span data-i18n="gateActive">Gate Active · strict scope checks</span></span>
-      <span id="brain-status" class="pill" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
-      <span class="action-help"><button id="test-provider" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
-        <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
-      </span>
-      <span id="mode-status" class="pill">Safety Mode · Balanced Auto-Pilot</span>
-    </div>
     <p id="workspace-status" class="status" role="status" aria-live="polite" data-i18n="dashboardReady">Workspace unlocked.</p>
     <div id="registered-target-actions" class="target-note" hidden>
       <p data-i18n="registeredTargetHint">Website registered. Open it in a separate tab to view it while keeping SentinelGate open.</p>
       <a id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer" data-i18n="openRegisteredTarget">Open registered website in a new tab</a>
     </div>
 
-    <section id="setup">
+    <form id="start-form">
+    <section id="setup" class="workflow-block" aria-labelledby="target-heading">
       <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Authorization</p>
-      <div class="heading-row"><h2 data-i18n="targetHeading">Choose the page to review</h2>
+      <div class="heading-row"><h2 id="target-heading" data-i18n="targetHeading">Choose the page to review</h2>
         <span class="help-wrap"><button class="help-button" type="button" data-help="targetSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetSectionHelp"></span></span>
       </div>
-      <p class="muted" data-i18n="targetIntro">The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.</p>
-      <form id="start-form">
+      <p class="block-description" data-i18n="block1Description">Register one target and confirm that you are authorized to assess it.</p>
+      <span class="pill good"><span class="dot"></span><span data-i18n="gateActive">Gate Active · strict scope checks</span></span>
         <label for="target-url"><span data-i18n="targetLabel">Target URL</span>
           <span class="help-wrap"><button class="help-button" type="button" data-help="targetHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetHelp"></span></span>
         </label>
@@ -213,17 +216,38 @@
           <span class="help-wrap"><button class="help-button" type="button" data-help="authorizedHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="authorizedHelp"></span></span>
         </label>
         <div class="actions">
-          <button id="check-target" class="secondary" type="button" disabled data-i18n="checkTarget">Check target reachability</button>
+          <button id="check-target" class="secondary" type="button" disabled data-i18n="checkTarget">Check Target Reachability</button>
           <span id="target-reachability" class="pill" data-tone="warning" data-i18n="targetNotChecked">Target · not checked</span>
         </div>
+      <hr class="section-divider">
+      <section id="local-lab" class="inner-section" aria-labelledby="local-lab-heading">
+        <div class="heading-row"><h3 id="local-lab-heading" data-i18n="labHeading">Optional: Local Docker Sandbox (127.0.0.1:3000)</h3>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="labHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="labHelp"></span></span>
+        </div>
+        <p class="muted" data-i18n="labDescription">Check Docker Desktop and manage the isolated loopback-only target from this dashboard.</p>
+        <div class="statusbar">
+          <span id="docker-engine-status" class="pill" data-tone="warning" data-i18n="dockerNotChecked">Docker · not checked</span>
+          <span id="docker-target-status" class="pill" data-tone="warning" data-i18n="targetNotChecked">Target · not checked</span>
+        </div>
+        <p id="docker-message" class="status" role="status" aria-live="polite" data-tone="info" data-i18n="dockerPrompt">Check Docker before starting the lab target.</p>
+        <div class="actions">
+          <button id="docker-check" class="secondary" type="button" data-i18n="dockerCheck">Check Docker</button>
+          <button id="docker-start" type="button" data-i18n="runtimeStartTarget">Start Local Target</button>
+          <button id="docker-stop" class="danger" type="button" data-i18n="runtimeStopTarget">Stop Local Target</button>
+          <a id="docker-open-target" class="target-link" href="http://127.0.0.1:3000/" target="_blank" rel="noopener noreferrer" hidden data-i18n="dockerOpenTarget">Open Target in a new tab</a>
+        </div>
+      </section>
+    </section>
 
-        <p class="step" style="margin-top:1.5rem" data-i18n="step2">Step 2 · AI Provider Connection</p>
-        <div class="heading-row"><h2 data-i18n="providerHeading">Choose an AI provider</h2>
+    <section id="ai-setup" class="workflow-block" aria-labelledby="provider-heading">
+      <p class="step" data-i18n="step2">Step 2 · AI Model &amp; Connection Setup</p>
+      <div class="heading-row"><h2 id="provider-heading" data-i18n="providerHeading">Choose an AI provider</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="providerSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSectionHelp"></span></span>
         </div>
+        <p class="block-description" data-i18n="block2Description">Choose a local or cloud AI model, enter its connection details, and test it.</p>
         <section id="local-model-runtime" aria-labelledby="local-model-runtime-heading">
-          <div class="heading-row"><h3 id="local-model-runtime-heading" data-i18n="localModelHeading">Local Model Runtime (llama-server)</h3></div>
-          <p class="muted" data-i18n="localModelDescription">Choose a discovered local server and GGUF model to run an OpenAI-compatible endpoint on this computer.</p>
+          <div class="heading-row"><h3 id="local-model-runtime-heading" data-i18n="localModelHeading">Launch Local GGUF Model (llama-server)</h3></div>
+          <p class="muted" data-i18n="localModelDescription">Launch a discovered llama-server and GGUF model directly from this dashboard.</p>
           <div class="statusbar">
             <span id="llm-status" class="pill" data-tone="warning" data-i18n="llmNotChecked">Local model · not checked</span>
           </div>
@@ -252,10 +276,13 @@
           </div>
         </section>
         <div class="provider-switch" role="group" data-i18n-aria="providerType">
-          <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Local AI (Ollama)</button>
+          <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Connect Existing Local Server (Ollama)</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="localProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localProviderHelp"></span></span>
           </span>
-          <span class="action-help"><button type="button" class="secondary" id="cloud-choice" aria-pressed="false" data-i18n="cloudProvider">Cloud API (OpenAI / Groq / OpenRouter / Custom)</button>
+          <span class="action-help"><button type="button" class="secondary" id="local-compatible-choice" aria-pressed="false" data-i18n="localCompatibleProvider">Connect Existing Local Server (OpenAI-compatible)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="localCompatibleProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localCompatibleProviderHelp"></span></span>
+          </span>
+          <span class="action-help"><button type="button" class="secondary" id="cloud-choice" aria-pressed="false" data-i18n="cloudProvider">Connect Cloud API</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="cloudProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="cloudProviderHelp"></span></span>
           </span>
           <span class="help-wrap"><button class="help-button" type="button" data-help="providerSelectorHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSelectorHelp"></span></span>
@@ -279,19 +306,25 @@
         <input id="api-key" type="password" maxlength="4096" autocomplete="off" placeholder="Paste API key or leave blank to use configured credentials" disabled>
         <p class="small muted" data-i18n="providerCredentialsNote">Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.</p>
         <div class="actions">
-          <span class="action-help"><button id="test-provider-setup" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
+          <span id="brain-status" class="pill" data-tone="warning" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
+          <span class="action-help"><button id="test-provider" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
           </span>
         </div>
-
-        <p class="step" style="margin-top:1.5rem" data-i18n="step3">Step 3 · Policy Mode &amp; Max Steps</p>
+    </section>
+    <section id="governance" class="workflow-block" aria-labelledby="governance-heading">
+        <p class="step" data-i18n="step3">Step 3 · Policy Mode &amp; Max Steps</p>
+        <div class="heading-row"><h2 id="governance-heading" data-i18n="governanceHeading">Set the review safety policy</h2>
+          <span id="mode-status" class="pill">Safety Mode · Double-Check Every Step</span>
+        </div>
+        <p class="block-description" data-i18n="block3Description">Choose how cautious the review should be and set a limit before starting.</p>
         <label data-i18n="safetyMode">Policy mode</label>
         <div class="mode-grid">
-          <label class="mode-card"><input type="radio" name="policy-mode" value="double_check_all">
+          <label class="mode-card"><input type="radio" name="policy-mode" value="double_check_all" checked>
             <strong data-i18n="doubleCheck">Double-Check Every Step</strong><span class="muted" data-i18n="doubleCheckDescription">AI asks your permission before every action.</span>
             <span class="help-wrap"><button class="help-button" type="button" data-help="doubleCheckHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="doubleCheckHelp"></span></span>
           </label>
-          <label class="mode-card"><input type="radio" name="policy-mode" value="balanced" checked>
+          <label class="mode-card"><input type="radio" name="policy-mode" value="balanced">
             <strong data-i18n="balanced">Balanced Auto-Pilot</strong><span class="muted" data-i18n="balancedDescription">AI reads safely on its own and asks before changes or tools. This dashboard remains approval-first.</span>
             <span class="help-wrap"><button class="help-button" type="button" data-help="balancedHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="balancedHelp"></span></span>
           </label>
@@ -320,11 +353,12 @@
             <span class="help-wrap"><button class="help-button" type="button" data-help="startHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="startHelp"></span></span>
           </span>
         </div>
-      </form>
     </section>
+    </form>
 
-    <section id="live" hidden>
+    <section id="live" class="workflow-block" hidden>
       <p class="step" data-i18n="step4">Step 4 · Mandatory Human Approval Queue</p>
+      <p class="block-description" data-i18n="block4Description">Review every proposed action and recover or stop the session at any time.</p>
       <div class="actions">
         <span class="heading-row" style="margin-right:auto"><h2 data-i18n="sessionHeading">Your review session</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="approvalSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="approvalSectionHelp"></span></span>
@@ -340,6 +374,7 @@
         </span>
       </div>
       <p id="run-state" class="status" role="status"></p>
+      <p id="run-failure-reason" class="failure-reason" role="status" hidden></p>
       <p id="pinned-target" class="pill" hidden></p>
       <article id="pending-card" class="card pending" hidden>
         <div class="heading-row"><h3 data-i18n="proposalHeading">What the AI wants to do</h3>
@@ -384,9 +419,14 @@
         </div>
       </article>
       <p id="empty" class="card" data-i18n="emptyQueue">No step is waiting for your review. Ask the AI for a suggestion when ready.</p>
+      <div class="actions recovery-actions">
+        <button id="new-assessment" type="button" disabled data-i18n="newAssessment">New Assessment / Back to Setup</button>
+      </div>
+    </section>
 
-      <section>
+      <section id="reports" class="workflow-block" hidden>
         <p class="step" data-i18n="step5">Step 5 · Final Reports &amp; Session History</p>
+        <p class="block-description" data-i18n="block5Description">Review observations and findings, revisit saved sessions, and download reports.</p>
         <div class="heading-row"><h2 data-i18n="activityHeading">Activity and findings</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="activityHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="activityHelp"></span></span>
         </div>
@@ -410,8 +450,10 @@
             <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
           </span>
         </div>
+        <div class="actions recovery-actions">
+          <button id="new-assessment-reports" type="button" disabled data-i18n="newAssessment">New Assessment / Back to Setup</button>
+        </div>
       </section>
-    </section>
   </main>
 <dialog id="verify-dialog" class="verify-dialog">
   <form id="verify-form">
@@ -469,8 +511,8 @@ const I18N={
     brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
     testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
     dashboardReady:'Workspace unlocked.',
-    labHeading:'Local Docker lab',labHelp:'Check Docker Desktop and start or stop only the local target container.',
-    labDescription:'Check Docker Desktop and manage the local target from this dashboard.',
+    labHeading:'Optional: Local Docker Sandbox (127.0.0.1:3000)',labHelp:'Check Docker Desktop and start or stop only the local target container.',
+    labDescription:'Check Docker Desktop and manage the isolated loopback-only target from this dashboard.',
     dockerNotChecked:'Docker · not checked',targetNotChecked:'Target · not checked',
     dockerCheck:'Check Docker',dockerStart:'Start Target',dockerStop:'Stop Target',
     runtimeStartTarget:'Start Local Target',runtimeStopTarget:'Stop Local Target',
@@ -492,8 +534,8 @@ const I18N={
     dockerStopFailed:'The target could not be stopped.',
     dockerTargetNotReady:'Docker started, but the target is not healthy yet.',
     dockerStopUnconfirmed:'Docker did not confirm that the target stopped.',
-    localModelHeading:'Local Model Runtime (llama-server)',
-    localModelDescription:'Choose a discovered local server and GGUF model to run an OpenAI-compatible endpoint on this computer.',
+    localModelHeading:'Launch Local GGUF Model (llama-server)',
+    localModelDescription:'Launch a discovered llama-server and GGUF model directly from this dashboard.',
     llmNotChecked:'Local model · not checked',llmStarting:'Local model · starting…',
     llmReady:'Local model · ready',llmStopped:'Local model · stopped',
     llmError:'Local model · error',llmExecutableLabel:'llama-server executable',
@@ -504,12 +546,23 @@ const I18N={
     llmStartFailed:'The local model server could not be started.',
     llmStopFailed:'The local model server could not be stopped.',
     llmStarted:'The local model server is starting.',
-    checkTarget:'Check target reachability',
+    checkTarget:'Check Target Reachability',
     targetChecking:'Target · checking…',targetReachable:'Target · reachable',
     targetUnreachable:'Target · not reachable',
-    step1:'Step 1 · Target URL & Authorization',targetHeading:'Choose the page to review',
+    progress1:'Target',progress2:'AI setup',progress3:'Policy',progress4:'Approval',progress5:'Reports',
+    block1Description:'Register one target and confirm that you are authorized to assess it.',
+    block2Description:'Choose a local or cloud AI model, enter its connection details, and test it.',
+    block3Description:'Choose how cautious the review should be and set a limit before starting.',
+    block4Description:'Review every proposed action and recover or stop the session at any time.',
+    block5Description:'Review observations and findings, revisit saved sessions, and download reports.',
+    newAssessment:'New Assessment / Back to Setup',
+    step1:'Step 1 · Target Registration & Authorization',targetHeading:'Register and authorize a target',
     targetSectionHelp:'Set the one page this review may observe and choose how much approval the AI needs.',
     targetIntro:'The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.',
+    targetOptionLocalHeading:'Option A — Local Docker Sandbox',
+    targetOptionLocalDescription:'Start or stop the isolated 127.0.0.1:3000 sandbox with the controls above. When healthy, its URL is filled in below; you must still check the authorization box.',
+    targetOptionExternalHeading:'Option B — External / Custom Website or Web App',
+    targetOptionExternalDescription:'Enter any target URL you are authorized to assess, check the authorization box, then click Check Target Reachability.',
     targetLabel:'Target URL',targetHelp:'Enter the exact web page you are authorized to review. Only this registered scope can be observed.',
     targetNote:'The resolved IP/CIDR and exact origin are pinned for this run. Link-local and cloud metadata addresses are always blocked.',
     registeredTargetHint:'Website registered. Open it in a separate tab to view it while keeping SentinelGate open.',
@@ -532,17 +585,19 @@ const I18N={
     balancedHelp:'The AI may help review safely, but anything requiring approval still waits for your decision here.',
     readOnly:'Read-Only Observer',readOnlyDescription:'Strictly passive viewing; active actions are blocked.',
     readOnlyHelp:'Keep the session passive. Actions that could change the target are blocked.',
-    step2:'Step 2 · AI Provider Connection',providerHeading:'Choose an AI provider',
+    step2:'Step 2 · AI Model & Connection Setup',providerHeading:'AI Provider & Credentials',
     providerSectionHelp:'Choose where the AI runs and set its model connection details. Test the connection before continuing.',
-    localProvider:'Local AI (Ollama)',localProviderHelp:'Use an Ollama service running on your own computer or local network.',
-    cloudProvider:'Compatible API (local or cloud)',cloudProviderHelp:'Connect to a hosted AI API or a local OpenAI-compatible server such as llama-server.',
-    providerSelectorHelp:'Choose Ollama or an OpenAI-compatible API. A local API can connect without an API key.',
+    localProvider:'Connect Existing Local Server (Ollama)',localProviderHelp:'Connect to Ollama on loopback, for example http://127.0.0.1:11434, without an API key.',
+    localCompatibleProvider:'Connect Existing Local Server (OpenAI-compatible)',
+    localCompatibleProviderHelp:'Connect to an OpenAI-compatible server on loopback, such as llama-server on port 1235, without an API key.',
+    cloudProvider:'Connect Cloud API',cloudProviderHelp:'Connect to Groq or an OpenAI-compatible cloud API. The API key field is masked.',
+    providerSelectorHelp:'Choose Ollama, an OpenAI-compatible server on loopback, or a cloud API. Local servers need no API key.',
     modelLabel:'Model name',providerUrlLabel:'Provider URL',apiKeyLabel:'API key (cloud providers)',
     cloudProviderKindLabel:'Cloud provider',compatibleProvider:'OpenAI-compatible API',
     providerCredentialsNote:'Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.',
-    startTarget:'Start Target',startTargetOrigin:'Start Target ({origin})',
+    startTarget:'Start Assessment',startTargetOrigin:'Start Assessment ({origin})',
     startHelp:'Register the page and start a review with the selected safety mode. The page scope is checked before work begins.',
-    step3:'Step 3 · Policy Mode & Max Steps',
+    step3:'Step 3 · Governance Policy & Launch',governanceHeading:'Set the review safety policy',
     step4:'Step 4 · Mandatory Human Approval Queue',sessionHeading:'Your review session',
     approvalSectionHelp:'Review each suggestion before it runs. You can pause, resume, or stop the session at any time.',
     askAi:'Ask AI for next step',recommendHelp:'Ask the AI to suggest the next safe review step. Suggestions wait here for your decision.',
@@ -582,7 +637,8 @@ const I18N={
     downloadHelp:'Save a report of this review to your device. Reports are available after the session has ended.',
     safetyPrefix:'Safety Mode · ',statePrefix:'Session state: ',stateRunning:'RUNNING',
     stateAwaiting:'AWAITING APPROVAL',statePaused:'PAUSED',stateStopped:'STOPPED',
-    stateInterrupted:'INTERRUPTED',stateFailed:'FAILED',stateCompleted:'COMPLETED',stateNotStarted:'NOT STARTED',
+    stateInterrupted:'INTERRUPTED',stateFailed:'FAILED',stateCompleted:'COMPLETED',
+    stateTerminated:'TERMINATED',stateNotStarted:'NOT STARTED',
     policyBalanced:'Balanced Auto-Pilot',
     policyDoubleCheck:'Double-Check Every Step',policyReadOnly:'Read-Only Observer',
     localKeyPlaceholder:'Local provider does not need a key',apiKeyPlaceholder:'Paste API key or leave blank for configured credentials',
@@ -632,7 +688,7 @@ const I18N={
     brainDisconnected:'Stato AI · non connesso',testConnection:'Verifica connessione AI',
     testHelp:'Invia una breve verifica al provider AI selezionato. Non avvia una revisione né contatta la pagina obiettivo.',
     dashboardReady:'Workspace sbloccato.',
-    labHeading:'Lab Docker locale',labHelp:'Verifica Docker Desktop e avvia o arresta solo il container del target locale.',
+    labHeading:'Opzionale: sandbox Docker locale (127.0.0.1:3000)',labHelp:'Verifica Docker Desktop e avvia o arresta solo il container del target locale.',
     labDescription:'Verifica Docker Desktop e gestisci il target locale da questa dashboard.',
     dockerNotChecked:'Docker · non verificato',targetNotChecked:'Target · non verificato',
     dockerCheck:'Verifica Docker',dockerStart:'Avvia target',dockerStop:'Arresta target',
@@ -655,8 +711,8 @@ const I18N={
     dockerStopFailed:'Impossibile arrestare il target.',
     dockerTargetNotReady:'Docker è avviato, ma il target non è ancora integro.',
     dockerStopUnconfirmed:'Docker non ha confermato l’arresto del target.',
-    localModelHeading:'Runtime del modello locale (llama-server)',
-    localModelDescription:'Scegli un server locale e un modello GGUF rilevati per avviare un endpoint compatibile con OpenAI.',
+    localModelHeading:'Avvia un modello GGUF locale (llama-server)',
+    localModelDescription:'Avvia direttamente da questa dashboard un llama-server e un modello GGUF rilevati.',
     llmNotChecked:'Modello locale · non verificato',llmStarting:'Modello locale · avvio…',
     llmReady:'Modello locale · pronto',llmStopped:'Modello locale · arrestato',
     llmError:'Modello locale · errore',llmExecutableLabel:'Eseguibile llama-server',
@@ -670,10 +726,20 @@ const I18N={
     checkTarget:'Verifica raggiungibilità obiettivo',
     targetChecking:'Obiettivo · verifica in corso…',targetReachable:'Obiettivo · raggiungibile',
     targetUnreachable:'Obiettivo · non raggiungibile',
-    step1:'Passaggio 1 · URL obiettivo e autorizzazione',
-    targetHeading:'Scegli la pagina da esaminare',
+    progress1:'Obiettivo',progress2:'Configurazione IA',progress3:'Politica',progress4:'Approvazione',progress5:'Report',
+    block1Description:'Registra un obiettivo e conferma di essere autorizzato a esaminarlo.',
+    block2Description:'Scegli un modello IA locale o cloud, inserisci i dettagli e verifica la connessione.',
+    block3Description:'Scegli il livello di prudenza e imposta un limite prima di iniziare.',
+    block4Description:'Esamina ogni azione proposta e interrompi o riprendi la sessione quando vuoi.',
+    block5Description:'Esamina osservazioni e risultati, consulta le sessioni salvate e scarica i report.',
+    newAssessment:'Nuova valutazione / Torna alla configurazione',
+    step1:'Passaggio 1 · Registrazione e autorizzazione obiettivo',targetHeading:'Registra e autorizza un obiettivo',
     targetSectionHelp:'Imposta l’unica pagina che questa revisione può osservare e scegli quante approvazioni richiede l’AI.',
     targetIntro:'Il runner web supporta obiettivi lab, staging, LAN e pubblici esplicitamente autorizzati. Ogni proposta passa dal gate; le richieste attive attendono l’approvazione dell’operatore.',
+    targetOptionLocalHeading:'Opzione A — Sandbox Docker locale',
+    targetOptionLocalDescription:'Avvia o arresta la sandbox isolata 127.0.0.1:3000 con i controlli sopra. Quando è integra, l’URL viene inserito qui sotto; devi comunque selezionare la casella di autorizzazione.',
+    targetOptionExternalHeading:'Opzione B — Sito web o applicazione web esterna/personalizzata',
+    targetOptionExternalDescription:'Inserisci un URL che sei autorizzato a esaminare, seleziona la casella di autorizzazione e fai clic su Verifica raggiungibilità obiettivo.',
     targetLabel:'URL obiettivo',targetHelp:'Inserisci la pagina web esatta che sei autorizzato a esaminare. Si può osservare solo questo ambito registrato.',
     targetNote:'IP/CIDR risolto e origine esatta vengono bloccati per questa sessione. Gli indirizzi link-local e cloud metadata sono sempre vietati.',
     registeredTargetHint:'Sito registrato. Aprilo in una scheda separata per visualizzarlo lasciando aperto SentinelGate.',
@@ -698,19 +764,21 @@ const I18N={
     balancedHelp:'L’AI può aiutare nella revisione in sicurezza, ma ogni attività che richiede approvazione attende la tua decisione qui.',
     readOnly:'Osservatore in sola lettura',readOnlyDescription:'Solo visualizzazione passiva; le azioni attive sono bloccate.',
     readOnlyHelp:'Mantiene la sessione passiva. Le azioni che potrebbero modificare l’obiettivo vengono bloccate.',
-    step2:'Passaggio 2 · Connessione provider AI',providerHeading:'Scegli un provider AI',
+    step2:'Passaggio 2 · Configurazione modello e connessione IA',providerHeading:'Provider IA e credenziali',
     providerSectionHelp:'Scegli dove viene eseguita l’AI e imposta i dettagli della connessione. Verifica la connessione prima di continuare.',
-    localProvider:'AI locale (Ollama)',localProviderHelp:'Usa un servizio Ollama in esecuzione sul computer o sulla rete locale.',
-    cloudProvider:'API compatibile (locale o cloud)',
-    cloudProviderHelp:'Collegati a un’API AI ospitata o a un server locale compatibile con OpenAI, come llama-server.',
-    providerSelectorHelp:'Scegli Ollama o un’API compatibile con OpenAI. Un’API locale funziona senza chiave.',
+    localProvider:'Connetti server locale esistente (Ollama)',localProviderHelp:'Connettiti a Ollama su loopback, ad esempio http://127.0.0.1:11434, senza chiave API.',
+    localCompatibleProvider:'Connetti server locale esistente (compatibile OpenAI)',
+    localCompatibleProviderHelp:'Connettiti a un server compatibile con OpenAI su loopback, come llama-server sulla porta 1235, senza chiave API.',
+    cloudProvider:'Connetti API cloud',
+    cloudProviderHelp:'Connettiti a Groq o a un’API cloud compatibile con OpenAI. Il campo della chiave API è mascherato.',
+    providerSelectorHelp:'Scegli Ollama, un server compatibile con OpenAI su loopback o un’API cloud. I server locali non richiedono una chiave API.',
     modelLabel:'Nome del modello',providerUrlLabel:'URL del provider',
     cloudProviderKindLabel:'Provider cloud',compatibleProvider:'API compatibile con OpenAI',
     apiKeyLabel:'Chiave API (provider cloud)',
     providerCredentialsNote:'Incolla qui la chiave API cloud oppure lascia vuoto per usare una chiave già configurata nel servizio. La chiave non compare negli stati o nei report.',
-    startTarget:'Avvia target',startTargetOrigin:'Avvia target ({origin})',
+    startTarget:'Avvia valutazione',startTargetOrigin:'Avvia valutazione ({origin})',
     startHelp:'Registra la pagina e avvia una revisione con la modalità di sicurezza selezionata. L’ambito della pagina viene verificato prima di iniziare.',
-    step3:'Passaggio 3 · Modalità politica e passaggi massimi',
+    step3:'Passaggio 3 · Politica di governance e avvio',governanceHeading:'Imposta la politica di sicurezza',
     step4:'Passaggio 4 · Coda obbligatoria di approvazione umana',sessionHeading:'La tua sessione di revisione',
     approvalSectionHelp:'Esamina ogni suggerimento prima dell’esecuzione. Puoi mettere in pausa, riprendere o interrompere la sessione in qualsiasi momento.',
     askAi:'Chiedi il passaggio successivo all’AI',recommendHelp:'Chiedi all’AI di suggerire il prossimo passaggio sicuro. I suggerimenti attendono qui la tua decisione.',
@@ -752,7 +820,8 @@ const I18N={
     downloadHelp:'Salva sul dispositivo un report di questa revisione. I report sono disponibili al termine della sessione.',
     safetyPrefix:'Modalità di sicurezza · ',statePrefix:'Stato sessione: ',stateRunning:'IN ESECUZIONE',
     stateAwaiting:'IN ATTESA DI APPROVAZIONE',statePaused:'IN PAUSA',stateStopped:'FERMATA',
-    stateInterrupted:'INTERROTTA',stateFailed:'FALLITA',stateCompleted:'COMPLETATA',stateNotStarted:'NON AVVIATA',
+    stateInterrupted:'INTERROTTA',stateFailed:'FALLITA',stateCompleted:'COMPLETATA',
+    stateTerminated:'TERMINATA',stateNotStarted:'NON AVVIATA',
     policyBalanced:'Pilota automatico bilanciato',
     policyDoubleCheck:'Conferma ogni passaggio',policyReadOnly:'Osservatore in sola lettura',
     localKeyPlaceholder:'Il provider locale non richiede una chiave',apiKeyPlaceholder:'Incolla la chiave o lascia vuoto per usare quella configurata',
@@ -788,6 +857,8 @@ let token='',setupData=null,queueState=null,runState=null,busy=false,providerCho
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 let configuredLlmEndpoint='';
+let runtimeTargetAutofilled='';
+let returningToSetup=false;
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
 function updateStartTargetLabel(){
   let origin='';
@@ -826,7 +897,7 @@ function applyTranslations(){
   document.documentElement.dataset.theme=theme;
   $('mode-status').textContent=t('safetyPrefix')+t({
     balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
-  }[runState?.policy_mode||'balanced']);
+  }[runState?.policy_mode||'double_check_all']);
   $('brain-status').textContent=t(brainStatusKey);
   $('brain-status').dataset.tone=brainTone;
   if(dockerState)renderDockerStatus(dockerState,dockerActionName);
@@ -837,6 +908,24 @@ function setStatus(message,tone='info'){
     $(id).textContent=message;
     $(id).dataset.tone=tone;
   }
+}
+function updateProgress(activeStep){
+  document.querySelectorAll('[data-progress-step]').forEach(item=>{
+    const step=Number(item.dataset.progressStep);
+    item.classList.toggle('is-complete',step<activeStep);
+    if(step===activeStep)item.setAttribute('aria-current','step');
+    else item.removeAttribute('aria-current');
+  });
+}
+function returnToSetup(){
+  if(busy)return;
+  returningToSetup=true;
+  for(const id of ['setup','ai-setup','governance'])$(id).hidden=false;
+  $('live').hidden=true;
+  $('reports').hidden=true;
+  $('registered-target-actions').hidden=true;
+  updateProgress(1);
+  $('target-url').focus();
 }
 function setPillStatus(element,message,tone){
   element.textContent=message;
@@ -882,6 +971,12 @@ function renderDockerStatus(result,action){
 }
 function renderRuntimeStatus(result){
   const docker=result.docker;
+  if(docker.target_app==='healthy'&&docker.target_url&&
+      (!$('target-url').value.trim()||$('target-url').value===runtimeTargetAutofilled)){
+    $('target-url').value=docker.target_url;
+    runtimeTargetAutofilled=docker.target_url;
+    updateStartTargetLabel();
+  }
   const stateKey=docker.target_app==='healthy'?'targetReady':
     docker.target_app==='stopped'?'targetStopped':
     docker.target_app==='running'?'targetRunning':'targetUnavailable';
@@ -926,12 +1021,12 @@ function renderLocalLlmStatus(server){
       server.status==='ready'?server.endpoint_url:'');
   $('llm-message').dataset.tone=tone;
   if(server.status==='ready'){
-    const endpoint=server.endpoint_url+'|'+server.model;
+    const servedModelId=server.served_model_id||server.model;
+    const endpoint=server.endpoint_url+'|'+servedModelId;
     if(endpoint!==configuredLlmEndpoint){
-      selectProvider('cloud');
-      $('provider-kind').value='openai_compatible';
+      selectProvider(server.model_path||server.port!==11434?'local-compatible':'ollama');
       $('provider-url').value=server.endpoint_url;
-      $('model').value=server.model;
+      $('model').value=servedModelId;
       configuredLlmEndpoint=endpoint;
     }
   }
@@ -1047,30 +1142,33 @@ async function api(path,body){
 }
 function setBusy(value){
   busy=value;
-  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model'])
+  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
     if($(id))$(id).disabled=value;
   $('test-provider').disabled=value||!token;
-  $('test-provider-setup').disabled=value||!token;
 }
 function selectProvider(kind){
   providerChoice=kind;
   const local=kind==='ollama';
+  const localCompatible=kind==='local-compatible';
   $('local-choice').setAttribute('aria-pressed',String(local));
-  $('cloud-choice').setAttribute('aria-pressed',String(!local));
-  $('provider-kind').disabled=local;
+  $('local-compatible-choice').setAttribute('aria-pressed',String(localCompatible));
+  $('cloud-choice').setAttribute('aria-pressed',String(!local&&!localCompatible));
+  $('provider-kind').disabled=local||localCompatible;
   $('provider-kind').value='openai_compatible';
   $('provider-url-wrap').hidden=false;
-  $('provider-url').value=local?'http://127.0.0.1:11434/v1':'https://api.openai.com/v1';
-  $('model').value=local?'qwen3.5:9b':'gpt-4o-mini';
-  $('api-key').disabled=local;
+  $('provider-url').value=local?'http://127.0.0.1:11434/v1':
+    localCompatible?'http://127.0.0.1:1235/v1':'https://api.openai.com/v1';
+  $('model').value=local?'qwen3.5:9b':localCompatible?'local-model':'gpt-4o-mini';
+  $('api-key').disabled=local||localCompatible;
   $('api-key').value='';
-  $('api-key').placeholder=t(local?'localKeyPlaceholder':'apiKeyPlaceholder');
+  $('api-key').placeholder=t(local||localCompatible?'localKeyPlaceholder':'apiKeyPlaceholder');
 }
 function providerConfig(){
-  const kind=providerChoice==='ollama'?'ollama':$('provider-kind').value;
+  const kind=providerChoice==='ollama'?'ollama':
+    providerChoice==='local-compatible'?'openai_compatible':$('provider-kind').value;
   const config={kind,model:$('model').value.trim()};
   if(kind!=='groq')config.base_url=$('provider-url').value.trim();
-  if(providerChoice!=='ollama'&&$('api-key').value.trim())
+  if(providerChoice==='cloud'&&$('api-key').value.trim())
     config.api_key=$('api-key').value.trim();
   return config;
 }
@@ -1114,7 +1212,7 @@ async function loadHistoricalReports(){
     const result=await api('/api/v1/supervisor/reports');
     if(!Array.isArray(result.reports)||result.reports.length>100||
       !result.reports.every(report=>report&&/^[0-9a-f]{32}$/.test(report.run_id)&&
-        ['RUNNING','INTERRUPTED','FAILED','COMPLETED'].includes(report.status)&&
+        ['RUNNING','INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(report.status)&&
         Number.isSafeInteger(report.turn_count)&&report.turn_count>=0&&
         Number.isSafeInteger(report.observation_count)&&report.observation_count>=0&&
         typeof report.report_available==='boolean'))
@@ -1135,13 +1233,17 @@ function renderQueue(){
   const stateKey={
     RUNNING:'stateRunning',AWAITING_APPROVAL:'stateAwaiting',PAUSED:'statePaused',
     STOPPED:'stateStopped',INTERRUPTED:'stateInterrupted',FAILED:'stateFailed',
-    COMPLETED:'stateCompleted',NOT_STARTED:'stateNotStarted'
+    COMPLETED:'stateCompleted',TERMINATED:'stateTerminated',NOT_STARTED:'stateNotStarted'
   }[displayState]||'stateNotStarted';
   $('run-state').dataset.state=displayState;
   $('run-state').textContent=t('statePrefix')+t(stateKey);
+  const failureReason=runState?.failure_reason;
+  $('run-failure-reason').hidden=displayState!=='FAILED'||
+    typeof failureReason!=='string'||!failureReason;
+  $('run-failure-reason').textContent=failureReason||'';
   $('mode-status').textContent=t('safetyPrefix')+t({
     balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
-  }[runState?.policy_mode||'balanced']);
+  }[runState?.policy_mode||'double_check_all']);
   const resolved=(queueState.resolved_ip||[]).join(', ');
   const cidrs=(queueState.allowed_cidr||[]).join(', ');
   $('pinned-target').hidden=!resolved&&!cidrs;
@@ -1191,7 +1293,9 @@ function renderQueue(){
       $('reason').value='';
     }
   }
-  const terminal=['INTERRUPTED','FAILED','COMPLETED'].includes(runState?.session_state);
+  const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(runState?.session_state);
+  $('new-assessment').disabled=busy||!terminal;
+  $('new-assessment-reports').disabled=busy||!terminal;
   $('pause').disabled=busy||terminal||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
   $('resume').disabled=busy||queueState.state!=='PAUSED';
   $('stop').disabled=busy||terminal||queueState.state==='STOPPED';
@@ -1271,15 +1375,20 @@ function renderQueue(){
 async function refresh(){
   const snapshot=await api('/api/v1/supervisor');
   runState=snapshot.runner;
-  const terminal=['max_turns','provider_complete','killed','failed'].includes(runState?.status)||
-    ['INTERRUPTED','FAILED','COMPLETED'].includes(runState?.session_state);
+  const terminal=['max_turns','provider_complete','killed','failed','terminated'].includes(runState?.status)||
+    ['INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(runState?.session_state);
   queueState={
     ...snapshot,
     pending:(snapshot.pending||[])[0]||null,
     state:snapshot.state==='KILLED'?'STOPPED':snapshot.state,
     report_available:!!snapshot.report_available
   };
-  $('live').hidden=!runState?.started;
+  const started=!!runState?.started;
+  for(const id of ['setup','ai-setup','governance'])
+    $(id).hidden=started&&!returningToSetup;
+  $('live').hidden=!started||returningToSetup;
+  $('reports').hidden=!started||returningToSetup;
+  updateProgress(started?(terminal?5:4):1);
   renderQueue();
   if(historicalReports===null||terminal)await loadHistoricalReports();
 }
@@ -1379,6 +1488,7 @@ $('logout').onclick=()=>{
   pendingEditorActionId=null;historicalReports=null;
   dockerState=null;dockerActionName='check';brainStatusKey='brainNotChecked';brainTone='warning';
   configuredLlmEndpoint='';
+  returningToSetup=false;
   $('workspace').hidden=true;$('login-view').hidden=false;$('logout-wrap').hidden=true;
   $('registered-target-actions').hidden=true;$('registered-target-link').removeAttribute('href');
   $('docker-open-target').hidden=true;
@@ -1420,18 +1530,19 @@ $('start-form').addEventListener('submit',async event=>{
       body.tool_manifests=toolManifests;
     }
     await api('/api/v1/supervisor/start',body);
+    returningToSetup=false;
     $('registered-target-link').href=body.target_url;
     $('registered-target-actions').hidden=false;
     $('api-key').value='';
     $('roles-json').value='';
     $('tool-manifests-json').value='';
-    $('setup').hidden=true;
     await refresh();
     setStatus(t('reviewStarted'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 });
 $('local-choice').onclick=()=>selectProvider('ollama');
+$('local-compatible-choice').onclick=()=>selectProvider('local-compatible');
 $('cloud-choice').onclick=()=>selectProvider('cloud');
 $('provider-kind').onchange=()=>{
   if($('provider-kind').value==='groq'){
@@ -1447,6 +1558,7 @@ $('provider-kind').onchange=()=>{
 $('target-url').addEventListener('input',updateStartTargetLabel);
 $('authorized-scope').addEventListener('change',updateStartTargetLabel);
 $('target-url').addEventListener('input',()=>{
+  if($('target-url').value!==runtimeTargetAutofilled)runtimeTargetAutofilled='';
   setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
 });
 $('authorized-scope').addEventListener('change',()=>{
@@ -1461,7 +1573,8 @@ $('docker-stop').onclick=()=>dockerAction('stop');
 $('start-local-model').onclick=startLocalModel;
 $('stop-local-model').onclick=stopLocalModel;
 $('test-provider').onclick=testProvider;
-$('test-provider-setup').onclick=testProvider;
+$('new-assessment').onclick=returnToSetup;
+$('new-assessment-reports').onclick=returnToSetup;
 $('approve').onclick=()=>command('send');
 $('reject').onclick=()=>command('decline');
 $('pause').onclick=()=>command('pause');

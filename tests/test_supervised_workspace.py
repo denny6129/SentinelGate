@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -188,6 +189,16 @@ def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
     assert "stateCompleted:'COMPLETED'" in source
     assert "exact origin · HEAD only" not in source
     assert "Custom request headers are not supported." not in source
+    header = source.split("</header>", 1)[0]
+    assert 'id="docker-start"' not in header
+    assert 'id="test-provider"' not in header
+    assert all(
+        f'id="{block_id}" class="workflow-block"' in source
+        for block_id in ("setup", "ai-setup", "governance", "live", "reports")
+    )
+    assert 'id="run-failure-reason"' in source
+    assert 'id="new-assessment"' in source
+    assert 'id="new-assessment-reports"' in source
 
 
 def test_supervisor_report_catalog_survives_workspace_remount(tmp_path):
@@ -314,16 +325,27 @@ def test_runtime_docker_runs_only_local_target_commands(tmp_path, monkeypatch):
     from sentinelgate import supervised_workspace as workspace
 
     app, broker = _runtime_test_app(tmp_path)
-    monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
-        "engine_ok": True,
+    monkeypatch.setattr(workspace, "_runtime_docker_status", lambda: {
+        "available": True,
+        "target_app": "healthy",
+        "target_url": "http://127.0.0.1:3000",
         "engine_version": "fixture",
-        "target_state": "running",
-        "target_health": "healthy",
         "code": "TARGET_READY",
         "message": "Docker and the target are ready.",
     })
     monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: ([], []))
-    run = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
+    listing_count = 0
+
+    def run(command, **kwargs):
+        nonlocal listing_count
+        if command[1:3] == ["ps", "-a"]:
+            listing_count += 1
+            output = "" if listing_count == 1 else "sentinelgate-host-target running\n"
+        else:
+            output = ""
+        return Mock(returncode=0, stdout=output, stderr="")
+
+    run = Mock(side_effect=run)
     monkeypatch.setattr(workspace.subprocess, "run", run)
     headers = {
         "X-SG-Operator-Token": broker.token,
@@ -338,16 +360,197 @@ def test_runtime_docker_runs_only_local_target_commands(tmp_path, monkeypatch):
         )
     assert started.status_code == stopped.status_code == 200
     assert started.json()["docker"]["target_app"] == "healthy"
+    assert started.json()["docker"]["target_url"] == "http://127.0.0.1:3000"
     assert [entry.args[0] for entry in run.call_args_list] == [
-        ["docker", "compose", "up", "-d", "target-app"],
+        ["docker", "compose", "stop", "target-app"],
+        [
+            "docker", "ps", "-a", "--filter", "name=sentinelgate-host-target",
+            "--format", "{{.Names}} {{.State}}",
+        ],
+        [
+            "docker", "run", "-d", "--name", "sentinelgate-host-target",
+            "-p", "127.0.0.1:3000:3000", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true",
+            "bkimminich/juice-shop@sha256:877fc77b12d72b42e486eb09b6b1711cc56514306d92006b284e7e7cf076a809",
+        ],
+        [
+            "docker", "ps", "-a", "--filter", "name=sentinelgate-host-target",
+            "--format", "{{.Names}} {{.State}}",
+        ],
+        ["docker", "rm", "-f", "sentinelgate-host-target"],
         ["docker", "compose", "stop", "target-app"],
     ]
     for entry in run.call_args_list:
         assert entry.kwargs["stdin"] is subprocess.DEVNULL
         assert entry.kwargs["capture_output"] is True
         assert entry.kwargs["text"] is True
-        assert entry.kwargs["timeout"] == 60
         assert entry.kwargs["shell"] is False
+        assert entry.kwargs["timeout"] == (
+            300 if entry.args[0][1:2] == ["run"] else 60
+        )
+
+
+@pytest.mark.parametrize(
+    ("healthy_port", "healthy_path", "response_body", "expected_model"),
+    [
+        (1235, "/health", b"OK", "local-model"),
+        (11434, "/v1/models", b'{"data":[{"id":"qwen3.5:9b"}]}', "qwen3.5:9b"),
+    ],
+)
+def test_runtime_detects_external_local_llm_server(
+    tmp_path, monkeypatch, healthy_port, healthy_path, response_body, expected_model
+):
+    from sentinelgate import supervised_workspace as workspace
+
+    app, broker = _runtime_test_app(tmp_path)
+    monkeypatch.setattr(workspace, "_runtime_docker_status", lambda: {
+        "available": False,
+        "target_app": "unavailable",
+        "target_url": "http://127.0.0.1:3000",
+        "engine_version": None,
+        "code": "DOCKER_ENGINE_UNAVAILABLE",
+        "message": "Docker Desktop is unavailable.",
+    })
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: ([], []))
+
+    class Response:
+        status = 200
+
+        def read(self, limit):
+            return response_body
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            self.port = port
+            self.path = None
+
+        def request(self, method, path):
+            self.path = path
+
+        def getresponse(self):
+            if self.port == healthy_port and self.path == healthy_path:
+                return Response()
+            raise ConnectionRefusedError()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(workspace.http.client, "HTTPConnection", Connection)
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        response = client.get("/api/v1/runtime/status", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["llm_server"] == {
+        "status": "ready",
+        "pid": None,
+        "port": healthy_port,
+        "model_path": None,
+        "model": expected_model,
+        "served_model_id": (
+            expected_model if healthy_path == "/v1/models" else None
+        ),
+        "endpoint_url": f"http://127.0.0.1:{healthy_port}/v1",
+        "error": None,
+    }
+
+
+def test_local_llm_discovery_filters_windows_non_executables(tmp_path, monkeypatch):
+    from sentinelgate import supervised_workspace as workspace
+
+    executable_dir = tmp_path / "bin"
+    model_dir = tmp_path / "models"
+    executable_dir.mkdir()
+    model_dir.mkdir()
+    expected = executable_dir / "llama-server.exe"
+    for path in (
+        expected,
+        executable_dir / "llama-server-impl.dll",
+        executable_dir / "llama-server-not-an-exe.txt",
+    ):
+        path.write_bytes(b"fixture")
+    monkeypatch.setattr(workspace, "_LOCAL_LLM_EXECUTABLE_DIRS", (executable_dir,))
+    monkeypatch.setattr(workspace, "_LOCAL_LLM_MODEL_DIRS", (model_dir,))
+    monkeypatch.setattr(workspace.shutil, "which", lambda _: None)
+    monkeypatch.setenv("PATH", "")
+
+    executables, models = workspace._discover_local_llm_files(windows=True)
+
+    assert executables == [str(expected.resolve())]
+    assert models == []
+    assert not workspace._is_local_llm_executable(
+        executable_dir / "llama-server-impl.dll", windows=True
+    )
+    assert not workspace._is_local_llm_executable(
+        executable_dir / "llama-server-not-an-exe.txt", windows=True
+    )
+
+
+def test_supervisor_failure_reason_is_redacted_from_session_snapshot(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from sentinelgate import supervised_workspace as workspace
+    app, broker = _runtime_test_app(tmp_path)
+    profile = load_target_profile(
+        Path(__file__).resolve().parents[1]
+        / "docs/examples/supervised/profile.json"
+    )
+    monkeypatch.setattr(
+        workspace,
+        "_browser_supervisor_profile",
+        lambda _: (profile, profile.base_url + "/"),
+    )
+    class FakeProvider:
+        max_output_tokens = 0
+        client = None
+
+        def model_identity(self):
+            return "fixture"
+
+    monkeypatch.setattr(
+        workspace, "build_configured_provider", lambda *a, **k: FakeProvider()
+    )
+
+    class FailingRunner:
+        def __init__(self, *args, **kwargs):
+            self.status = "running"
+            self.turns = []
+
+        def run(self):
+            raise RuntimeError("credential=must-not-be-returned")
+
+    monkeypatch.setattr(
+        "sentinelgate.autonomous_runner.SupervisedAssessmentRunner", FailingRunner
+    )
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    body = {
+        "target_url": profile.base_url + "/",
+        "authorized_scope": True,
+        "policy_mode": "double_check_all",
+        "provider": {"kind": "mock"},
+        "max_steps": 1,
+    }
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        started = client.post("/api/v1/supervisor/start", json=body, headers=headers)
+        assert started.status_code == 200
+        for _ in range(100):
+            snapshot = client.get("/api/v1/supervisor", headers=headers).json()
+            if snapshot["runner"]["session_state"] == "FAILED":
+                break
+            time.sleep(0.01)
+
+    runner_state = snapshot["runner"]
+    assert runner_state["failure_reason"] == (
+        "Assessment stopped because of RuntimeError."
+    )
+    assert "must-not-be-returned" not in runner_state["failure_reason"]
 
 
 def test_runtime_docker_reports_unavailable_engine(tmp_path, monkeypatch):
@@ -383,6 +586,70 @@ def test_runtime_docker_reports_unavailable_engine(tmp_path, monkeypatch):
     assert "Cannot connect" in response.json()["docker"]["diagnostic"]
 
 
+@pytest.mark.parametrize(
+    ("host_ip", "expected_state"),
+    [("127.0.0.1", "healthy"), ("0.0.0.0", "stopped")],
+)
+def test_runtime_status_checks_compose_target_loopback_publish(
+    monkeypatch, host_ip, expected_state
+):
+    import subprocess
+
+    from sentinelgate import supervised_workspace as workspace
+
+    monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
+        "engine_ok": True,
+        "engine_version": "fixture",
+        "target_state": "stopped",
+        "target_health": "unknown",
+        "code": "TARGET_STOPPED",
+        "message": "Docker is ready. The target is stopped.",
+    })
+
+    def run(*arguments, timeout):
+        if arguments[:2] == ("ps", "-a"):
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+        if arguments[:3] == ("compose", "ps", "-a"):
+            return subprocess.CompletedProcess(arguments, 0, "a" * 64, "")
+        details = (
+            '{"Status":"running","Health":{"Status":"healthy"}}|'
+            f'[{{"HostIp":"{host_ip}","HostPort":"3000"}}]'
+        )
+        return subprocess.CompletedProcess(arguments, 0, details, "")
+
+    monkeypatch.setattr(workspace, "_run_docker_command", run)
+    result = workspace._runtime_docker_status()
+    assert result["target_app"] == expected_state
+    assert result["target_url"] == "http://127.0.0.1:3000"
+
+
+@pytest.mark.parametrize(
+    ("reachable", "expected_state"),
+    [(True, "healthy"), (False, "running")],
+)
+def test_runtime_status_probes_running_target_without_healthcheck(
+    monkeypatch, reachable, expected_state
+):
+    import subprocess
+
+    from sentinelgate import supervised_workspace as workspace
+
+    monkeypatch.setattr(
+        workspace,
+        "_run_docker_command",
+        lambda *arguments, timeout: subprocess.CompletedProcess(
+            arguments,
+            0,
+            '{"Status":"running"}|[{"HostIp":"127.0.0.1","HostPort":"3000"}]',
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        workspace, "_runtime_target_is_healthy", lambda: reachable
+    )
+    assert workspace._runtime_container_status("fixture") == expected_state
+
+
 def test_runtime_llm_validates_paths_starts_loopback_and_stops(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -391,10 +658,13 @@ def test_runtime_llm_validates_paths_starts_loopback_and_stops(tmp_path, monkeyp
 
     app, broker = _runtime_test_app(tmp_path)
     executable = tmp_path / "llama-server-cuda.exe"
+    dll_executable = tmp_path / "llama-server-impl.dll"
     invalid_executable = tmp_path / "model-runner.exe"
     model = tmp_path / "sample-model.gguf"
     invalid_model = tmp_path / "sample-model.bin"
-    for path in (executable, invalid_executable, model, invalid_model):
+    for path in (
+        executable, dll_executable, invalid_executable, model, invalid_model
+    ):
         path.write_bytes(b"fixture")
     monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
         "engine_ok": False,
@@ -430,12 +700,18 @@ def test_runtime_llm_validates_paths_starts_loopback_and_stops(tmp_path, monkeyp
             json=dict(body, executable_path=str(invalid_executable)),
             headers=headers,
         )
+        dll_file = client.post(
+            "/api/v1/runtime/llm/start",
+            json=dict(body, executable_path=str(dll_executable)),
+            headers=headers,
+        )
         wrong_model = client.post(
             "/api/v1/runtime/llm/start",
             json=dict(body, model_path=str(invalid_model)),
             headers=headers,
         )
         assert wrong_executable.status_code == 400
+        assert dll_file.status_code == 400
         assert wrong_model.status_code == 400
         assert popen.call_count == 0
         started = client.post("/api/v1/runtime/llm/start", json=body, headers=headers)
