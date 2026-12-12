@@ -677,18 +677,6 @@ class VerificationGatePipeline:
             elif not is_passive_recon:
                 decision = GateDecision.REQUIRE_APPROVAL
 
-            # Server-side human authorization is mandatory for every permitted
-            # HTTP request. Policy modes may add stricter controls, but they
-            # cannot turn an otherwise valid HTTP action into AUTO_APPROVE.
-            if (
-                verdict.approved
-                and getattr(proposal, "execution_kind", "http") == "http"
-            ):
-                decision = GateDecision.REQUIRE_APPROVAL
-                decision_reason = (
-                    "Permitted HTTP request requires explicit human approval."
-                )
-
             # A sustained 4xx/5xx streak is a loop-circuit-breaker signal:
             # preserve the gate pass, but pause for supervisor review.
             recent_statuses = [

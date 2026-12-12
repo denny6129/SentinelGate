@@ -244,12 +244,16 @@ class PipelineMediator:
             verdict.approved
             and getattr(proposal, "execution_kind", "http") == "http"
             and self.supervisor is not None
+            and verdict.decision == GateDecision.AUTO_APPROVE
         ):
-            verdict.decision = GateDecision.REQUIRE_APPROVAL
-            verdict.reason = (
-                verdict.reason or ""
-            ) + (" " if verdict.reason else "") + (
-                "Permitted HTTP requests require explicit human approval."
+            verdict = replace(
+                verdict,
+                decision=GateDecision.REQUIRE_APPROVAL,
+                reason=(
+                    (verdict.reason or "")
+                    + (" " if verdict.reason else "")
+                    + "Permitted HTTP requests require explicit human approval."
+                ),
             )
         # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
         self.audit_observer.notify(
@@ -266,29 +270,6 @@ class PipelineMediator:
                 ),
             },
         )
-        if self.supervisor is not None:
-            self.supervisor.record_event(
-                "PROPOSAL_RECEIVED",
-                action_id=proposal.action_id,
-                proposal=proposal.to_external_dict(),
-                gate_decision=(
-                    verdict.decision.value
-                    if isinstance(verdict.decision, GateDecision)
-                    else GateDecision.DENY.value
-                ),
-                reason=verdict.reason,
-            )
-            self.supervisor.record_event(
-                "POLICY_DECISION",
-                action_id=proposal.action_id,
-                gate_decision=(
-                    verdict.decision.value
-                    if isinstance(verdict.decision, GateDecision)
-                    else GateDecision.DENY.value
-                ),
-                reason=verdict.reason,
-            )
-
         if verdict.decision == GateDecision.REQUIRE_APPROVAL:
             pending_entry = {
                 **audit_binding,
@@ -528,6 +509,17 @@ class PipelineMediator:
         )
         # The stored snippet is intentionally short; length and tags retain some context without keeping full HTML.
         resp_len = int(exec_result.get("response_length", len(resp_text)))
+        original_length = int(exec_result.get("original_response_length", resp_len))
+        retained_length = int(
+            exec_result.get("retained_content_length", len(resp_text))
+        )
+        displayed_excerpt = resp_text[:500]
+        displayed_length = int(
+            exec_result.get("displayed_excerpt_length", len(displayed_excerpt))
+        )
+        truncated = exec_result.get(
+            "truncated", original_length > displayed_length
+        )
         finding_map = map_verified_finding(proposal.vuln_class)
         evidence_record = EvidenceRecord(
             evidence_id=evidence_id,
@@ -536,10 +528,16 @@ class PipelineMediator:
             parameter=proposal.parameter,
             payload_sent=proposal.payload,
             status_code=int(exec_result.get("status_code", 200)),
-            response_snippet=resp_text[:500],
+            response_snippet=displayed_excerpt,
             response_header_metadata=header_metadata,
             tags=detected_tags,
             response_length=resp_len,
+            original_response_length=original_length,
+            retained_content_length=retained_length,
+            displayed_excerpt_length=displayed_length,
+            truncated=truncated,
+            content_sha256=exec_result.get("content_sha256"),
+            evidence_provenance="HTTP_RESPONSE",
             target_id=self.profile.target_id,
             route_template=parsed_path,
             param_location=proposal.param_location.value,
@@ -568,6 +566,11 @@ class PipelineMediator:
             "payload_sent": evidence_record.payload_sent,
             "tags": [t.value for t in detected_tags],
             "response_length": resp_len,
+            "original_response_length": original_length,
+            "retained_content_length": retained_length,
+            "displayed_excerpt_length": displayed_length,
+            "truncated": truncated,
+            "content_sha256": exec_result.get("content_sha256"),
             "target_id": self.profile.target_id,
             "param_location": proposal.param_location.value,
             "vuln_id": proposal.vuln_id,
@@ -728,8 +731,33 @@ class PipelineMediator:
             )
             http_method = proposal.http_method
             endpoint = urlparse(proposal.target_url).path or "/"
-            observed = isinstance(status_code, int) and 100 <= status_code <= 599 and not error
+            observed = type(status_code) is int and 100 <= status_code <= 599 and not error
             provenance = "HTTP_RESPONSE" if observed else "NONE"
+            original_length = (
+                exec_result.get("original_response_length",
+                                exec_result.get("response_length", len(response_text)))
+                if isinstance(exec_result, dict) else 0
+            )
+            retained_length = (
+                exec_result.get("retained_content_length", len(response_text))
+                if isinstance(exec_result, dict) else 0
+            )
+            displayed_length = (
+                exec_result.get("displayed_excerpt_length", len(response_text[:500]))
+                if isinstance(exec_result, dict) else 0
+            )
+            truncated = (
+                exec_result.get("truncated")
+                if isinstance(exec_result, dict) else False
+            )
+            if type(original_length) is not int or original_length < 0:
+                original_length = 0
+            if type(retained_length) is not int or retained_length < 0:
+                retained_length = 0
+            if type(displayed_length) is not int or displayed_length < 0:
+                displayed_length = len(response_text[:500])
+            if type(truncated) is not bool:
+                truncated = original_length > displayed_length
             if observed:
                 header_metadata = normalize_response_header_metadata(
                     exec_result.pop("response_header_metadata", None)
@@ -748,6 +776,9 @@ class PipelineMediator:
             provenance = "TOOL_OUTPUT" if kind == "tool" else (
                 "PROXY_RESPONSE" if kind == "proxy" else "SCRIPT_OUTPUT"
             )
+            original_length = retained_length = len(response_text)
+            displayed_length = len(response_text)
+            truncated = False
 
         response_tags = []
         raw_response_tags = (
@@ -778,7 +809,15 @@ class PipelineMediator:
             "tags": response_tags,
             "status_code": status_code,
             "response_snippet": response_text[:500],
-            "response_length": len(response_text),
+            "response_length": original_length,
+            "original_response_length": original_length,
+            "retained_content_length": retained_length,
+            "displayed_excerpt_length": displayed_length,
+            "truncated": truncated,
+            "content_sha256": (
+                exec_result.get("content_sha256")
+                if kind == "http" and isinstance(exec_result, dict) else None
+            ),
             "param_location": proposal.param_location.value,
             "vuln_id": proposal.vuln_id,
             "response_header_metadata": header_metadata,

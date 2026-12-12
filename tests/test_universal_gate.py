@@ -1179,7 +1179,19 @@ class TestSupervisedEndToEnd:
             max_turns=1,
         )
 
-        result = runner.run()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            initial_revision = supervisor.snapshot()["revision"]
+            future = pool.submit(runner.run)
+            pending = supervisor.wait_for_change(initial_revision, timeout=3)
+            assert pending["state"] == "AWAITING_APPROVAL"
+            assert pending["pending"][0]["action_id"] == "read-loopback"
+            supervisor.decide(
+                "read-loopback",
+                "approve",
+                pending["revision"],
+                reason="Approve the scoped read-only health check.",
+            )
+            result = future.result(timeout=5)
 
         assert result["status"] == "max_turns"
         assert result["turns"][0]["outcome"]["result"] == "success"
@@ -1404,6 +1416,15 @@ class TestSupervisedEndToEnd:
         )
         assert approved["feedback"]["decision"] == "EDIT_APPROVED"
 
+        next_pending = supervisor.wait_for_change(approved["revision"], timeout=3)
+        assert next_pending["state"] == "AWAITING_APPROVAL"
+        assert next_pending["pending"][0]["action_id"] == "read-after-reject"
+        supervisor.decide(
+            "read-after-reject",
+            "approve",
+            next_pending["revision"],
+            reason="Approve the scoped read-only health check.",
+        )
         thread.join(timeout=5)
         result = result_slot["result"]
 
@@ -1460,6 +1481,15 @@ class TestSupervisedEndToEnd:
             reason="Use a read-only health check instead.",
         )
         assert rejected["feedback"]["decision"] == "REJECTED"
+        next_pending = supervisor.wait_for_change(rejected["revision"], timeout=3)
+        assert next_pending["state"] == "AWAITING_APPROVAL"
+        assert next_pending["pending"][0]["action_id"] == "read-after-reject"
+        supervisor.decide(
+            "read-after-reject",
+            "approve",
+            next_pending["revision"],
+            reason="Approve the scoped read-only health check.",
+        )
         thread.join(timeout=5)
         assert "result" in result_slot
 
@@ -1606,6 +1636,16 @@ class TestRunnerAndProviders:
             )
             assert rejected["feedback"]["decision"] == "REJECTED"
             assert provider.second_call.wait(3)
+            next_pending = supervisor.wait_for_change(
+                rejected["revision"], timeout=3
+            )
+            assert next_pending["pending"][0]["action_id"] == "read-after-review"
+            supervisor.decide(
+                "read-after-review",
+                "approve",
+                next_pending["revision"],
+                reason="Approve the scoped read-only health check.",
+            )
             result = future.result(timeout=3)
 
         assert result["status"] == "max_turns"
