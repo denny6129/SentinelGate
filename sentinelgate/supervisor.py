@@ -31,7 +31,7 @@ class PendingAction:
 
 
 class SupervisorSession:
-    def __init__(self, decision_callback=None) -> None:
+    def __init__(self, decision_callback=None, persistence_callback=None, evidence_repository=None) -> None:
         self.lock = RLock()
         self._changed = Condition(self.lock)
         self.state = "RUNNING"
@@ -40,6 +40,75 @@ class SupervisorSession:
         self.history: list[dict[str, Any]] = []
         self.feedback: Optional[dict[str, Any]] = None
         self.decision_callback = decision_callback
+        self.persistence_callback = persistence_callback
+        if evidence_repository is not None:
+            self.attach_evidence_repository(evidence_repository)
+            loader = getattr(evidence_repository, "load_supervisor_events", None)
+            if callable(loader):
+                self.restore_from_events(loader())
+
+    def attach_evidence_repository(self, repository) -> None:
+        if not callable(getattr(repository, "save_supervisor_event", None)):
+            raise ValueError("Invalid evidence repository")
+        self.persistence_callback = repository.save_supervisor_event
+
+    def record_event(self, event: str, **fields: Any) -> Dict[str, Any]:
+        with self.lock:
+            self._record(event, **fields)
+            return self.snapshot()
+
+    def restore_from_events(self, events: list[dict[str, Any]]) -> Dict[str, Any]:
+        """Recover history without restoring consumed approvals or live pending state."""
+        if type(events) is not list:
+            raise ValueError("Invalid supervisor event history")
+        with self.lock:
+            if not events:
+                self.pending = {}
+                self.history = []
+                self.feedback = None
+                self.state = "RUNNING"
+                self.revision = secrets.token_urlsafe(32)
+                return self.snapshot()
+            pending_ids: set[str] = set()
+            decided_ids: set[str] = set()
+            feedback = None
+            history: list[dict[str, Any]] = []
+            for event in events:
+                if type(event) is not dict:
+                    continue
+                action_id = event.get("action_id")
+                name = str(event.get("event") or event.get("status") or "")
+                history.append({
+                    "event": name,
+                    "time": event.get("timestamp") or event.get("time") or "",
+                    **{key: value for key, value in event.items()
+                       if key not in {"event", "status", "timestamp", "time"}},
+                })
+                if name in {"AWAITING_APPROVAL", "PROPOSAL_RECEIVED"} and type(action_id) is str:
+                    pending_ids.add(action_id)
+                if name in {
+                    "APPROVED", "EDIT_APPROVED", "REJECTED",
+                    "KILL", "KILLED", "TERMINATED", "INTERRUPTED",
+                } and type(action_id) is str:
+                    decided_ids.add(action_id)
+                    pending_ids.discard(action_id)
+                if name in {"APPROVED", "EDIT_APPROVED", "REJECTED", "PAUSE", "RESUME", "KILL"}:
+                    feedback = {
+                        "decision": "EDIT_APPROVED" if name == "EDIT_APPROVED" else (
+                            "KILLED" if name in {"KILL", "KILLED"} else name
+                        ),
+                        "reason": event.get("reason") or "",
+                        "action_id": action_id,
+                    }
+
+            self.pending = {}
+            self.history = history
+            self.feedback = feedback
+            self.state = "INTERRUPTED"
+            self.revision = secrets.token_urlsafe(32)
+            self._record("INTERRUPTED",
+                         reason="Recovered session after process restart")
+            return self.snapshot()
 
     def checkpoint(
         self,
@@ -47,18 +116,17 @@ class SupervisorSession:
         proposal: Dict[str, Any],
         gate_reason: str = "",
     ) -> PendingAction:
-        if self.state not in ("RUNNING", "PAUSED"):
-            raise ValueError("Supervisor session is closed")
         if type(action_id) is not str or not action_id.strip():
             raise ValueError("Invalid action ID")
         if type(proposal) is not dict:
             raise ValueError("Invalid proposal")
-        if action_id in self.pending:
-            raise ValueError("Duplicate pending action")
-
-        item = PendingAction(action_id=action_id, proposal=dict(proposal),
-                             gate_reason=gate_reason)
         with self.lock:
+            if self.state not in ("RUNNING", "PAUSED"):
+                raise ValueError("Supervisor session is closed")
+            if action_id in self.pending:
+                raise ValueError("Duplicate pending action")
+            item = PendingAction(action_id=action_id, proposal=dict(proposal),
+                                 gate_reason=gate_reason)
             self.pending[action_id] = item
             self.state = "AWAITING_APPROVAL"
             self.revision = secrets.token_urlsafe(32)
@@ -95,25 +163,49 @@ class SupervisorSession:
         edited_proposal: Optional[Dict[str, Any]] = None,
         reason: str = "",
     ) -> Dict[str, Any]:
-        if type(revision) is not str or revision != self.revision:
-            raise ValueError("Stale supervisor revision")
-        if decision not in ("approve", "edit_approve", "reject", "pause", "kill"):
+        if type(action_id) is not str:
+            raise ValueError("Invalid action ID")
+        if type(revision) is not str:
+            raise ValueError("Invalid supervisor revision")
+        normalized = str(decision).lower()
+        aliases = {
+            "approve": "approve",
+            "edit_approve": "edit_approve",
+            "edit_and_approve": "edit_approve",
+            "reject": "reject",
+            "pause": "pause",
+            "resume": "resume",
+            "kill": "kill",
+            "stop": "kill",
+            "terminate": "kill",
+        }
+        if normalized not in aliases:
             raise ValueError("Invalid supervisor decision")
-        if self.state not in ("RUNNING", "PAUSED", "AWAITING_APPROVAL"):
-            raise ValueError("Supervisor session is closed")
+        decision = aliases[normalized]
+        if normalized == "resume":
+            return self.resume(revision)
 
         with self.lock:
-            self.revision = secrets.token_urlsafe(32)
+            if revision != self.revision:
+                raise ValueError("Stale supervisor revision")
+            if self.state not in ("RUNNING", "PAUSED", "AWAITING_APPROVAL"):
+                raise ValueError("Supervisor session is closed")
             if decision == "pause":
+                if type(reason) is not str:
+                    raise ValueError("Invalid human feedback")
                 self.state = "PAUSED"
                 self.feedback = {"decision": "PAUSED", "reason": reason}
+                self.revision = secrets.token_urlsafe(32)
                 self._record("PAUSE", reason=reason)
                 self._changed.notify_all()
                 return self.snapshot()
             if decision == "kill":
+                if type(reason) is not str:
+                    raise ValueError("Invalid human feedback")
                 self.state = "KILLED"
                 self.feedback = {"decision": "KILLED", "reason": reason}
                 self.pending.clear()
+                self.revision = secrets.token_urlsafe(32)
                 self._record("KILL", reason=reason)
                 self._changed.notify_all()
                 return self.snapshot()
@@ -122,41 +214,44 @@ class SupervisorSession:
 
             item = self.pending[action_id]
             if decision == "approve":
-                item.status = "APPROVED"
                 result = dict(item.proposal)
                 execution_result = None
                 if callable(self.decision_callback):
                     execution_result = self.decision_callback(
                         action_id, result, "approve", reason=reason
                     )
+                item.status = "APPROVED"
                 self.pending.pop(action_id)
                 self.feedback = {"decision": "APPROVED", "reason": reason,
                                  "action_id": action_id,
                                  "execution_result": execution_result}
+                self.revision = secrets.token_urlsafe(32)
                 self._record("APPROVED", action_id=action_id,
                              proposal=result, reason=reason)
             elif decision == "edit_approve":
                 if type(edited_proposal) is not dict:
                     raise ValueError("Edited proposal required")
-                item.status = "APPROVED"
                 result = dict(edited_proposal)
                 execution_result = None
                 if callable(self.decision_callback):
                     execution_result = self.decision_callback(
                         action_id, result, "edit_approve", reason=reason
                     )
+                item.status = "APPROVED"
                 self.pending.pop(action_id)
                 self.feedback = {"decision": "EDIT_APPROVED", "reason": reason,
                                  "action_id": action_id,
                                  "execution_result": execution_result}
+                self.revision = secrets.token_urlsafe(32)
                 self._record("EDIT_APPROVED", action_id=action_id,
                              proposal=result, reason=reason)
             else:
-                item.status = "REJECTED"
                 result = None
+                item.status = "REJECTED"
                 self.pending.pop(action_id)
                 self.feedback = {"decision": "REJECTED", "reason": reason,
                                  "action_id": action_id}
+                self.revision = secrets.token_urlsafe(32)
                 self._record("REJECTED", action_id=action_id, reason=reason)
 
             self.state = "RUNNING" if not self.pending else "AWAITING_APPROVAL"
@@ -169,9 +264,11 @@ class SupervisorSession:
             }
 
     def resume(self, revision: str) -> Dict[str, Any]:
-        if type(revision) is not str or revision != self.revision:
-            raise ValueError("Stale supervisor revision")
+        if type(revision) is not str:
+            raise ValueError("Invalid supervisor revision")
         with self.lock:
+            if revision != self.revision:
+                raise ValueError("Stale supervisor revision")
             if self.state not in ("PAUSED",):
                 raise ValueError("Supervisor session is not paused")
             self.state = "AWAITING_APPROVAL" if self.pending else "RUNNING"
@@ -197,11 +294,18 @@ class SupervisorSession:
             return self.snapshot()
 
     def _record(self, event: str, **fields: Any) -> None:
-        self.history.append({
+        record = {
             "event": event,
             "time": datetime.now(timezone.utc).isoformat(),
             **fields,
-        })
+        }
+        self.history.append(record)
+        if callable(self.persistence_callback):
+            persisted = dict(record)
+            persisted["timestamp"] = persisted.pop("time")
+            persisted["supervisor_event"] = True
+            persisted["status"] = event
+            self.persistence_callback(persisted)
 
 
 def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_extra=None):
