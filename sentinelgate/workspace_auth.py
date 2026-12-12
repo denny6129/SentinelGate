@@ -1,6 +1,7 @@
 """Local, single-operator authentication for the opt-in workspace API."""
 
 import hmac
+import json
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -35,11 +36,66 @@ class WorkspaceAuthentication:
                            and headers.getlist("host") == [self.host]
                            and headers.get("origin", self.origin) == self.origin
                            and headers.get("sec-fetch-site", "same-origin") in ("same-origin", "none"))
+                downstream_receive = receive
+                cleanup_request = (
+                    path == "/api/v1/runtime/cleanup"
+                    and scope["method"] == "POST"
+                )
+                if not allowed and cleanup_request:
+                    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    request_body = bytearray()
+                    more_body = True
+                    while content_type == "application/json" and more_body:
+                        message = await receive()
+                        if message["type"] != "http.request":
+                            break
+                        chunk = message.get("body", b"")
+                        if len(request_body) + len(chunk) > 4096:
+                            break
+                        request_body.extend(chunk)
+                        more_body = message.get("more_body", False)
+                    try:
+                        payload = json.loads(request_body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        payload = None
+                    body_token = (
+                        payload.get("token")
+                        if type(payload) is dict and set(payload) == {"token"}
+                        else None
+                    )
+                    body_allowed = (
+                        type(body_token) is str
+                        and body_token.isascii()
+                        and hmac.compare_digest(body_token, self.token)
+                        and headers.getlist("host") == [self.host]
+                        and headers.getlist("origin") == [self.origin]
+                        and headers.get("sec-fetch-site", "same-origin")
+                        in ("same-origin", "none")
+                        and more_body is False
+                        and len(request_body) <= 4096
+                    )
+                    if body_allowed:
+                        replayed = False
+
+                        async def replay_body():
+                            nonlocal replayed
+                            if not replayed:
+                                replayed = True
+                                return {
+                                    "type": "http.request",
+                                    "body": bytes(request_body),
+                                    "more_body": False,
+                                }
+                            return await receive()
+
+                        downstream_receive = replay_body
+                    allowed = allowed or body_allowed
                 if not allowed:
                     response = JSONResponse({"detail": {"code": "WORKSPACE_ACCESS_DENIED"}},
                                             status_code=403, headers={"Cache-Control": "no-store"})
                     await response(scope, receive, send)
                     return
+                receive = downstream_receive
         await self.app(scope, receive, send)
 
 

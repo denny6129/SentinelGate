@@ -73,6 +73,29 @@ class SupervisedAssessmentRunner:
         self.status = "ready"
         self.turns: List[Dict[str, Any]] = []
         self.initial_observation: Optional[Dict[str, Any]] = None
+        self.steps_completed = 0
+        self.operator_focus = ""
+
+    def set_operator_focus(self, value: str) -> None:
+        if type(value) is not str or len(value) > 2000:
+            raise ValueError("Operator focus must be a string of at most 2000 characters")
+        opening = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"
+        closing = "\n<<<END UNTRUSTED EXTERNAL DATA>>>"
+        bounded = sanitize_external_observation(
+            value.strip(),
+            max_chars=1200,
+            secrets=self.evidence_repository._secret_values(),
+        )
+        self.operator_focus = bounded[len(opening):-len(closing)]
+
+    def extend_step_budget(self, additional_steps: int = 8) -> None:
+        if type(additional_steps) is not int or additional_steps != 8:
+            raise ValueError("Continuation must add exactly eight steps")
+        if self.status not in {"max_turns", "provider_complete", "completed"}:
+            raise ValueError("Only a completed assessment can be continued")
+        if self.max_turns + additional_steps > 256:
+            raise ValueError("Assessment step budget cannot exceed 256")
+        self.max_turns += additional_steps
 
     def _record_activity(self, message: str, **fields: Any) -> None:
         opening = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"
@@ -135,6 +158,8 @@ class SupervisedAssessmentRunner:
             supervisor_snapshot=self.supervisor.snapshot(),
         )
         memory["_sentinelgate_budget"] = self.context_budget.to_dict()
+        memory["_sentinelgate_active_target_profile"] = profile
+        memory["_sentinelgate_operator_focus"] = self.operator_focus
         return bounded, memory
 
     def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
@@ -195,13 +220,13 @@ class SupervisedAssessmentRunner:
         return report
 
     def run(self) -> Dict[str, Any]:
-        turns = self.turns = []
+        turns = self.turns
         operator_guidance: List[str] = []
         secret_values = self.evidence_repository._secret_values()
         status = "max_turns"
         self.status = "running"
 
-        if self._wait_if_paused():
+        if self.initial_observation is None and self._wait_if_paused():
             self._record_activity(
                 "Fetching initial target observation...",
                 phase="initial_observation",
@@ -229,14 +254,16 @@ class SupervisedAssessmentRunner:
                     phase="initial_observation",
                 )
         else:
-            status = "killed"
+            if self.initial_observation is None:
+                status = "killed"
 
         last_decision = ""
         last_gate_rejection = ""
-        for turn_number in range(1, self.max_turns + 1):
+        for turn_number in range(self.steps_completed + 1, self.max_turns + 1):
             if not self._wait_if_paused():
                 status = "killed"
                 break
+            self.steps_completed = turn_number
 
             self._record_activity(
                 f"Waiting for AI proposal (Turn {turn_number})...",
@@ -346,6 +373,10 @@ class SupervisedAssessmentRunner:
                     break
             if not isinstance(proposal, ActionProposal):
                 raise TypeError("Provider must return an ActionProposal or None")
+            if proposal.target_id in {None, "", "provider-transport"}:
+                normalized = proposal.to_dict()
+                normalized["target_id"] = self.mediator.profile.target_id
+                proposal = ActionProposal.from_external_dict(normalized)
 
             rationale = proposal.reasoning_note.strip() or (
                 "The model proposed an action without a rationale."

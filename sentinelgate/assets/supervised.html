@@ -108,6 +108,7 @@
     .technical{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
     .technical pre,.proposal-summary{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface-raised);padding:.8rem;border-radius:.45rem}
     .timeline{list-style:none;padding:0;margin:0}.timeline li{border-left:3px solid var(--line);padding:.35rem .8rem;margin:.5rem 0}
+    #session-activity-feed,#history{max-height:280px;overflow-y:auto;overscroll-behavior:contain}
     .timeline li strong{display:block}.summary{display:flex;gap:.8rem;flex-wrap:wrap}.metric{background:var(--surface-raised);border-radius:.6rem;padding:.65rem .9rem}
     .small{font-size:.9rem}[hidden]{display:none!important}
     .login-view{max-width:34rem;margin:clamp(2rem,10vh,7rem) auto 2rem;text-align:center;padding:clamp(1.3rem,5vw,2.4rem)}
@@ -338,6 +339,9 @@
         </label>
         <input id="max-steps" type="range" min="1" max="64" value="4">
         <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps to at most 64. Network observations remain limited to the authorized scope.</p>
+        <label for="operator-focus-setup" data-i18n="operatorFocusLabel">Operator Focus / Assessment Instructions</label>
+        <textarea id="operator-focus-setup" maxlength="2000" rows="3" data-i18n-placeholder="operatorFocusPlaceholder" placeholder="Prioritize specific in-scope endpoints or continue reconnaissance."></textarea>
+        <p class="small muted" data-i18n="operatorFocusNote">Guidance is treated as untrusted priority context and cannot change the authorized target, CIDRs, HTTP methods, or five-stage gate.</p>
         <details class="compact-details">
           <summary data-i18n="rolesToolsHeading">Roles &amp; Tools (optional)</summary>
           <p class="small muted"><span data-i18n="rolesToolsNote">Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.</span>
@@ -381,6 +385,14 @@
         <ol id="session-activity-feed" class="timeline" aria-live="polite">
           <li data-i18n="activityFeedEmpty">No session activity yet.</li>
         </ol>
+      </section>
+      <section id="operator-focus-controls" hidden aria-labelledby="operator-focus-live-heading">
+        <h3 id="operator-focus-live-heading" data-i18n="operatorFocusLabel">Operator Focus / Assessment Instructions</h3>
+        <textarea id="operator-focus-live" aria-labelledby="operator-focus-live-heading" maxlength="2000" rows="3" data-i18n-placeholder="operatorFocusPlaceholder" placeholder="Prioritize specific in-scope endpoints or continue reconnaissance."></textarea>
+        <div class="actions">
+          <button id="save-operator-focus" class="secondary" type="button" data-i18n="saveOperatorFocus">Apply Focus</button>
+          <button id="continue-assessment" type="button" hidden data-i18n="continueAssessment">Continue (+8 Steps)</button>
+        </div>
       </section>
       <article id="pending-card" class="card pending" hidden>
         <div class="heading-row"><h3 data-i18n="proposalHeading">What the AI wants to do</h3>
@@ -575,8 +587,12 @@ const I18N={
     openRegisteredTarget:'Open registered website in a new tab',
     authorizedScope:'I am authorized to assess this target and confirm this exact-origin scope.',
     authorizedHelp:'Confirm that you have permission to review this page. The review is restricted to this exact origin.',
-    maxSteps:'Max AI steps:',maxStepsHelp:'Set the maximum number of AI recommendation steps, up to 64. This does not expand the number of pages that can be observed.',
-    maxStepsNote:'This limits AI recommendation steps to at most 64. Network observations remain limited to the authorized scope.',
+    maxSteps:'Max AI steps:',maxStepsHelp:'Set the initial maximum number of AI recommendation steps, up to 64. Completed sessions can be extended in eight-step increments, up to 256 total steps.',
+    maxStepsNote:'The initial limit is 64. Completed sessions can be extended in eight-step increments up to 256 total steps. Network observations remain limited to the authorized scope.',
+    operatorFocusLabel:'Operator Focus / Assessment Instructions',
+    operatorFocusPlaceholder:'Prioritize specific in-scope endpoints or continue reconnaissance.',
+    operatorFocusNote:'Guidance is treated as untrusted priority context and cannot change the authorized target, CIDRs, HTTP methods, or five-stage gate.',
+    saveOperatorFocus:'Apply Focus',continueAssessment:'Continue (+8 Steps)',
     rolesToolsHeading:'Roles & Tools (optional)',rolesToolsNote:'Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.',
     rolesToolsHelp:'Provide role names mapped to headers, cookies, or tokens as JSON. Secrets are not written to disk; tool manifests are catalogued but do not grant execution permission.',
     rolesJsonLabel:'Role credentials (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
@@ -753,8 +769,12 @@ const I18N={
     openRegisteredTarget:'Apri il sito registrato in una nuova scheda',
     authorizedScope:'Sono autorizzato a esaminare questo obiettivo e confermo questo ambito di origine esatto.',
     authorizedHelp:'Conferma di avere il permesso di esaminare questa pagina. La revisione è limitata a questa origine esatta.',
-    maxSteps:'Numero massimo di passaggi AI:',maxStepsHelp:'Imposta il numero massimo di passaggi consigliati dall’AI, fino a 64. Non aumenta il numero di pagine osservabili.',
-    maxStepsNote:'Limita i passaggi consigliati dall’AI a un massimo di 64. Le osservazioni di rete restano nell’ambito autorizzato.',
+    maxSteps:'Numero massimo di passaggi AI:',maxStepsHelp:'Imposta il limite iniziale dei passaggi consigliati dall’AI, fino a 64. Le sessioni completate possono essere estese di otto passaggi alla volta, fino a un massimo di 256.',
+    maxStepsNote:'Il limite iniziale è 64. Le sessioni completate possono essere estese di otto passaggi alla volta, fino a un massimo di 256. Le osservazioni di rete restano nell’ambito autorizzato.',
+    operatorFocusLabel:'Priorità operatore / Istruzioni di valutazione',
+    operatorFocusPlaceholder:'Dai priorità a endpoint nell’ambito autorizzato o continua la ricognizione.',
+    operatorFocusNote:'Le indicazioni sono priorità non attendibili e non possono modificare obiettivo, CIDR, metodi HTTP o gate a cinque fasi.',
+    saveOperatorFocus:'Applica priorità',continueAssessment:'Continua (+8 passaggi)',
     rolesToolsHeading:'Ruoli e strumenti (facoltativo)',rolesToolsNote:'Le credenziali dei ruoli restano in memoria per questa sessione. I manifest degli strumenti vengono caricati dalla cartella tools del workspace.',
     rolesToolsHelp:'Inserisci in JSON i nomi dei ruoli associati a intestazioni, cookie o token. I segreti non vengono salvati su disco; i manifest sono catalogati ma non autorizzano l’esecuzione.',
     rolesJsonLabel:'Credenziali dei ruoli (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
@@ -862,6 +882,7 @@ const I18N={
 let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
 let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
 let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama';
+let sessionStartInProgress=false,newAssessmentActionActive=false;
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 let configuredLlmEndpoint='';
@@ -934,6 +955,12 @@ function returnToSetup(){
   $('registered-target-actions').hidden=true;
   updateProgress(1);
   $('target-url').focus();
+}
+function beginNewAssessment(){
+  if(busy)return;
+  newAssessmentActionActive=true;
+  returnToSetup();
+  window.setTimeout(()=>{newAssessmentActionActive=false;},0);
 }
 function setPillStatus(element,message,tone){
   element.textContent=message;
@@ -1265,6 +1292,9 @@ function renderQueue(){
   const item=queueState.pending;
   $('live').classList.toggle('is-active',queueState.state==='RUNNING');
   const sessionActivity=$('session-activity-feed');
+  const activityWasAtBottom=
+    sessionActivity.scrollHeight-sessionActivity.clientHeight-sessionActivity.scrollTop<24;
+  const activityScrollTop=sessionActivity.scrollTop;
   sessionActivity.replaceChildren();
   for(const event of queueState.history||[]){
     if(event.event!=='SESSION_ACTIVITY'||typeof event.message!=='string')continue;
@@ -1280,6 +1310,8 @@ function renderQueue(){
     empty.textContent=t('activityFeedEmpty');
     sessionActivity.append(empty);
   }
+  sessionActivity.scrollTop=activityWasAtBottom
+    ?sessionActivity.scrollHeight:activityScrollTop;
   $('pending-card').hidden=!item;
   $('empty').hidden=!!item;
   if(item){
@@ -1318,28 +1350,52 @@ function renderQueue(){
     }
   }
   const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(runState?.session_state);
+  const canContinue=terminal&&
+    ['max_turns','provider_complete','completed'].includes(runState?.status)&&
+    Number.isSafeInteger(runState?.max_turns)&&runState.max_turns<=248;
+  const focusControls=$('operator-focus-controls');
+  focusControls.hidden=queueState.state!=='PAUSED'&&!canContinue;
+  const focusEditor=$('operator-focus-live');
+  const focusRunId=String(runState?.run_id||'');
+  if(focusEditor.dataset.runId!==focusRunId){
+    focusEditor.dataset.runId=focusRunId;
+    focusEditor.value=runState?.operator_focus||'';
+  }
+  $('continue-assessment').hidden=!canContinue;
   $('new-assessment').disabled=busy||!terminal;
   $('new-assessment-reports').disabled=busy||!terminal;
+  $('save-operator-focus').disabled=busy;
+  $('continue-assessment').disabled=busy;
   $('pause').disabled=busy||terminal||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
   $('resume').disabled=busy||queueState.state!=='PAUSED';
   $('stop').disabled=busy||terminal||queueState.state==='STOPPED';
   $('download-html').disabled=!queueState.report_available;
   $('download-json').disabled=!queueState.report_available;
   const history=$('history');
+  const historyWasAtBottom=
+    history.scrollHeight-history.clientHeight-history.scrollTop<24;
+  const historyScrollTop=history.scrollTop;
   history.replaceChildren();
   const observed=Number.isSafeInteger(runState?.observation_count)
     ?runState.observation_count:(runState?.turns||[]).filter(
       turn=>turn.outcome?.observed_http_response===true
     ).length;
   $('observed-count').textContent=String(observed);
+  const lifecycleTitles={
+    SESSION_CREATED:'Session created',SESSION_CONTINUED:'Session continued',
+    APPROVED:'Step approved',EDIT_APPROVED:'Step approved (edited)',
+    REJECTED:'Step rejected',EXECUTION_OUTCOME:'Execution outcome',
+    TERMINATED:'Terminated'
+  };
   for(const event of queueState.history||[]){
     const item=document.createElement('li');
     const eventName=String(event.event||'').toUpperCase();
+    if(!Object.prototype.hasOwnProperty.call(lifecycleTitles,eventName))continue;
     if(eventName.includes('EXECUTED'))item.classList.add('outcome-executed');
     else if(eventName.includes('AWAITING_APPROVAL'))item.classList.add('outcome-awaiting');
     else if(eventName.includes('DENY')||eventName.includes('REJECT'))item.classList.add('outcome-denied');
     const title=document.createElement('strong');
-    title.textContent=(event.event||'Activity').replaceAll('_',' ');
+    title.textContent=lifecycleTitles[eventName];
     const detail=document.createElement('span');
     detail.textContent=event.feedback?.decision||event.status||event.feedback?.reason||t('updated');
     item.append(title,detail);
@@ -1394,6 +1450,7 @@ function renderQueue(){
     history.append(item);
   }
   if(!history.children.length){const item=document.createElement('li');item.textContent=t('emptyHistory');history.append(item);}
+  history.scrollTop=historyWasAtBottom?history.scrollHeight:historyScrollTop;
   renderHistoricalReports();
 }
 async function refresh(){
@@ -1465,6 +1522,30 @@ async function command(name,extra={}){
   }catch(error){setStatus(friendlyError(error),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 }
+async function saveOperatorFocus(){
+  if(busy)return;
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/operator-focus',{
+      operator_focus:$('operator-focus-live').value
+    });
+    await refresh();
+    setStatus(t('updated'),'success');
+  }catch(error){setStatus(friendlyError(error),'error')}
+  finally{setBusy(false);if(queueState)renderQueue();}
+}
+async function continueAssessment(){
+  if(busy)return;
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/continue',{
+      operator_focus:$('operator-focus-live').value
+    });
+    await refresh();
+    setStatus(t('updated'),'success');
+  }catch(error){setStatus(friendlyError(error),'error')}
+  finally{setBusy(false);if(queueState)renderQueue();}
+}
 async function unlockWorkspace(candidate){
   $('login-status').textContent=t('loginChecking');
   $('login-status').dataset.tone='warning';
@@ -1525,13 +1606,15 @@ $('logout').onclick=()=>{
 $('start-form').addEventListener('submit',async event=>{
   event.preventDefault();
   if(busy)return;
+  sessionStartInProgress=true;
   setBusy(true);
   try{
     const body={
       target_url:$('target-url').value.trim(),
       policy_mode:document.querySelector('input[name="policy-mode"]:checked').value,
       authorized_scope:$('authorized-scope').checked,
-      max_steps:Number($('max-steps').value),provider:providerConfig()
+      max_steps:Number($('max-steps').value),provider:providerConfig(),
+      operator_focus:$('operator-focus-setup').value
     };
     const rolesText=$('roles-json').value.trim();
     if(rolesText){
@@ -1563,7 +1646,11 @@ $('start-form').addEventListener('submit',async event=>{
     await refresh();
     setStatus(t('reviewStarted'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}
-  finally{setBusy(false);if(queueState)renderQueue();}
+  finally{
+    sessionStartInProgress=false;
+    setBusy(false);
+    if(queueState)renderQueue();
+  }
 });
 $('local-choice').onclick=()=>selectProvider('ollama');
 $('local-compatible-choice').onclick=()=>selectProvider('local-compatible');
@@ -1597,13 +1684,15 @@ $('docker-stop').onclick=()=>dockerAction('stop');
 $('start-local-model').onclick=startLocalModel;
 $('stop-local-model').onclick=stopLocalModel;
 $('test-provider').onclick=testProvider;
-$('new-assessment').onclick=returnToSetup;
-$('new-assessment-reports').onclick=returnToSetup;
+$('new-assessment').onclick=beginNewAssessment;
+$('new-assessment-reports').onclick=beginNewAssessment;
 $('approve').onclick=()=>command('send');
 $('reject').onclick=()=>command('decline');
 $('pause').onclick=()=>command('pause');
 $('resume').onclick=()=>command('resume');
 $('stop').onclick=()=>command('close');
+$('save-operator-focus').onclick=saveOperatorFocus;
+$('continue-assessment').onclick=continueAssessment;
 $('history').addEventListener('click',event=>{
   const action=event.target.closest('[data-verify-evidence-id]');
   if(!action)return;
@@ -1614,6 +1703,19 @@ $('history').addEventListener('click',event=>{
   $('verify-dialog').showModal();
 });
 $('verify-cancel').onclick=()=>$('verify-dialog').close();
+window.addEventListener('pagehide',event=>{
+  if(!token||event.persisted||busy||sessionStartInProgress||newAssessmentActionActive)return;
+  const body=JSON.stringify({token});
+  if(navigator.sendBeacon&&navigator.sendBeacon(
+    '/api/v1/runtime/cleanup',
+    new Blob([body],{type:'application/json'})
+  ))return;
+  fetch('/api/v1/runtime/cleanup',{
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-SG-Operator-Token':token},
+    body,cache:'no-store',credentials:'same-origin',keepalive:true
+  }).catch(error=>console.warn('Managed runtime cleanup request failed.',error));
+});
 $('verify-form').addEventListener('submit',async event=>{
   event.preventDefault();
   if(busy)return;

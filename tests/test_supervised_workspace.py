@@ -201,10 +201,15 @@ def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
     assert 'id="new-assessment-reports"' in source
     assert 'id="session-activity-heading"' in source
     assert 'id="session-activity-feed"' in source
+    assert 'id="operator-focus-setup"' in source
+    assert 'id="operator-focus-live"' in source
+    assert 'id="continue-assessment"' in source
+    assert "#session-activity-feed,#history{max-height:280px;overflow-y:auto" in source
     assert source.index('id="session-activity-feed"') < source.index(
         'id="pending-card"'
     )
     assert "event.event!=='SESSION_ACTIVITY'" in source
+    assert "Object.prototype.hasOwnProperty.call(lifecycleTitles,eventName)" in source
 
 
 def test_supervised_runner_records_live_activity_and_gate_rejections(
@@ -407,6 +412,242 @@ def test_supervised_runner_records_queued_proposal_activity(tmp_path, monkeypatc
         future.result(timeout=3)
 
 
+def test_provider_transport_target_is_normalized_before_approval(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    from contracts.schemas import ActionProposal
+
+    profile_url = "http://127.0.0.1:8765/robots.txt"
+    profile, _, _, supervisor, _, runner = _make_supervised_runner(
+        tmp_path,
+        monkeypatch,
+        [
+            ActionProposal(
+                proposal_id="transport-target",
+                target_id="provider-transport",
+                target_url=profile_url,
+                http_method="GET",
+                reasoning_note="Read a registered-origin path.",
+            )
+        ],
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner.run)
+        pending = None
+        for _ in range(200):
+            snapshot = supervisor.snapshot()
+            if snapshot["pending"]:
+                pending = snapshot["pending"][0]
+                break
+            if future.done():
+                future.result()
+                break
+            time.sleep(0.01)
+        assert pending is not None, "The valid proposal did not reach approval."
+        assert pending["proposal"]["target_id"] == profile.target_id
+        assert pending["proposal"]["target_url"] == profile_url
+        supervisor.decide(
+            pending["action_id"],
+            "REJECT",
+            supervisor.snapshot()["revision"],
+            reason="End the fixture run.",
+        )
+        future.result(timeout=3)
+
+
+def test_operator_focus_reaches_planner_without_relaxing_scope(
+    tmp_path, monkeypatch
+):
+    from contracts.schemas import ActionProposal
+    from reasoning.llm_adapter import OpenAICompatibleAdapter
+    from sentinelgate.supervised_workspace import _browser_provider_scope
+
+    profile, _, _, supervisor, provider, runner = _make_supervised_runner(
+        tmp_path,
+        monkeypatch,
+        [
+            ActionProposal(
+                proposal_id="outside-focus",
+                target_id="provider-transport",
+                target_url="https://outside.invalid/",
+                http_method="GET",
+                reasoning_note="Follow the requested focus.",
+            )
+        ],
+    )
+    focus = "Prioritize /robots.txt and continue reconnaissance."
+    runner.set_operator_focus(focus)
+
+    result = runner.run()
+
+    planner_context = provider.calls[0]["context_memory"]
+    assert planner_context["_sentinelgate_active_target_profile"] == profile
+    assert planner_context["_sentinelgate_operator_focus"]
+
+    transport_profile = _browser_provider_scope(
+        profile, {"base_url": "https://provider.example"}
+    )
+
+    class PromptCaptureAdapter(OpenAICompatibleAdapter):
+        def __init__(self):
+            self.profile = transport_profile
+            self.messages = None
+
+        def _request_proposal(self, messages, **kwargs):
+            self.messages = messages
+            return None, None, "complete"
+
+    adapter = PromptCaptureAdapter()
+    proposal, _ = adapter.generate_supervised_decision(
+        provider.calls[0]["context_evidence"],
+        context_memory=planner_context,
+    )
+    system_prompt, user_prompt = [
+        message["content"] for message in adapter.messages
+    ]
+    assert proposal is None
+    assert f"Active target ID: {profile.target_id}" in system_prompt
+    assert f"Active base URL: {profile.base_url}" in system_prompt
+    assert "UNIVERSAL RULES:" in system_prompt
+    assert "exact authorized origins" in system_prompt
+    assert f"Target ID: {profile.target_id}" in user_prompt
+    assert "Prioritize /robots.txt" in user_prompt
+    assert "deterministic five-stage gate" in user_prompt
+    assert result["status"] == "max_turns"
+    assert supervisor.snapshot()["pending"] == []
+    assert any(
+        event.get("phase") == "gate_rejection"
+        and event.get("filter_name") == "NetworkScopeBoundaryFilter"
+        for event in supervisor.snapshot()["history"]
+    )
+
+
+def test_max_turns_session_continues_with_existing_observations(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    from contracts.schemas import ActionProposal
+
+    first = ActionProposal(
+        proposal_id="first-approved",
+        target_id="local-header-fixture",
+        target_url="http://127.0.0.1:8765/robots.txt",
+        http_method="GET",
+        reasoning_note="Read robots.txt.",
+    )
+    profile, _, repository, supervisor, provider, runner = _make_supervised_runner(
+        tmp_path, monkeypatch, [first], max_turns=1
+    )
+    runner.report_out = tmp_path / "wstg-report.json"
+
+    def approve_next(pool):
+        future = pool.submit(runner.run)
+        pending = None
+        for _ in range(200):
+            snapshot = supervisor.snapshot()
+            if snapshot["pending"]:
+                pending = snapshot["pending"][0]
+                break
+            if future.done():
+                future.result()
+                break
+            time.sleep(0.01)
+        assert pending is not None, "The next proposal did not reach approval."
+        supervisor.decide(
+            pending["action_id"],
+            "APPROVE",
+            supervisor.snapshot()["revision"],
+        )
+        return future.result(timeout=3)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first_result = approve_next(pool)
+        assert first_result["status"] == "max_turns"
+        first_ledger = first_result["report"]["coverage_ledger"]
+        first_ids = {
+            record.evidence_id
+            for record in repository.get_evidence_records(
+                target_id=profile.target_id
+            )
+        }
+        assert "ev-001" in first_ids
+        assert runner.max_turns == 1
+
+        provider.responses.extend([
+            ActionProposal(
+                proposal_id="continued-approved",
+                target_id="local-header-fixture",
+                target_url="http://127.0.0.1:8765/sitemap.xml",
+                http_method="GET",
+                reasoning_note="Continue with another registered path.",
+            ),
+            None,
+        ])
+        runner.extend_step_budget()
+        continued_result = approve_next(pool)
+
+    assert runner.max_turns == 9
+    assert continued_result["status"] == "provider_complete"
+    assert runner.steps_completed == 3
+    assert len(continued_result["turns"]) == 2
+    assert [turn["turn"] for turn in continued_result["turns"]] == [1, 2]
+    continued_ids = {
+        record.evidence_id
+        for record in repository.get_evidence_records(target_id=profile.target_id)
+    }
+    assert first_ids < continued_ids
+    assert {"ev-001", "ev-002", "ev-003"} <= continued_ids
+    assert {
+        record.evidence_id
+        for record in provider.calls[-1]["context_evidence"]
+    } >= {"ev-001", "ev-002"}
+    assert continued_result["report"]["coverage_ledger"] == first_ledger
+
+
+def test_corrupt_supervisor_archive_metadata_is_skipped_once(
+    tmp_path, caplog
+):
+    import logging
+
+    from sentinelgate.supervised_workspace import mount_supervised_workspace
+
+    broker = ConnectedJobs(
+        workspace=tmp_path,
+        provider_path=None,
+        env_file=None,
+        port=8000,
+        profiles=lambda: {},
+    )
+    run_ids = ("a" * 32, "b" * 32)
+    for run_id, contents in zip(run_ids, ("", "{invalid json")):
+        run_dir = broker.root / ("sg-" + run_id)
+        run_dir.mkdir()
+        (run_dir / "supervisor-session.json").write_text(
+            contents, encoding="utf-8"
+        )
+
+    app = FastAPI()
+    mount_supervised_workspace(app, broker, lambda request: None)
+    caplog.set_level(logging.WARNING, logger="sentinelgate.supervised_workspace")
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        for _ in range(2):
+            response = client.get("/api/v1/supervisor/reports")
+            assert response.status_code == 200
+            assert response.json()["reports"] == []
+
+    warnings = [
+        record for record in caplog.records
+        if "Skipping unreadable supervisor archive metadata" in record.message
+    ]
+    assert len(warnings) == 2
+    assert all(record.exc_info is None for record in warnings)
+    assert {record.args[0] for record in warnings} == set(run_ids)
+
+
 def test_supervisor_report_catalog_survives_workspace_remount(tmp_path):
     from reporting.assessment_report import build_verified_findings_report
     from sentinelgate.supervised_workspace import mount_supervised_workspace
@@ -561,6 +802,7 @@ def _make_supervised_runner(
             self.calls.append({
                 "context_evidence": list(context_evidence),
                 "operator_guidance": list(operator_guidance or []),
+                "context_memory": dict(context_memory or {}),
             })
             return self.responses.pop(0)
 
@@ -664,6 +906,8 @@ def test_runtime_docker_runs_only_local_target_commands(tmp_path, monkeypatch):
         if command[1:3] == ["ps", "-a"]:
             listing_count += 1
             output = "" if listing_count == 1 else "sentinelgate-host-target running\n"
+        elif command[1:2] == ["run"]:
+            output = "a" * 64
         else:
             output = ""
         return Mock(returncode=0, stdout=output, stderr="")
@@ -711,6 +955,105 @@ def test_runtime_docker_runs_only_local_target_commands(tmp_path, monkeypatch):
         assert entry.kwargs["timeout"] == (
             300 if entry.args[0][1:2] == ["run"] else 60
         )
+
+
+def _managed_runtime_fixtures(tmp_path, monkeypatch, broker):
+    from sentinelgate import supervised_workspace as workspace
+
+    executable = tmp_path / "llama-server-cuda.exe"
+    model = tmp_path / "sample-model.gguf"
+    executable.write_bytes(b"fixture")
+    model.write_bytes(b"fixture")
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: (
+        [str(executable.resolve())], [str(model.resolve())]
+    ))
+    monkeypatch.setattr(workspace, "_runtime_docker_status", lambda: {
+        "available": True,
+        "target_app": "healthy",
+        "target_url": "http://127.0.0.1:3000",
+        "engine_version": "fixture",
+        "code": "TARGET_READY",
+        "message": "Docker and the target are ready.",
+    })
+    container_id = "b" * 64
+
+    def run(command, **kwargs):
+        output = container_id if command[1:2] == ["run"] else ""
+        return Mock(returncode=0, stdout=output, stderr="")
+
+    docker_run = Mock(side_effect=run)
+    monkeypatch.setattr(workspace.subprocess, "run", docker_run)
+    process = Mock()
+    process.pid = 654
+    process.poll.return_value = None
+    process.wait.return_value = 0
+    monkeypatch.setattr(workspace.subprocess, "Popen", Mock(return_value=process))
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": f"http://127.0.0.1:{broker.port}",
+    }
+    llm_body = {
+        "executable_path": str(executable),
+        "model_path": str(model),
+        "port": 1235,
+        "context_size": 20480,
+        "gpu_layers": 99,
+    }
+    return container_id, docker_run, process, headers, llm_body
+
+
+def _start_managed_runtime(client, headers, llm_body):
+    assert client.post(
+        "/api/v1/runtime/docker", json={"action": "start"}, headers=headers
+    ).status_code == 200
+    assert client.post(
+        "/api/v1/runtime/llm/start", json=llm_body, headers=headers
+    ).status_code == 200
+
+
+def test_authenticated_runtime_cleanup_stops_managed_resources(tmp_path, monkeypatch):
+    app, broker = _runtime_test_app(tmp_path)
+    container_id, docker_run, process, headers, llm_body = _managed_runtime_fixtures(
+        tmp_path, monkeypatch, broker
+    )
+    origin = f"http://127.0.0.1:{broker.port}"
+    with TestClient(app, base_url=origin) as client:
+        rejected = client.post(
+            "/api/v1/runtime/cleanup",
+            json={"token": "invalid"},
+            headers={"Origin": origin},
+        )
+        assert rejected.status_code == 403
+        _start_managed_runtime(client, headers, llm_body)
+        cleaned = client.post(
+            "/api/v1/runtime/cleanup",
+            json={"token": broker.token},
+            headers={"Origin": origin},
+        )
+    assert cleaned.status_code == 200, cleaned.text
+    assert cleaned.json() == {"ok": True}
+    process.terminate.assert_called_once()
+    assert [
+        call.args[0] for call in docker_run.call_args_list
+        if call.args[0][1:3] == ["rm", "-f"]
+    ] == [["docker", "rm", "-f", container_id]]
+
+
+def test_workspace_shutdown_stops_managed_llm_and_docker_target(
+    tmp_path, monkeypatch
+):
+    app, broker = _runtime_test_app(tmp_path)
+    container_id, docker_run, process, headers, llm_body = _managed_runtime_fixtures(
+        tmp_path, monkeypatch, broker
+    )
+    origin = f"http://127.0.0.1:{broker.port}"
+    with TestClient(app, base_url=origin) as client:
+        _start_managed_runtime(client, headers, llm_body)
+    process.terminate.assert_called_once()
+    assert [
+        call.args[0] for call in docker_run.call_args_list
+        if call.args[0][1:3] == ["rm", "-f"]
+    ] == [["docker", "rm", "-f", container_id]]
 
 
 @pytest.mark.parametrize(

@@ -868,9 +868,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     supervisor_thread = None
     supervisor_run_dir = None
     supervisor_archive_metadata = None
+    supervisor_worker = None
+    invalid_archive_metadata_logged = set()
     origin = f"http://127.0.0.1:{broker.port}"
     llm_lock = threading.RLock()
     managed_llm_process = None
+    managed_docker_container_id = None
     managed_llm_info = {
         "status": "stopped",
         "pid": None,
@@ -882,6 +885,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "error": None,
     }
     llm_atexit_registered = False
+    docker_atexit_registered = False
     supervisor = supervisor or getattr(broker, "supervisor_session", None)
     if supervisor is None:
         supervisor = SupervisorSession()
@@ -1048,6 +1052,55 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "error": None,
             })
 
+    def stop_managed_docker_target():
+        nonlocal managed_docker_container_id
+        container_id = managed_docker_container_id
+        if container_id is None:
+            return
+        process = subprocess.run(
+            ["docker", "rm", "-f", container_id],
+            cwd=_REPOSITORY_ROOT,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            shell=False,
+        )
+        if process.returncode != 0:
+            diagnostic = (process.stderr or process.stdout or "").strip()
+            if "no such container" in diagnostic.casefold() or "no such object" in diagnostic.casefold():
+                managed_docker_container_id = None
+                return
+            raise RuntimeError(
+                "Could not stop the managed Docker target: "
+                + (diagnostic[:1000] or "Docker returned an error.")
+            )
+        managed_docker_container_id = None
+
+    def stop_managed_docker_at_exit():
+        try:
+            stop_managed_docker_target()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            _LOGGER.warning(
+                "Could not stop managed Docker target during shutdown: %s", exc
+            )
+
+    def close_supervisor_resources():
+        nonlocal supervisor_http_client, supervisor_provider
+        for resource in (supervisor_http_client, supervisor_provider):
+            close = getattr(getattr(resource, "_session", None), "close", None)
+            if not callable(close):
+                close = getattr(
+                    getattr(resource, "client", None), "close", None
+                )
+            if callable(close):
+                close()
+        supervisor_http_client = None
+        supervisor_provider = None
+
+    atexit.register(close_supervisor_resources)
+
     def persist_supervisor_archive(run_dir, metadata):
         destination = run_dir / "supervisor-session.json"
         temporary = run_dir / ".supervisor-session.json.tmp"
@@ -1086,20 +1139,26 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if metadata_path.is_file():
                 try:
                     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, ValueError):
-                    _LOGGER.exception(
-                        "Could not read supervisor archive metadata for run %s",
-                        run_id,
-                    )
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    if run_id not in invalid_archive_metadata_logged:
+                        invalid_archive_metadata_logged.add(run_id)
+                        _LOGGER.warning(
+                            "Skipping unreadable supervisor archive metadata for run %s",
+                            run_id,
+                        )
+                    continue
                 if (
                     type(metadata) is not dict
                     or metadata.get("version") != 1
                     or metadata.get("run_id") != run_id
                 ):
-                    _LOGGER.error(
-                        "Invalid supervisor archive metadata for run %s", run_id
-                    )
-                    metadata = {}
+                    if run_id not in invalid_archive_metadata_logged:
+                        invalid_archive_metadata_logged.add(run_id)
+                        _LOGGER.warning(
+                            "Skipping invalid supervisor archive metadata for run %s",
+                            run_id,
+                        )
+                    continue
             if not metadata and not report_available:
                 continue
             target_id = metadata.get("target_id")
@@ -1149,6 +1208,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if supervisor_runner is not None:
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
+                runtime["max_turns"] = getattr(
+                    supervisor_runner, "max_turns", 0
+                )
+                runtime["steps_completed"] = getattr(
+                    supervisor_runner, "steps_completed", len(runtime["turns"])
+                )
+                runtime["operator_focus"] = getattr(
+                    supervisor_runner, "operator_focus", ""
+                )
                 runtime["initial_observation"] = copy.deepcopy(
                     getattr(supervisor_runner, "initial_observation", None)
                 )
@@ -1312,8 +1380,52 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         runtime_guard(request)
         return JSONResponse(runtime_snapshot(), headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/v1/runtime/cleanup")
+    def runtime_cleanup(request: Request, body: object = Body(...)):
+        supplied = body.get("token") if type(body) is dict and set(body) == {"token"} else None
+        active_token = getattr(broker, "token", None)
+        if (
+            type(supplied) is not str
+            or not supplied.isascii()
+            or type(active_token) is not str
+            or not hmac.compare_digest(supplied, active_token)
+            or request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
+            or request.headers.getlist("origin") != [origin]
+            or request.headers.get("sec-fetch-site", "same-origin")
+            not in ("same-origin", "none")
+        ):
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        with supervisor_lock:
+            if supervisor_runtime["status"] == "starting":
+                raise HTTPException(
+                    409, detail={"code": "SESSION_START_IN_PROGRESS"}
+                )
+
+        errors = []
+        try:
+            stop_managed_llm()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _LOGGER.warning("Could not stop managed llama-server: %s", exc)
+            errors.append("llm_server")
+        try:
+            stop_managed_docker_target()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            _LOGGER.warning("Could not stop managed Docker target: %s", exc)
+            errors.append("docker_target")
+        if errors:
+            return JSONResponse(
+                {"ok": False, "failed_resources": errors},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {"ok": True},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/v1/runtime/docker")
     def runtime_docker(request: Request, body: object = Body(...)):
+        nonlocal managed_docker_container_id, docker_atexit_registered
         runtime_guard(request)
         if request.headers.getlist("origin") != [origin]:
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
@@ -1363,6 +1475,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         if remove.returncode != 0:
                             process = remove
                             break
+                        managed_docker_container_id = None
                 if action == "start" and command[1:3] == ["ps", "-a"]:
                     process = subprocess.run(
                         [
@@ -1381,6 +1494,31 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     )
                     if process.returncode != 0:
                         break
+                    container_id = (process.stdout or "").strip()
+                    if not re.fullmatch(r"[0-9a-f]{12,64}", container_id, re.IGNORECASE):
+                        remove = subprocess.run(
+                            ["docker", "rm", "-f", "sentinelgate-host-target"],
+                            cwd=_REPOSITORY_ROOT,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                            check=False,
+                            shell=False,
+                        )
+                        process = subprocess.CompletedProcess(
+                            ["docker", "run"],
+                            1,
+                            "",
+                            "Docker did not return a valid managed container ID."
+                            if remove.returncode == 0
+                            else (remove.stderr or "Could not clean up the new target."),
+                        )
+                        break
+                    managed_docker_container_id = container_id
+                    if not docker_atexit_registered:
+                        atexit.register(stop_managed_docker_at_exit)
+                        docker_atexit_registered = True
                 elif action == "stop" and command[1:3] == ["ps", "-a"]:
                     process = subprocess.run(
                         ["docker", "compose", "stop", "target-app"],
@@ -1394,6 +1532,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     )
                     if process.returncode != 0:
                         break
+            if action == "stop" and process.returncode == 0:
+                managed_docker_container_id = None
         except FileNotFoundError:
             result = runtime_snapshot()
             result["docker"].update({
@@ -1875,6 +2015,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         nonlocal supervisor_http_client, supervisor_provider, supervisor_thread
         nonlocal supervisor_auth_vault, supervisor_tool_registry
         nonlocal supervisor_run_dir, supervisor_archive_metadata
+        nonlocal supervisor_worker
         guard(request)
         if request.headers.getlist("origin") != [origin]:
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
@@ -1884,9 +2025,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if (
             type(body) is not dict
             or not required.issubset(body)
-            or set(body) - required - {"roles", "tool_manifests"}
+            or set(body) - required - {"roles", "tool_manifests", "operator_focus"}
         ):
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_START"})
+        if (
+            "operator_focus" in body
+            and (
+                type(body["operator_focus"]) is not str
+                or len(body["operator_focus"]) > 2000
+            )
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_OPERATOR_FOCUS"})
         if "roles" in body and type(body["roles"]) is not dict:
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_ROLES"})
         if "tool_manifests" in body and type(body["tool_manifests"]) is not list:
@@ -1927,6 +2076,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     raise HTTPException(
                         409, detail={"code": "SUPERVISOR_ALREADY_STARTED"}
                     )
+                if supervisor_runner is not None and not any(
+                    event.get("event") == "TERMINATED"
+                    for event in supervisor.snapshot()["history"]
+                ):
+                    supervisor.record_event(
+                        "TERMINATED",
+                        status="TERMINATED",
+                        target_id=supervisor_profile.target_id
+                        if supervisor_profile is not None else None,
+                    )
+                close_supervisor_resources()
                 supervisor = SupervisorSession()
                 broker.supervisor_session = supervisor
                 supervisor_runner = None
@@ -1937,6 +2097,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_auth_vault = None
                 supervisor_tool_registry = None
                 supervisor_thread = None
+                supervisor_worker = None
                 supervisor_run_dir = None
                 supervisor_archive_metadata = None
                 supervisor_runtime.update({
@@ -2099,6 +2260,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 max_turns=max_turns,
                 report_out=run_dir / "sentinelgate-wstg-report.json",
             )
+            if body.get("operator_focus"):
+                runner.set_operator_focus(body["operator_focus"])
             supervisor.attach_evidence_repository(repository)
             supervisor.record_event(
                 "SESSION_CREATED",
@@ -2208,24 +2371,22 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         reason=failure_reason,
                     )
                 finally:
-                    supervisor.record_event(
-                        "TERMINATED",
-                        status="TERMINATED",
-                        target_id=profile.target_id,
+                    can_continue = (
+                        callable(getattr(runner, "extend_step_budget", None))
+                        and runner.status
+                        in {"max_turns", "provider_complete", "completed"}
                     )
-                    for resource in (target_client, model_provider):
-                        close = getattr(
-                            getattr(resource, "_session", None), "close", None
+                    if not can_continue:
+                        supervisor.record_event(
+                            "TERMINATED",
+                            status="TERMINATED",
+                            target_id=profile.target_id,
                         )
-                        if not callable(close):
-                            close = getattr(
-                                getattr(resource, "client", None), "close", None
-                            )
-                        if callable(close):
-                            close()
+                        close_supervisor_resources()
 
+            supervisor_worker = run_supervised_assessment
             supervisor_thread = threading.Thread(
-                target=run_supervised_assessment,
+                target=supervisor_worker,
                 name="sentinelgate-supervisor-runner",
                 daemon=True,
             )
@@ -2261,6 +2422,95 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         result = supervisor.snapshot()
         result.update(supervisor_snapshot_extra())
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/supervisor/operator-focus")
+    def update_supervisor_operator_focus(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if (
+            type(body) is not dict
+            or set(body) != {"operator_focus"}
+            or type(body["operator_focus"]) is not str
+            or len(body["operator_focus"]) > 2000
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_OPERATOR_FOCUS"})
+        with supervisor_lock:
+            runner = supervisor_runner
+            if runner is None:
+                raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            if (
+                supervisor.snapshot()["state"] != "PAUSED"
+                and runner.status not in {"max_turns", "provider_complete", "completed"}
+            ):
+                raise HTTPException(409, detail={"code": "SUPERVISOR_NOT_PAUSED"})
+            runner.set_operator_focus(body["operator_focus"])
+        return JSONResponse(
+            {"ok": True},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/v1/supervisor/continue")
+    def continue_supervisor(request: Request, body: object = Body(...)):
+        nonlocal supervisor_thread
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if (
+            type(body) is not dict
+            or set(body) - {"operator_focus"}
+            or (
+                "operator_focus" in body
+                and (
+                    type(body["operator_focus"]) is not str
+                    or len(body["operator_focus"]) > 2000
+                )
+            )
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_CONTINUE"})
+        with supervisor_lock:
+            runner = supervisor_runner
+            if (
+                runner is None
+                or supervisor_thread is None
+                or supervisor_thread.is_alive()
+                or supervisor_worker is None
+                or runner.status
+                not in {"max_turns", "provider_complete", "completed"}
+            ):
+                raise HTTPException(409, detail={"code": "SUPERVISOR_NOT_CONTINUABLE"})
+            if "operator_focus" in body:
+                runner.set_operator_focus(body["operator_focus"])
+            try:
+                runner.extend_step_budget()
+            except ValueError:
+                raise HTTPException(
+                    409, detail={"code": "SUPERVISOR_STEP_BUDGET_EXHAUSTED"}
+                ) from None
+            supervisor.record_event(
+                "SESSION_CONTINUED",
+                target_id=supervisor_profile.target_id,
+                max_steps=runner.max_turns,
+            )
+            supervisor_runtime["status"] = "running"
+            if supervisor_archive_metadata is not None:
+                supervisor_archive_metadata.update({
+                    "status": "running",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                })
+                persist_supervisor_archive(
+                    supervisor_run_dir, supervisor_archive_metadata
+                )
+            supervisor_thread = threading.Thread(
+                target=supervisor_worker,
+                name="sentinelgate-supervisor-runner",
+                daemon=True,
+            )
+            supervisor_thread.start()
+        return JSONResponse(
+            supervisor_snapshot_extra(),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/v1/supervisor/findings/verify")
     def verify_supervisor_finding(request: Request, body: object = Body(...)):
@@ -2624,11 +2874,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         try:
             stop_managed_llm()
         finally:
-            with lock:
-                try:
-                    if run and not run.closed:
-                        run.finish("SERVICE_STOPPED")
-                finally:
-                    if provider:
-                        provider.client.close()
+            try:
+                stop_managed_docker_target()
+            finally:
+                with lock:
+                    try:
+                        if run and not run.closed:
+                            run.finish("SERVICE_STOPPED")
+                    finally:
+                        if provider:
+                            provider.client.close()
     return shutdown
