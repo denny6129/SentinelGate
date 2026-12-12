@@ -128,7 +128,19 @@ class PipelineMediator:
         executor = getattr(self, "execution_client", None)
         vault = getattr(executor, "auth_vault", None)
         secret_values = getattr(vault, "secret_values", None)
-        return secret_values() if callable(secret_values) else ()
+        values = list(secret_values() if callable(secret_values) else ())
+        provider = getattr(self, "llm_provider", None)
+        visited = set()
+        while provider is not None and id(provider) not in visited:
+            visited.add(id(provider))
+            key = getattr(provider, "api_key", None)
+            if (isinstance(key, str) and key
+                    and not getattr(provider, "api_key_is_placeholder", False)):
+                values.append(key)
+            provider = getattr(
+                provider, "_provider", getattr(provider, "wrapped_provider", None)
+            )
+        return tuple(dict.fromkeys(values))
 
     def _configure_managed_execution(self):
         executor, gate, profile = (

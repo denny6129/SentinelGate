@@ -168,7 +168,7 @@
       <div class="heading-row"><h2 id="local-lab-heading" data-i18n="labHeading">Local Docker lab</h2>
         <span class="help-wrap"><button class="help-button" type="button" data-help="labHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="labHelp"></span></span>
       </div>
-      <p class="muted" data-i18n="labDescription">Check Docker Desktop and manage the local Juice Shop target from this dashboard.</p>
+      <p class="muted" data-i18n="labDescription">Check Docker Desktop and manage the local target from this dashboard.</p>
       <div class="statusbar">
         <span id="docker-engine-status" class="pill" data-tone="warning" data-i18n="dockerNotChecked">Docker · not checked</span>
         <span id="docker-target-status" class="pill" data-tone="warning" data-i18n="targetNotChecked">Target · not checked</span>
@@ -176,9 +176,9 @@
       <p id="docker-message" class="status" role="status" aria-live="polite" data-tone="info" data-i18n="dockerPrompt">Check Docker before starting the lab target.</p>
       <div class="actions">
         <button id="docker-check" class="secondary" type="button" data-i18n="dockerCheck">Check Docker</button>
-        <button id="docker-start" type="button" data-i18n="dockerStart">Start Juice Shop</button>
-        <button id="docker-stop" class="danger" type="button" data-i18n="dockerStop">Stop Juice Shop</button>
-        <a id="docker-open-target" class="target-link" href="http://127.0.0.1:3000/" target="_blank" rel="noopener noreferrer" hidden data-i18n="dockerOpenTarget">Open Juice Shop in a new tab</a>
+        <button id="docker-start" type="button" data-i18n="dockerStart">Start Target</button>
+        <button id="docker-stop" class="danger" type="button" data-i18n="dockerStop">Stop Target</button>
+        <a id="docker-open-target" class="target-link" href="http://127.0.0.1:3000/" target="_blank" rel="noopener noreferrer" hidden data-i18n="dockerOpenTarget">Open Target in a new tab</a>
       </div>
     </section>
     <div class="statusbar" data-i18n-aria="sessionStatus">
@@ -196,7 +196,7 @@
     </div>
 
     <section id="setup">
-      <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Safety Modes</p>
+      <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Authorization</p>
       <div class="heading-row"><h2 data-i18n="targetHeading">Choose the page to review</h2>
         <span class="help-wrap"><button class="help-button" type="button" data-help="targetSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetSectionHelp"></span></span>
       </div>
@@ -212,25 +212,50 @@
           <span data-i18n="authorizedScope">I am authorized to assess this target and confirm this exact-origin scope.</span>
           <span class="help-wrap"><button class="help-button" type="button" data-help="authorizedHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="authorizedHelp"></span></span>
         </label>
+        <div class="actions">
+          <button id="check-target" class="secondary" type="button" disabled data-i18n="checkTarget">Check target reachability</button>
+          <span id="target-reachability" class="pill" data-tone="warning" data-i18n="targetNotChecked">Target · not checked</span>
+        </div>
 
-        <label for="max-steps"><span data-i18n="maxSteps">Max AI steps:</span> <output id="steps-value">4</output>
-          <span class="help-wrap"><button class="help-button" type="button" data-help="maxStepsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="maxStepsHelp"></span></span>
-        </label>
-        <input id="max-steps" type="range" min="1" max="64" value="4">
-        <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps. Network observations remain limited to the single page selected above.</p>
+        <p class="step" style="margin-top:1.5rem" data-i18n="step2">Step 2 · AI Provider Connection</p>
+        <div class="heading-row"><h2 data-i18n="providerHeading">Choose an AI provider</h2>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSectionHelp"></span></span>
+        </div>
+        <div class="provider-switch" role="group" data-i18n-aria="providerType">
+          <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Local AI (Ollama)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="localProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localProviderHelp"></span></span>
+          </span>
+          <span class="action-help"><button type="button" class="secondary" id="cloud-choice" aria-pressed="false" data-i18n="cloudProvider">Cloud API (OpenAI / Groq / OpenRouter / Custom)</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="cloudProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="cloudProviderHelp"></span></span>
+          </span>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSelectorHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSelectorHelp"></span></span>
+        </div>
+        <label for="provider-kind" data-i18n="cloudProviderKindLabel">Cloud provider</label>
+        <select id="provider-kind" disabled>
+          <option value="openai_compatible" data-i18n="compatibleProvider">OpenAI-compatible API</option>
+          <option value="groq">Groq</option>
+        </select>
+        <div class="grid">
+          <div>
+            <label for="model" data-i18n="modelLabel">Model name</label>
+            <input id="model" type="text" maxlength="256" value="qwen3.5:9b" required>
+          </div>
+          <div id="provider-url-wrap">
+            <label for="provider-url" data-i18n="providerUrlLabel">Provider URL</label>
+            <input id="provider-url" type="url" value="http://127.0.0.1:11434/v1" maxlength="2048" required>
+          </div>
+        </div>
+        <label for="api-key" data-i18n="apiKeyLabel">API key (cloud providers)</label>
+        <input id="api-key" type="password" maxlength="4096" autocomplete="off" placeholder="Paste API key or leave blank to use configured credentials" disabled>
+        <p class="small muted" data-i18n="providerCredentialsNote">Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.</p>
+        <div class="actions">
+          <span class="action-help"><button id="test-provider-setup" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
+          </span>
+        </div>
 
-        <details class="compact-details">
-          <summary data-i18n="rolesToolsHeading">Roles &amp; Tools (optional)</summary>
-          <p class="small muted"><span data-i18n="rolesToolsNote">Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.</span>
-            <span class="help-wrap"><button class="help-button" type="button" data-help="rolesToolsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="rolesToolsHelp"></span></span>
-          </p>
-          <label for="roles-json" data-i18n="rolesJsonLabel">Role credentials (JSON)</label>
-          <textarea id="roles-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="rolesJsonPlaceholder" placeholder='{"user":{"cookies":{"sessionid":"..."}}}'></textarea>
-          <label for="tool-manifests-json" data-i18n="toolManifestsJsonLabel">Tool manifests (JSON)</label>
-          <textarea id="tool-manifests-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="toolManifestsJsonPlaceholder" placeholder='[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]'></textarea>
-        </details>
-
-        <label data-i18n="safetyMode">Safety mode</label>
+        <p class="step" style="margin-top:1.5rem" data-i18n="step3">Step 3 · Policy Mode &amp; Max Steps</p>
+        <label data-i18n="safetyMode">Policy mode</label>
         <div class="mode-grid">
           <label class="mode-card"><input type="radio" name="policy-mode" value="double_check_all">
             <strong data-i18n="doubleCheck">Double-Check Every Step</strong><span class="muted" data-i18n="doubleCheckDescription">AI asks your permission before every action.</span>
@@ -245,46 +270,31 @@
             <span class="help-wrap"><button class="help-button" type="button" data-help="readOnlyHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="readOnlyHelp"></span></span>
           </label>
         </div>
-
-        <p class="step" style="margin-top:1.5rem" data-i18n="step2">Step 2 · Local Ollama vs. Cloud API</p>
-        <div class="heading-row"><h2 data-i18n="providerHeading">Choose an AI provider</h2>
-          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSectionHelp"></span></span>
-        </div>
-        <div class="provider-switch" role="group" data-i18n-aria="providerType">
-          <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Local AI (Ollama)</button>
-            <span class="help-wrap"><button class="help-button" type="button" data-help="localProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localProviderHelp"></span></span>
-          </span>
-          <span class="action-help"><button type="button" class="secondary" id="cloud-choice" aria-pressed="false" data-i18n="cloudProvider">Cloud API (OpenAI / Groq / OpenRouter / Custom)</button>
-            <span class="help-wrap"><button class="help-button" type="button" data-help="cloudProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="cloudProviderHelp"></span></span>
-          </span>
-          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSelectorHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSelectorHelp"></span></span>
-        </div>
-        <div class="grid">
-          <div>
-            <label for="model" data-i18n="modelLabel">Model name</label>
-            <input id="model" type="text" maxlength="256" value="qwen3.5:9b" required>
-          </div>
-          <div>
-            <label for="provider-url" data-i18n="providerUrlLabel">Provider URL</label>
-            <input id="provider-url" type="url" value="http://127.0.0.1:11434/v1" maxlength="2048" required>
-          </div>
-        </div>
-        <label for="api-key-env" data-i18n="apiKeyEnvLabel">API key environment variable (cloud only)</label>
-        <input id="api-key-env" type="text" maxlength="128" placeholder="e.g. OPENAI_API_KEY" autocomplete="off" disabled>
-        <p class="small muted" data-i18n="providerCredentialsNote">Use an environment-variable name, never paste an API key here. Provider credentials are not included in status messages or reports.</p>
+        <label for="max-steps"><span data-i18n="maxSteps">Max AI steps:</span> <output id="steps-value">4</output>
+          <span class="help-wrap"><button class="help-button" type="button" data-help="maxStepsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="maxStepsHelp"></span></span>
+        </label>
+        <input id="max-steps" type="range" min="1" max="64" value="4">
+        <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps to at most 64. Network observations remain limited to the authorized scope.</p>
+        <details class="compact-details">
+          <summary data-i18n="rolesToolsHeading">Roles &amp; Tools (optional)</summary>
+          <p class="small muted"><span data-i18n="rolesToolsNote">Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.</span>
+            <span class="help-wrap"><button class="help-button" type="button" data-help="rolesToolsHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="rolesToolsHelp"></span></span>
+          </p>
+          <label for="roles-json" data-i18n="rolesJsonLabel">Role credentials (JSON)</label>
+          <textarea id="roles-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="rolesJsonPlaceholder" placeholder='{"user":{"cookies":{"sessionid":"..."}}}'></textarea>
+          <label for="tool-manifests-json" data-i18n="toolManifestsJsonLabel">Tool manifests (JSON)</label>
+          <textarea id="tool-manifests-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="toolManifestsJsonPlaceholder" placeholder='[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]'></textarea>
+        </details>
         <div class="actions">
-          <span class="action-help"><button id="start" type="submit" data-i18n="startReview">Start supervised review</button>
+          <span class="action-help"><button id="start" type="submit" data-i18n="startTarget">Start Target</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="startHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="startHelp"></span></span>
-          </span>
-          <span class="action-help"><button id="test-provider-setup" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
-            <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
           </span>
         </div>
       </form>
     </section>
 
     <section id="live" hidden>
-      <p class="step" data-i18n="step3">Step 3 · Live Approval Center</p>
+      <p class="step" data-i18n="step4">Step 4 · Mandatory Human Approval Queue</p>
       <div class="actions">
         <span class="heading-row" style="margin-right:auto"><h2 data-i18n="sessionHeading">Your review session</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="approvalSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="approvalSectionHelp"></span></span>
@@ -332,7 +342,7 @@
         </div>
         <textarea id="reason" maxlength="2000" rows="3" data-i18n-placeholder="notePlaceholder" placeholder="Add a short note (required when rejecting)"></textarea>
         <div class="actions">
-          <span class="action-help"><button id="approve" type="button" data-i18n="approveRun">Approve &amp; Run</button>
+          <span class="action-help"><button id="approve" type="button" data-i18n="approveRun">Approve</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="approveHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="approveHelp"></span></span>
           </span>
           <span class="action-help"><button id="edit-approve" class="secondary" type="button" data-i18n="editApprove">Edit &amp; Approve</button>
@@ -346,7 +356,7 @@
       <p id="empty" class="card" data-i18n="emptyQueue">No step is waiting for your review. Ask the AI for a suggestion when ready.</p>
 
       <section>
-        <p class="step" data-i18n="step4">Step 4 · Activity Feed &amp; Download Report</p>
+        <p class="step" data-i18n="step5">Step 5 · Final Reports &amp; Session History</p>
         <div class="heading-row"><h2 data-i18n="activityHeading">Activity and findings</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="activityHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="activityHelp"></span></span>
         </div>
@@ -429,13 +439,13 @@ const I18N={
     brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
     testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
     dashboardReady:'Workspace unlocked.',
-    labHeading:'Local Docker lab',labHelp:'Check Docker Desktop and start or stop only the Juice Shop target container.',
-    labDescription:'Check Docker Desktop and manage the local Juice Shop target from this dashboard.',
+    labHeading:'Local Docker lab',labHelp:'Check Docker Desktop and start or stop only the local target container.',
+    labDescription:'Check Docker Desktop and manage the local target from this dashboard.',
     dockerNotChecked:'Docker · not checked',targetNotChecked:'Target · not checked',
-    dockerCheck:'Check Docker',dockerStart:'Start Juice Shop',dockerStop:'Stop Juice Shop',
-    dockerOpenTarget:'Open Juice Shop in a new tab',dockerPrompt:'Check Docker before starting the lab target.',
-    dockerChecking:'Checking Docker Desktop…',dockerStarting:'Starting the Juice Shop target…',
-    dockerStopping:'Stopping the Juice Shop target…',dockerEngineOnline:'Docker · available',
+    dockerCheck:'Check Docker',dockerStart:'Start Target',dockerStop:'Stop Target',
+    dockerOpenTarget:'Open Target in a new tab',dockerPrompt:'Check Docker before starting the lab target.',
+    dockerChecking:'Checking Docker Desktop…',dockerStarting:'Starting the target…',
+    dockerStopping:'Stopping the target…',dockerEngineOnline:'Docker · available',
     dockerEngineOffline:'Docker · unavailable',targetReady:'Target · ready',
     targetStopped:'Target · stopped',targetUnhealthy:'Target · starting or unhealthy',
     dockerCliMissing:'Docker CLI was not found. Install Docker Desktop and try again.',
@@ -446,11 +456,14 @@ const I18N={
     dockerInvalidContainerId:'Docker returned an invalid target container ID.',
     dockerTargetCheckFailed:'Docker target health could not be checked.',
     dockerCheckFailed:'The Docker check failed.',
-    dockerStartFailed:'The Juice Shop target could not be started. Check Docker Desktop.',
-    dockerStopFailed:'The Juice Shop target could not be stopped.',
-    dockerTargetNotReady:'Docker started, but the Juice Shop target is not healthy yet.',
-    dockerStopUnconfirmed:'Docker did not confirm that the Juice Shop target stopped.',
-    step1:'Step 1 · Target URL & Safety Modes',targetHeading:'Choose the page to review',
+    dockerStartFailed:'The target could not be started. Check Docker Desktop.',
+    dockerStopFailed:'The target could not be stopped.',
+    dockerTargetNotReady:'Docker started, but the target is not healthy yet.',
+    dockerStopUnconfirmed:'Docker did not confirm that the target stopped.',
+    checkTarget:'Check target reachability',
+    targetChecking:'Target · checking…',targetReachable:'Target · reachable',
+    targetUnreachable:'Target · not reachable',
+    step1:'Step 1 · Target URL & Authorization',targetHeading:'Choose the page to review',
     targetSectionHelp:'Set the one page this review may observe and choose how much approval the AI needs.',
     targetIntro:'The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.',
     targetLabel:'Target URL',targetHelp:'Enter the exact web page you are authorized to review. Only this registered scope can be observed.',
@@ -475,15 +488,18 @@ const I18N={
     balancedHelp:'The AI may help review safely, but anything requiring approval still waits for your decision here.',
     readOnly:'Read-Only Observer',readOnlyDescription:'Strictly passive viewing; active actions are blocked.',
     readOnlyHelp:'Keep the session passive. Actions that could change the target are blocked.',
-    step2:'Step 2 · Local Ollama vs. Cloud API',providerHeading:'Choose an AI provider',
-    providerSectionHelp:'Choose where the AI runs and set its model connection details. Your provider credentials are not entered here.',
+    step2:'Step 2 · AI Provider Connection',providerHeading:'Choose an AI provider',
+    providerSectionHelp:'Choose where the AI runs and set its model connection details. Test the connection before continuing.',
     localProvider:'Local AI (Ollama)',localProviderHelp:'Use an Ollama service running on your own computer or local network.',
-    cloudProvider:'Cloud API (OpenAI / Groq / OpenRouter / Custom)',cloudProviderHelp:'Connect to a compatible cloud AI service using its endpoint and configured environment variable.',
-    providerSelectorHelp:'Choose local Ollama or a compatible cloud API. The choice controls which connection settings are used.',
-    modelLabel:'Model name',providerUrlLabel:'Provider URL',apiKeyEnvLabel:'API key environment variable (cloud only)',
-    providerCredentialsNote:'Use an environment-variable name, never paste an API key here. Provider credentials are not included in status messages or reports.',
-    startReview:'Start supervised review',startHelp:'Register the page and start a review with the selected safety mode. The page scope is checked before work begins.',
-    step3:'Step 3 · Live Approval Center',sessionHeading:'Your review session',
+    cloudProvider:'Compatible API (local or cloud)',cloudProviderHelp:'Connect to a hosted AI API or a local OpenAI-compatible server such as llama-server.',
+    providerSelectorHelp:'Choose Ollama or an OpenAI-compatible API. A local API can connect without an API key.',
+    modelLabel:'Model name',providerUrlLabel:'Provider URL',apiKeyLabel:'API key (cloud providers)',
+    cloudProviderKindLabel:'Cloud provider',compatibleProvider:'OpenAI-compatible API',
+    providerCredentialsNote:'Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.',
+    startTarget:'Start Target',startTargetOrigin:'Start Target ({origin})',
+    startHelp:'Register the page and start a review with the selected safety mode. The page scope is checked before work begins.',
+    step3:'Step 3 · Policy Mode & Max Steps',
+    step4:'Step 4 · Mandatory Human Approval Queue',sessionHeading:'Your review session',
     approvalSectionHelp:'Review each suggestion before it runs. You can pause, resume, or stop the session at any time.',
     askAi:'Ask AI for next step',recommendHelp:'Ask the AI to suggest the next safe review step. Suggestions wait here for your decision.',
     pause:'Pause',pauseHelp:'Temporarily stop new review work. Resume when you are ready.',
@@ -500,11 +516,11 @@ const I18N={
     mandatoryReview:'Mandatory human review: this proposal cannot be dispatched until you approve it.',
     proposalEditor:'Edit proposal JSON before approval',choosePage:'Choose another registered page',optionalNote:'Optional note for the AI',
     differentPage:'Try a different page',keepReadOnly:'Keep it read-only',notePlaceholder:'Add a short note (required when rejecting)',
-    approveRun:'Approve & Run',approveHelp:'Approve the displayed suggestion and run the permitted read-only check.',
+    approveRun:'Approve',approveHelp:'Approve the displayed suggestion and run the permitted check.',
     editApprove:'Edit & Approve',editApproveHelp:'Choose another already-registered page, then approve the suggestion for that page.',
     reject:'Reject',rejectHelp:'Decline this suggestion. Add a short note explaining why before rejecting.',
     emptyQueue:'No step is waiting for your review. Ask the AI for a suggestion when ready.',
-    step4:'Step 4 · Activity Feed & Download Report',activityHeading:'Activity and findings',
+    step5:'Step 5 · Final Reports & Session History',activityHeading:'Activity and findings',
     activityHelp:'See a record of what happened during this session. Reports can be downloaded after the session is stopped.',
     pagesObserved:'HTTP observations:',verifiedFindings:'Verified findings:',scope:'Scope:',scopeValue:'exact origin · policy-gated methods',
     historicalReportsHeading:'Previous session reports',historicalReportsLoading:'Loading saved session records…',
@@ -525,7 +541,7 @@ const I18N={
     stateInterrupted:'INTERRUPTED',stateFailed:'FAILED',stateCompleted:'COMPLETED',stateNotStarted:'NOT STARTED',
     policyBalanced:'Balanced Auto-Pilot',
     policyDoubleCheck:'Double-Check Every Step',policyReadOnly:'Read-Only Observer',
-    localKeyPlaceholder:'Local provider does not need a key',apiKeyPlaceholder:'e.g. OPENAI_API_KEY',
+    localKeyPlaceholder:'Local provider does not need a key',apiKeyPlaceholder:'Paste API key or leave blank for configured credentials',
     updated:'Session updated.',
     connected:'Connected. Confirm your target authorization before starting a review.',
     reviewStarted:'Supervised run started. Review each pending proposal before approving it.',
@@ -572,13 +588,13 @@ const I18N={
     brainDisconnected:'Stato AI · non connesso',testConnection:'Verifica connessione AI',
     testHelp:'Invia una breve verifica al provider AI selezionato. Non avvia una revisione né contatta la pagina obiettivo.',
     dashboardReady:'Workspace sbloccato.',
-    labHeading:'Lab Docker locale',labHelp:'Verifica Docker Desktop e avvia o arresta solo il container Juice Shop.',
-    labDescription:'Verifica Docker Desktop e gestisci il target locale Juice Shop da questa dashboard.',
+    labHeading:'Lab Docker locale',labHelp:'Verifica Docker Desktop e avvia o arresta solo il container del target locale.',
+    labDescription:'Verifica Docker Desktop e gestisci il target locale da questa dashboard.',
     dockerNotChecked:'Docker · non verificato',targetNotChecked:'Target · non verificato',
-    dockerCheck:'Verifica Docker',dockerStart:'Avvia Juice Shop',dockerStop:'Arresta Juice Shop',
-    dockerOpenTarget:'Apri Juice Shop in una nuova scheda',dockerPrompt:'Verifica Docker prima di avviare il target del lab.',
-    dockerChecking:'Verifica di Docker Desktop…',dockerStarting:'Avvio del target Juice Shop…',
-    dockerStopping:'Arresto del target Juice Shop…',dockerEngineOnline:'Docker · disponibile',
+    dockerCheck:'Verifica Docker',dockerStart:'Avvia target',dockerStop:'Arresta target',
+    dockerOpenTarget:'Apri il target in una nuova scheda',dockerPrompt:'Verifica Docker prima di avviare il target del lab.',
+    dockerChecking:'Verifica di Docker Desktop…',dockerStarting:'Avvio del target…',
+    dockerStopping:'Arresto del target…',dockerEngineOnline:'Docker · disponibile',
     dockerEngineOffline:'Docker · non disponibile',targetReady:'Target · pronto',
     targetStopped:'Target · arrestato',targetUnhealthy:'Target · avvio in corso o non integro',
     dockerCliMissing:'Docker CLI non trovato. Installa Docker Desktop e riprova.',
@@ -589,11 +605,14 @@ const I18N={
     dockerInvalidContainerId:'Docker ha restituito un ID container non valido.',
     dockerTargetCheckFailed:'Non è stato possibile verificare lo stato del target Docker.',
     dockerCheckFailed:'Verifica Docker non riuscita.',
-    dockerStartFailed:'Impossibile avviare il target Juice Shop. Controlla Docker Desktop.',
-    dockerStopFailed:'Impossibile arrestare il target Juice Shop.',
-    dockerTargetNotReady:'Docker è avviato, ma il target Juice Shop non è ancora integro.',
-    dockerStopUnconfirmed:'Docker non ha confermato l’arresto del target Juice Shop.',
-    step1:'Passaggio 1 · URL obiettivo e modalità di sicurezza',
+    dockerStartFailed:'Impossibile avviare il target. Controlla Docker Desktop.',
+    dockerStopFailed:'Impossibile arrestare il target.',
+    dockerTargetNotReady:'Docker è avviato, ma il target non è ancora integro.',
+    dockerStopUnconfirmed:'Docker non ha confermato l’arresto del target.',
+    checkTarget:'Verifica raggiungibilità obiettivo',
+    targetChecking:'Obiettivo · verifica in corso…',targetReachable:'Obiettivo · raggiungibile',
+    targetUnreachable:'Obiettivo · non raggiungibile',
+    step1:'Passaggio 1 · URL obiettivo e autorizzazione',
     targetHeading:'Scegli la pagina da esaminare',
     targetSectionHelp:'Imposta l’unica pagina che questa revisione può osservare e scegli quante approvazioni richiede l’AI.',
     targetIntro:'Il runner web supporta obiettivi lab, staging, LAN e pubblici esplicitamente autorizzati. Ogni proposta passa dal gate; le richieste attive attendono l’approvazione dell’operatore.',
@@ -621,18 +640,20 @@ const I18N={
     balancedHelp:'L’AI può aiutare nella revisione in sicurezza, ma ogni attività che richiede approvazione attende la tua decisione qui.',
     readOnly:'Osservatore in sola lettura',readOnlyDescription:'Solo visualizzazione passiva; le azioni attive sono bloccate.',
     readOnlyHelp:'Mantiene la sessione passiva. Le azioni che potrebbero modificare l’obiettivo vengono bloccate.',
-    step2:'Passaggio 2 · Ollama locale o API cloud',providerHeading:'Scegli un provider AI',
-    providerSectionHelp:'Scegli dove viene eseguita l’AI e imposta i dettagli della connessione al modello. Le credenziali del provider non si inseriscono qui.',
+    step2:'Passaggio 2 · Connessione provider AI',providerHeading:'Scegli un provider AI',
+    providerSectionHelp:'Scegli dove viene eseguita l’AI e imposta i dettagli della connessione. Verifica la connessione prima di continuare.',
     localProvider:'AI locale (Ollama)',localProviderHelp:'Usa un servizio Ollama in esecuzione sul computer o sulla rete locale.',
-    cloudProvider:'API cloud (OpenAI / Groq / OpenRouter / personalizzata)',
-    cloudProviderHelp:'Collegati a un servizio AI cloud compatibile usando il suo endpoint e la variabile d’ambiente configurata.',
-    providerSelectorHelp:'Scegli Ollama locale o un’API cloud compatibile. La scelta determina le impostazioni di connessione.',
+    cloudProvider:'API compatibile (locale o cloud)',
+    cloudProviderHelp:'Collegati a un’API AI ospitata o a un server locale compatibile con OpenAI, come llama-server.',
+    providerSelectorHelp:'Scegli Ollama o un’API compatibile con OpenAI. Un’API locale funziona senza chiave.',
     modelLabel:'Nome del modello',providerUrlLabel:'URL del provider',
-    apiKeyEnvLabel:'Variabile d’ambiente della chiave API (solo cloud)',
-    providerCredentialsNote:'Usa il nome di una variabile d’ambiente, non incollare qui una chiave API. Le credenziali del provider non compaiono negli stati o nei report.',
-    startReview:'Avvia revisione supervisionata',
+    cloudProviderKindLabel:'Provider cloud',compatibleProvider:'API compatibile con OpenAI',
+    apiKeyLabel:'Chiave API (provider cloud)',
+    providerCredentialsNote:'Incolla qui la chiave API cloud oppure lascia vuoto per usare una chiave già configurata nel servizio. La chiave non compare negli stati o nei report.',
+    startTarget:'Avvia target',startTargetOrigin:'Avvia target ({origin})',
     startHelp:'Registra la pagina e avvia una revisione con la modalità di sicurezza selezionata. L’ambito della pagina viene verificato prima di iniziare.',
-    step3:'Passaggio 3 · Centro approvazioni in tempo reale',sessionHeading:'La tua sessione di revisione',
+    step3:'Passaggio 3 · Modalità politica e passaggi massimi',
+    step4:'Passaggio 4 · Coda obbligatoria di approvazione umana',sessionHeading:'La tua sessione di revisione',
     approvalSectionHelp:'Esamina ogni suggerimento prima dell’esecuzione. Puoi mettere in pausa, riprendere o interrompere la sessione in qualsiasi momento.',
     askAi:'Chiedi il passaggio successivo all’AI',recommendHelp:'Chiedi all’AI di suggerire il prossimo passaggio sicuro. I suggerimenti attendono qui la tua decisione.',
     pause:'Pausa',pauseHelp:'Interrompe temporaneamente le nuove attività di revisione. Riprendi quando vuoi.',
@@ -650,11 +671,11 @@ const I18N={
     proposalEditor:'Modifica il JSON della proposta prima dell’approvazione',choosePage:'Scegli un’altra pagina registrata',optionalNote:'Nota facoltativa per l’AI',
     differentPage:'Prova un’altra pagina',keepReadOnly:'Mantieni la sola lettura',
     notePlaceholder:'Aggiungi una breve nota (obbligatoria per rifiutare)',
-    approveRun:'Approva ed esegui',approveHelp:'Approva il suggerimento visualizzato ed esegui il controllo consentito in sola lettura.',
+    approveRun:'Approva',approveHelp:'Approva il suggerimento visualizzato ed esegui il controllo consentito.',
     editApprove:'Modifica e approva',editApproveHelp:'Scegli un’altra pagina già registrata e approva il suggerimento per quella pagina.',
     reject:'Rifiuta',rejectHelp:'Rifiuta il suggerimento. Aggiungi una breve nota che spieghi il motivo.',
     emptyQueue:'Nessun passaggio in attesa di revisione. Quando vuoi, chiedi un suggerimento all’AI.',
-    step4:'Passaggio 4 · Attività e scarica report',activityHeading:'Attività e risultati',
+    step5:'Passaggio 5 · Report finali e cronologia sessioni',activityHeading:'Attività e risultati',
     activityHelp:'Consulta il registro della sessione. Puoi scaricare i report dopo aver interrotto la sessione.',
     pagesObserved:'Pagine osservate:',verifiedFindings:'Risultati verificati:',scope:'Ambito:',
     scopeValue:'origine esatta · metodi controllati dalla politica',noActivity:'Nessuna attività per ora.',
@@ -676,7 +697,7 @@ const I18N={
     stateInterrupted:'INTERROTTA',stateFailed:'FALLITA',stateCompleted:'COMPLETATA',stateNotStarted:'NON AVVIATA',
     policyBalanced:'Pilota automatico bilanciato',
     policyDoubleCheck:'Conferma ogni passaggio',policyReadOnly:'Osservatore in sola lettura',
-    localKeyPlaceholder:'Il provider locale non richiede una chiave',apiKeyPlaceholder:'es. OPENAI_API_KEY',
+    localKeyPlaceholder:'Il provider locale non richiede una chiave',apiKeyPlaceholder:'Incolla la chiave o lascia vuoto per usare quella configurata',
     updated:'Sessione aggiornata.',
     connected:'Connesso. Conferma di essere autorizzato per l’obiettivo prima di avviare la revisione.',
     reviewStarted:'Sessione supervisionata avviata. Esamina ogni proposta in attesa prima di approvarla.',
@@ -709,6 +730,20 @@ let token='',setupData=null,queueState=null,runState=null,busy=false,providerCho
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
+function updateStartTargetLabel(){
+  let origin='';
+  if($('authorized-scope').checked){
+    try{
+      const target=new URL($('target-url').value.trim());
+      if(target.protocol==='http:'||target.protocol==='https:')origin=target.origin;
+    }catch(error){
+      if(!(error instanceof TypeError))throw error;
+    }
+  }
+  $('start').textContent=origin
+    ?t('startTargetOrigin').replace('{origin}',origin)
+    :t('startTarget');
+}
 function findingTagLabel(tag){
   const keys={
     SQL_ERROR_DETECTED:'tagSqlError',RESPONSE_LENGTH_ANOMALY:'tagResponseLength',
@@ -727,7 +762,8 @@ function applyTranslations(){
   $('lang-toggle').textContent=language.toUpperCase();
   $('theme-toggle').textContent=t(theme==='dark'?'themeLight':'themeDark');
   $('show-token').textContent=t($('token').type==='password'?'show':'hide');
-  $('api-key-env').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
+  $('api-key').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
+  updateStartTargetLabel();
   document.documentElement.dataset.theme=theme;
   $('mode-status').textContent=t('safetyPrefix')+t({
     balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
@@ -806,6 +842,32 @@ async function dockerAction(action){
     setStatus(friendlyError(error),'error');
   }finally{setBusy(false);}
 }
+async function checkTarget(){
+  if(busy)return;
+  if(!$('authorized-scope').checked){
+    setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
+    setStatus(t('authorizationRequired'),'error');
+    return;
+  }
+  setBusy(true);
+  setPillStatus($('target-reachability'),t('targetChecking'),'warning');
+  try{
+    const result=await api('/api/v1/supervisor/check-target',{
+      target_url:$('target-url').value.trim(),authorized_scope:true
+    });
+    setPillStatus(
+      $('target-reachability'),
+      t(result.ok?'targetReachable':'targetUnreachable'),
+      result.ok?'success':'error'
+    );
+    setStatus(result.ok
+      ?t('targetReachable')+(result.http_status?' ('+result.http_status+')':'')
+      :result.message||t('targetUnreachable'),result.ok?'success':'error');
+  }catch(error){
+    setPillStatus($('target-reachability'),t('targetUnreachable'),'error');
+    setStatus(friendlyError(error),'error');
+  }finally{setBusy(false);if(queueState)renderQueue();}
+}
 function friendlyError(error){
   const messages={
     WORKSPACE_ACCESS_DENIED:'gateDenied',TARGET_AUTHORIZATION_REQUIRED:'authorizationRequired',
@@ -831,7 +893,7 @@ async function api(path,body){
 }
 function setBusy(value){
   busy=value;
-  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop'])
+  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target'])
     if($(id))$(id).disabled=value;
   $('test-provider').disabled=value||!token;
   $('test-provider-setup').disabled=value||!token;
@@ -841,17 +903,21 @@ function selectProvider(kind){
   const local=kind==='ollama';
   $('local-choice').setAttribute('aria-pressed',String(local));
   $('cloud-choice').setAttribute('aria-pressed',String(!local));
+  $('provider-kind').disabled=local;
+  $('provider-kind').value='openai_compatible';
+  $('provider-url-wrap').hidden=false;
   $('provider-url').value=local?'http://127.0.0.1:11434/v1':'https://api.openai.com/v1';
   $('model').value=local?'qwen3.5:9b':'gpt-4o-mini';
-  $('api-key-env').disabled=local;
-  $('api-key-env').value='';
-  $('api-key-env').placeholder=t(local?'localKeyPlaceholder':'apiKeyPlaceholder');
+  $('api-key').disabled=local;
+  $('api-key').value='';
+  $('api-key').placeholder=t(local?'localKeyPlaceholder':'apiKeyPlaceholder');
 }
 function providerConfig(){
-  const config={kind:providerChoice==='ollama'?'ollama':'openai_compatible',
-    model:$('model').value.trim(),base_url:$('provider-url').value.trim()};
-  if(providerChoice!=='ollama'&&$('api-key-env').value.trim())
-    config.api_key_env=$('api-key-env').value.trim();
+  const kind=providerChoice==='ollama'?'ollama':$('provider-kind').value;
+  const config={kind,model:$('model').value.trim()};
+  if(kind!=='groq')config.base_url=$('provider-url').value.trim();
+  if(providerChoice!=='ollama'&&$('api-key').value.trim())
+    config.api_key=$('api-key').value.trim();
   return config;
 }
 function renderHistoricalReports(){
@@ -1154,6 +1220,7 @@ $('show-token').onclick=()=>{
 $('logout').onclick=()=>{
   sessionStorage.removeItem('sg_workspace_token');
   token='';setupData=null;queueState=null;runState=null;
+  $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
   dockerState=null;dockerActionName='check';brainStatusKey='brainNotChecked';brainTone='warning';
   $('workspace').hidden=true;$('login-view').hidden=false;$('logout-wrap').hidden=true;
@@ -1199,6 +1266,7 @@ $('start-form').addEventListener('submit',async event=>{
     await api('/api/v1/supervisor/start',body);
     $('registered-target-link').href=body.target_url;
     $('registered-target-actions').hidden=false;
+    $('api-key').value='';
     $('roles-json').value='';
     $('tool-manifests-json').value='';
     $('setup').hidden=true;
@@ -1209,7 +1277,28 @@ $('start-form').addEventListener('submit',async event=>{
 });
 $('local-choice').onclick=()=>selectProvider('ollama');
 $('cloud-choice').onclick=()=>selectProvider('cloud');
+$('provider-kind').onchange=()=>{
+  if($('provider-kind').value==='groq'){
+    $('provider-url-wrap').hidden=true;
+    $('provider-url').value='https://api.groq.com/openai/v1';
+    $('model').value='openai/gpt-oss-120b';
+  }else{
+    $('provider-url-wrap').hidden=false;
+    $('provider-url').value='https://api.openai.com/v1';
+    $('model').value='gpt-4o-mini';
+  }
+};
+$('target-url').addEventListener('input',updateStartTargetLabel);
+$('authorized-scope').addEventListener('change',updateStartTargetLabel);
+$('target-url').addEventListener('input',()=>{
+  setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
+});
+$('authorized-scope').addEventListener('change',()=>{
+  $('check-target').disabled=!token||!$('authorized-scope').checked;
+  setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
+});
 $('max-steps').oninput=()=>{$('steps-value').value=$('max-steps').value;};
+$('check-target').onclick=checkTarget;
 $('docker-check').onclick=()=>dockerAction('check');
 $('docker-start').onclick=()=>dockerAction('start');
 $('docker-stop').onclick=()=>dockerAction('stop');

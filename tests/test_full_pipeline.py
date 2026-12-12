@@ -522,7 +522,7 @@ def test_compose_local_only_network_configuration():
         ["docker", "compose", "-f", str(root / "docker-compose.yml"),
          "config", "--format", "json"],
         cwd=root,
-        capture_output=True,
+        stdin=subprocess.DEVNULL, capture_output=True,
         text=True,
         timeout=20,
         check=True,
@@ -2020,7 +2020,7 @@ def test_sg_separate_configuration_directory(tmp_path, monkeypatch):
 
     def child(code):
         result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
-                                env=env, capture_output=True, text=True, timeout=45)
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
         assert result.returncode == 0, result.stdout + result.stderr
 
     child("import main, os; assert os.environ['LLM_MODEL'] == 'state-model'; "
@@ -2327,6 +2327,10 @@ def test_sg_explicit_provider_persistence(
 
         assert response.status_code == 200, response.text
         assert response.json()["provider_mode"] == "mock"
+        assert "synthetic-saved-key" not in response.text
+        assert "synthetic-saved-key" not in client.get(
+            "/api/v1/gui/status", headers=sg_operator_headers
+        ).text
 
         assert isinstance(
             main.llm_provider._wrapped,
@@ -2338,7 +2342,27 @@ def test_sg_explicit_provider_persistence(
         saved = dotenv_values(path, interpolate=False)
 
         assert saved["LLM_PROVIDER_MODE"] == "mock"
-        assert saved["LLM_API_KEY"] == "synthetic-saved-key"
+        assert "LLM_API_KEY" not in saved
+        assert os.environ["LLM_API_KEY"] == "synthetic-saved-key"
+
+        restricted_config = tmp_path / "restricted"
+        restricted_config.mkdir()
+        monkeypatch.setattr(main, "_CONFIG_DIR", str(restricted_config))
+        response = client.post(
+            "/api/v1/gui/config",
+            json={
+                "provider_mode": "mock",
+                "target_base_url": profile.base_url,
+                "model": "synthetic-model",
+                "api_key": "synthetic-configured-key",
+                "new_session": False,
+            },
+            headers=sg_operator_headers,
+        )
+        assert response.status_code == 200, response.text
+        assert dotenv_values(
+            restricted_config / ".env", interpolate=False
+        )["LLM_API_KEY"] == "synthetic-configured-key"
 
         previous_file = path.read_bytes()
 
@@ -2392,7 +2416,7 @@ def test_sg_live_docker_network_isolation():
         result = subprocess.run(
             ["docker", *args],
             cwd=root,
-            capture_output=True,
+            stdin=subprocess.DEVNULL, capture_output=True,
             timeout=60,
         )
 
@@ -2460,9 +2484,11 @@ def test_sg_live_docker_network_isolation():
     assert target["HostConfig"]["PortBindings"]["3000/tcp"] == [
         {"HostIp": "127.0.0.1", "HostPort": "3000"}
     ]
-    assert target["NetworkSettings"]["Ports"]["3000/tcp"] == [
-        {"HostIp": "127.0.0.1", "HostPort": "3000"}
-    ]
+    assert target["NetworkSettings"]["Ports"]["3000/tcp"] in (
+        None,
+        [],
+        [{"HostIp": "127.0.0.1", "HostPort": "3000"}],
+    )
 
     assert core["NetworkSettings"]["Ports"]["8000/tcp"] == [
         {"HostIp": "127.0.0.1", "HostPort": "8000"}

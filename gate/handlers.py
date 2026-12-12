@@ -18,6 +18,7 @@ from contracts.schemas import (
     GateVerdict,
     GatePolicyMode,
     IGateObserver,
+    DEFAULT_TARGET_ID,
     SCHEMA_VERSION,
     ParamLocation,
     TargetProfile,
@@ -44,7 +45,7 @@ class GatePolicyConfig:
         "http://juice-shop:3000",
         "http://target-app:3000",
     })
-    target_id: str = "juice-shop-local"
+    target_id: str = DEFAULT_TARGET_ID
     authorized: bool = True
     policy_mode: str = GatePolicyMode.BALANCED.value
 
@@ -77,7 +78,7 @@ class ValidationEnvelope:
     # The envelope keeps the proposal, current evidence and filter trace together.
     proposal: ActionProposal
     store_records: List[EvidenceRecord]
-    active_target_id: str = "juice-shop-local"
+    active_target_id: str = DEFAULT_TARGET_ID
     executed_fingerprints: Set[str] = field(default_factory=set)
     traces: List[FilterStepTrace] = field(default_factory=list)
     halted: bool = False

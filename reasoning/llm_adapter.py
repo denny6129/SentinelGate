@@ -3,6 +3,7 @@
 # The model suggests what to try. It never gets a direct HTTP client; everything it returns still passes through the gate.
 
 import json
+import ipaddress
 import math
 import os
 import re
@@ -1990,6 +1991,15 @@ class OpenAICompatibleLLMAdapter(OpenAICompatibleAdapter):
                     "Configured API key environment variable is not set.",
                 )
         is_placeholder = api_key is None and api_key_env is None
+        if api_key == "local":
+            hostname = urlparse(base_url).hostname or ""
+            try:
+                is_placeholder = (
+                    hostname.casefold() == "localhost"
+                    or ipaddress.ip_address(hostname).is_loopback
+                )
+            except ValueError:
+                is_placeholder = False
         # OpenAI's client requires a string even when a local compatible endpoint
         # does not use authentication. It is not a real credential and is never
         # incorporated into prompts, metadata, or audit records.

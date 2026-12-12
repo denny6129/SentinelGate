@@ -591,7 +591,7 @@
           <div class="card-title-group">
             <span class="section-num s3">03</span>
             <h3 data-i18n="sec3Title">Target Container Control (Docker)</h3>
-            <span class="info-icon" tabindex="0" data-i18n-tip="tipSec3" data-tip="Manages the OWASP Juice Shop container on port 3000. Status detection checks both 'docker ps' and 'docker compose ps'.">?</span>
+            <span class="info-icon" tabindex="0" data-i18n-tip="tipSec3" data-tip="Manages the local target container. Status detection checks both docker ps and docker compose ps.">?</span>
           </div>
           <div style="display:flex;gap:6px;">
             <button id="cancelDockerBtn" class="danger" style="display:none;padding:4px 10px;font-size:12px;" onclick="cancelActiveRequest('docker')" data-i18n="btnCancel">Cancel</button>
@@ -911,7 +911,7 @@
         tipTargetUrl: 'The active profile restricts the permitted origins, HTTP methods, and destination IPs.',
         tipSessionLabel: 'Custom identifier included in the audit_logs/ subfolder name for the active session.',
         tipSec2: 'Runs local safety diagnostics and an optional provider check. Website observations require gate approval.',
-        tipSec3: 'Manages the OWASP Juice Shop container on port 3000. Status detection checks both docker ps and docker compose ps.',
+        tipSec3: 'Manages the local target container. Status detection checks both docker ps and docker compose ps.',
         tipSec4: 'Runs py -m pytest -v across all unit and integration tests locally with zero LLM API token usage.',
         tipSec5: 'Executes sequential closed-loop turns: LLM Proposal Generation -> 5-Stage Verification Gate -> HTTP Execution -> FindingTag Extraction & Evidence Persistence.',
         tipTurnsCount: 'Number of sequential closed-loop turns to run (between 1 and 15).',
@@ -956,7 +956,7 @@
         btnVerifySafe: 'Verifica Sicurezza & Scope',
         btnVerifyLlm: 'Verifica Tutto + Ping LLM',
         sec3Title: 'Controllo Container Target (Docker)',
-        helpSec3: 'Gestisce il container locale target-app (OWASP Juice Shop) sulla porta 3000.',
+        helpSec3: 'Gestisce il container del target locale.',
         btnDockerStart: 'Avvia Container',
         btnDockerRestart: 'Riavvia',
         btnDockerStop: 'Ferma',
@@ -1006,7 +1006,7 @@
         tipTargetUrl: 'Il profilo attivo limita origini, metodi HTTP e indirizzi IP di destinazione.',
         tipSessionLabel: 'Etichetta personalizzata inserita nel nome della sottocartella creata dentro audit_logs/.',
         tipSec2: 'Esegue controlli locali e una verifica opzionale del provider. Le richieste al sito richiedono approvazione del Gate.',
-        tipSec3: 'Controlla il container OWASP Juice Shop sulla porta 3000 tramite docker compose.',
+        tipSec3: 'Controlla il container del target locale tramite docker compose.',
         tipSec4: 'Esegue py -m pytest -v su tutti i test unitari e di integrazione senza consumare token API.',
         tipSec5: 'Esegue turni autonomi completi: Ragionamento LLM -> Gate a 5 Stadi -> Esecuzione HTTP -> Estrazione FindingTag e salvataggio JSON.',
         tipTurnsCount: 'Numero di turni autonomi consecutivi da eseguire (da 1 a 15).',

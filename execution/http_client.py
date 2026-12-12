@@ -863,11 +863,11 @@ class HTTPClient:
         target = urlsplit(url)
         base = urlsplit(self.target_base_url)
 
-        # Only the local Juice Shop profile supports this browser-to-Docker alias.
+        # A profile with a Docker container may map local browser URLs to that container.
         if (
-            self.profile.target_id == "juice-shop-local"
+            self.profile.docker_container
             and target.hostname in {"localhost", "127.0.0.1"}
-            and base.hostname == "target-app"
+            and base.hostname == self.profile.docker_container
             and target.scheme == base.scheme
             and target.port == base.port
         ):

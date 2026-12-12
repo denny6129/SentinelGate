@@ -39,3 +39,6 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 sentinelgate = ["assets/*.html", "assets/*.css", "assets/*.js"]
+
+[tool.pytest.ini_options]
+addopts = "--capture=sys"

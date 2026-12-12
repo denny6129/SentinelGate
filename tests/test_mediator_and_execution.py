@@ -2733,7 +2733,7 @@ with ExitStack() as stack:
         [sys.executable, "-c", child],
         cwd=tmp_path,
         env=env,
-        capture_output=True,
+        stdin=subprocess.DEVNULL, capture_output=True,
         text=True,
         timeout=45,
     )
@@ -6702,7 +6702,7 @@ def _run_real_client_pilot(profile_path, port, interpreter, client_env, target, 
                 [interpreter, "-c", code, profile.target_id, str(port)],
                 input=report["response_text"], encoding="utf-8",
                 cwd=profile_path.parent, env=client_env,
-                capture_output=True, timeout=15, check=True)
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True)
             result = json.loads(child.stdout)
         except (subprocess.SubprocessError, ValueError, OSError):
             report.update(status="CLIENT_ERROR", error="CLIENT_SUBPROCESS_FAILURE")
@@ -6950,7 +6950,7 @@ def test_installed_offline_service(tmp_path, application_id):
     if installed is None:
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     command = [installed or sys.executable, "-m", "sentinelgate.service"]
-    refused = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True,
+    refused = subprocess.run(command, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                              text=True, timeout=15)
     assert refused.returncode == 2
     assert "requires offline mode" in refused.stderr
@@ -6983,7 +6983,7 @@ def test_installed_offline_service(tmp_path, application_id):
             def profile_cli(*args, expected=0):
                 completed = subprocess.run(
                     [command[0], "-m", "sentinelgate.cli", "profile", *args],
-                    cwd=tmp_path, env=env, capture_output=True,
+                    cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                     text=True, encoding="utf-8", timeout=15)
                 assert completed.returncode == expected, completed.stderr
                 return completed
@@ -7101,7 +7101,7 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     )
                     result = subprocess.run(
                         [command[0], "-c", client_code, json.dumps(body), str(port)],
-                        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
+                        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
                     )
                     assert result.returncode == 0, result.stderr
                     evaluated = json.loads(result.stdout)
@@ -7114,7 +7114,7 @@ print(json.dumps(evaluate_response(json.dumps(body['proposal']), **options)))
                     completed = subprocess.run(
                         [command[0], "-m", "sentinelgate.cli", "submit", *destination,
                          "--response", str(response_file), "--port", str(port)],
-                        cwd=tmp_path, env=env, capture_output=True, text=True,
+                        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                         encoding="utf-8", timeout=15)
                     assert completed.returncode == expected_code, completed.stderr
                     result = json.loads(completed.stdout)
@@ -7670,7 +7670,7 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
         process = subprocess.Popen([sys.executable, str(root / 'main.py'), '--native',
                                     '--workspace', str(workspace), '--port', str(port),
                                     '--no-browser', '--no-clipboard'], cwd=tmp_path,
-                                   env=env, stdout=stream, stderr=subprocess.STDOUT)
+                                   env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 20
             token = None
@@ -7695,7 +7695,7 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
             for path in ('/', '/supervised'):
                 with opener.open(origin + path, timeout=2) as response:
                     dashboard = response.read().decode('utf-8')
-                    assert response.status == 200 and 'Step 1 · Target URL &amp; Safety Modes' in dashboard
+                    assert response.status == 200 and 'Step 1 · Target URL &amp; Authorization' in dashboard
             headers = {'x-sg-connected-token': token, 'Origin': origin}
             route = origin + '/api/v1/connected/providers'
             with pytest.raises(HTTPError) as denied:

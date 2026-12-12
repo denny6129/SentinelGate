@@ -12,6 +12,7 @@ import re
 import socket
 import subprocess
 import threading
+import tempfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -179,7 +180,7 @@ def _docker_lab_status():
     if not container_id:
         return _docker_lab_result(
             "TARGET_STOPPED",
-            "Docker is ready. The Juice Shop target is stopped.",
+            "Docker is ready. The target is stopped.",
             ok=True,
             engine_ok=True,
             engine_version=engine.stdout.strip(),
@@ -227,11 +228,11 @@ def _docker_lab_status():
         )
     target_ready = state == "running" and health in {"healthy", "none"}
     if target_ready:
-        message = "Docker and the Juice Shop target are ready."
+        message = "Docker and the target are ready."
     elif state == "running":
-        message = "Docker is ready. The Juice Shop target is still starting or unhealthy."
+        message = "Docker is ready. The target is still starting or unhealthy."
     else:
-        message = "Docker is ready. The Juice Shop target is stopped."
+        message = "Docker is ready. The target is stopped."
     return _docker_lab_result(
         (
             "TARGET_READY" if target_ready
@@ -439,6 +440,105 @@ def _browser_provider_config(value):
     if api_key_env:
         config["api_key_env"] = api_key_env
     return config
+
+
+def _browser_provider_is_loopback(config):
+    endpoint = config.get("base_url", "")
+    try:
+        hostname = (urlsplit(endpoint).hostname or "").casefold().rstrip(".")
+        return hostname == "localhost" or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _persist_browser_provider_key(env_file, name, key):
+    if env_file is None:
+        return
+    from io import StringIO
+    from dotenv.parser import parse_stream
+
+    path = Path(env_file)
+    if path.is_symlink() or path.resolve(strict=True) != path or not path.is_file():
+        raise OSError("Unsafe provider environment file")
+    previous = path.read_bytes()
+    if len(previous) > 65536:
+        raise ValueError("Provider environment file exceeds limit")
+    mappings = list(parse_stream(StringIO(previous.decode("utf-8-sig"))))
+    if any(mapping.error for mapping in mappings):
+        raise ValueError("Invalid provider environment file")
+    content = "".join(
+        mapping.original.string for mapping in mappings if mapping.key != name
+    )
+    if content and not content.endswith("\n"):
+        content += "\n"
+    escaped_key = key.replace("\\", "\\\\").replace("'", "\\'")
+    content += f"{name}='{escaped_key}'\n"
+    parsed = list(parse_stream(StringIO(content)))
+    if any(mapping.error for mapping in parsed) or [
+        mapping.value for mapping in parsed if mapping.key == name
+    ] != [key]:
+        raise ValueError("Provider credential did not validate")
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".env.",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            os.chmod(temporary, 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _browser_provider_credential(config, submitted_key, broker, sensitive_values=()):
+    if submitted_key is not None and type(submitted_key) is not str:
+        raise ValueError("Invalid provider credential")
+    key = submitted_key.strip() if submitted_key else ""
+    if (
+        len(key) > 4096
+        or any(ord(char) < 32 or ord(char) == 127 for char in key)
+        or broker.token in key
+        or any(key and key in value for value in sensitive_values)
+    ):
+        raise ValueError("Invalid provider credential")
+
+    kind = config["kind"]
+    if kind == "ollama":
+        if key:
+            raise ValueError("Ollama does not accept a browser credential")
+        return None
+
+    if key:
+        name = config.get("credential_env", config.get("api_key_env"))
+        if not name:
+            name = "GROQ_API_KEY" if kind == "groq" else "LLM_API_KEY"
+        _persist_browser_provider_key(broker.env_file, name, key)
+        os.environ[name] = key
+        return key
+
+    if (
+        kind in {"openai_compatible", "api"}
+        and _browser_provider_is_loopback(config)
+    ):
+        return "local"
+
+    references = [config.get("credential_env", config.get("api_key_env"))]
+    if kind != "groq" and not references[0]:
+        references.extend(("LLM_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"))
+    for reference in references:
+        if reference:
+            try:
+                return _provider_key({"credential_env": reference}, broker.env_file)
+            except ValueError:
+                continue
+    raise ValueError("Missing provider credential")
 
 
 def _browser_provider_scope(target_profile, provider_config):
@@ -897,6 +997,49 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 headers={**headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.html"'},
             )
 
+    @app.post("/api/v1/supervisor/check-target")
+    def check_target(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if (type(body) is not dict or set(body) != {"target_url", "authorized_scope"}
+                or body.get("authorized_scope") is not True):
+            raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
+        try:
+            profile, target_url = _browser_target_profile(body["target_url"])
+            from execution.http_client import HTTPClient
+
+            client = HTTPClient(
+                target_base_url=profile.base_url,
+                profile=profile,
+                timeout_seconds=5.0,
+            )
+        except (ValueError, OSError, TypeError):
+            return JSONResponse(
+                {"ok": False, "message": "Target URL is invalid or could not be safely resolved."},
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            result = client.send_request(target_url, method="HEAD")
+            return JSONResponse(
+                {
+                    "ok": "error" not in result,
+                    "http_status": result.get("status_code"),
+                    "message": (
+                        None if "error" not in result
+                        else "The target could not be reached within its authorized scope."
+                    ),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        except (OSError, ValueError, RuntimeError):
+            return JSONResponse(
+                {"ok": False, "message": "The target could not be reached within its authorized scope."},
+                headers={"Cache-Control": "no-store"},
+            )
+        finally:
+            client._session.close()
+
     @app.post("/api/v1/supervisor/test-provider")
     def test_provider(request: Request, body: object = Body(...)):
         guard(request)
@@ -906,7 +1049,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if type(body) is not dict:
                 raise ValueError("Invalid provider check")
             target_url = body.get("target_url")
-            provider_body = {key: value for key, value in body.items() if key != "target_url"}
+            submitted_key = body.get("api_key")
+            provider_body = {
+                key: value for key, value in body.items()
+                if key not in {"target_url", "api_key"}
+            }
             config = _browser_provider_config(provider_body)
             target_profile = None
             active_target = getattr(broker, "supervised_target", None)
@@ -917,18 +1064,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if target_profile is None:
                 raise ValueError("Target URL is required for a provider check")
             provider_profile = _browser_provider_scope(target_profile, config)
-            credential = None
-            if config.get("credential_env"):
-                credential = _provider_key(config, broker.env_file)
-            elif config.get("api_key_env"):
-                credential = _provider_key(
-                    {"credential_env": config["api_key_env"]}, broker.env_file
-                )
-                config["kind"] = "api"
+            credential = _browser_provider_credential(
+                config, submitted_key, broker,
+                (target_url or "", config.get("model", ""),
+                 config.get("base_url", "")),
+            )
             client = build_configured_provider(
                 config, profile=provider_profile, credential=credential
             )
-        except (ValueError, OSError, RuntimeError, TypeError):
+        except (ValueError, OSError, RuntimeError, TypeError, UnicodeError):
             return JSONResponse(
                 {"ok": False, "message": "Provider settings or credentials are incomplete or invalid."},
                 headers={"Cache-Control": "no-store"},
@@ -1015,9 +1159,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     if action == "start" else "DOCKER_TARGET_STOP_FAILED"
                 ),
                 "message": (
-                    "The Juice Shop target could not be started. Check Docker Desktop."
+                    "The target could not be started. Check Docker Desktop."
                     if action == "start"
-                    else "The Juice Shop target could not be stopped."
+                    else "The target could not be stopped."
                 ),
             })
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -1027,20 +1171,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             result.update({
                 "ok": False,
                 "code": "DOCKER_TARGET_NOT_READY",
-                "message": "Docker started, but the Juice Shop target is not healthy yet.",
+                "message": "Docker started, but the target is not healthy yet.",
             })
         elif action == "stop" and result["target_state"] != "stopped":
             result.update({
                 "ok": False,
                 "code": "DOCKER_TARGET_STOP_UNCONFIRMED",
-                "message": "Docker did not confirm that the Juice Shop target stopped.",
+                "message": "Docker did not confirm that the target stopped.",
             })
         else:
             result["ok"] = True
             result["message"] = (
-                "Docker and the Juice Shop target are ready."
+                "Docker and the target are ready."
                 if action == "start"
-                else "The Juice Shop target is stopped."
+                else "The target is stopped."
             )
             result["code"] = "TARGET_READY" if action == "start" else "TARGET_STOPPED"
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -1084,6 +1228,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         max_turns = body["max_steps"]
         if type(max_turns) is not int or not 1 <= max_turns <= 64:
             raise HTTPException(400, detail={"code": "INVALID_MAX_STEPS"})
+        if type(body["provider"]) is dict:
+            provider_input = dict(body["provider"])
+            submitted_key = provider_input.pop("api_key", None)
+        else:
+            provider_input = body["provider"]
+            submitted_key = None
 
         try:
             profile, target_url = _browser_supervisor_profile(body["target_url"])
@@ -1143,22 +1293,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         target_client = None
         model_provider = None
         try:
-            provider_input = body["provider"]
             if provider_input == {"kind": "mock"}:
+                if submitted_key:
+                    raise ValueError("Mock providers do not accept credentials")
                 provider_config = {"kind": "mock"}
                 provider_profile = profile
                 credential = None
             else:
                 provider_config = _browser_provider_config(provider_input)
                 provider_profile = _browser_provider_scope(profile, provider_config)
-                credential = None
-                if provider_config.get("credential_env"):
-                    credential = _provider_key(provider_config, broker.env_file)
-                elif provider_config.get("api_key_env"):
-                    credential = _provider_key(
-                        {"credential_env": provider_config["api_key_env"]},
-                        broker.env_file,
-                    )
+                credential = _browser_provider_credential(
+                    provider_config, submitted_key, broker,
+                    (target_url, provider_config.get("model", ""),
+                     provider_config.get("base_url", "")),
+                )
             if credential and any(
                 credential in value
                 for value in (
@@ -1377,7 +1525,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 daemon=True,
             )
             supervisor_thread.start()
-        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        except (OSError, ValueError, RuntimeError, TypeError, UnicodeError) as exc:
             if target_client is not None:
                 close = getattr(getattr(target_client, "_session", None), "close", None)
                 if callable(close):

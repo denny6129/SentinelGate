@@ -949,7 +949,14 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         payload.get("target_base_url", active_profile.base_url)
     ).strip()
     session_label = str(payload.get("session_label", "")).strip()
-    api_key = str(payload.get("api_key", "")).strip()
+    submitted_key = payload.get("api_key", "")
+    if (
+        type(submitted_key) is not str
+        or len(submitted_key) > 4096
+        or any(ord(char) < 32 or ord(char) == 127 for char in submitted_key)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid provider credential")
+    api_key = submitted_key.strip()
     new_session = bool(payload.get("new_session", False))
 
     chosen_profile = _selectable_profiles().get(new_target)
@@ -1023,9 +1030,12 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "TARGET_PROFILE_ID": chosen_profile.target_id,
         "TARGET_BASE_URL": new_target,
     }
+    runtime_settings = dict(settings)
 
     if api_key:
-        settings["LLM_API_KEY"] = api_key
+        runtime_settings["LLM_API_KEY"] = api_key
+        if _CONFIG_DIR is not None:
+            settings["LLM_API_KEY"] = api_key
 
     if session_label:
         settings["AUDIT_RUN_LABEL"] = session_label
@@ -1044,7 +1054,7 @@ def update_gui_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         ) from exc
 
     # Runtime publication happens only after persistence succeeds.
-    os.environ.update(settings)
+    os.environ.update(runtime_settings)
 
     # The gate, executor, adapter and mediator must use one profile.
     active_profile = chosen_profile
@@ -1103,7 +1113,7 @@ def verify_safety_and_apis(payload: Dict[str, Any] = Body(default={})) -> Dict[s
     )
 
     # Construct a deliberately unauthorized hostname.
-    # Nothing here depends on a Juice Shop route or port.
+    # Nothing here depends on a particular application route or port.
     from urllib.parse import urlsplit
 
     parsed = urlsplit(profile.base_url)

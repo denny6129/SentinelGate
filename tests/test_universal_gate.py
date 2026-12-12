@@ -1966,7 +1966,7 @@ class TestLauncherAndUX:
             with TestClient(main.app) as client:
                 response = client.get("/")
                 assert response.status_code == 200
-                assert "Step 1 · Target URL &amp; Safety Modes" in response.text
+                assert "Step 1 · Target URL &amp; Authorization" in response.text
         finally:
             main.app.state.supervised_landing = previous
 
@@ -2110,10 +2110,23 @@ class TestLauncherAndUX:
         markup = (ROOT / "sentinelgate" / "assets" / "supervised.html").read_text(encoding="utf-8")
         for label in (
             "Gate Active", "AI Brain Status", "Test AI Connection",
-            "Local Docker lab", "Check Docker", "Start Juice Shop",
-            "Stop Juice Shop", "Open Juice Shop in a new tab",
+            "Local Docker lab", "Check Docker", "Start Target",
+            "Stop Target", "Open Target in a new tab",
+            "startTarget:'Start Target'",
+            "startTargetOrigin:'Start Target ({origin})'",
+            "startTarget:'Avvia target'",
+            "startTargetOrigin:'Avvia target ({origin})'",
+            "target.protocol==='http:'||target.protocol==='https:'",
+            "$('start').textContent=origin",
+            "$('target-url').addEventListener('input',updateStartTargetLabel)",
+            "$('authorized-scope').addEventListener('change',updateStartTargetLabel)",
             "Double-Check Every Step", "Balanced Auto-Pilot", "Read-Only Observer",
-            "Approve &amp; Run", "Download Report (HTML)",
+            'data-i18n="approveRun">Approve', "Edit &amp; Approve",
+            'data-i18n="reject">Reject', "Download Report (HTML)",
+            'id="api-key" type="password"',
+            'id="api-key" type="password" maxlength="4096" autocomplete="off"',
+            'id="check-target"', 'id="target-reachability"',
+            'id="max-steps" type="range" min="1" max="64"',
             ".status[data-tone=error]", 'id="docker-engine-status"',
             "Download Report (JSON)", "history.replaceState",
             'id="theme-toggle"', 'id="lang-toggle"', 'sg_theme', 'sg_lang',
@@ -2133,6 +2146,227 @@ class TestLauncherAndUX:
             "edit_approve:'edit_approve'",
         ):
             assert label in markup
+        assert "Juice Shop" not in markup
+        assert markup.index('id="target-url"') < markup.index('id="check-target"')
+        assert markup.index('id="check-target"') < markup.index('id="provider-kind"')
+        assert markup.index('data-i18n="step3"') < markup.index('data-i18n="step4"')
+        assert markup.index('data-i18n="step4"') < markup.index('data-i18n="step5"')
+
+    def test_loopback_openai_compatible_uses_local_placeholder_without_key(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from sentinelgate import supervised_workspace as workspace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        profile = _phase7_profile()
+        broker = ConnectedJobs(
+            workspace=tmp_path, provider_path=None, env_file=None, port=8000,
+            profiles=lambda: {profile.target_id: profile},
+        )
+        credentials = []
+        fake_provider = SimpleNamespace(
+            client=SimpleNamespace(
+                models=SimpleNamespace(list=Mock()),
+                close=Mock(),
+            )
+        )
+
+        def build_provider(config, *, profile, credential=None):
+            credentials.append(credential)
+            return fake_provider
+
+        monkeypatch.setattr(workspace, "build_configured_provider", build_provider)
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+
+        with _authenticated_client(app, broker) as client:
+            response = client.post("/api/v1/supervisor/test-provider", json={
+                "kind": "openai_compatible",
+                "model": "fixture",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "target_url": "http://127.0.0.1:3000/",
+            })
+        assert response.status_code == 200
+        assert response.json()["ok"] is True
+        assert credentials == ["local"]
+        fake_provider.client.close.assert_called_once()
+
+    def test_target_reachability_check_requires_authorization_and_uses_head(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        calls = []
+
+        class FakeHTTPClient:
+            def __init__(self, *, target_base_url, profile, timeout_seconds):
+                self._session = SimpleNamespace(close=Mock())
+
+            def send_request(self, target_url, *, method):
+                calls.append((target_url, method))
+                return {"status_code": 204}
+
+        monkeypatch.setattr(
+            "execution.http_client.HTTPClient", FakeHTTPClient
+        )
+        broker = ConnectedJobs(
+            workspace=tmp_path, provider_path=None, env_file=None, port=8000,
+            profiles=lambda: {},
+        )
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+
+        with _authenticated_client(app, broker) as client:
+            denied = client.post("/api/v1/supervisor/check-target", json={
+                "target_url": "http://127.0.0.1:3000/",
+                "authorized_scope": False,
+            })
+            checked = client.post("/api/v1/supervisor/check-target", json={
+                "target_url": "http://127.0.0.1:3000/",
+                "authorized_scope": True,
+            })
+        assert denied.status_code == 400
+        assert checked.status_code == 200
+        assert checked.json() == {
+            "ok": True, "http_status": 204, "message": None,
+        }
+        assert calls == [("http://127.0.0.1:3000/", "HEAD")]
+
+    def test_cloud_api_key_post_is_runtime_only_and_never_appears_in_get(
+        self, tmp_path, monkeypatch
+    ):
+        import os
+        from types import SimpleNamespace
+        from sentinelgate import supervised_workspace as workspace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        profile = _phase7_profile()
+        env_file = tmp_path / ".env"
+        env_file.write_text("EXISTING_SETTING=keep\n", encoding="utf-8")
+        broker = ConnectedJobs(
+            workspace=tmp_path, provider_path=None, env_file=env_file, port=8000,
+            profiles=lambda: {profile.target_id: profile},
+        )
+        secret = "dashboard-cloud-provider-secret"
+        credentials = []
+        fake_provider = SimpleNamespace(
+            client=SimpleNamespace(
+                models=SimpleNamespace(list=Mock()),
+                close=Mock(),
+            )
+        )
+
+        def build_provider(config, *, profile, credential=None):
+            credentials.append(credential)
+            return fake_provider
+
+        monkeypatch.setattr(workspace, "build_configured_provider", build_provider)
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+
+        with _authenticated_client(app, broker) as client:
+            response = client.post("/api/v1/supervisor/test-provider", json={
+                "kind": "openai_compatible",
+                "model": "fixture",
+                "base_url": "https://provider.example.test/v1",
+                "api_key": secret,
+                "target_url": "http://127.0.0.1:3000/",
+            })
+            status = client.get("/api/v1/supervisor")
+            snapshot = client.get("/api/v1/connected/job")
+        assert response.status_code == 200
+        assert response.json()["ok"] is True
+        assert credentials == [secret]
+        assert os.environ["LLM_API_KEY"] == secret
+        assert "EXISTING_SETTING=keep" in env_file.read_text(encoding="utf-8")
+        assert secret in env_file.read_text(encoding="utf-8")
+        assert secret not in response.text
+        assert secret not in status.text
+        assert secret not in snapshot.text
+        fake_provider.client.close.assert_called_once()
+
+    def test_supervised_start_registers_cloud_key_for_runtime_redaction(
+        self, tmp_path, monkeypatch
+    ):
+        import os
+        from types import SimpleNamespace
+        from sentinelgate import autonomous_runner, supervised_workspace as workspace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        profile = _phase7_profile()
+        env_file = tmp_path / ".env"
+        env_file.write_text("", encoding="utf-8")
+        broker = ConnectedJobs(
+            workspace=tmp_path, provider_path=None, env_file=env_file, port=8000,
+            profiles=lambda: {profile.target_id: profile},
+        )
+        secret = "secret-used-only-by-the-supervisor"
+        created_providers = []
+
+        def build_provider(config, *, profile, credential=None):
+            provider = SimpleNamespace(
+                client=SimpleNamespace(close=Mock()),
+                api_key=credential,
+                api_key_is_placeholder=False,
+                max_output_tokens=384,
+            )
+            created_providers.append(provider)
+            return provider
+
+        class FakeRunner:
+            repository = None
+
+            def __init__(self, provider, mediator, supervisor, repository, **kwargs):
+                self.repository = repository
+                self.status = "running"
+                self.turns = []
+                FakeRunner.repository = repository
+
+            def run(self):
+                self.status = "max_turns"
+                return {"status": "max_turns", "turns": []}
+
+        monkeypatch.setattr(workspace, "build_configured_provider", build_provider)
+        monkeypatch.setattr(
+            autonomous_runner, "SupervisedAssessmentRunner", FakeRunner
+        )
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+
+        with _authenticated_client(app, broker) as client:
+            started = client.post("/api/v1/supervisor/start", json={
+                "target_url": "http://127.0.0.1:3000/",
+                "authorized_scope": True,
+                "policy_mode": "balanced",
+                "provider": {
+                    "kind": "openai_compatible",
+                    "model": "fixture",
+                    "base_url": "https://provider.example.test/v1",
+                    "api_key": secret,
+                },
+                "max_steps": 1,
+            })
+            assert started.status_code == 200, started.text
+            for _ in range(100):
+                snapshot = client.get("/api/v1/supervisor")
+                if snapshot.json()["runner_status"] != "running":
+                    break
+                threading.Event().wait(0.01)
+            job = client.get("/api/v1/connected/job")
+        assert created_providers[0].api_key == secret
+        assert os.environ["LLM_API_KEY"] == secret
+        assert secret in env_file.read_text(encoding="utf-8")
+        assert secret in FakeRunner.repository._secret_values()
+        assert secret not in started.text
+        assert secret not in snapshot.text
+        assert secret not in job.text
+        created_providers[0].client.close.assert_called_once()
 
 
 class TestSupervisedDockerControls:
@@ -2202,12 +2436,14 @@ class TestSupervisedDockerControls:
             assert started.status_code == 200
             assert started.json()["target_ready"] is True
             assert started.json()["target_health"] == "healthy"
+            assert started.json()["message"] == "Docker and the target are ready."
 
             stopped = client.post(
                 "/api/v1/supervisor/lab/docker", json={"action": "stop"}
             )
             assert stopped.status_code == 200
             assert stopped.json()["target_state"] == "stopped"
+            assert stopped.json()["message"] == "The target is stopped."
 
             invalid = client.post(
                 "/api/v1/supervisor/lab/docker", json={"action": ["start"]}
