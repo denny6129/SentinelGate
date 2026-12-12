@@ -4,8 +4,12 @@ No proposal text, request content or observations are reconstructed. Metadata
 is recorded declaration, not independently attested model intent or findings.
 """
 from collections import Counter, deque
+from datetime import datetime, timezone
 from html import escape
+import json
+from pathlib import Path
 import re
+from uuid import uuid4
 
 from contracts.schemas import EvidenceRecord, validate_proposal_report_metadata
 from gate.taxonomy import classify_weakness
@@ -88,6 +92,24 @@ WSTG_CWE_MAP = {
     ),
 }
 WSTG_VERSION = "4.2"
+WSTG_COVERAGE_STATUSES = frozenset({
+    "VERIFIED", "OBSERVED", "NOT_OBSERVED", "INCONCLUSIVE",
+    "NOT_APPLICABLE", "NOT_ASSESSED", "BLOCKED_BY_POLICY",
+    "REVIEW_REQUIRED",
+})
+_WSTG_CONTROL_RANGES = {
+    "INFO": range(1, 11), "CONF": range(1, 12), "IDNT": range(1, 6),
+    "ATHN": range(1, 11), "ATHZ": range(1, 5), "SESS": range(1, 10),
+    "ERRH": range(1, 3), "CRYP": range(1, 5), "BUSL": range(1, 10),
+    "CLNT": range(1, 14), "APIT": range(1, 2), "INPV": range(1, 20),
+}
+WSTG_CONTROLS = tuple(sorted(
+    [f"WSTG-{category}-{number:02d}"
+     for category, numbers in _WSTG_CONTROL_RANGES.items()
+     for number in numbers]
+    + [f"WSTG-INPV-05.{number}" for number in range(1, 9)]
+    + ["WSTG-INPV-11.1", "WSTG-INPV-11.2"]
+))
 
 
 def map_verified_finding(vuln_class):
@@ -102,7 +124,9 @@ def map_verified_finding(vuln_class):
     return WSTG_CWE_MAP.get(classification.identifier.upper())
 
 
-def build_verified_findings_report(findings, evidence_records, *, target_id=None):
+def build_verified_findings_report(
+    findings, evidence_records, *, target_id=None, coverage_statuses=None
+):
     """Export only explicitly verified findings linked to observed EvidenceRecords."""
     if type(findings) not in (list, tuple) or type(evidence_records) not in (list, tuple):
         raise ValueError("Findings and evidence records must be sequences")
@@ -194,14 +218,95 @@ def build_verified_findings_report(findings, evidence_records, *, target_id=None
             "remediation": remediation,
         })
 
+    verified_controls = {finding["wstg_category"] for finding in exported}
+    statuses = {control: "NOT_ASSESSED" for control in WSTG_CONTROLS}
+    if coverage_statuses is not None:
+        if type(coverage_statuses) is not dict:
+            raise ValueError("Coverage statuses must be an object")
+        for control, status in coverage_statuses.items():
+            if (type(control) is not str or control not in statuses
+                    or type(status) is not str
+                    or status not in WSTG_COVERAGE_STATUSES):
+                raise ValueError("Invalid WSTG coverage status")
+            if status == "VERIFIED" and control not in verified_controls:
+                raise ValueError("VERIFIED coverage requires a linked verified finding")
+            statuses[control] = status
+    finding_ids_by_control = {control: [] for control in WSTG_CONTROLS}
+    evidence_ids_by_control = {control: [] for control in WSTG_CONTROLS}
+    for finding in exported:
+        control = finding["wstg_category"]
+        statuses[control] = "VERIFIED"
+        finding_ids_by_control[control].append(finding["finding_id"])
+        evidence_ids_by_control[control].extend(finding["evidence_ids"])
+    coverage_ledger = [
+        {
+            "control_id": control,
+            "status": statuses[control],
+            "finding_ids": finding_ids_by_control[control],
+            "evidence_ids": list(dict.fromkeys(evidence_ids_by_control[control])),
+        }
+        for control in WSTG_CONTROLS
+    ]
+    coverage_counts = dict.fromkeys(sorted(WSTG_COVERAGE_STATUSES), 0)
+    for row in coverage_ledger:
+        coverage_counts[row["status"]] += 1
+    coverage_limits = [
+        "Coverage status describes recorded assessment evidence, not proof that every WSTG test was performed."
+    ]
+    if not exported:
+        coverage_limits.append(
+            "Zero verified findings means no finding met the explicit verification and evidence-link requirements; "
+            "it does not establish that the target has no vulnerabilities."
+        )
+
     return {
         "version": 1,
         "wstg_version": WSTG_VERSION,
+        "target_id": target_id,
         "finding_count": len(exported),
         "findings": exported,
+        "coverage_ledger": coverage_ledger,
+        "coverage_counts": coverage_counts,
+        "coverage_limits": coverage_limits,
         "finding_status": "EXPLICITLY_VERIFIED",
         "execution_authorized": False,
     }
+
+
+def persist_verified_findings_report(report, path):
+    """Write a current JSON/HTML pair and immutable timestamped history copies."""
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    json_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    html_text = render_assessment_html(report)
+    history_dir = destination.parent / (destination.stem + "_history")
+    history_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    archive_name = f"{destination.stem}-{timestamp}-{uuid4().hex[:8]}"
+    archived_json = history_dir / f"{archive_name}.json"
+    archived_html = history_dir / f"{archive_name}.html"
+    archived_json.write_text(json_text, encoding="utf-8")
+    archived_html.write_text(html_text, encoding="utf-8")
+    destination.write_text(json_text, encoding="utf-8")
+    destination.with_suffix(".html").write_text(html_text, encoding="utf-8")
+    return history_dir
+
+
+def load_verified_findings_history(path):
+    """Reload timestamped reports from disk; malformed historical files are errors."""
+    destination = Path(path)
+    history_dir = destination.parent / (destination.stem + "_history")
+    if not history_dir.is_dir():
+        return []
+    reports = []
+    for item in sorted(history_dir.glob("*.json")):
+        if item.is_symlink() or not item.is_file():
+            raise ValueError("Invalid historical assessment report path")
+        report = json.loads(item.read_text(encoding="utf-8"))
+        if type(report) is not dict or report.get("wstg_version") != WSTG_VERSION:
+            raise ValueError("Invalid historical assessment report")
+        reports.append(report)
+    return reports
 
 
 def _enum(value, allowed):
@@ -465,6 +570,33 @@ def render_assessment_html(report, *, package=None):
                 )
                 + "</tr>"
             )
+        coverage_rows = []
+        for control in report.get("coverage_ledger", []):
+            coverage_rows.append(
+                "<tr>"
+                + "".join(
+                    "<td>" + escape(str(control.get(key, ""))) + "</td>"
+                    for key in ("control_id", "status", "finding_ids", "evidence_ids")
+                )
+                + "</tr>"
+            )
+        coverage_html = (
+            "<h2>WSTG v4.2 coverage ledger</h2>"
+            "<div class='scroll'><table><thead><tr>"
+            + "".join(
+                "<th>" + escape(label) + "</th>"
+                for label in ("Control", "Status", "Finding IDs", "Evidence IDs")
+            )
+            + "</tr></thead><tbody>"
+            + "".join(coverage_rows)
+            + "</tbody></table></div>"
+            + "<h2>Coverage limits</h2><ul>"
+            + "".join(
+                "<li>" + escape(str(item)) + "</li>"
+                for item in report.get("coverage_limits", [])
+            )
+            + "</ul>"
+        )
         return (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
@@ -496,7 +628,9 @@ def render_assessment_html(report, *, package=None):
             )
             + "</tr></thead><tbody>"
             + "".join(rows)
-            + "</tbody></table></div></body></html>\n"
+            + "</tbody></table></div>"
+            + coverage_html
+            + "</body></html>\n"
         )
 
     overview = report["assessment_overview"]

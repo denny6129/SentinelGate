@@ -168,7 +168,7 @@ def loopback_server():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.server.requests.append(("GET", self.path, b""))
-            body = b"loopback healthy"
+            body = b"x" * 5000 if self.path == "/large" else b"loopback healthy"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
@@ -976,15 +976,25 @@ class TestFeatureSecurity:
             "vuln_class": "SQLI",
             "verified": True,
             "evidence_ids": ["ev-001"],
+            "remediation_note": "<img src=x>",
         }
 
         report = build_verified_findings_report([finding], [record])
+        from reporting.assessment_report import render_assessment_html
+        html = render_assessment_html(report)
+        assert "<img" not in html and "&lt;img src=x&gt;" in html
         assert report["wstg_version"] == "4.2"
         assert report["findings"][0]["wstg_category"] == "WSTG-INPV-05"
         assert report["findings"][0]["cwe_id"] == "CWE-89"
         assert report["findings"][0]["severity"] == "HIGH"
         assert report["findings"][0]["evidence_ids"] == ["ev-001"]
         assert report["findings"][0]["remediation"]
+        verified_control = next(
+            row for row in report["coverage_ledger"]
+            if row["control_id"] == "WSTG-INPV-05"
+        )
+        assert verified_control["status"] == "VERIFIED"
+        assert verified_control["finding_ids"] == ["finding-1"]
 
         with pytest.raises(ValueError, match="Unverified"):
             build_verified_findings_report(
@@ -994,6 +1004,162 @@ class TestFeatureSecurity:
             build_verified_findings_report(
                 [{**finding, "evidence_ids": ["ev-999"]}], [record]
             )
+
+    def test_http_response_lengths_and_header_metadata_survive_reload(
+        self, tmp_path, loopback_server
+    ):
+        profile = _phase5_e2e_profile(loopback_server)
+        client = HTTPClient(profile=profile, target_base_url=profile.base_url)
+        result = client.send_request(profile.base_url + "/large")
+        repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        repository.save_http_observation({
+            "evidence_id": "ev-001",
+            "action_id": "large-action",
+            "proposal_id": "large-proposal",
+            "target_id": profile.target_id,
+            "endpoint": "/large",
+            "http_method": "GET",
+            "status": "EXECUTED",
+            "observed_http_response": True,
+            "evidence_provenance": "HTTP_RESPONSE",
+            "response_length": result["response_length"],
+            "original_response_length": result["original_response_length"],
+            "retained_content_length": result["retained_content_length"],
+            "displayed_excerpt_length": result["displayed_excerpt_length"],
+            "truncated": result["truncated"],
+            "content_sha256": result["content_sha256"],
+            "execution_result": result,
+        })
+
+        reloaded = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        record = reloaded.get_evidence_records(target_id=profile.target_id)[0]
+        assert record.original_response_length == 5000
+        assert record.retained_content_length == 1000
+        assert record.displayed_excerpt_length == 500
+        assert record.truncated is True
+        assert record.content_sha256 == result["content_sha256"]
+        assert record.response_header_metadata == result["response_header_metadata"]
+        assert record.evidence_provenance == "HTTP_RESPONSE"
+        repository.save_evidence({
+            "evidence_id": "ev-failed",
+            "action_id": "failed-action",
+            "proposal_id": "failed-proposal",
+            "target_id": profile.target_id,
+            "endpoint": "/large",
+            "http_method": "GET",
+            "status": "EXECUTION_FAILED",
+            "observed_http_response": False,
+            "evidence_provenance": "NONE",
+            "execution_result": {
+                "status_code": 500,
+                "error": "connection failed",
+            },
+        })
+        reloaded_after_failure = EvidenceRepository(
+            storage_dir=str(tmp_path / "evidence")
+        )
+        assert [
+            item.evidence_id for item in reloaded_after_failure.get_evidence_records()
+        ] == ["ev-001"]
+
+    def test_reasoning_context_uses_shared_budget_and_marks_truncation(self):
+        profile = _phase4_profile()
+        records = [
+            EvidenceRecord(
+                evidence_id=f"ev-{number:03d}",
+                endpoint=f"/route-{number}",
+                http_method="GET",
+                parameter="",
+                payload_sent="",
+                status_code=200,
+                response_snippet="observation " * 400,
+                target_id=profile.target_id,
+                evidence_provenance="HTTP_RESPONSE",
+            )
+            for number in range(1, 6)
+        ]
+        budget = llm_adapter.ContextBudget.for_profile("compact_local")
+        cloud_budget = llm_adapter.ContextBudget.for_profile("standard_cloud")
+        assert (budget.max_context_chars, budget.max_snippet_chars) == (6000, 1500)
+        assert (cloud_budget.max_context_chars, cloud_budget.max_snippet_chars) == (
+            24000, 6000
+        )
+        memory = {
+            "target_id": profile.target_id,
+            "completed_actions": [],
+            "pending_supervisor_feedback": [{
+                "action_id": "operator-action",
+                "decision": "REJECTED",
+                "guidance": "Use the approved health route.",
+            }],
+            "confirmed_findings": [],
+            "_sentinelgate_budget": budget.to_dict(),
+        }
+
+        prompt = llm_adapter.ReasoningPromptBuilder.build_user_prompt(
+            records,
+            profile=profile,
+            context_memory=memory,
+            operator_guidance=["Keep the health route in scope."],
+        )
+        assert len(prompt) <= 6000
+        assert "[TRUNCATED]" in prompt
+        assert "Target ID: phase4-lab" in prompt
+        assert "HTTP_RESPONSE" in prompt
+        assert "ev-005" in prompt
+        assert "REJECTED" in prompt
+        assert "Keep the health route in scope." in prompt
+
+    def test_zero_finding_coverage_is_explicit_and_historical_reports_reload(
+        self, tmp_path
+    ):
+        from reporting.assessment_report import (
+            WSTG_COVERAGE_STATUSES,
+            load_verified_findings_history,
+            persist_verified_findings_report,
+            render_assessment_html,
+        )
+
+        report = build_verified_findings_report(
+            [], [], target_id="phase4-lab"
+        )
+        assert report["finding_count"] == 0
+        assert report["target_id"] == "phase4-lab"
+        assert report["coverage_ledger"]
+        assert {row["status"] for row in report["coverage_ledger"]} == {
+            "NOT_ASSESSED"
+        }
+        assert all(
+            row["status"] in WSTG_COVERAGE_STATUSES
+            for row in report["coverage_ledger"]
+        )
+        assert "does not establish that the target has no vulnerabilities" in (
+            report["coverage_limits"][-1]
+        )
+        html = render_assessment_html(report)
+        assert "WSTG-INPV-05" in html
+        assert "NOT_ASSESSED" in html
+        assert "does not establish that the target has no vulnerabilities" in html
+
+        report_path = tmp_path / "assessment.json"
+        history_dir = persist_verified_findings_report(report, report_path)
+        assert json.loads(report_path.read_text(encoding="utf-8")) == report
+        assert history_dir.is_dir()
+        assert load_verified_findings_history(report_path) == [report]
+        assert report_path.with_suffix(".html").read_text(
+            encoding="utf-8"
+        ) == next(history_dir.glob("*.html")).read_text(encoding="utf-8")
+        later_report = build_verified_findings_report(
+            [], [], target_id="another-target",
+            coverage_statuses={"WSTG-INPV-05": "REVIEW_REQUIRED"},
+        )
+        persist_verified_findings_report(later_report, report_path)
+        history = load_verified_findings_history(report_path)
+        assert history == [report, later_report]
+        assert json.loads(report_path.read_text(encoding="utf-8")) == later_report
+        assert "REVIEW_REQUIRED" in report_path.with_suffix(".html").read_text(
+            encoding="utf-8"
+        )
 
 
 

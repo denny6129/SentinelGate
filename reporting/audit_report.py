@@ -82,6 +82,7 @@ def build_audit_report(
     rejected_stages = Counter()
     observed_tags = Counter()
     observed_ids = set()
+    response_lengths = Counter()
 
     for event in records:
         if not isinstance(event, dict):
@@ -123,6 +124,35 @@ def build_audit_report(
                 continue
 
             counts["http_observed"] += 1
+            response_lengths["observations"] += 1
+            for name in (
+                "original_response_length",
+                "retained_content_length",
+                "displayed_excerpt_length",
+            ):
+                value = event.get(name, execution.get(name))
+                if name == "original_response_length" and value is None:
+                    value = event.get(
+                        "response_length", execution.get("response_length")
+                    )
+                if name == "retained_content_length" and value is None:
+                    content = execution.get("response_data")
+                    value = len(content) if isinstance(content, str) else None
+                if name == "displayed_excerpt_length" and value is None:
+                    excerpt = event.get("response_snippet")
+                    if not isinstance(excerpt, str):
+                        content = execution.get("response_data")
+                        excerpt = content[:500] if isinstance(content, str) else None
+                    value = len(excerpt) if isinstance(excerpt, str) else None
+                if type(value) is int and value >= 0:
+                    response_lengths[name + "_total"] += value
+                    response_lengths[name + "_known"] += 1
+            if event.get("truncated", execution.get("truncated")) is True:
+                response_lengths["truncated_observations"] += 1
+            if isinstance(
+                event.get("content_sha256", execution.get("content_sha256")), str
+            ):
+                response_lengths["content_sha256_present"] += 1
 
             evidence_id = event.get("evidence_id")
 
@@ -163,6 +193,7 @@ def build_audit_report(
         "observed_indicator_tags": dict(
             sorted(observed_tags.items())
         ),
+        "response_content_metrics": dict(sorted(response_lengths.items())),
         "interpretation": {
             "gate_rejected":
                 "Policy decisions; no HTTP execution implied.",
@@ -176,6 +207,8 @@ def build_audit_report(
                 "Evidence event counts, including audit-only records and invalid HTTP claims; not authenticity proof.",
             "tags":
                 "Indicators only; require independent validation.",
+            "response_content_metrics":
+                "Recorded character counts and digest presence for structurally validated HTTP responses; not content authenticity.",
             "source_sha256":
                 "Source-data fingerprint, not a digital signature.",
             "target_scope":
