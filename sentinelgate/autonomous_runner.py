@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from contracts.schemas import ActionProposal, EvidenceRecord
+from contracts.schemas import ActionProposal, EvidenceRecord, VulnClass
 from evidence_store.repository import EvidenceRepository, sanitize_external_observation
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import ContextBudget, ILLMProvider
@@ -238,6 +238,12 @@ class SupervisedAssessmentRunner:
                     status = "killed"
                     break
                 feedback = resolved.get("feedback") or {}
+                if (
+                    feedback.get("decision") == "APPROVED"
+                    and proposal.vuln_class == VulnClass.NONE
+                    and isinstance(feedback.get("execution_result"), dict)
+                ):
+                    turn["outcome"] = feedback["execution_result"]
                 if feedback.get("decision") == "REJECTED":
                     guidance = sanitize_external_observation(
                         feedback.get("reason", ""),

@@ -1064,6 +1064,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor=supervisor,
                 tool_registry=tool_registry,
             )
+            if mediator.supervisor is not supervisor:
+                raise RuntimeError(
+                    "Supervised runtime must retain its operator authorization boundary"
+                )
             restricted_provider = _SupervisedScopeProvider(model_provider)
             mediator.llm_provider = restricted_provider
             runner = SupervisedAssessmentRunner(
@@ -1073,6 +1077,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 repository,
                 tool_registry=tool_registry,
                 max_turns=max_turns,
+                report_out=run_dir / "sentinelgate-wstg-report.json",
             )
             supervisor.attach_evidence_repository(repository)
             supervisor.record_event(

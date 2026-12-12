@@ -245,7 +245,29 @@ class EvidenceRepository:
                 return [redact(item) for item in value]
             return value
 
-        return redact(serialized)
+        redacted = redact(serialized)
+        if redacted.get("evidence_provenance") == "HTTP_RESPONSE":
+            execution = redacted.get("execution_result")
+            if isinstance(execution, dict):
+                retained = execution.get("response_data")
+                if isinstance(retained, str):
+                    execution["retained_content_length"] = len(retained)
+                    redacted["retained_content_length"] = len(retained)
+            excerpt = redacted.get("response_snippet")
+            if isinstance(excerpt, str):
+                displayed = len(excerpt)
+                redacted["displayed_excerpt_length"] = displayed
+                original = redacted.get(
+                    "original_response_length",
+                    redacted.get("response_length"),
+                )
+                if type(original) is int and original >= 0:
+                    is_truncated = original > displayed
+                    redacted["truncated"] = is_truncated
+                    if isinstance(execution, dict):
+                        execution["displayed_excerpt_length"] = displayed
+                        execution["truncated"] = is_truncated
+        return redacted
 
     def _build_subfolder_name(self, context_key: str) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -440,6 +462,24 @@ class EvidenceRepository:
             or data.get("error")
         ):
             return None
+        for field in (
+            "response_length",
+            "original_response_length",
+            "retained_content_length",
+            "displayed_excerpt_length",
+            "truncated",
+            "content_sha256",
+        ):
+            if field in data and field in execution and data[field] != execution[field]:
+                return None
+        if ("response_header_metadata" in data
+                and "response_header_metadata" in execution
+                and normalize_response_header_metadata(
+                    data["response_header_metadata"]
+                ) != normalize_response_header_metadata(
+                    execution["response_header_metadata"]
+                )):
+            return None
 
         if (
             "status_code" in data
@@ -498,13 +538,47 @@ class EvidenceRepository:
                 continue
 
         response_length = data.get(
-            "response_length",
-            execution.get("response_length", 0),
+            "response_length", execution.get("response_length", 0)
         )
-
+        original_length = data.get(
+            "original_response_length",
+            execution.get("original_response_length", response_length),
+        )
+        retained_length = data.get(
+            "retained_content_length",
+            execution.get("retained_content_length"),
+        )
+        displayed_length = data.get(
+            "displayed_excerpt_length",
+            execution.get("displayed_excerpt_length"),
+        )
+        body = (
+            execution.get("response_data")
+            or execution.get("stdout")
+            or execution.get("output")
+            or json.dumps(execution, ensure_ascii=False)
+        )
+        snippet = str(body)[:500]
+        if retained_length is None and isinstance(execution.get("response_data"), str):
+            retained_length = len(execution["response_data"])
+        if displayed_length is None:
+            displayed_length = len(snippet)
+        truncated = data.get("truncated", execution.get("truncated"))
+        if truncated is None:
+            truncated = original_length > displayed_length
+        content_sha256 = data.get(
+            "content_sha256", execution.get("content_sha256")
+        )
         if (
-            type(response_length) is not int
-            or response_length < 0
+            type(response_length) is not int or response_length < 0
+            or type(original_length) is not int or original_length < 0
+            or (retained_length is not None
+                and (type(retained_length) is not int or retained_length < 0))
+            or type(displayed_length) is not int or displayed_length < 0
+            or type(truncated) is not bool
+            or (content_sha256 is not None
+                and (type(content_sha256) is not str
+                     or re.fullmatch(r"[0-9a-f]{64}", content_sha256) is None))
         ):
             return None
 
@@ -520,13 +594,6 @@ class EvidenceRepository:
         else:
             timestamp = ""
 
-        body = (
-            execution.get("response_data")
-            or execution.get("stdout")
-            or execution.get("output")
-            or (json.dumps(execution, ensure_ascii=False) if isinstance(execution, dict) else "")
-        )
-
         return EvidenceRecord(
             evidence_id=evidence_id,
             endpoint=endpoint,
@@ -538,10 +605,19 @@ class EvidenceRepository:
                 data.get("payload_sent") or ""
             ),
             status_code=code,
-            response_snippet=str(body)[:500],
-            response_header_metadata=execution.get("response_header_metadata"),
+            response_snippet=snippet,
+            response_header_metadata=data.get(
+                "response_header_metadata",
+                execution.get("response_header_metadata"),
+            ),
             tags=tags,
             response_length=response_length,
+            original_response_length=original_length,
+            retained_content_length=retained_length,
+            displayed_excerpt_length=displayed_length,
+            truncated=truncated,
+            content_sha256=content_sha256,
+            evidence_provenance=provenance,
             target_id=target_id,
             route_template=endpoint,
             timestamp=timestamp,
@@ -643,6 +719,12 @@ class EvidenceRepository:
                 )
                 if metadata is not None:
                     execution["response_header_metadata"] = metadata
+            if "response_header_metadata" in serialized:
+                metadata = normalize_response_header_metadata(
+                    serialized["response_header_metadata"]
+                )
+                if metadata is not None:
+                    serialized["response_header_metadata"] = metadata
 
             candidate = self._dict_to_evidence_record(
                 serialized
