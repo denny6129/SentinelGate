@@ -1,6 +1,7 @@
 """Profile-scoped HTTP execution with independent, pluggable response tag extractors."""
 import re
 import json
+import hashlib
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -1103,6 +1104,11 @@ class HTTPClient:
             safe_body = self.auth_vault.redact(body[:1000])
             self.auth_vault.refresh(response)
             safe_body = self.auth_vault.redact(safe_body)
+            retained_content = safe_body[:1000]
+            displayed_excerpt = retained_content[:500]
+            raw_content = getattr(response, "content", None)
+            if not isinstance(raw_content, bytes):
+                raw_content = body.encode("utf-8")
 
             tags = self._extractor_registry.extract_all(
                 profile=self.profile,
@@ -1117,8 +1123,13 @@ class HTTPClient:
 
             return {
                 "status_code": response.status_code,
-                "response_data": safe_body[:1000],
+                "response_data": retained_content,
                 "response_length": len(body),
+                "original_response_length": len(body),
+                "retained_content_length": len(retained_content),
+                "displayed_excerpt_length": len(displayed_excerpt),
+                "truncated": len(body) > len(displayed_excerpt),
+                "content_sha256": hashlib.sha256(raw_content).hexdigest(),
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
                 "tags": [tag.value for tag in tags],
@@ -1132,6 +1143,11 @@ class HTTPClient:
                 "error": self.auth_vault.redact(str(exc)),
                 "response_data": "",
                 "response_length": 0,
+                "original_response_length": 0,
+                "retained_content_length": 0,
+                "displayed_excerpt_length": 0,
+                "truncated": False,
+                "content_sha256": None,
                 "duration_ms": round(
                     (time.perf_counter() - start_perf) * 1000.0, 3
                 ),

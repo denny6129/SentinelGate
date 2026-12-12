@@ -1168,8 +1168,47 @@ class EvidenceRecord:
     cwe_id: Optional[str] = None
     severity: Optional[str] = None
     remediation: Optional[str] = None
+    original_response_length: Optional[int] = None
+    retained_content_length: Optional[int] = None
+    displayed_excerpt_length: Optional[int] = None
+    truncated: Optional[bool] = None
+    content_sha256: Optional[str] = None
+    evidence_provenance: str = "UNKNOWN_LEGACY"
 
     def __post_init__(self):
+        original_length = self.original_response_length
+        if original_length is None and type(self.response_length) is int and self.response_length >= 0:
+            original_length = self.response_length
+        if original_length is not None and (
+            type(original_length) is not int or original_length < 0
+        ):
+            raise ValueError("Invalid original response length")
+        retained_length = self.retained_content_length
+        if retained_length is not None and (
+            type(retained_length) is not int or retained_length < 0
+        ):
+            raise ValueError("Invalid retained content length")
+        excerpt_length = self.displayed_excerpt_length
+        if excerpt_length is None:
+            excerpt_length = len(self.response_snippet)
+        if type(excerpt_length) is not int or excerpt_length < 0:
+            raise ValueError("Invalid displayed excerpt length")
+        truncated = self.truncated
+        if truncated is None:
+            truncated = original_length is not None and original_length > excerpt_length
+        if type(truncated) is not bool:
+            raise ValueError("Invalid response truncation flag")
+        if self.content_sha256 is not None and (
+            type(self.content_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", self.content_sha256) is None
+        ):
+            raise ValueError("Invalid response content digest")
+        if type(self.evidence_provenance) is not str or not self.evidence_provenance:
+            raise ValueError("Invalid evidence provenance")
+        object.__setattr__(self, "original_response_length", original_length)
+        object.__setattr__(self, "retained_content_length", retained_length)
+        object.__setattr__(self, "displayed_excerpt_length", excerpt_length)
+        object.__setattr__(self, "truncated", truncated)
         metadata = normalize_response_header_metadata(
             self.response_header_metadata
         )

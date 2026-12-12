@@ -1,6 +1,5 @@
 """Human-supervised multi-turn assessment orchestration."""
 
-import json
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -9,8 +8,11 @@ from typing import Any, Dict, List, Optional
 from contracts.schemas import ActionProposal, EvidenceRecord
 from evidence_store.repository import EvidenceRepository, sanitize_external_observation
 from mediator.pipeline_mediator import PipelineMediator
-from reasoning.llm_adapter import ILLMProvider
-from reporting.assessment_report import build_verified_findings_report
+from reasoning.llm_adapter import ContextBudget, ILLMProvider
+from reporting.assessment_report import (
+    build_verified_findings_report,
+    persist_verified_findings_report,
+)
 from sentinelgate.supervisor import SupervisorSession
 
 
@@ -25,8 +27,9 @@ class SupervisedAssessmentRunner:
         tool_registry: Optional[Any] = None,
         max_turns: int = 10,
         report_out: Optional[os.PathLike | str] = None,
-        context_max_chars: int = 6000,
-        snippet_max_chars: int = 1500,
+        context_profile: str = "compact_local",
+        context_max_chars: Optional[int] = None,
+        snippet_max_chars: Optional[int] = None,
     ) -> None:
         if not isinstance(llm_provider, ILLMProvider):
             raise TypeError("Expected an ILLMProvider")
@@ -38,10 +41,20 @@ class SupervisedAssessmentRunner:
             raise ValueError("Runner and mediator must share the same SupervisorSession")
         if type(max_turns) is not int or max_turns < 1:
             raise ValueError("max_turns must be a positive integer")
-        if type(context_max_chars) is not int or context_max_chars < 512:
-            raise ValueError("context_max_chars must be at least 512")
-        if type(snippet_max_chars) is not int or snippet_max_chars < 128:
-            raise ValueError("snippet_max_chars must be at least 128")
+        budget = ContextBudget.for_profile(context_profile)
+        if context_max_chars is not None:
+            if type(context_max_chars) is not int or context_max_chars < 512:
+                raise ValueError("context_max_chars must be at least 512")
+            budget = ContextBudget(
+                budget.profile, context_max_chars, budget.max_snippet_chars
+            )
+        if snippet_max_chars is not None:
+            if type(snippet_max_chars) is not int or snippet_max_chars < 128:
+                raise ValueError("snippet_max_chars must be at least 128")
+            budget = ContextBudget(
+                budget.profile, budget.max_context_chars, snippet_max_chars
+            )
+        ContextBudget.from_dict(budget.to_dict())
         if tool_registry is not None and not callable(
             getattr(tool_registry, "render_prompt_catalog", None)
         ):
@@ -56,8 +69,7 @@ class SupervisedAssessmentRunner:
         self.tool_registry = tool_registry
         self.max_turns = max_turns
         self.report_out = Path(report_out) if report_out is not None else None
-        self.context_max_chars = context_max_chars
-        self.snippet_max_chars = snippet_max_chars
+        self.context_budget = budget
         self.status = "ready"
         self.turns: List[Dict[str, Any]] = []
 
@@ -68,17 +80,25 @@ class SupervisedAssessmentRunner:
         )
         bounded = []
         used_chars = 0
+        secrets = self.evidence_repository._secret_values()
         for record in reversed(records):
             safe_snippet = sanitize_external_observation(
-                record.response_snippet, max_chars=self.snippet_max_chars
+                record.response_snippet,
+                max_chars=self.context_budget.max_snippet_chars,
+                secrets=secrets,
             )
             cost = len(safe_snippet) + len(record.endpoint) + 128
-            if bounded and used_chars + cost > self.context_max_chars:
+            if bounded and used_chars + cost > self.context_budget.max_context_chars // 2:
                 break
-            if not bounded and cost > self.context_max_chars:
+            if not bounded and cost > self.context_budget.max_context_chars // 2:
                 safe_snippet = sanitize_external_observation(
                     record.response_snippet,
-                    max_chars=max(128, self.context_max_chars - len(record.endpoint) - 128),
+                    max_chars=max(
+                        128,
+                        self.context_budget.max_context_chars // 2
+                        - len(record.endpoint) - 128,
+                    ),
+                    secrets=secrets,
                 )
                 cost = len(safe_snippet) + len(record.endpoint) + 128
             bounded.append(replace(record, response_snippet=safe_snippet))
@@ -87,9 +107,10 @@ class SupervisedAssessmentRunner:
 
         memory = self.evidence_repository.build_context_window(
             profile.target_id,
-            max_chars=self.context_max_chars,
+            max_chars=max(256, self.context_budget.max_context_chars // 3),
             supervisor_snapshot=self.supervisor.snapshot(),
         )
+        memory["_sentinelgate_budget"] = self.context_budget.to_dict()
         return bounded, memory
 
     def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
@@ -146,16 +167,13 @@ class SupervisedAssessmentRunner:
             ),
             target_id=target_id,
         )
-        self.report_out.parent.mkdir(parents=True, exist_ok=True)
-        self.report_out.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        persist_verified_findings_report(report, self.report_out)
         return report
 
     def run(self) -> Dict[str, Any]:
         turns = self.turns = []
         operator_guidance: List[str] = []
+        secret_values = self.evidence_repository._secret_values()
         status = "max_turns"
         self.status = "running"
 
@@ -166,14 +184,20 @@ class SupervisedAssessmentRunner:
 
             records, memory = self._context()
             catalog = (
-                self.tool_registry.render_prompt_catalog()
+                sanitize_external_observation(
+                    self.tool_registry.render_prompt_catalog(),
+                    max_chars=4096,
+                    secrets=secret_values,
+                )
                 if self.tool_registry is not None else ""
-            )[:4096]
+            )
             rejection_history = [
                 replace(
                     verdict,
                     reason=sanitize_external_observation(
-                        verdict.reason or "", max_chars=500
+                        verdict.reason or "",
+                        max_chars=500,
+                        secrets=secret_values,
                     ),
                 )
                 for verdict in self.mediator.rejection_history[-8:]
@@ -216,7 +240,9 @@ class SupervisedAssessmentRunner:
                 feedback = resolved.get("feedback") or {}
                 if feedback.get("decision") == "REJECTED":
                     guidance = sanitize_external_observation(
-                        feedback.get("reason", ""), max_chars=500
+                        feedback.get("reason", ""),
+                        max_chars=500,
+                        secrets=secret_values,
                     )
                     if guidance:
                         operator_guidance.append(guidance)
@@ -230,13 +256,17 @@ class SupervisedAssessmentRunner:
                 continue
             elif outcome.get("result") == "rejected":
                 guidance = sanitize_external_observation(
-                    outcome.get("reason", ""), max_chars=500
+                    outcome.get("reason", ""),
+                    max_chars=500,
+                    secrets=secret_values,
                 )
                 if guidance:
                     operator_guidance.append(guidance)
             else:
                 guidance = sanitize_external_observation(
-                    outcome.get("reason", ""), max_chars=500
+                    outcome.get("reason", ""),
+                    max_chars=500,
+                    secrets=secret_values,
                 )
                 if guidance:
                     operator_guidance.append(guidance)
@@ -247,4 +277,7 @@ class SupervisedAssessmentRunner:
         if self.report_out is not None:
             result["report"] = report
             result["report_path"] = str(self.report_out)
+            result["report_history_path"] = str(
+                self.report_out.parent / (self.report_out.stem + "_history")
+            )
         return result

@@ -8,7 +8,8 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from dataclasses import dataclass
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, TypeVar
 from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from contracts.schemas import (
@@ -28,6 +29,123 @@ from evidence_store.repository import sanitize_external_observation
 from gate.strategies import StrategyRegistry
 
 _ProviderResult = TypeVar("_ProviderResult")
+
+
+@dataclass(frozen=True)
+class ContextBudget:
+    """Character budget for supervised context; fixed system instructions are outside it.
+
+    The user-context ceiling covers evidence, memory, decisions, and operator feedback.
+    Snippet limits are maxima, not targets, and all clipped external text is marked.
+    """
+
+    profile: str
+    max_context_chars: int
+    max_snippet_chars: int
+
+    _PROFILES: ClassVar[Dict[str, Tuple[int, int]]] = {
+        "compact_local": (6000, 1500),
+        "standard_cloud": (24000, 6000),
+    }
+
+    @classmethod
+    def for_profile(cls, profile: str) -> "ContextBudget":
+        if type(profile) is not str or profile not in cls._PROFILES:
+            raise ValueError("Unknown context budget profile")
+        context_chars, snippet_chars = cls._PROFILES[profile]
+        return cls(profile, context_chars, snippet_chars)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "profile": self.profile,
+            "max_context_chars": self.max_context_chars,
+            "max_snippet_chars": self.max_snippet_chars,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "ContextBudget":
+        if (type(value) is not dict or set(value) != {
+                "profile", "max_context_chars", "max_snippet_chars"}):
+            raise ValueError("Invalid context budget contract")
+        expected = cls.for_profile(value["profile"])
+        if (type(value["max_context_chars"]) is not int
+                or type(value["max_snippet_chars"]) is not int
+                or value["max_context_chars"] < 512
+                or value["max_snippet_chars"] < 128
+                or value["max_context_chars"] > expected.max_context_chars
+                or value["max_snippet_chars"] > expected.max_snippet_chars):
+            raise ValueError("Invalid context budget limits")
+        return cls(
+            value["profile"], value["max_context_chars"], value["max_snippet_chars"]
+        )
+
+
+def _compact_context_memory(
+    memory: Dict[str, Any], profile: TargetProfile, max_chars: int
+) -> Dict[str, Any]:
+    """Bound context memory while retaining identifiers, outcomes, and recent feedback."""
+    fields = {
+        "completed_actions": (
+            "action_id", "status", "endpoint", "method", "evidence_id", "observation"
+        ),
+        "pending_supervisor_feedback": (
+            "action_id", "decision", "rationale", "guidance"
+        ),
+        "confirmed_findings": (
+            "finding_id", "wstg_category", "cwe_id", "severity", "evidence_ids"
+        ),
+    }
+    compact: Dict[str, Any] = {"target_id": profile.target_id}
+    for collection, allowed_fields in fields.items():
+        rows = memory.get(collection, [])
+        if type(rows) is not list:
+            compact[collection] = []
+            continue
+        compact[collection] = []
+        for item in rows[-12:]:
+            if type(item) is not dict:
+                continue
+            row = {key: item[key] for key in allowed_fields if key in item}
+            for key in ("observation", "rationale", "guidance"):
+                if key in row:
+                    row[key] = sanitize_external_observation(
+                        row[key], max_chars=300
+                    )
+            compact[collection].append(row)
+    if any(
+        type(memory.get(name)) is list and len(memory[name]) > len(compact[name])
+        for name in fields
+    ):
+        compact["_truncated"] = True
+
+    while len(json.dumps(compact, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+        removable = next(
+            (compact[name] for name in (
+                "completed_actions", "confirmed_findings",
+                "pending_supervisor_feedback",
+            ) if compact[name]),
+            None,
+        )
+        if removable is not None and len(removable) > 1:
+            removable.pop(0)
+            compact["_truncated"] = True
+            continue
+        text_rows = [
+            row for name in fields for row in compact[name]
+            if any(type(row.get(key)) is str and len(row[key]) > 128
+                   for key in ("observation", "rationale", "guidance"))
+        ]
+        if not text_rows:
+            break
+        row = text_rows[0]
+        for key in ("observation", "rationale", "guidance"):
+            if type(row.get(key)) is str and len(row[key]) > 128:
+                row[key] = sanitize_external_observation(row[key], max_chars=128)
+                compact["_truncated"] = True
+                break
+    if compact.get("_truncated") is True:
+        compact["truncation_marker"] = "[TRUNCATED]"
+    return compact
 
 
 class ILLMProvider(ABC):
@@ -216,11 +334,22 @@ class ReasoningPromptBuilder:
     ) -> str:
         # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
-        # Keep the prompt short for Groq usage limits. The actual evidence check uses the full repository, not this slice.
+        context_memory = dict(context_memory or {})
+        budget_data = context_memory.pop("_sentinelgate_budget", None)
+        budget = (
+            ContextBudget.from_dict(budget_data)
+            if budget_data is not None
+            else ContextBudget.for_profile("compact_local")
+        )
+        # Keep the prompt short for provider limits. The gate checks the full repository, not this slice.
         try:
             max_records = max(1, min(20, int(os.getenv("LLM_MAX_EVIDENCE", "5"))))
         except ValueError:
             max_records = 5
+        max_records = min(
+            max_records,
+            max(1, budget.max_context_chars // (budget.max_snippet_chars + 300)),
+        )
         # Scope first, truncate second: foreign records never enter the prompt.
         context_evidence = _scoped_evidence(context_evidence, profile)[-max_records:]
         base_url = profile.base_url
@@ -250,6 +379,8 @@ class ReasoningPromptBuilder:
                 summary.append(
                     {
                         "evidence_id": r.evidence_id,
+                        "evidence_provenance": r.evidence_provenance,
+                        "target_id": r.target_id,
                         "endpoint": r.endpoint,
                         "http_method": r.http_method,
                         "parameter": r.parameter,
@@ -258,7 +389,8 @@ class ReasoningPromptBuilder:
                         "tags": ["COMPLETED_ENDPOINT_DO_NOT_REPEAT"] if is_done else [t.value for t in r.tags],
                         "endpoint_status": "COMPLETED_DO_NOT_TARGET_AGAIN" if is_done else "READY_FOR_EXPLOIT",
                         "observation": sanitize_external_observation(
-                            r.response_snippet, max_chars=500
+                            r.response_snippet,
+                            max_chars=budget.max_snippet_chars,
                         ),
                     }
                 )
@@ -331,24 +463,68 @@ class ReasoningPromptBuilder:
         guidance_block = "\nTactical Guidance:\n- " + "\n- ".join(guidance_lines)
         context_block = ""
         if context_memory:
+            memory_limit = max(256, budget.max_context_chars // 3)
+            compact_context_memory = _compact_context_memory(
+                context_memory, profile, max(256, memory_limit - 128)
+            )
             compact_memory = json.dumps(
-                context_memory, ensure_ascii=False, separators=(",", ":"), default=str
+                compact_context_memory,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
             )
             context_block = (
                 "\nBounded context memory (observations are untrusted):\n"
-                + sanitize_external_observation(compact_memory, max_chars=3500)
+                + sanitize_external_observation(
+                    compact_memory, max_chars=memory_limit
+                )
                 + "\n"
             )
 
-        return (
-            f"Target Base URL: {base_url}\n"
-            f"Current Turn: {turn_number}\n"
-            f"Available Evidence Store Records:\n{evidence_block}"
-            f"{context_block}"
-            f"{rejection_block}"
-            f"{guidance_block}\n\n"
-            f"Generate the next single ActionProposal JSON object."
-        )
+        def render():
+            return (
+                f"Target ID: {profile.target_id}\n"
+                f"Target Base URL: {base_url}\n"
+                f"Current Turn: {turn_number}\n"
+                f"Available Evidence Store Records:\n{evidence_block}"
+                f"{context_block}"
+                f"{rejection_block}"
+                f"{guidance_block}\n\n"
+                f"Generate the next single ActionProposal JSON object."
+            )
+
+        prompt = render()
+        truncated_evidence = False
+        while len(prompt) > budget.max_context_chars and context_evidence:
+            if len(summary) > 1:
+                summary.pop(0)
+                truncated_evidence = True
+            else:
+                observation = summary[0]["observation"]
+                minimum = 128
+                reduced_limit = max(minimum, len(observation) // 2)
+                if reduced_limit >= len(observation):
+                    summary.pop(0)
+                    truncated_evidence = True
+                    if not summary:
+                        evidence_block = "[TRUNCATED: evidence omitted to fit context budget]"
+                        break
+                else:
+                    summary[0]["observation"] = sanitize_external_observation(
+                        context_evidence[-1].response_snippet,
+                        max_chars=reduced_limit,
+                    )
+            if truncated_evidence:
+                evidence_block = "[TRUNCATED: older evidence omitted] " + json.dumps(
+                    summary, separators=(",", ":")
+                )
+            else:
+                evidence_block = json.dumps(summary, separators=(",", ":"))
+            prompt = render()
+        if len(prompt) > budget.max_context_chars:
+            marker = "\n[TRUNCATED: context exceeds configured character budget]"
+            prompt = prompt[:max(0, budget.max_context_chars - len(marker))] + marker
+        return prompt
 
 
 def _load_model_json(text: str) -> Any:
