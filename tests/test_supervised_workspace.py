@@ -255,6 +255,210 @@ def test_supervisor_report_catalog_survives_workspace_remount(tmp_path):
         ).status_code == 404
 
 
+def _runtime_test_app(tmp_path):
+    from sentinelgate.workspace_auth import mount_workspace_login
+
+    broker = ConnectedJobs(
+        workspace=tmp_path,
+        provider_path=None,
+        env_file=None,
+        port=8000,
+        profiles=lambda: {},
+    )
+    broker.workspace_login = True
+    app = FastAPI()
+    mount_connected_jobs(app, broker, supervised_headers=True)
+    mount_workspace_login(app, port=8000, token=broker.token)
+    return app, broker
+
+
+def test_runtime_endpoints_require_operator_session(tmp_path, monkeypatch):
+    from sentinelgate import supervised_workspace as workspace
+
+    app, broker = _runtime_test_app(tmp_path)
+    monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
+        "engine_ok": False,
+        "engine_version": None,
+        "target_state": "unknown",
+        "target_health": "unknown",
+        "code": "DOCKER_ENGINE_UNAVAILABLE",
+        "message": "Docker Desktop is unavailable.",
+    })
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: ([], []))
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert client.get("/api/v1/runtime/status").status_code == 403
+        assert client.post(
+            "/api/v1/runtime/docker", json={"action": "start"}
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/runtime/llm/start", json={}
+        ).status_code == 403
+        assert client.post("/api/v1/runtime/llm/stop").status_code == 403
+        client.headers.update({
+            "X-SG-Operator-Token": broker.token,
+            "Origin": "http://127.0.0.1:8000",
+        })
+        assert client.get("/api/v1/runtime/status").status_code == 200
+        assert client.post(
+            "/api/v1/runtime/llm/stop"
+        ).json()["llm_server"]["status"] == "stopped"
+    direct_app = FastAPI()
+    workspace.mount_supervised_workspace(direct_app, broker, lambda request: None)
+    with TestClient(direct_app, base_url="http://127.0.0.1:8000") as client:
+        assert client.get("/api/v1/runtime/status").status_code == 403
+
+
+def test_runtime_docker_runs_only_local_target_commands(tmp_path, monkeypatch):
+    import subprocess
+
+    from sentinelgate import supervised_workspace as workspace
+
+    app, broker = _runtime_test_app(tmp_path)
+    monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
+        "engine_ok": True,
+        "engine_version": "fixture",
+        "target_state": "running",
+        "target_health": "healthy",
+        "code": "TARGET_READY",
+        "message": "Docker and the target are ready.",
+    })
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: ([], []))
+    run = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(workspace.subprocess, "run", run)
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        started = client.post(
+            "/api/v1/runtime/docker", json={"action": "start"}, headers=headers
+        )
+        stopped = client.post(
+            "/api/v1/runtime/docker", json={"action": "stop"}, headers=headers
+        )
+    assert started.status_code == stopped.status_code == 200
+    assert started.json()["docker"]["target_app"] == "healthy"
+    assert [entry.args[0] for entry in run.call_args_list] == [
+        ["docker", "compose", "up", "-d", "target-app"],
+        ["docker", "compose", "stop", "target-app"],
+    ]
+    for entry in run.call_args_list:
+        assert entry.kwargs["stdin"] is subprocess.DEVNULL
+        assert entry.kwargs["capture_output"] is True
+        assert entry.kwargs["text"] is True
+        assert entry.kwargs["timeout"] == 60
+        assert entry.kwargs["shell"] is False
+
+
+def test_runtime_docker_reports_unavailable_engine(tmp_path, monkeypatch):
+    from sentinelgate import supervised_workspace as workspace
+
+    app, broker = _runtime_test_app(tmp_path)
+    monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
+        "engine_ok": False,
+        "engine_version": None,
+        "target_state": "unknown",
+        "target_health": "unknown",
+        "code": "DOCKER_ENGINE_UNAVAILABLE",
+        "message": "Docker Desktop is not running.",
+    })
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: ([], []))
+    monkeypatch.setattr(
+        workspace.subprocess, "run",
+        Mock(return_value=Mock(
+            returncode=1, stdout="", stderr="Cannot connect to the Docker daemon"
+        )),
+    )
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        response = client.post(
+            "/api/v1/runtime/docker", json={"action": "start"}, headers=headers
+        )
+    assert response.status_code == 503
+    assert response.json()["docker"]["available"] is False
+    assert "Docker Desktop is not running" in response.json()["docker"]["error"]
+    assert "Cannot connect" in response.json()["docker"]["diagnostic"]
+
+
+def test_runtime_llm_validates_paths_starts_loopback_and_stops(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from sentinelgate import supervised_workspace as workspace
+
+    app, broker = _runtime_test_app(tmp_path)
+    executable = tmp_path / "llama-server-cuda.exe"
+    invalid_executable = tmp_path / "model-runner.exe"
+    model = tmp_path / "sample-model.gguf"
+    invalid_model = tmp_path / "sample-model.bin"
+    for path in (executable, invalid_executable, model, invalid_model):
+        path.write_bytes(b"fixture")
+    monkeypatch.setattr(workspace, "_docker_lab_status", lambda: {
+        "engine_ok": False,
+        "engine_version": None,
+        "target_state": "unknown",
+        "target_health": "unknown",
+        "code": "DOCKER_ENGINE_UNAVAILABLE",
+        "message": "Docker Desktop is unavailable.",
+    })
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: (
+        [str(executable.resolve())], [str(model.resolve())]
+    ))
+    process = Mock()
+    process.pid = 321
+    process.poll.return_value = None
+    process.wait.return_value = 0
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(workspace.subprocess, "Popen", popen)
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    body = {
+        "executable_path": str(executable),
+        "model_path": str(model),
+        "port": 1235,
+        "context_size": 20480,
+        "gpu_layers": 99,
+    }
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        wrong_executable = client.post(
+            "/api/v1/runtime/llm/start",
+            json=dict(body, executable_path=str(invalid_executable)),
+            headers=headers,
+        )
+        wrong_model = client.post(
+            "/api/v1/runtime/llm/start",
+            json=dict(body, model_path=str(invalid_model)),
+            headers=headers,
+        )
+        assert wrong_executable.status_code == 400
+        assert wrong_model.status_code == 400
+        assert popen.call_count == 0
+        started = client.post("/api/v1/runtime/llm/start", json=body, headers=headers)
+        stopped = client.post("/api/v1/runtime/llm/stop", headers=headers)
+    assert started.status_code == 200
+    assert started.json()["llm_server"]["status"] == "starting"
+    assert started.json()["llm_server"]["pid"] == 321
+    assert started.json()["llm_server"]["model_path"] == str(model.resolve())
+    assert started.json()["llm_server"]["endpoint_url"] == "http://127.0.0.1:1235/v1"
+    args, kwargs = popen.call_args
+    assert args[0][0] == str(executable.resolve())
+    assert args[0][args[0].index("--host") + 1] == "127.0.0.1"
+    assert args[0][args[0].index("--port") + 1] == "1235"
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.STDOUT
+    assert kwargs["shell"] is False
+    if os.name == "nt":
+        assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP
+    process.terminate.assert_called_once()
+    assert stopped.json()["llm_server"]["status"] == "stopped"
+
+
 def test_dependency_files_match_pyproject_extras():
     import tomllib
 

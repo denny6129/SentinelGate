@@ -26,7 +26,10 @@ class WorkspaceAuthentication:
                 "/api/v1/workspace/capability", "/api/v1/connected/capability")
             if protected and not login_request:
                 headers = Request(scope).headers
-                values = headers.getlist("x-sg-connected-token")
+                values = (
+                    headers.getlist("x-sg-operator-token")
+                    + headers.getlist("x-sg-connected-token")
+                )
                 allowed = (len(values) == 1 and values[0].isascii()
                            and hmac.compare_digest(values[0], self.token)
                            and headers.getlist("host") == [self.host]

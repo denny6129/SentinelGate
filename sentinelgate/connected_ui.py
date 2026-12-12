@@ -274,7 +274,11 @@ def mount_connected_jobs(app, broker, *, supervised_headers=False):
     def guard(request):
         # An explicit session token and exact Host/Origin checks prevent other
         # browser origins from starting provider calls through localhost.
-        supplied = request.headers.get("x-sg-connected-token", "")
+        supplied_tokens = (
+            request.headers.getlist("x-sg-operator-token")
+            + request.headers.getlist("x-sg-connected-token")
+        )
+        supplied = supplied_tokens[0] if len(supplied_tokens) == 1 else ""
         if (request.headers.get("host") != f"127.0.0.1:{broker.port}"
                 or request.headers.get("origin", origin) != origin
                 or request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none")

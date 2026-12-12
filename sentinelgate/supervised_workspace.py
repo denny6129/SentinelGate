@@ -1,14 +1,17 @@
 """Authenticated browser workflow for human-supervised assessments."""
+import atexit
 import copy
 import hashlib
 import hmac
 import html
+import http.client
 import ipaddress
 import json
 import logging
 import os
 import secrets
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -31,6 +34,55 @@ from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 _LOGGER = logging.getLogger(__name__)
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 _SUPERVISOR_ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$")
+_LOCAL_LLM_EXECUTABLE_DIRS = (
+    Path(r"E:\LLM\bin"),
+    Path(r"C:\LLM\bin"),
+    Path(r"E:\LLM"),
+)
+_LOCAL_LLM_MODEL_DIRS = (
+    Path(r"E:\LLM\models"),
+    Path(r"C:\LLM\models"),
+    Path(r"E:\LLM"),
+)
+
+
+def _discover_local_llm_files():
+    executables = {}
+    models = {}
+    directories = list(_LOCAL_LLM_EXECUTABLE_DIRS)
+    directories.extend(
+        Path(item) for item in os.environ.get("PATH", "").split(os.pathsep) if item
+    )
+    for directory in directories:
+        try:
+            for path in directory.glob("llama-server*"):
+                if path.is_file() and path.stem.casefold().startswith("llama-server"):
+                    resolved = path.resolve()
+                    executables[str(resolved)] = str(resolved)
+        except (OSError, RuntimeError):
+            continue
+    located = shutil.which("llama-server")
+    if located:
+        path = Path(located)
+        try:
+            if path.is_file() and path.stem.casefold().startswith("llama-server"):
+                resolved = path.resolve()
+                executables[str(resolved)] = str(resolved)
+        except (OSError, RuntimeError):
+            pass
+
+    for directory in _LOCAL_LLM_MODEL_DIRS:
+        try:
+            for path in directory.rglob("*.gguf"):
+                if path.is_file():
+                    resolved = path.resolve()
+                    models[str(resolved)] = str(resolved)
+        except (OSError, RuntimeError):
+            continue
+    return (
+        sorted(executables.values(), key=str.casefold),
+        sorted(models.values(), key=str.casefold),
+    )
 
 
 def _supervisor_session_state(status, *, running=False, report_available=False):
@@ -635,12 +687,122 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     supervisor_run_dir = None
     supervisor_archive_metadata = None
     origin = f"http://127.0.0.1:{broker.port}"
+    llm_lock = threading.RLock()
+    managed_llm_process = None
+    managed_llm_info = {
+        "status": "stopped",
+        "pid": None,
+        "port": None,
+        "model_path": None,
+        "model": None,
+        "endpoint_url": None,
+        "error": None,
+    }
+    llm_atexit_registered = False
     supervisor = supervisor or getattr(broker, "supervisor_session", None)
     if supervisor is None:
         supervisor = SupervisorSession()
     if not isinstance(supervisor, SupervisorSession):
         raise ValueError("Expected a SupervisorSession")
     broker.supervisor_session = supervisor
+
+    def managed_llm_snapshot():
+        with llm_lock:
+            process = managed_llm_process
+            result = dict(managed_llm_info)
+            if process is not None:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    result["status"] = "error"
+                    result["error"] = f"llama-server exited with code {exit_code}."
+                else:
+                    connection = http.client.HTTPConnection(
+                        "127.0.0.1", result["port"], timeout=0.2
+                    )
+                    try:
+                        connection.request("GET", "/v1/models")
+                        response = connection.getresponse()
+                        data = json.loads(response.read(65536)) if response.status == 200 else {}
+                        models = data.get("data", []) if type(data) is dict else []
+                        if any(
+                            type(item) is dict and item.get("id") == result["model"]
+                            for item in models
+                        ):
+                            result["status"] = "ready"
+                        else:
+                            result["status"] = "starting"
+                    except (http.client.HTTPException, OSError, ValueError, TypeError):
+                        result["status"] = "starting"
+                    finally:
+                        connection.close()
+            return result
+
+    def runtime_snapshot():
+        docker_result = _docker_lab_status()
+        if not docker_result["engine_ok"] or docker_result["code"] == "DOCKER_COMPOSE_STATUS_FAILED":
+            target_state = "unavailable"
+        elif docker_result["target_state"] == "stopped":
+            target_state = "stopped"
+        elif docker_result["target_state"] == "running":
+            target_state = (
+                "healthy" if docker_result["target_health"] == "healthy" else "running"
+            )
+        else:
+            target_state = "unavailable"
+        executables, models = _discover_local_llm_files()
+        return {
+            "docker": {
+                "available": docker_result["engine_ok"],
+                "target_app": target_state,
+                "engine_version": docker_result["engine_version"],
+                "code": docker_result["code"],
+                "message": docker_result["message"],
+            },
+            "llama_server_executables": executables,
+            "models": models,
+            "llm_server": managed_llm_snapshot(),
+        }
+
+    def runtime_guard(request):
+        guard(request)
+        tokens = (
+            request.headers.getlist("x-sg-operator-token")
+            + request.headers.getlist("x-sg-connected-token")
+        )
+        supplied = tokens[0] if len(tokens) == 1 else ""
+        if (
+            not supplied.isascii()
+            or not hmac.compare_digest(supplied, broker.token)
+            or request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
+            or request.headers.get("origin", origin) != origin
+            or request.headers.get("sec-fetch-site", "same-origin")
+            not in ("same-origin", "none")
+        ):
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+
+    def stop_managed_llm():
+        nonlocal managed_llm_process
+        with llm_lock:
+            process = managed_llm_process
+            if process is None:
+                return
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            managed_llm_process = None
+            managed_llm_info.update({
+                "status": "stopped",
+                "pid": None,
+                "port": None,
+                "model_path": None,
+                "model": None,
+                "endpoint_url": None,
+                "error": None,
+            })
 
     def persist_supervisor_archive(run_dir, metadata):
         destination = run_dir / "supervisor-session.json"
@@ -743,6 +905,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if supervisor_runner is not None:
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
+            if (
+                supervisor_thread is not None
+                and supervisor_thread.is_alive()
+                and runtime["status"] not in {"starting", "running"}
+            ):
+                runtime["status"] = "running"
             runtime["turn_count"] = len(runtime["turns"])
             runtime["observation_count"] = sum(
                 1 for turn in runtime["turns"]
@@ -890,6 +1058,212 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             )
         return JSONResponse(
             {"authenticated": True},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/v1/runtime/status")
+    def runtime_status(request: Request):
+        runtime_guard(request)
+        return JSONResponse(runtime_snapshot(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/runtime/docker")
+    def runtime_docker(request: Request, body: object = Body(...)):
+        runtime_guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if type(body) is not dict or set(body) != {"action"}:
+            raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
+        action = body["action"]
+        if type(action) is not str or action not in {"start", "stop"}:
+            raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
+        command = (
+            ["docker", "compose", "up", "-d", "target-app"]
+            if action == "start"
+            else ["docker", "compose", "stop", "target-app"]
+        )
+        try:
+            process = subprocess.run(
+                command,
+                cwd=_REPOSITORY_ROOT,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                shell=False,
+            )
+        except FileNotFoundError:
+            result = runtime_snapshot()
+            result["docker"].update({
+                "ok": False,
+                "error": "Docker CLI was not found. Install Docker Desktop and try again.",
+                "diagnostic": "Docker executable is unavailable.",
+            })
+            return JSONResponse(result, status_code=503, headers={"Cache-Control": "no-store"})
+        except subprocess.TimeoutExpired as exc:
+            result = runtime_snapshot()
+            result["docker"].update({
+                "ok": False,
+                "error": "The Docker operation timed out after 60 seconds.",
+                "diagnostic": str(exc)[:1000],
+            })
+            return JSONResponse(result, status_code=504, headers={"Cache-Control": "no-store"})
+        except OSError as exc:
+            result = runtime_snapshot()
+            result["docker"].update({
+                "ok": False,
+                "error": "Docker Desktop could not run the requested operation.",
+                "diagnostic": str(exc)[:1000],
+            })
+            return JSONResponse(result, status_code=503, headers={"Cache-Control": "no-store"})
+
+        result = runtime_snapshot()
+        diagnostic = (process.stderr or process.stdout or "").strip()[:1000]
+        if process.returncode != 0:
+            docker_unavailable = not result["docker"]["available"]
+            result["docker"].update({
+                "ok": False,
+                "error": (
+                    "Docker Desktop is not running or its engine is unavailable."
+                    if docker_unavailable
+                    else (
+                        "The local target could not be started."
+                        if action == "start"
+                        else "The local target could not be stopped."
+                    )
+                ),
+                "diagnostic": diagnostic or result["docker"]["message"],
+            })
+            return JSONResponse(result, status_code=503, headers={"Cache-Control": "no-store"})
+        result["docker"].update({"ok": True, "action": action, "diagnostic": diagnostic})
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/runtime/llm/start")
+    def runtime_llm_start(request: Request, body: object = Body(...)):
+        nonlocal managed_llm_process, llm_atexit_registered
+        runtime_guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if type(body) is not dict or set(body) - {
+            "executable_path", "model_path", "port", "context_size", "gpu_layers"
+        } or not {"executable_path", "model_path"}.issubset(body):
+            raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_REQUEST"})
+        executable_path = body["executable_path"]
+        model_path = body["model_path"]
+        port = body.get("port", 1235)
+        context_size = body.get("context_size", 20480)
+        gpu_layers = body.get("gpu_layers", 99)
+        if (
+            type(executable_path) is not str
+            or not executable_path
+            or len(executable_path) > 4096
+            or type(model_path) is not str
+            or not model_path
+            or len(model_path) > 4096
+            or type(port) is not int
+            or not 1024 <= port <= 65535
+            or type(context_size) is not int
+            or not 2048 <= context_size <= 65536
+            or type(gpu_layers) is not int
+            or not 0 <= gpu_layers <= 999
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_REQUEST"})
+        try:
+            executable = Path(executable_path).resolve(strict=True)
+            model = Path(model_path).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_PATH"}) from None
+        if (
+            not executable.is_file()
+            or not executable.stem.casefold().startswith("llama-server")
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_LLAMA_SERVER_EXECUTABLE"})
+        if not model.is_file() or model.suffix.casefold() != ".gguf":
+            raise HTTPException(400, detail={"code": "INVALID_GGUF_MODEL"})
+        with llm_lock:
+            if managed_llm_process is not None and managed_llm_process.poll() is None:
+                raise HTTPException(409, detail={"code": "LOCAL_LLM_ALREADY_RUNNING"})
+            alias = model.stem
+            command = [
+                str(executable),
+                "-m", str(model),
+                "--alias", alias,
+                "--host", "127.0.0.1",
+                "--port", str(port),
+                "-ngl", str(gpu_layers),
+                "-c", str(context_size),
+                "-np", "1",
+                "-fa", "on",
+                "-ctk", "q8_0",
+                "-ctv", "q8_0",
+                "--temp", "0.2",
+            ]
+            creation_options = {}
+            if os.name == "nt":
+                creation_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            try:
+                managed_llm_process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT,
+                    shell=False,
+                    **creation_options,
+                )
+            except OSError as exc:
+                managed_llm_process = None
+                managed_llm_info.update({
+                    "status": "error",
+                    "pid": None,
+                    "port": port,
+                    "model_path": str(model),
+                    "model": alias,
+                    "endpoint_url": f"http://127.0.0.1:{port}/v1",
+                    "error": str(exc)[:1000],
+                })
+                return JSONResponse(
+                    {"llm_server": dict(managed_llm_info)},
+                    status_code=503,
+                    headers={"Cache-Control": "no-store"},
+                )
+            managed_llm_info.update({
+                "status": "starting",
+                "pid": managed_llm_process.pid,
+                "port": port,
+                "model_path": str(model),
+                "model": alias,
+                "endpoint_url": f"http://127.0.0.1:{port}/v1",
+                "error": None,
+            })
+            if not llm_atexit_registered:
+                atexit.register(stop_managed_llm)
+                llm_atexit_registered = True
+        return JSONResponse(
+            {"llm_server": managed_llm_snapshot()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/v1/runtime/llm/stop")
+    def runtime_llm_stop(request: Request):
+        runtime_guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        try:
+            stop_managed_llm()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return JSONResponse(
+                {
+                    "llm_server": {
+                        **managed_llm_snapshot(),
+                        "status": "error",
+                        "error": str(exc)[:1000],
+                    }
+                },
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {"llm_server": managed_llm_snapshot()},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -1913,11 +2287,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             return snapshot()
 
     def shutdown():
-        with lock:
-            try:
-                if run and not run.closed:
-                    run.finish("SERVICE_STOPPED")
-            finally:
-                if provider:
-                    provider.client.close()
+        try:
+            stop_managed_llm()
+        finally:
+            with lock:
+                try:
+                    if run and not run.closed:
+                        run.finish("SERVICE_STOPPED")
+                finally:
+                    if provider:
+                        provider.client.close()
     return shutdown

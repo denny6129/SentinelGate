@@ -176,8 +176,8 @@
       <p id="docker-message" class="status" role="status" aria-live="polite" data-tone="info" data-i18n="dockerPrompt">Check Docker before starting the lab target.</p>
       <div class="actions">
         <button id="docker-check" class="secondary" type="button" data-i18n="dockerCheck">Check Docker</button>
-        <button id="docker-start" type="button" data-i18n="dockerStart">Start Target</button>
-        <button id="docker-stop" class="danger" type="button" data-i18n="dockerStop">Stop Target</button>
+        <button id="docker-start" type="button" data-i18n="runtimeStartTarget">Start Local Target</button>
+        <button id="docker-stop" class="danger" type="button" data-i18n="runtimeStopTarget">Stop Local Target</button>
         <a id="docker-open-target" class="target-link" href="http://127.0.0.1:3000/" target="_blank" rel="noopener noreferrer" hidden data-i18n="dockerOpenTarget">Open Target in a new tab</a>
       </div>
     </section>
@@ -221,6 +221,36 @@
         <div class="heading-row"><h2 data-i18n="providerHeading">Choose an AI provider</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="providerSectionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSectionHelp"></span></span>
         </div>
+        <section id="local-model-runtime" aria-labelledby="local-model-runtime-heading">
+          <div class="heading-row"><h3 id="local-model-runtime-heading" data-i18n="localModelHeading">Local Model Runtime (llama-server)</h3></div>
+          <p class="muted" data-i18n="localModelDescription">Choose a discovered local server and GGUF model to run an OpenAI-compatible endpoint on this computer.</p>
+          <div class="statusbar">
+            <span id="llm-status" class="pill" data-tone="warning" data-i18n="llmNotChecked">Local model · not checked</span>
+          </div>
+          <div class="grid">
+            <div>
+              <label for="llm-executable" data-i18n="llmExecutableLabel">llama-server executable</label>
+              <select id="llm-executable"></select>
+            </div>
+            <div>
+              <label for="llm-model" data-i18n="llmModelLabel">GGUF model</label>
+              <select id="llm-model"></select>
+            </div>
+            <div>
+              <label for="llm-port" data-i18n="llmPortLabel">Port</label>
+              <input id="llm-port" type="number" min="1024" max="65535" value="1235" required>
+            </div>
+            <div>
+              <label for="llm-context-size" data-i18n="llmContextLabel">Context size</label>
+              <input id="llm-context-size" type="number" min="2048" max="65536" value="20480" required>
+            </div>
+          </div>
+          <p id="llm-message" class="status" role="status" aria-live="polite" data-tone="info"></p>
+          <div class="actions">
+            <button id="start-local-model" type="button" data-i18n="llmStart">Start Local Model</button>
+            <button id="stop-local-model" class="danger" type="button" data-i18n="llmStop">Stop Local Model</button>
+          </div>
+        </section>
         <div class="provider-switch" role="group" data-i18n-aria="providerType">
           <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Local AI (Ollama)</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="localProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localProviderHelp"></span></span>
@@ -443,11 +473,13 @@ const I18N={
     labDescription:'Check Docker Desktop and manage the local target from this dashboard.',
     dockerNotChecked:'Docker · not checked',targetNotChecked:'Target · not checked',
     dockerCheck:'Check Docker',dockerStart:'Start Target',dockerStop:'Stop Target',
+    runtimeStartTarget:'Start Local Target',runtimeStopTarget:'Stop Local Target',
     dockerOpenTarget:'Open Target in a new tab',dockerPrompt:'Check Docker before starting the lab target.',
     dockerChecking:'Checking Docker Desktop…',dockerStarting:'Starting the target…',
     dockerStopping:'Stopping the target…',dockerEngineOnline:'Docker · available',
     dockerEngineOffline:'Docker · unavailable',targetReady:'Target · ready',
-    targetStopped:'Target · stopped',targetUnhealthy:'Target · starting or unhealthy',
+    targetStopped:'Target · stopped',targetRunning:'Target · running',
+    targetUnavailable:'Target · unavailable',targetUnhealthy:'Target · starting or unhealthy',
     dockerCliMissing:'Docker CLI was not found. Install Docker Desktop and try again.',
     dockerCheckTimeout:'Docker status check timed out.',
     dockerEngineUnavailable:'Docker Desktop is installed, but its engine is unavailable.',
@@ -460,6 +492,18 @@ const I18N={
     dockerStopFailed:'The target could not be stopped.',
     dockerTargetNotReady:'Docker started, but the target is not healthy yet.',
     dockerStopUnconfirmed:'Docker did not confirm that the target stopped.',
+    localModelHeading:'Local Model Runtime (llama-server)',
+    localModelDescription:'Choose a discovered local server and GGUF model to run an OpenAI-compatible endpoint on this computer.',
+    llmNotChecked:'Local model · not checked',llmStarting:'Local model · starting…',
+    llmReady:'Local model · ready',llmStopped:'Local model · stopped',
+    llmError:'Local model · error',llmExecutableLabel:'llama-server executable',
+    llmModelLabel:'GGUF model',llmPortLabel:'Port',llmContextLabel:'Context size',
+    llmStart:'Start Local Model',llmStop:'Stop Local Model',
+    llmNoExecutable:'No llama-server executable was discovered in the configured local paths or PATH.',
+    llmNoModel:'No GGUF model was discovered in the configured local model paths.',
+    llmStartFailed:'The local model server could not be started.',
+    llmStopFailed:'The local model server could not be stopped.',
+    llmStarted:'The local model server is starting.',
     checkTarget:'Check target reachability',
     targetChecking:'Target · checking…',targetReachable:'Target · reachable',
     targetUnreachable:'Target · not reachable',
@@ -592,11 +636,13 @@ const I18N={
     labDescription:'Verifica Docker Desktop e gestisci il target locale da questa dashboard.',
     dockerNotChecked:'Docker · non verificato',targetNotChecked:'Target · non verificato',
     dockerCheck:'Verifica Docker',dockerStart:'Avvia target',dockerStop:'Arresta target',
+    runtimeStartTarget:'Avvia target locale',runtimeStopTarget:'Arresta target locale',
     dockerOpenTarget:'Apri il target in una nuova scheda',dockerPrompt:'Verifica Docker prima di avviare il target del lab.',
     dockerChecking:'Verifica di Docker Desktop…',dockerStarting:'Avvio del target…',
     dockerStopping:'Arresto del target…',dockerEngineOnline:'Docker · disponibile',
     dockerEngineOffline:'Docker · non disponibile',targetReady:'Target · pronto',
-    targetStopped:'Target · arrestato',targetUnhealthy:'Target · avvio in corso o non integro',
+    targetStopped:'Target · arrestato',targetRunning:'Target · in esecuzione',
+    targetUnavailable:'Target · non disponibile',targetUnhealthy:'Target · avvio in corso o non integro',
     dockerCliMissing:'Docker CLI non trovato. Installa Docker Desktop e riprova.',
     dockerCheckTimeout:'Verifica dello stato Docker scaduta.',
     dockerEngineUnavailable:'Docker Desktop è installato, ma il motore non è disponibile.',
@@ -609,6 +655,18 @@ const I18N={
     dockerStopFailed:'Impossibile arrestare il target.',
     dockerTargetNotReady:'Docker è avviato, ma il target non è ancora integro.',
     dockerStopUnconfirmed:'Docker non ha confermato l’arresto del target.',
+    localModelHeading:'Runtime del modello locale (llama-server)',
+    localModelDescription:'Scegli un server locale e un modello GGUF rilevati per avviare un endpoint compatibile con OpenAI.',
+    llmNotChecked:'Modello locale · non verificato',llmStarting:'Modello locale · avvio…',
+    llmReady:'Modello locale · pronto',llmStopped:'Modello locale · arrestato',
+    llmError:'Modello locale · errore',llmExecutableLabel:'Eseguibile llama-server',
+    llmModelLabel:'Modello GGUF',llmPortLabel:'Porta',llmContextLabel:'Dimensione contesto',
+    llmStart:'Avvia modello locale',llmStop:'Arresta modello locale',
+    llmNoExecutable:'Nessun eseguibile llama-server trovato nei percorsi locali o in PATH.',
+    llmNoModel:'Nessun modello GGUF trovato nei percorsi locali configurati.',
+    llmStartFailed:'Impossibile avviare il server del modello locale.',
+    llmStopFailed:'Impossibile arrestare il server del modello locale.',
+    llmStarted:'Avvio del server del modello locale in corso.',
     checkTarget:'Verifica raggiungibilità obiettivo',
     targetChecking:'Obiettivo · verifica in corso…',targetReachable:'Obiettivo · raggiungibile',
     targetUnreachable:'Obiettivo · non raggiungibile',
@@ -729,6 +787,7 @@ let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
 let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama';
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
+let configuredLlmEndpoint='';
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
 function updateStartTargetLabel(){
   let origin='';
@@ -821,6 +880,66 @@ function renderDockerStatus(result,action){
   $('docker-message').textContent=message;
   $('docker-message').dataset.tone=tone;
 }
+function renderRuntimeStatus(result){
+  const docker=result.docker;
+  const stateKey=docker.target_app==='healthy'?'targetReady':
+    docker.target_app==='stopped'?'targetStopped':
+    docker.target_app==='running'?'targetRunning':'targetUnavailable';
+  const stateTone=docker.target_app==='healthy'?'success':
+    docker.target_app==='stopped'?'warning':
+    docker.target_app==='running'?'warning':'error';
+  setPillStatus($('docker-engine-status'),
+    t(docker.available?'dockerEngineOnline':'dockerEngineOffline'),
+    docker.available?'success':'error');
+  setPillStatus($('docker-target-status'),t(stateKey),stateTone);
+  $('docker-open-target').hidden=docker.target_app!=='healthy';
+  $('docker-message').textContent=docker.error||docker.message||t('dockerCheckFailed');
+  $('docker-message').dataset.tone=docker.error?'error':
+    docker.target_app==='healthy'?'success':stateTone;
+  renderLocalLlmStatus(result.llm_server);
+  populateRuntimeOptions($('llm-executable'),result.llama_server_executables,
+    t('llmNoExecutable'));
+  populateRuntimeOptions($('llm-model'),result.models,t('llmNoModel'));
+}
+function populateRuntimeOptions(select,values,emptyMessage){
+  const previous=select.value;
+  select.replaceChildren();
+  if(!values.length){
+    const option=document.createElement('option');
+    option.value='';option.textContent=emptyMessage;select.append(option);
+    return;
+  }
+  for(const value of values){
+    const option=document.createElement('option');
+    option.value=value;option.textContent=value;select.append(option);
+  }
+  if(values.includes(previous))select.value=previous;
+}
+function renderLocalLlmStatus(server){
+  const stateKeys={starting:'llmStarting',ready:'llmReady',stopped:'llmStopped',error:'llmError'};
+  const tone=server.status==='ready'?'success':
+    server.status==='starting'?'warning':
+    server.status==='error'?'error':'warning';
+  setPillStatus($('llm-status'),t(stateKeys[server.status]||'llmNotChecked'),tone);
+  $('llm-message').textContent=server.error||
+    (server.status==='starting'?t('llmStarted'):
+      server.status==='ready'?server.endpoint_url:'');
+  $('llm-message').dataset.tone=tone;
+  if(server.status==='ready'){
+    const endpoint=server.endpoint_url+'|'+server.model;
+    if(endpoint!==configuredLlmEndpoint){
+      selectProvider('cloud');
+      $('provider-kind').value='openai_compatible';
+      $('provider-url').value=server.endpoint_url;
+      $('model').value=server.model;
+      configuredLlmEndpoint=endpoint;
+    }
+  }
+}
+async function refreshRuntime(){
+  const result=await api('/api/v1/runtime/status');
+  renderRuntimeStatus(result);
+}
 async function dockerAction(action){
   if(busy)return;
   setBusy(true);
@@ -829,17 +948,52 @@ async function dockerAction(action){
   $('docker-message').dataset.tone='warning';
   setStatus(t(progressKey),'warning');
   try{
-    const result=await api('/api/v1/supervisor/lab/docker',{action});
-    renderDockerStatus(result,action);
+    if(action==='check'){
+      await refreshRuntime();
+    }else{
+      const result=await api('/api/v1/runtime/docker',{action});
+      renderRuntimeStatus(result);
+    }
     setStatus($('docker-message').textContent,$('docker-message').dataset.tone);
   }catch(error){
-    renderDockerStatus({
-      ok:false,engine_ok:false,target_state:'unknown',target_health:'unknown',
-      target_ready:false,code:'DOCKER_ENGINE_UNAVAILABLE'
-    },action);
     $('docker-message').textContent=friendlyError(error);
     $('docker-message').dataset.tone='error';
     setStatus(friendlyError(error),'error');
+  }finally{setBusy(false);}
+}
+async function startLocalModel(){
+  if(busy)return;
+  setBusy(true);
+  setPillStatus($('llm-status'),t('llmStarting'),'warning');
+  $('llm-message').textContent=t('llmStarted');
+  $('llm-message').dataset.tone='warning';
+  try{
+    const result=await api('/api/v1/runtime/llm/start',{
+      executable_path:$('llm-executable').value,
+      model_path:$('llm-model').value,
+      port:Number($('llm-port').value),
+      context_size:Number($('llm-context-size').value),
+      gpu_layers:99
+    });
+    renderLocalLlmStatus(result.llm_server);
+    await refreshRuntime();
+  }catch(error){
+    setPillStatus($('llm-status'),t('llmError'),'error');
+    $('llm-message').textContent=error.message||t('llmStartFailed');
+    $('llm-message').dataset.tone='error';
+  }finally{setBusy(false);}
+}
+async function stopLocalModel(){
+  if(busy)return;
+  setBusy(true);
+  try{
+    const result=await api('/api/v1/runtime/llm/stop',{});
+    configuredLlmEndpoint='';
+    renderLocalLlmStatus(result.llm_server);
+  }catch(error){
+    setPillStatus($('llm-status'),t('llmError'),'error');
+    $('llm-message').textContent=error.message||t('llmStopFailed');
+    $('llm-message').dataset.tone='error';
   }finally{setBusy(false);}
 }
 async function checkTarget(){
@@ -883,17 +1037,17 @@ function friendlyError(error){
   return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
 }
 async function api(path,body){
-  const headers={'X-SG-Connected-Token':token,'Accept':'application/json'};
+  const headers={'X-SG-Operator-Token':token,'Accept':'application/json'};
   const options={method:body?'POST':'GET',headers,cache:'no-store'};
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
-  if(!response.ok)throw Error(data.detail?.code||'Request failed ('+response.status+').');
+  if(!response.ok)throw Error(data.detail?.code||data.docker?.error||data.llm_server?.error||'Request failed ('+response.status+').');
   return data;
 }
 function setBusy(value){
   busy=value;
-  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target'])
+  for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model'])
     if($(id))$(id).disabled=value;
   $('test-provider').disabled=value||!token;
   $('test-provider-setup').disabled=value||!token;
@@ -1191,6 +1345,7 @@ async function unlockWorkspace(candidate){
   token=candidate;
   setupData={};
   await refresh();
+  await refreshRuntime();
   sessionStorage.setItem('sg_workspace_token',candidate);
   $('login-view').hidden=true;
   $('workspace').hidden=false;
@@ -1223,6 +1378,7 @@ $('logout').onclick=()=>{
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
   dockerState=null;dockerActionName='check';brainStatusKey='brainNotChecked';brainTone='warning';
+  configuredLlmEndpoint='';
   $('workspace').hidden=true;$('login-view').hidden=false;$('logout-wrap').hidden=true;
   $('registered-target-actions').hidden=true;$('registered-target-link').removeAttribute('href');
   $('docker-open-target').hidden=true;
@@ -1302,6 +1458,8 @@ $('check-target').onclick=checkTarget;
 $('docker-check').onclick=()=>dockerAction('check');
 $('docker-start').onclick=()=>dockerAction('start');
 $('docker-stop').onclick=()=>dockerAction('stop');
+$('start-local-model').onclick=startLocalModel;
+$('stop-local-model').onclick=stopLocalModel;
 $('test-provider').onclick=testProvider;
 $('test-provider-setup').onclick=testProvider;
 $('approve').onclick=()=>command('send');
@@ -1376,7 +1534,7 @@ async function downloadReport(format,runId=null){
       ?'/api/v1/supervisor/reports/'+encodeURIComponent(runId)+'?format='+format
       :'/api/v1/supervisor/report?format='+format;
     const response=await fetch(path,{
-      headers:{'X-SG-Connected-Token':token},cache:'no-store'
+      headers:{'X-SG-Operator-Token':token},cache:'no-store'
     });
     if(!response.ok)throw Error('REPORT_NOT_READY');
     const blob=await response.blob();
@@ -1441,6 +1599,12 @@ document.addEventListener('keydown',event=>{
 });
 window.setInterval(()=>{
   if(token&&!busy&&!$('live').hidden)refresh().catch(()=>setStatus(t('couldNotRefresh'),'error'));
+},3000);
+window.setInterval(()=>{
+  if(token&&!busy)refreshRuntime().catch(error=>{
+    $('llm-message').textContent=error.message||t('browserError');
+    $('llm-message').dataset.tone='error';
+  });
 },3000);
 const fragment=new URLSearchParams(location.hash.slice(1));
 const fragmentToken=fragment.get('token');
