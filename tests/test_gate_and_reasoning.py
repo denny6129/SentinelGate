@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import List
 import pytest
 
@@ -18,6 +19,7 @@ from gate.handlers import VerificationGatePipeline
 from reasoning.llm_adapter import (
     CircuitBreakerLLMDecorator,
     CircuitBreakerOpenError,
+    ContextBudget,
     DeterministicMockLLMProvider,
     ILLMProvider,
     JSONProposalParser,
@@ -385,6 +387,12 @@ def test_mock_provider_and_prompt_builder(full_evidence_store):
     prompt_text = ReasoningPromptBuilder.build_user_prompt(full_evidence_store)
     assert "ev-sqli" in prompt_text
     assert "ev-xss" in prompt_text
+
+    compact_prompt = ReasoningPromptBuilder.build_user_prompt(
+        [replace(full_evidence_store[0], response_snippet="x" * 10000)],
+        budget=ContextBudget.for_profile("compact_local"),
+    )
+    assert len(compact_prompt) <= 6000
 
 
 # Test 12: verify that CircuitBreakerLLMDecorator transitions HALF_OPEN -> CLOSED after cooldown recovery

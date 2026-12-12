@@ -171,3 +171,102 @@ def test_supervisor_restart_marks_pending_interrupted_and_excludes_rejections(tm
         and "decision" not in item
         for item in context["pending_supervisor_feedback"]
     )
+
+
+def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "sentinelgate"
+        / "assets"
+        / "supervised.html"
+    ).read_text(encoding="utf-8")
+    assert "if(pendingEditorActionId!==item.action_id)" in source
+    assert "Mandatory human review:" in source
+    assert 'max="64"' in source
+    assert "stateInterrupted:'INTERRUPTED'" in source
+    assert "stateFailed:'FAILED'" in source
+    assert "stateCompleted:'COMPLETED'" in source
+    assert "exact origin · HEAD only" not in source
+    assert "Custom request headers are not supported." not in source
+
+
+def test_supervisor_report_catalog_survives_workspace_remount(tmp_path):
+    from reporting.assessment_report import build_verified_findings_report
+    from sentinelgate.supervised_workspace import mount_supervised_workspace
+
+    broker = ConnectedJobs(
+        workspace=tmp_path,
+        provider_path=None,
+        env_file=None,
+        port=8000,
+        profiles=lambda: {},
+    )
+    run_states = {
+        "1" * 32: ("running", 2, 1, False, "INTERRUPTED"),
+        "2" * 32: ("failed", 3, 1, True, "FAILED"),
+        "3" * 32: ("max_turns", 4, 2, True, "COMPLETED"),
+    }
+    for run_id, (status, turns, observations, report_available, _) in run_states.items():
+        run_dir = broker.root / ("sg-" + run_id)
+        run_dir.mkdir()
+        (run_dir / "supervisor-session.json").write_text(
+            json.dumps({
+                "version": 1,
+                "run_id": run_id,
+                "target_id": "fixture",
+                "status": status,
+                "turn_count": turns,
+                "observation_count": observations,
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }),
+            encoding="utf-8",
+        )
+        if report_available:
+            (run_dir / "sentinelgate-wstg-report.json").write_text(
+                json.dumps(build_verified_findings_report(
+                    [], [], target_id="fixture"
+                )),
+                encoding="utf-8",
+            )
+
+    app = FastAPI()
+    mount_supervised_workspace(app, broker, lambda request: None)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        catalog = client.get("/api/v1/supervisor/reports")
+        assert catalog.status_code == 200
+        reports = {item["run_id"]: item for item in catalog.json()["reports"]}
+        assert {
+            run_id: reports[run_id]["status"] for run_id in run_states
+        } == {run_id: state[-1] for run_id, state in run_states.items()}
+        assert reports["1" * 32]["observation_count"] == 1
+        assert reports["3" * 32]["observation_count"] == 2
+        json_report = client.get(
+            "/api/v1/supervisor/reports/" + "3" * 32
+        )
+        assert json_report.status_code == 200
+        assert json_report.json()["target_id"] == "fixture"
+        html_report = client.get(
+            "/api/v1/supervisor/reports/" + "3" * 32 + "?format=html"
+        )
+        assert html_report.status_code == 200
+        assert "SentinelGate" in html_report.text
+        assert client.get(
+            "/api/v1/supervisor/reports/" + "4" * 32
+        ).status_code == 404
+
+
+def test_dependency_files_match_pyproject_extras():
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = project["project"]["optional-dependencies"]
+    declared = set(project["project"]["dependencies"])
+    for dependencies in extras.values():
+        declared.update(dependencies)
+    requirements = {
+        line.strip()
+        for line in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert requirements == declared

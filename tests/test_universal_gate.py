@@ -1873,7 +1873,7 @@ class TestPolicyAndConnectedUI:
             )
             assert proposed.status_code == 200
             queue = client.get("/api/v1/connected/headers/queue").json()
-            assert queue["pending"]["what"] == "Review response headers at the selected target URL"
+            assert queue["pending"]["what"] == "Review the registered observation at the selected target URL"
             assert queue["pending"]["why"].startswith("Review the registered")
             assert queue["pending"]["parameters"]["method"] == "HEAD"
             assert queue["pending"]["policy_mode"] == "double_check_all"
@@ -2103,7 +2103,7 @@ class TestLauncherAndUX:
         assert "application/json" in report_json.headers["content-type"]
         assert report_html.status_code == 200
         assert "text/html" in report_html.headers["content-type"]
-        assert "Read-only registered HEAD observations." in report_html.text
+        assert "Read-only registered observations." in report_html.text
         assert "attachment" in report_html.headers["content-disposition"]
         assert "REGISTERED_HEAD_OBSERVATIONS" in report_html.text
     def test_dashboard_has_plain_language_controls_and_fragment_unlock(self):

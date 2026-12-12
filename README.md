@@ -18,7 +18,7 @@ the boundary between assessment and managed execution, see the
 ## Single local dashboard
 
 After installing requirements (`python -m pip install -r requirements.txt`), run
-`py main.py` (or `python main.py`). This starts the authenticated SentinelGate
+`python main.py`. This starts the authenticated SentinelGate
 dashboard on `http://127.0.0.1:8000/` and opens it in your browser. The legacy
 console is no longer the default website. The dashboard includes Docker target
 controls, target registration and opening, the Ollama connection check, and the
@@ -49,22 +49,74 @@ Connection** before starting the review. Cloud-provider options are also availab
 for later API testing; credentials are configured by environment-variable name,
 not pasted into the page. Use `--port PORT`, `--no-browser` or `--no-clipboard`
 to override desktop defaults. Stop the dashboard with Ctrl+C and stop Compose
-services with `py main.py --stop`.
+services with `python main.py --stop`.
 
-The supervised loopback review pins its resolved IP addresses and CIDRs and
-spaces target requests by at least 250 ms per origin. Its optional Roles & Tools
-section accepts role credentials as JSON for the current process only; validated
-manifest files in the workspace `tools/` directory populate the catalog but do
-not grant execution permission. Executed HTTP evidence can be promoted from the
-Activity Feed only with operator-confirmed classification, severity and
-remediation. The HTML and JSON exports include only verified findings linked to
-that evidence and use OWASP WSTG v4.2/CWE mappings.
+The supervised review pins its resolved IP addresses, CIDRs and exact origin,
+and spaces target requests by at least 250 ms per origin. Authorization is
+two-stage: first confirm permission for the exact target origin before starting;
+then review and explicitly approve each pending action before it is dispatched.
+Choose **Double-Check Every Step** when every proposed step must wait for human
+approval. The gate and provider cannot authorize an action. The recommendation
+limit is 64 steps per session and does not expand the registered target scope.
+Its optional Roles & Tools section accepts role credentials as JSON for the
+current process only; validated manifest files in the workspace `tools/`
+directory populate the catalog but do not grant execution permission. Executed
+HTTP evidence can be promoted from the Activity Feed only with operator-
+confirmed classification, severity and remediation. The HTML and JSON exports
+include only verified findings linked to that evidence and use OWASP WSTG
+v4.2/CWE mappings. Session state, observation counts and saved reports are
+available from the report history after a service restart; interrupted sessions
+are not resumed automatically.
 
-`py main.py` is the single dashboard entry point, even if a demo-mode variable
+`python main.py` is the single dashboard entry point, even if a demo-mode variable
 was inherited from a previous terminal command. `--native` remains a
 backwards-compatible alias. Direct `uvicorn main:app` and the explicit
 `python -m sentinelgate.service` API entry point retain their separate startup
 behaviour.
+
+### Windows PowerShell provider setup
+
+The supervised dashboard accepts local Ollama or OpenAI-compatible endpoints.
+For a local `llama.cpp` server, start `llama-server.exe` separately and bind it
+to loopback:
+
+```powershell
+.\llama-server.exe --model .\models\your-model.gguf --host 127.0.0.1 --port 8080 --alias local-model
+```
+
+In the dashboard choose the compatible API option, enter the served model name,
+set the provider URL to `http://127.0.0.1:8080/v1`, and set the credential
+variable name to `LLAMA_API_KEY`. Set the environment value in the same
+PowerShell session before starting or restarting `python main.py`. For a local
+server that does not validate credentials, provide a unique placeholder only
+in the environment:
+
+```powershell
+$env:LLAMA_API_KEY = "local-placeholder"
+```
+
+For a cloud OpenAI-compatible provider, keep the provider URL on its documented
+HTTPS API endpoint, enter its model name, and use an environment variable such
+as `OPENAI_API_KEY`. Enter the key privately at the PowerShell prompt rather
+than putting it in the dashboard or provider configuration. Set it in the same
+PowerShell session before starting or restarting `python main.py`:
+
+```powershell
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host -AsSecureString "Provider API key")).Password
+```
+
+Provider credentials are read by the service process and are never part of a
+proposal, report, or saved provider setting. Provider destinations must remain
+separate from the target origin under SentinelGate's provider-scope checks.
+
+For a fresh source checkout, use the Windows Python executable and the synced
+dependency file:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
+```
 
 ## Application architecture
 
@@ -92,7 +144,7 @@ workspace. It is separate from the Docker demonstration console. Start it
 from a dedicated virtual environment; Docker is not required.
 
 ```powershell
-py -m venv .venv
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install ".[service,providers]"
 $workspace = Join-Path $env:LOCALAPPDATA "SentinelGate\Workspace"
 .\.venv\Scripts\python.exe -m sentinelgate.service --workspace "$workspace" --port 8001
@@ -283,6 +335,26 @@ and successful regression do not constitute an independent security audit.
 Document remaining limitations and do not claim that a pending acceptance
 check has passed. Do not publish private evidence or credentials.
 
+### Definition of Done
+
+From a Windows PowerShell source checkout, install the declared dependencies,
+run the regression suite, and check whitespace before marking a release ready:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m pytest -k "not compose_local_only_network_configuration and not sg_separate_configuration_directory"
+if ($LASTEXITCODE -ne 0) { throw "Regression suite failed." }
+git diff --check
+if ($LASTEXITCODE -ne 0) { throw "Diff whitespace check failed." }
+```
+
+Record pytest's actual pass, skip and failure counts; do not infer them from a
+test selection. Also confirm that the dashboard requires the target-scope
+declaration and explicit per-action approval in **Double-Check Every Step**
+mode, that persisted session states and observation counts survive a service
+restart, and that available historical reports can be downloaded. Release
+readiness does not imply a security audit or authorize an assessment target.
+
 ## External integration quickstart
 
 SentinelGate can evaluate proposals from existing LLM-assisted
@@ -301,7 +373,7 @@ Python 3.11 or later is required. From the reviewed source checkout,
 build the development distribution:
 
 ```powershell
-py -m pip wheel --no-deps --wheel-dir dist .
+python -m pip wheel --no-deps --wheel-dir dist .
 $wheel = (Resolve-Path .\dist\sentinelgate-0.1.0rc6-py3-none-any.whl).Path
 ```
 
@@ -315,7 +387,7 @@ $work = Join-Path $env:TEMP ("sentinelgate-user-" + [guid]::NewGuid().ToString()
 New-Item -ItemType Directory -Path $work | Out-Null
 Set-Location $work
 
-py -m venv .venv
+python -m venv .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
 
 & $python -m pip install $wheel
@@ -544,7 +616,7 @@ For the bundled authorized demonstration lab, install Docker Desktop
 with Docker Compose support and start the Docker engine. Start the dashboard:
 
 ```powershell
-py main.py
+python main.py
 ```
 
 After signing in, use **Check Docker** and **Start Juice Shop** in the dashboard.
@@ -568,7 +640,7 @@ To stop the dashboard, press Ctrl+C in its terminal. To stop Compose services
 without requesting volume deletion:
 
 ```powershell
-py main.py --stop
+python main.py --stop
 ```
 
 Health checks are operational readiness indicators, not security
@@ -653,7 +725,7 @@ Install the service extra from the built distribution (the default install remai
 lightweight). For example, from a directory outside the checkout in PowerShell:
 
 ```powershell
-py -m venv .venv
+python -m venv .venv
 $python = (Resolve-Path .venv\Scripts\python.exe).Path
 & $python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc6-py3-none-any.whl"
 $env:SENTINELGATE_PREVIEW_PROFILE_DIR = (Resolve-Path .\profiles).Path
@@ -664,7 +736,7 @@ Remove-Item Env:SENTINELGATE_MODE -ErrorAction SilentlyContinue
 Replace the wheel URI with your actual wheel location and save the example profile
 above under `profiles/catalog.json` first. The installed `sentinelgate-api` command
 is equivalent. It binds only to loopback, rejects demo mode and does not require
-provider credentials. From a checkout, `py -m uvicorn main:app --host 127.0.0.1 --port 8000`
+provider credentials. From a checkout, `python -m uvicorn main:app --host 127.0.0.1 --port 8000`
 remains supported.
 
 `GET /api/v1/evaluation-contexts` lists the selected offline context IDs.
@@ -770,7 +842,7 @@ Groq pilot. Set `SG_REAL_CLIENT_PILOT=1`, provide `SG_PILOT_API_KEY` and
 Set `SG_PILOT_REPORT` to a new JSON file outside the repository, then run:
 
 ```powershell
-py -m pytest tests/test_mediator_and_execution.py -k installed_offline_service -q
+python -m pytest tests/test_mediator_and_execution.py -k installed_offline_service -q
 ```
 
 The ordinary regression suite must leave this option disabled. Select
@@ -1192,7 +1264,7 @@ together with its model and target settings using atomic configuration
 file replacement.
 
 The dashboard defaults to local Ollama settings and has a provider connection
-check. The Docker core's legacy console is not used by the normal `py main.py`
+check. The Docker core's legacy console is not used by the normal `python main.py`
 workflow; the human-supervised browser workflow runs in the local dashboard.
 
 To enable live inference, explicitly select `groq` and supply the
@@ -1244,7 +1316,7 @@ and explicitly enable the isolation regression:
 
 ```powershell
 $env:SG_VERIFY_DOCKER_ISOLATION = "1"
-py -m pytest tests/test_full_pipeline.py -q -k sg_live_docker_network_isolation
+python -m pytest tests/test_full_pipeline.py -q -k sg_live_docker_network_isolation
 Remove-Item Env:SG_VERIFY_DOCKER_ISOLATION
 ```
 
@@ -1848,7 +1920,7 @@ text, not HTML. Clearing the operator token reloads the dashboard.
 Run the developer-labeled offline benchmark from the repository root:
 
 ```powershell
-py -m pytest -q -s tests/test_gate_and_reasoning.py -k sg_academic_policy_benchmark
+python -m pytest -q -s tests/test_gate_and_reasoning.py -k sg_academic_policy_benchmark
 ```
 
 The benchmark uses four synthetic target profiles and 48 cases, including
@@ -2082,7 +2154,7 @@ The loopback-only decision service supports an explicitly enabled, append-only
 profile registry and up to eight operator-selected provider configuration files:
 
 ```powershell
-py -m sentinelgate.service --workspace "$workspace" --port 8001 `
+python -m sentinelgate.service --workspace "$workspace" --port 8001 `
     --connected-provider "$provider1" --connected-provider "$provider2" `
     --provider-env-file ".env" --allow-profile-registration
 ```
@@ -2123,7 +2195,7 @@ Use the LLM connections form to draft a configuration. Review the JSON and put i
 in an operator-managed provider directory; restart to load the approved catalog:
 
 ```powershell
-py -m sentinelgate.service --workspace "$workspace" --port 8001 `
+python -m sentinelgate.service --workspace "$workspace" --port 8001 `
     --provider-directory "$providers" --provider-env-file ".env" `
     --allow-profile-registration
 ```
@@ -2475,7 +2547,7 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
 2. In the repository, start the dashboard:
 
    ```powershell
-   py main.py
+   python main.py
    ```
 
    Keep this terminal open. Use the local session token printed there if the browser
@@ -2492,7 +2564,7 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
    check the activity/evidence display before deciding on the next proposal. Pause or
    stop the run at any time, and download the report when it finishes.
 6. Stop the dashboard with Ctrl+C, then use **Stop Juice Shop** in the dashboard
-   or run `py main.py --stop` to stop Compose services.
+   or run `python main.py --stop` to stop Compose services.
 
 The native runner pins the target origin and resolved address for the run, limits
 recommendation steps, and records the operator decisions and observations. The

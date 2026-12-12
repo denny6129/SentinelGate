@@ -30,6 +30,54 @@ operator-controlled environment or configuration file, never in a proposal.
 Module commands work without invoking generated Windows executable launchers.
 Do not change operating-system trust or execution policies to launch the tool.
 
+## Supervised dashboard (Windows PowerShell)
+
+From a source checkout, create an environment and start the local dashboard:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
+```
+
+The dashboard opens on loopback and prints a private session token. First
+declare authorization for the exact target origin. Then select **Double-Check
+Every Step** to require a separate explicit human approval for each proposed
+action before dispatch. Model output and a gate decision are never substitutes
+for either authorization stage. The recommendation limit is 64 steps per
+session; it does not broaden the registered target scope. A restart does not
+resume an interrupted run, but saved observation counts and historical reports
+remain available in the dashboard.
+
+For a local OpenAI-compatible `llama.cpp` server, run it separately and bind it
+to loopback:
+
+```powershell
+.\llama-server.exe --model .\models\your-model.gguf --host 127.0.0.1 --port 8080 --alias local-model
+```
+
+Choose the compatible API provider in the dashboard. Set the model to the
+server's alias, the provider URL to `http://127.0.0.1:8080/v1`, and the
+credential variable name to `LLAMA_API_KEY`. For a server that does not check
+credentials, set a unique placeholder in the PowerShell session used to start
+the service, before startup (or restart the service after changing it):
+
+```powershell
+$env:LLAMA_API_KEY = "local-placeholder"
+```
+
+For a cloud OpenAI-compatible provider, enter its documented HTTPS base URL and
+model, set the credential variable name (for example `OPENAI_API_KEY`), and
+enter the key privately in the PowerShell session used to start the service,
+before startup (or restart the service after changing it):
+
+```powershell
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host -AsSecureString "Provider API key")).Password
+```
+
+Never paste credentials into the dashboard, provider configuration, proposals
+or reports. The provider endpoint must remain separate from the target origin.
+
 ## First decision-only assessment (no target traffic)
 
 Create a private workspace outside the repository. This example uses a reserved
@@ -170,6 +218,25 @@ exercises the installed public CLI and authenticated service, checks gate
 outcomes and persisted reviews, and exports static HTML. It makes no model
 inference or target requests. The release manifest and regression reports
 record the exact source identity, actual pass/skip counts, and untested items.
+
+### Definition of Done
+
+From a Windows PowerShell source checkout, install requirements and run the
+release regression selector and whitespace check:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m pytest -k "not compose_local_only_network_configuration and not sg_separate_configuration_directory"
+if ($LASTEXITCODE -ne 0) { throw "Regression suite failed." }
+git diff --check
+if ($LASTEXITCODE -ne 0) { throw "Diff whitespace check failed." }
+```
+
+Report the test runner's actual pass, skip and failure counts. Confirm both
+authorization stages, distinct `INTERRUPTED`, `FAILED` and `COMPLETED` states,
+persisted observation counters, and historical report downloads after restart.
+Do not mark the release ready with a failed check or an unverified acceptance
+item.
 
 ### Review actual managed observations next to gate decisions
 

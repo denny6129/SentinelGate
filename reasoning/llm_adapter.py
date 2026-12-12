@@ -331,25 +331,23 @@ class ReasoningPromptBuilder:
         profile: Optional[TargetProfile] = None,
         context_memory: Optional[Dict[str, Any]] = None,
         operator_guidance: Optional[List[str]] = None,
+        budget: Optional[ContextBudget] = None,
     ) -> str:
         # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
         context_memory = dict(context_memory or {})
         budget_data = context_memory.pop("_sentinelgate_budget", None)
-        budget = (
-            ContextBudget.from_dict(budget_data)
-            if budget_data is not None
-            else ContextBudget.for_profile("compact_local")
-        )
+        if budget is None:
+            budget = (
+                ContextBudget.from_dict(budget_data)
+                if budget_data is not None
+                else ContextBudget.for_profile("standard_cloud")
+            )
         # Keep the prompt short for provider limits. The gate checks the full repository, not this slice.
         try:
             max_records = max(1, min(20, int(os.getenv("LLM_MAX_EVIDENCE", "5"))))
         except ValueError:
             max_records = 5
-        max_records = min(
-            max_records,
-            max(1, budget.max_context_chars // (budget.max_snippet_chars + 300)),
-        )
         # Scope first, truncate second: foreign records never enter the prompt.
         context_evidence = _scoped_evidence(context_evidence, profile)[-max_records:]
         base_url = profile.base_url

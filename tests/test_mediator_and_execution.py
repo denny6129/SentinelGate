@@ -7695,7 +7695,7 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
             for path in ('/', '/supervised'):
                 with opener.open(origin + path, timeout=2) as response:
                     dashboard = response.read().decode('utf-8')
-                    assert response.status == 200 and 'Step 1 · Where &amp; how safe' in dashboard
+                    assert response.status == 200 and 'Step 1 · Target URL &amp; Safety Modes' in dashboard
             headers = {'x-sg-connected-token': token, 'Origin': origin}
             route = origin + '/api/v1/connected/providers'
             with pytest.raises(HTTPError) as denied:
