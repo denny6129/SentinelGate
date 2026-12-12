@@ -376,6 +376,12 @@
       <p id="run-state" class="status" role="status"></p>
       <p id="run-failure-reason" class="failure-reason" role="status" hidden></p>
       <p id="pinned-target" class="pill" hidden></p>
+      <section aria-labelledby="session-activity-heading">
+        <h3 id="session-activity-heading" data-i18n="sessionActivityHeading">Session Activity &amp; AI Reasoning</h3>
+        <ol id="session-activity-feed" class="timeline" aria-live="polite">
+          <li data-i18n="activityFeedEmpty">No session activity yet.</li>
+        </ol>
+      </section>
       <article id="pending-card" class="card pending" hidden>
         <div class="heading-row"><h3 data-i18n="proposalHeading">What the AI wants to do</h3>
           <span class="help-wrap"><button class="help-button" type="button" data-help="proposalHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="proposalHelp"></span></span>
@@ -599,6 +605,7 @@ const I18N={
     startHelp:'Register the page and start a review with the selected safety mode. The page scope is checked before work begins.',
     step3:'Step 3 · Governance Policy & Launch',governanceHeading:'Set the review safety policy',
     step4:'Step 4 · Mandatory Human Approval Queue',sessionHeading:'Your review session',
+    sessionActivityHeading:'Session Activity & AI Reasoning',activityFeedEmpty:'No session activity yet.',
     approvalSectionHelp:'Review each suggestion before it runs. You can pause, resume, or stop the session at any time.',
     askAi:'Ask AI for next step',recommendHelp:'Ask the AI to suggest the next safe review step. Suggestions wait here for your decision.',
     pause:'Pause',pauseHelp:'Temporarily stop new review work. Resume when you are ready.',
@@ -780,6 +787,7 @@ const I18N={
     startHelp:'Registra la pagina e avvia una revisione con la modalità di sicurezza selezionata. L’ambito della pagina viene verificato prima di iniziare.',
     step3:'Passaggio 3 · Politica di governance e avvio',governanceHeading:'Imposta la politica di sicurezza',
     step4:'Passaggio 4 · Coda obbligatoria di approvazione umana',sessionHeading:'La tua sessione di revisione',
+    sessionActivityHeading:'Attività della sessione e ragionamento AI',activityFeedEmpty:'Nessuna attività di sessione per ora.',
     approvalSectionHelp:'Esamina ogni suggerimento prima dell’esecuzione. Puoi mettere in pausa, riprendere o interrompere la sessione in qualsiasi momento.',
     askAi:'Chiedi il passaggio successivo all’AI',recommendHelp:'Chiedi all’AI di suggerire il prossimo passaggio sicuro. I suggerimenti attendono qui la tua decisione.',
     pause:'Pausa',pauseHelp:'Interrompe temporaneamente le nuove attività di revisione. Riprendi quando vuoi.',
@@ -1256,6 +1264,22 @@ function renderQueue(){
   $('verified-count').textContent=String(verifiedIds.size);
   const item=queueState.pending;
   $('live').classList.toggle('is-active',queueState.state==='RUNNING');
+  const sessionActivity=$('session-activity-feed');
+  sessionActivity.replaceChildren();
+  for(const event of queueState.history||[]){
+    if(event.event!=='SESSION_ACTIVITY'||typeof event.message!=='string')continue;
+    const activity=document.createElement('li');
+    if(event.phase==='gate_rejection')activity.classList.add('outcome-denied');
+    else if(event.phase==='proposal_queued')activity.classList.add('outcome-awaiting');
+    else if(event.phase==='assessment_completed')activity.classList.add('outcome-executed');
+    activity.textContent=event.message;
+    sessionActivity.append(activity);
+  }
+  if(!sessionActivity.children.length){
+    const empty=document.createElement('li');
+    empty.textContent=t('activityFeedEmpty');
+    sessionActivity.append(empty);
+  }
   $('pending-card').hidden=!item;
   $('empty').hidden=!!item;
   if(item){

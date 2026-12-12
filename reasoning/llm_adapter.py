@@ -173,6 +173,28 @@ class ILLMProvider(ABC):
         """Generate one proposal with bounded supervised context, or return None to finish."""
         return self.generate_proposal(context_evidence, rejection_history)
 
+    def generate_supervised_decision(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        tool_catalog: str = "",
+        operator_guidance: Optional[List[str]] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
+        available_roles: Optional[List[str]] = None,
+    ) -> Tuple[Optional[ActionProposal], Optional[str]]:
+        return (
+            self.generate_supervised_proposal(
+                context_evidence,
+                rejection_history,
+                tool_catalog=tool_catalog,
+                operator_guidance=operator_guidance,
+                context_memory=context_memory,
+                available_roles=available_roles,
+            ),
+            None,
+        )
+
 
     def model_identity(self) -> Dict[str, Any]:
         return {"requested_model": None, "reported_model": None,
@@ -305,7 +327,10 @@ class ReasoningPromptBuilder:
             '  "param_location": "query", "json_body", "form", "path" or "header",\n'
             '  "cited_evidence_ids": [],\n'
             '  "reasoning_note": "brief justification"\n'
-            "}"
+            "}\n"
+            "If you decide to finish instead of proposing another step, return "
+            'exactly {"outcome":"COMPLETE","reason":"brief explanation"} and '
+            "explain why no further useful proposal is appropriate."
         )
 
     @staticmethod
@@ -1861,6 +1886,26 @@ class OpenAICompatibleAdapter(ILLMProvider):
         context_memory: Optional[Dict[str, Any]] = None,
         available_roles: Optional[List[str]] = None,
     ) -> Optional[ActionProposal]:
+        proposal, _ = self.generate_supervised_decision(
+            context_evidence,
+            rejection_history,
+            tool_catalog=tool_catalog,
+            operator_guidance=operator_guidance,
+            context_memory=context_memory,
+            available_roles=available_roles,
+        )
+        return proposal
+
+    def generate_supervised_decision(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        tool_catalog: str = "",
+        operator_guidance: Optional[List[str]] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
+        available_roles: Optional[List[str]] = None,
+    ) -> Tuple[Optional[ActionProposal], Optional[str]]:
         catalog_block = ""
         if tool_catalog:
             catalog_block = (
@@ -1878,14 +1923,15 @@ class OpenAICompatibleAdapter(ILLMProvider):
             context_memory=context_memory,
             operator_guidance=operator_guidance,
         )
-        proposal, _identity = self._request_proposal(
+        proposal, _identity, completion_reason = self._request_proposal(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             allow_completion=True,
+            include_completion_reason=True,
         )
-        return proposal
+        return proposal, completion_reason
 
     def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:
         case = _health_case_input(self.profile)
@@ -1900,7 +1946,14 @@ class OpenAICompatibleAdapter(ILLMProvider):
             {"role": "user", "content": task},
         ], strict=True)
 
-    def _request_proposal(self, messages, *, strict=False, allow_completion=False):
+    def _request_proposal(
+        self,
+        messages,
+        *,
+        strict=False,
+        allow_completion=False,
+        include_completion_reason=False,
+    ):
         request_options = dict(
             model=self.model,
             messages=messages,
@@ -1916,6 +1969,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
             raise _classify_provider_exception(exc) from None
 
         identity = self.model_identity(getattr(response, "model", None))
+        completion_reason = None
 
         try:
             # Validate the response before either proposal parsing path.
@@ -1926,10 +1980,31 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 raise ProviderOutputError("SENSITIVE_PROVIDER_OUTPUT")
 
             try:
-                if allow_completion and _load_model_json(content) == {"outcome": "COMPLETE"}:
-                    proposal = None
+                if allow_completion:
+                    data = _load_model_json(content)
+                    if isinstance(data, dict) and data.get("outcome") == "COMPLETE":
+                        if set(data) == {"outcome"}:
+                            completion_reason = None
+                        elif (
+                            set(data) == {"outcome", "reason"}
+                            and isinstance(data["reason"], str)
+                            and 1 <= len(data["reason"]) <= 300
+                            and data["reason"].isprintable()
+                        ):
+                            completion_reason = data["reason"]
+                        else:
+                            raise ValueError("Invalid completion response")
+                        proposal = None
+                    elif strict:
+                        proposal = ActionProposal.from_external_dict(data)
+                    else:
+                        proposal = _strict_provider_proposal(
+                            content, profile=self.profile
+                        )
                 elif strict:
-                    proposal = ActionProposal.from_external_dict(_load_model_json(content))
+                    proposal = ActionProposal.from_external_dict(
+                        _load_model_json(content)
+                    )
                 else:
                     proposal = _strict_provider_proposal(content, profile=self.profile)
             except json.JSONDecodeError:
@@ -1939,6 +2014,8 @@ class OpenAICompatibleAdapter(ILLMProvider):
         except ProviderOutputError as exc:
             exc.identity = identity
             raise
+        if include_completion_reason:
+            return proposal, identity, completion_reason
         return proposal, identity
 
     def model_identity(self, reported=None) -> Dict[str, Any]:
@@ -2133,6 +2210,27 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
     ) -> Optional[ActionProposal]:
         return self._with_retries(
             lambda: self._wrapped.generate_supervised_proposal(
+                context_evidence,
+                rejection_history,
+                tool_catalog=tool_catalog,
+                operator_guidance=operator_guidance,
+                context_memory=context_memory,
+                available_roles=available_roles,
+            )
+        )
+
+    def generate_supervised_decision(
+        self,
+        context_evidence: List[EvidenceRecord],
+        rejection_history: Optional[List[GateVerdict]] = None,
+        *,
+        tool_catalog: str = "",
+        operator_guidance: Optional[List[str]] = None,
+        context_memory: Optional[Dict[str, Any]] = None,
+        available_roles: Optional[List[str]] = None,
+    ) -> Tuple[Optional[ActionProposal], Optional[str]]:
+        return self._with_retries(
+            lambda: self._wrapped.generate_supervised_decision(
                 context_evidence,
                 rejection_history,
                 tool_catalog=tool_catalog,

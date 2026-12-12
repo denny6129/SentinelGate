@@ -222,11 +222,37 @@ class PipelineMediator:
         return {"result": result, "reason": reason}
 
     def process_proposal(
-        self, proposal: ActionProposal, verdict: Optional[GateVerdict] = None
+        self,
+        proposal: ActionProposal,
+        verdict: Optional[GateVerdict] = None,
+    ) -> Dict[str, Any]:
+        return self._process_proposal(proposal, verdict=verdict)
+
+    def _process_proposal(
+        self,
+        proposal: ActionProposal,
+        verdict: Optional[GateVerdict] = None,
+        *,
+        passive_seed: bool = False,
     ) -> Dict[str, Any]:
         # Ignore external approvals. Every request gets a fresh gate verdict.
         if verdict is not None:
             raise ValueError("Pre-approved gate verdicts are not accepted.")
+        if type(passive_seed) is not bool:
+            raise ValueError("Invalid passive seed flag")
+        if passive_seed and not (
+            proposal.action_type.value == "RECON"
+            and proposal.vuln_class.value == "NONE"
+            and proposal.vuln_id == "none"
+            and proposal.target_id == self.profile.target_id
+            and proposal.target_url == self.profile.base_url
+            and proposal.http_method == "GET"
+            and not proposal.parameter
+            and not proposal.payload
+            and not proposal.cited_evidence_ids
+            and proposal.execution_kind == "http"
+        ):
+            raise ValueError("Invalid passive seed proposal")
         control_result = self._supervisor_control_result(proposal.action_id)
         if control_result is not None:
             return control_result
@@ -257,6 +283,7 @@ class PipelineMediator:
             and getattr(proposal, "execution_kind", "http") == "http"
             and self.supervisor is not None
             and verdict.decision == GateDecision.AUTO_APPROVE
+            and not passive_seed
         ):
             verdict = replace(
                 verdict,
@@ -265,6 +292,20 @@ class PipelineMediator:
                     (verdict.reason or "")
                     + (" " if verdict.reason else "")
                     + "Permitted HTTP requests require explicit human approval."
+                ),
+            )
+        if (
+            passive_seed
+            and verdict.approved
+            and verdict.decision == GateDecision.REQUIRE_APPROVAL
+        ):
+            verdict = replace(
+                verdict,
+                decision=GateDecision.AUTO_APPROVE,
+                reason=(
+                    (verdict.reason or "")
+                    + (" " if verdict.reason else "")
+                    + "Fixed passive seed observation is exempt from the human queue."
                 ),
             )
         # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
@@ -282,7 +323,7 @@ class PipelineMediator:
                 ),
             },
         )
-        if verdict.decision == GateDecision.REQUIRE_APPROVAL:
+        if verdict.decision == GateDecision.REQUIRE_APPROVAL and not passive_seed:
             pending_entry = {
                 **audit_binding,
                 "action_id": proposal.action_id,
@@ -607,6 +648,20 @@ class PipelineMediator:
             "execution": exec_result,
             "verdict": _to_serializable(verdict),
         }
+
+    def observe_initial_target(self) -> Dict[str, Any]:
+        """Fetch the exact registered origin once as bounded RECON context."""
+        proposal = ActionProposal(
+            proposal_id="initial-target-observation",
+            action_type="RECON",
+            vuln_class="NONE",
+            vuln_id="none",
+            target_id=self.profile.target_id,
+            target_url=self.profile.base_url,
+            http_method="GET",
+            reasoning_note="Fixed passive initial target observation.",
+        )
+        return self._process_proposal(proposal, passive_seed=True)
 
     def execute_supervisor_decision(
         self,

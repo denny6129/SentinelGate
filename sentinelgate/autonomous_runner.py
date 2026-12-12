@@ -72,6 +72,30 @@ class SupervisedAssessmentRunner:
         self.context_budget = budget
         self.status = "ready"
         self.turns: List[Dict[str, Any]] = []
+        self.initial_observation: Optional[Dict[str, Any]] = None
+
+    def _record_activity(self, message: str, **fields: Any) -> None:
+        opening = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"
+        closing = "\n<<<END UNTRUSTED EXTERNAL DATA>>>"
+
+        def safe_text(value: str, max_chars: int = 1000) -> str:
+            bounded = sanitize_external_observation(
+                value,
+                max_chars=max_chars,
+                secrets=self.evidence_repository._secret_values(),
+            )
+            return bounded[len(opening):-len(closing)]
+
+        safe_message = safe_text(message)
+        for key, value in fields.items():
+            if isinstance(value, str):
+                fields[key] = safe_text(value, max_chars=500)
+        fields.setdefault("category", "assessment_progress")
+        self.supervisor.record_event(
+            "SESSION_ACTIVITY",
+            message=safe_message,
+            **fields,
+        )
 
     def _context(self) -> tuple[List[EvidenceRecord], Dict[str, Any]]:
         profile = self.mediator.profile
@@ -177,11 +201,48 @@ class SupervisedAssessmentRunner:
         status = "max_turns"
         self.status = "running"
 
+        if self._wait_if_paused():
+            self._record_activity(
+                "Fetching initial target observation...",
+                phase="initial_observation",
+            )
+            seed_outcome = self.mediator.observe_initial_target()
+            self.initial_observation = {
+                "result": seed_outcome.get("result"),
+                "observed_http_response": (
+                    seed_outcome.get("observed_http_response") is True
+                ),
+                "evidence_id": seed_outcome.get("evidence_id"),
+            }
+            if self.initial_observation["observed_http_response"]:
+                self._record_activity(
+                    "Initial target observation recorded as "
+                    f"{self.initial_observation['evidence_id']}.",
+                    phase="initial_observation",
+                    evidence_id=self.initial_observation["evidence_id"],
+                )
+            else:
+                self._record_activity(
+                    "Initial target observation did not produce an HTTP response: "
+                    + str(seed_outcome.get("reason") or
+                          seed_outcome.get("result") or "unknown result"),
+                    phase="initial_observation",
+                )
+        else:
+            status = "killed"
+
+        last_decision = ""
+        last_gate_rejection = ""
         for turn_number in range(1, self.max_turns + 1):
             if not self._wait_if_paused():
                 status = "killed"
                 break
 
+            self._record_activity(
+                f"Waiting for AI proposal (Turn {turn_number})...",
+                phase="waiting_for_proposal",
+                turn=turn_number,
+            )
             records, memory = self._context()
             catalog = (
                 sanitize_external_observation(
@@ -206,22 +267,100 @@ class SupervisedAssessmentRunner:
                 self.mediator.execution_client, "auth_vault", None
             )
             available_roles = getattr(auth_vault, "available_roles", ())
-            proposal = self.llm_provider.generate_supervised_proposal(
-                context_evidence=records,
-                rejection_history=rejection_history,
-                tool_catalog=catalog,
-                operator_guidance=operator_guidance[-4:],
-                context_memory=memory,
-                available_roles=(
-                    list(available_roles) if len(available_roles) > 1 else None
-                ),
-            )
+
+            def generate(guidance):
+                return self.llm_provider.generate_supervised_decision(
+                    context_evidence=records,
+                    rejection_history=rejection_history,
+                    tool_catalog=catalog,
+                    operator_guidance=guidance[-4:],
+                    context_memory=memory,
+                    available_roles=(
+                        list(available_roles) if len(available_roles) > 1 else None
+                    ),
+                )
+
+            proposal, completion_reason = generate(operator_guidance)
             if proposal is None:
-                status = "provider_complete"
-                break
+                observation_count = len(
+                    self.evidence_repository.get_evidence_records(
+                        target_id=self.mediator.profile.target_id
+                    )
+                )
+                finish_reason = (
+                    completion_reason.strip()
+                    if isinstance(completion_reason, str)
+                    and completion_reason.strip()
+                    else "the planner returned no proposal and supplied no "
+                         "completion rationale."
+                )
+                last_decision = "FINISH — " + finish_reason
+                retry_finish = (
+                    turn_number == 1
+                    and observation_count < 2
+                    and self.max_turns >= 1
+                )
+                if retry_finish:
+                    self._record_activity(
+                        "AI rationale / decision: " + last_decision,
+                        category="ai_decision",
+                        turn=turn_number,
+                        decision="FINISH",
+                    )
+                    profile = self.mediator.profile
+                    observed = records[-1].endpoint if records else (
+                        profile.base_url
+                    )
+                    retry_guidance = (
+                        "Turn 1 FINISH is premature: fewer than two observations "
+                        "are available. Propose one concrete passive RECON GET "
+                        f"against this observed endpoint on the active target: {observed}. "
+                        "Use no payload and do not change target state before finishing."
+                    )
+                    self._record_activity(
+                        "Re-prompting Turn 1 to request a concrete passive RECON GET "
+                        "before FINISH.",
+                        phase="turn_one_finish_retry",
+                        turn=turn_number,
+                    )
+                    proposal, completion_reason = generate(
+                        operator_guidance + [retry_guidance]
+                    )
+                if proposal is None:
+                    if retry_finish:
+                        finish_reason = (
+                            completion_reason.strip()
+                            if isinstance(completion_reason, str)
+                            and completion_reason.strip()
+                            else "the planner returned no proposal after the "
+                                 "Turn 1 passive-RECON retry."
+                        )
+                        last_decision = "FINISH — " + finish_reason
+                    self._record_activity(
+                        "AI rationale / decision: " + last_decision,
+                        category="ai_decision",
+                        turn=turn_number,
+                        decision="FINISH",
+                    )
+                    status = "provider_complete"
+                    break
             if not isinstance(proposal, ActionProposal):
                 raise TypeError("Provider must return an ActionProposal or None")
 
+            rationale = proposal.reasoning_note.strip() or (
+                "The model proposed an action without a rationale."
+            )
+            last_decision = (
+                f"{proposal.action_type.value} {proposal.http_method} proposal: "
+                f"{rationale}"
+            )
+            self._record_activity(
+                "AI rationale / decision: " + last_decision,
+                category="ai_decision",
+                turn=turn_number,
+                decision=proposal.action_type.value,
+                proposal_id=proposal.proposal_id,
+            )
             outcome = self.mediator.process_proposal(proposal)
             turn = {
                 "turn": turn_number,
@@ -232,6 +371,12 @@ class SupervisedAssessmentRunner:
             turns.append(turn)
 
             if outcome.get("result") == "awaiting_approval":
+                self._record_activity(
+                    "Queued proposal for human approval.",
+                    phase="proposal_queued",
+                    turn=turn_number,
+                    proposal_id=proposal.proposal_id,
+                )
                 resolved = self._wait_until_resolved(proposal.action_id)
                 turn["supervisor"] = resolved
                 if resolved["state"] == "KILLED":
@@ -261,6 +406,38 @@ class SupervisedAssessmentRunner:
                     break
                 continue
             elif outcome.get("result") == "rejected":
+                verdict = outcome.get("verdict") or {}
+                traces = verdict.get("filter_traces") or []
+                failed_trace = next(
+                    (
+                        trace for trace in traces
+                        if isinstance(trace, dict)
+                        and trace.get("passed") is False
+                    ),
+                    {},
+                )
+                filter_name = (
+                    verdict.get("failed_stage")
+                    or failed_trace.get("filter_name")
+                    or outcome.get("failed_stage")
+                    or "UnknownFilter"
+                )
+                reason = (
+                    verdict.get("reason")
+                    or failed_trace.get("detail")
+                    or outcome.get("reason")
+                    or "No gate reason supplied."
+                )
+                self._record_activity(
+                    "Deterministic gate blocked proposal "
+                    f"({filter_name}: {reason})",
+                    phase="gate_rejection",
+                    turn=turn_number,
+                    proposal_id=proposal.proposal_id,
+                    filter_name=filter_name,
+                    reason=reason,
+                )
+                last_gate_rejection = f"{filter_name}: {reason}"
                 guidance = sanitize_external_observation(
                     outcome.get("reason", ""),
                     max_chars=500,
@@ -279,7 +456,36 @@ class SupervisedAssessmentRunner:
 
         report = self._export_report()
         self.status = status
-        result = {"status": status, "turns": turns}
+        approved_steps = sum(
+            1
+            for turn in turns
+            if (
+                (turn.get("supervisor") or {}).get("feedback") or {}
+            ).get("decision") in {"APPROVED", "EDIT_APPROVED"}
+        )
+        approved_summary = (
+            f"{approved_steps} approved "
+            f"{'step' if approved_steps == 1 else 'steps'}"
+        )
+        completion = f"Assessment ended with {approved_summary} (status: {status})."
+        if approved_steps == 0:
+            if last_gate_rejection:
+                completion += " Last gate rejection: " + last_gate_rejection + "."
+            completion += " Last AI decision: " + (
+                last_decision or "No proposal reached human approval."
+            )
+        self._record_activity(
+            completion,
+            phase="assessment_completed",
+            status=status,
+            approved_steps=approved_steps,
+            last_decision=last_decision,
+        )
+        result = {
+            "status": status,
+            "turns": turns,
+            "initial_observation": self.initial_observation,
+        }
         if self.report_out is not None:
             result["report"] = report
             result["report_path"] = str(self.report_out)

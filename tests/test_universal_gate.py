@@ -1288,8 +1288,12 @@ class TestSupervisedEndToEnd:
             assert second_turn["pending"][0]["action_id"] == "human-rejects"
             assert runner.turns[0]["outcome"]["result"] == "rejected"
             assert runner.turns[0]["outcome"]["verdict"]["decision"] == "DENY"
-            assert len(second_turn["history"]) == 1
-            assert second_turn["history"][0]["action_id"] == "human-rejects"
+            approval_events = [
+                event for event in second_turn["history"]
+                if event.get("event") == "AWAITING_APPROVAL"
+            ]
+            assert len(approval_events) == 1
+            assert approval_events[0]["action_id"] == "human-rejects"
             assert provider.calls[1]["rejection_history"][0].reason
             assert (
                 runner.turns[0]["outcome"]["reason"]
@@ -1318,7 +1322,7 @@ class TestSupervisedEndToEnd:
                 "Prefer the health endpoint" in guidance
                 for guidance in provider.calls[2]["operator_guidance"]
             )
-            assert loopback_server.requests == []
+            assert loopback_server.requests == [("GET", "/", b"")]
 
             approved = supervisor.decide(
                 "human-approves",
@@ -1346,10 +1350,15 @@ class TestSupervisedEndToEnd:
         assert result["turns"][2]["outcome"]["verdict"]["decision"] == (
             "REQUIRE_APPROVAL"
         )
-        assert loopback_server.requests == [("GET", "/health", b"")]
+        assert loopback_server.requests == [
+            ("GET", "/", b""),
+            ("GET", "/health", b""),
+        ]
         records = repository.get_evidence_records(target_id=profile.target_id)
-        assert len(records) == 1
-        record = records[0]
+        assert len(records) == 2
+        assert records[0].evidence_id == "ev-001"
+        assert records[0].endpoint == "/"
+        record = next(item for item in records if item.endpoint == "/health")
         assert record.response_snippet == "loopback healthy"
         assert record.response_header_metadata is not None
         assert record.wstg_category == "WSTG-INPV-05"
@@ -1651,7 +1660,10 @@ class TestRunnerAndProviders:
         assert result["status"] == "max_turns"
         assert result["turns"][0]["outcome"]["result"] == "awaiting_approval"
         assert result["turns"][1]["outcome"]["result"] == "success"
-        assert session.calls == [("GET", profile.base_url + "/health")]
+        assert session.calls == [
+            ("GET", profile.base_url),
+            ("GET", profile.base_url + "/health"),
+        ]
         assert "Use a read-only request instead." in provider.calls[1]["operator_guidance"][0]
         assert "http_request" in provider.calls[0]["tool_catalog"]
         assert set(provider.calls[0]["available_roles"]) >= {
@@ -2611,15 +2623,19 @@ class TestBrowserSupervisorIntegration:
         assert final_snapshot["runner"]["report_available"] is True
 
         if decision == "approve":
-            assert loopback_server.requests == [("GET", "/health", b"")]
+            assert loopback_server.requests == [
+                ("GET", "/", b""),
+                ("GET", "/health", b""),
+            ]
         elif decision == "edit_approve":
             assert loopback_server.requests == [
+                ("GET", "/", b""),
                 ("POST", "/submit", b'{"name": "edited"}')
             ]
         elif decision == "reject":
-            assert loopback_server.requests == []
+            assert loopback_server.requests == [("GET", "/", b"")]
         else:
-            assert loopback_server.requests == []
+            assert loopback_server.requests == [("GET", "/", b"")]
 
     def test_supervisor_roles_tools_and_verified_finding_report(
         self, tmp_path, monkeypatch, loopback_server
@@ -2652,7 +2668,7 @@ class TestBrowserSupervisorIntegration:
         )
         providers = [
             DeterministicMockLLMProvider([proposal, None], profile=profile),
-            DeterministicMockLLMProvider([None], profile=profile),
+            DeterministicMockLLMProvider([None, None], profile=profile),
         ]
         monkeypatch.setattr(
             workspace,
@@ -2814,7 +2830,7 @@ class TestBrowserSupervisorIntegration:
             f"http://127.0.0.1:{loopback_server.server_address[1]}/health"
         )
         profile, _ = workspace._browser_supervisor_profile(target_url)
-        provider = DeterministicMockLLMProvider([None], profile=profile)
+        provider = DeterministicMockLLMProvider([None, None], profile=profile)
         monkeypatch.setattr(
             workspace,
             "build_configured_provider",

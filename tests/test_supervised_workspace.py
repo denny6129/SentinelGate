@@ -199,6 +199,212 @@ def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
     assert 'id="run-failure-reason"' in source
     assert 'id="new-assessment"' in source
     assert 'id="new-assessment-reports"' in source
+    assert 'id="session-activity-heading"' in source
+    assert 'id="session-activity-feed"' in source
+    assert source.index('id="session-activity-feed"') < source.index(
+        'id="pending-card"'
+    )
+    assert "event.event!=='SESSION_ACTIVITY'" in source
+
+
+def test_supervised_runner_records_live_activity_and_gate_rejections(
+    tmp_path, monkeypatch
+):
+    from contracts.schemas import ActionProposal
+
+    profile, session, repository, supervisor, _, runner = _make_supervised_runner(
+        tmp_path,
+        monkeypatch,
+        [
+            ActionProposal(
+                proposal_id="outside-target",
+                target_id="local-header-fixture",
+                target_url="https://outside.invalid/",
+                http_method="GET",
+                reasoning_note="Check the registered target response.",
+            )
+        ],
+    )
+
+    result = runner.run()
+
+    assert result["status"] == "max_turns"
+    assert result["initial_observation"] == {
+        "result": "success",
+        "observed_http_response": True,
+        "evidence_id": "ev-001",
+    }
+    assert session.calls == [("GET", profile.base_url)]
+    evidence = repository.get_evidence_records(target_id=profile.target_id)
+    assert len(evidence) == 1
+    assert evidence[0].evidence_id == "ev-001"
+    assert "Observed target" in evidence[0].response_snippet
+    activity = [
+        event
+        for event in supervisor.snapshot()["history"]
+        if event.get("event") == "SESSION_ACTIVITY"
+    ]
+    messages = [event["message"] for event in activity]
+    assert "Fetching initial target observation..." in messages
+    assert "Waiting for AI proposal (Turn 1)..." in messages
+    assert any("AI rationale / decision: RECON GET proposal" in item for item in messages)
+    rejection = next(
+        event for event in activity if event.get("phase") == "gate_rejection"
+    )
+    assert rejection["filter_name"]
+    assert rejection["reason"]
+    assert rejection["message"] == (
+        "Deterministic gate blocked proposal "
+        f"({rejection['filter_name']}: {rejection['reason']})"
+    )
+    completion = next(
+        event for event in activity if event.get("phase") == "assessment_completed"
+    )
+    assert "0 approved steps" in completion["message"]
+    assert "Last gate rejection:" in completion["message"]
+
+
+def test_supervised_runner_retries_turn_one_finish_with_seed_context(
+    tmp_path, monkeypatch
+):
+    from contracts.schemas import ActionProposal
+
+    profile, session, repository, _, provider, runner = _make_supervised_runner(
+        tmp_path,
+        monkeypatch,
+        [
+            None,
+            ActionProposal(
+                proposal_id="retry-outside-target",
+                target_id="local-header-fixture",
+                target_url="https://outside.invalid/",
+                http_method="GET",
+                reasoning_note="Use the observed endpoint for passive recon.",
+            ),
+        ],
+        finish_reasons=["Only the registered root has been observed so far."],
+    )
+
+    result = runner.run()
+
+    assert result["status"] == "max_turns"
+    assert len(provider.calls) == 2
+    assert provider.calls[0]["context_evidence"][0].evidence_id == "ev-001"
+    assert provider.calls[1]["context_evidence"][0].evidence_id == "ev-001"
+    assert any(
+        "concrete passive RECON GET" in guidance
+        for guidance in provider.calls[1]["operator_guidance"]
+    )
+    assert any(
+        event.get("decision") == "FINISH"
+        and "Only the registered root has been observed so far."
+        in event.get("message", "")
+        for event in runner.supervisor.snapshot()["history"]
+    )
+    assert session.calls == [("GET", profile.base_url)]
+    assert repository.get_evidence_records(target_id=profile.target_id)[0].evidence_id == (
+        "ev-001"
+    )
+    assert any(
+        event.get("phase") == "turn_one_finish_retry"
+        for event in runner.supervisor.snapshot()["history"]
+    )
+
+
+def test_local_provider_preserves_finish_reason(monkeypatch):
+    from dataclasses import replace
+    import httpx
+
+    from reasoning import llm_adapter
+    from reasoning.llm_adapter import OllamaLLMAdapter
+
+    profile = replace(
+        load_target_profile(
+            Path(__file__).resolve().parents[1]
+            / "docs/examples/supervised/profile.json"
+        ),
+        base_url="http://fixture.test:8765",
+        allowed_hosts=frozenset({"fixture.test"}),
+        allowed_origins=frozenset({"http://fixture.test:8765"}),
+        allowed_ip_cidrs=frozenset({"192.0.2.0/24"}),
+    )
+
+    def handle(_request):
+        return httpx.Response(200, json={
+            "model": "qwen3:4b",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        '{"outcome":"COMPLETE","reason":'
+                        '"No further useful passive endpoint is available."}'
+                    ),
+                },
+                "finish_reason": "stop",
+            }],
+        })
+
+    monkeypatch.setattr(
+        llm_adapter,
+        "_build_provider_http_client",
+        lambda *_args: httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    adapter = OllamaLLMAdapter(profile=profile)
+
+    proposal, reason = adapter.generate_supervised_decision([])
+
+    assert proposal is None
+    assert reason == "No further useful passive endpoint is available."
+
+
+def test_supervised_runner_records_queued_proposal_activity(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    from contracts.schemas import ActionProposal
+
+    profile, _, _, supervisor, _, runner = _make_supervised_runner(
+        tmp_path,
+        monkeypatch,
+        [
+            ActionProposal(
+                proposal_id="pending-proposal",
+                target_id="local-header-fixture",
+                target_url="http://127.0.0.1:8765/robots.txt",
+                http_method="GET",
+                reasoning_note="Read one registered-origin path.",
+            )
+        ],
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner.run)
+        pending = None
+        for _ in range(200):
+            snapshot = supervisor.snapshot()
+            if snapshot["pending"]:
+                pending = snapshot
+                break
+            time.sleep(0.01)
+        if pending is None:
+            future.result(timeout=3)
+            pytest.fail("The in-scope proposal did not reach human approval.")
+        activity = [
+            event for event in pending["history"]
+            if event.get("event") == "SESSION_ACTIVITY"
+        ]
+        assert any(
+            event.get("phase") == "proposal_queued"
+            and event.get("message") == "Queued proposal for human approval."
+            for event in activity
+        )
+        supervisor.decide(
+            pending["pending"][0]["action_id"],
+            "REJECT",
+            pending["revision"],
+            reason="Decline in test.",
+        )
+        future.result(timeout=3)
 
 
 def test_supervisor_report_catalog_survives_workspace_remount(tmp_path):
@@ -281,6 +487,123 @@ def _runtime_test_app(tmp_path):
     mount_connected_jobs(app, broker, supervised_headers=True)
     mount_workspace_login(app, port=8000, token=broker.token)
     return app, broker
+
+
+def _make_supervised_runner(
+    tmp_path, monkeypatch, proposals, *, max_turns=1, finish_reasons=None
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import EvidenceRepository
+    from execution.http_client import HTTPClient
+    from gate.handlers import GatePolicyConfig, VerificationGatePipeline
+    from mediator.pipeline_mediator import PipelineMediator
+    from reasoning.llm_adapter import DeterministicMockLLMProvider
+    from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
+    from sentinelgate.supervisor import SupervisorSession
+
+    profile = replace(
+        load_target_profile(
+            Path(__file__).resolve().parents[1]
+            / "docs/examples/supervised/profile.json"
+        ),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+    )
+
+    class RecordingSession:
+        def __init__(self):
+            self.headers = {}
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(("GET", url))
+            body = "<html><title>Observed target</title></html>"
+            return SimpleNamespace(
+                status_code=200,
+                headers={"Content-Type": "text/html"},
+                text=body,
+                content=body.encode("utf-8"),
+                cookies={},
+                url=url,
+            )
+
+    session = RecordingSession()
+    monkeypatch.setattr(
+        "execution.http_client._capture_passive_headers",
+        lambda response: {
+            "version": 1,
+            "complete_for_selected_headers": False,
+            "fields": {},
+        },
+    )
+    repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+    supervisor = SupervisorSession()
+
+    class ScriptedProvider(DeterministicMockLLMProvider):
+        def __init__(self):
+            super().__init__(profile=profile)
+            self.responses = list(proposals)
+            self.calls = []
+            self.finish_reasons = list(finish_reasons or [])
+
+        def generate_supervised_proposal(
+            self,
+            context_evidence,
+            rejection_history=None,
+            *,
+            tool_catalog="",
+            operator_guidance=None,
+            context_memory=None,
+            available_roles=None,
+        ):
+            self.calls.append({
+                "context_evidence": list(context_evidence),
+                "operator_guidance": list(operator_guidance or []),
+            })
+            return self.responses.pop(0)
+
+        def generate_supervised_decision(
+            self,
+            context_evidence,
+            rejection_history=None,
+            **kwargs,
+        ):
+            proposal = self.generate_supervised_proposal(
+                context_evidence, rejection_history, **kwargs
+            )
+            reason = (
+                self.finish_reasons.pop(0)
+                if proposal is None and self.finish_reasons
+                else None
+            )
+            return proposal, reason
+
+    provider = ScriptedProvider()
+    client = HTTPClient(profile=profile, session=session)
+    mediator = PipelineMediator(
+        client,
+        repository,
+        AuditObserver(),
+        gate_pipeline=VerificationGatePipeline(
+            GatePolicyConfig.from_profile(
+                profile, policy_mode="double_check_all"
+            )
+        ),
+        llm_provider=provider,
+        profile=profile,
+        managed_execution=True,
+        supervisor=supervisor,
+    )
+    runner = SupervisedAssessmentRunner(
+        provider,
+        mediator,
+        supervisor,
+        repository,
+        max_turns=max_turns,
+    )
+    return profile, session, repository, supervisor, provider, runner
 
 
 def test_runtime_endpoints_require_operator_session(tmp_path, monkeypatch):

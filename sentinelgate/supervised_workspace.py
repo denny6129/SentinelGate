@@ -127,6 +127,16 @@ def _supervisor_session_state(status, *, running=False, report_available=False):
     return "INTERRUPTED"
 
 
+def _supervised_observation_count(initial_observation, turns):
+    return int(
+        isinstance(initial_observation, dict)
+        and initial_observation.get("observed_http_response") is True
+    ) + sum(
+        1 for turn in turns
+        if (turn.get("outcome") or {}).get("observed_http_response") is True
+    )
+
+
 def _run_docker_command(*arguments, timeout):
     return subprocess.run(
         ["docker", *arguments],
@@ -583,6 +593,14 @@ class _SupervisedScopeProvider(ILLMProvider):
             )
         )
 
+    def generate_supervised_decision(
+        self, context_evidence, rejection_history=None, **kwargs
+    ):
+        proposal, reason = self._provider.generate_supervised_decision(
+            context_evidence, rejection_history, **kwargs
+        )
+        return self._checked(proposal), reason
+
 
 def _browser_provider_config(value):
     """Translate a browser selection into an in-memory trusted provider config."""
@@ -838,6 +856,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "failure_reason": None,
         "run_id": None,
         "observation_count": 0,
+        "initial_observation": None,
     }
     supervisor_runner = None
     supervisor_repository = None
@@ -1130,6 +1149,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if supervisor_runner is not None:
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
+                runtime["initial_observation"] = copy.deepcopy(
+                    getattr(supervisor_runner, "initial_observation", None)
+                )
             if (
                 supervisor_thread is not None
                 and supervisor_thread.is_alive()
@@ -1137,9 +1159,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             ):
                 runtime["status"] = "running"
             runtime["turn_count"] = len(runtime["turns"])
-            runtime["observation_count"] = sum(
-                1 for turn in runtime["turns"]
-                if (turn.get("outcome") or {}).get("observed_http_response") is True
+            runtime["observation_count"] = _supervised_observation_count(
+                runtime["initial_observation"], runtime["turns"]
             )
             if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
                 if (
@@ -1931,6 +1952,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "failure_reason": None,
                     "run_id": None,
                     "observation_count": 0,
+                    "initial_observation": None,
                 })
             else:
                 current = supervisor.snapshot()
@@ -2113,11 +2135,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     with supervisor_lock:
                         supervisor_runtime["status"] = result["status"]
                         supervisor_runtime["turns"] = copy.deepcopy(result["turns"])
-                        supervisor_runtime["observation_count"] = sum(
-                            1 for turn in result["turns"]
-                            if (turn.get("outcome") or {}).get(
-                                "observed_http_response"
-                            ) is True
+                        supervisor_runtime["initial_observation"] = copy.deepcopy(
+                            result.get("initial_observation")
+                        )
+                        supervisor_runtime["observation_count"] = (
+                            _supervised_observation_count(
+                                supervisor_runtime["initial_observation"],
+                                result["turns"],
+                            )
                         )
                         supervisor_archive_metadata.update({
                             "status": result["status"],
@@ -2138,21 +2163,25 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 except Exception as exc:
                     _LOGGER.exception("Supervised loopback assessment failed")
                     runner.status = "failed"
+                    approved_steps = sum(
+                        1
+                        for turn in runner.turns
+                        if (
+                            (turn.get("supervisor") or {}).get("feedback") or {}
+                        ).get("decision") in {"APPROVED", "EDIT_APPROVED"}
+                    )
+                    failure_reason = _redacted_failure_reason(exc)
                     with supervisor_lock:
                         supervisor_runtime["status"] = "failed"
                         supervisor_runtime["error"] = type(exc).__name__
-                        supervisor_runtime["failure_reason"] = (
-                            _redacted_failure_reason(exc)
-                        )
+                        supervisor_runtime["failure_reason"] = failure_reason
                         supervisor_archive_metadata.update({
                             "status": "failed",
                             "turn_count": len(runner.turns),
-                            "failure_reason": _redacted_failure_reason(exc),
-                            "observation_count": sum(
-                                1 for turn in runner.turns
-                                if (turn.get("outcome") or {}).get(
-                                    "observed_http_response"
-                                ) is True
+                            "failure_reason": failure_reason,
+                            "observation_count": _supervised_observation_count(
+                                getattr(runner, "initial_observation", None),
+                                runner.turns,
                             ),
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                         })
@@ -2160,10 +2189,23 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             run_dir, supervisor_archive_metadata
                         )
                     supervisor.record_event(
+                        "SESSION_ACTIVITY",
+                        category="assessment_progress",
+                        phase="assessment_completed",
+                        status="failed",
+                        approved_steps=approved_steps,
+                        message=(
+                            f"Assessment ended with {approved_steps} approved "
+                            f"{'step' if approved_steps == 1 else 'steps'} "
+                            f"(status: failed). Failure reason: {failure_reason}"
+                        ),
+                        reason=failure_reason,
+                    )
+                    supervisor.record_event(
                         "EXECUTION_OUTCOME",
                         status="failed",
                         target_id=profile.target_id,
-                        reason=type(exc).__name__,
+                        reason=failure_reason,
                     )
                 finally:
                     supervisor.record_event(

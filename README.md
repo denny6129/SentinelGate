@@ -2559,6 +2559,10 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
    select **Double-Check Every Step**, choose **Local AI (Ollama)**, enter an
    installed model name, and keep the provider URL at `http://127.0.0.1:11434/v1`.
    Test the AI connection, then start the supervised review.
+   The runner first makes one fixed, passive GET to the registered target origin
+   and stores the response as `ev-001` for model context. Block 4's
+   **Session Activity & AI Reasoning** feed reports this observation, planner
+   decisions, gate rejections, and proposals waiting for approval.
 5. Inspect each proposal before acting. Approve only requests you intend to make to
    this local Juice Shop; reject anything outside `127.0.0.1:3000`. After approval,
    check the activity/evidence display before deciding on the next proposal. Pause or
