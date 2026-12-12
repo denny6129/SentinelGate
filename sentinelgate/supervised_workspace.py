@@ -1074,6 +1074,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 tool_registry=tool_registry,
                 max_turns=max_turns,
             )
+            supervisor.attach_evidence_repository(repository)
+            supervisor.record_event(
+                "SESSION_CREATED",
+                target_id=profile.target_id,
+                policy_mode=policy_mode,
+                target_url=target_url,
+            )
 
             with supervisor_lock:
                 supervisor_runner = runner
@@ -1097,13 +1104,29 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     with supervisor_lock:
                         supervisor_runtime["status"] = result["status"]
                         supervisor_runtime["turns"] = copy.deepcopy(result["turns"])
+                    supervisor.record_event(
+                        "EXECUTION_OUTCOME",
+                        status=result["status"],
+                        target_id=profile.target_id,
+                    )
                 except Exception as exc:
                     _LOGGER.exception("Supervised loopback assessment failed")
                     runner.status = "failed"
                     with supervisor_lock:
                         supervisor_runtime["status"] = "failed"
                         supervisor_runtime["error"] = type(exc).__name__
+                    supervisor.record_event(
+                        "EXECUTION_OUTCOME",
+                        status="failed",
+                        target_id=profile.target_id,
+                        reason=type(exc).__name__,
+                    )
                 finally:
+                    supervisor.record_event(
+                        "TERMINATED",
+                        status="TERMINATED",
+                        target_id=profile.target_id,
+                    )
                     for resource in (target_client, model_provider):
                         close = getattr(
                             getattr(resource, "_session", None), "close", None

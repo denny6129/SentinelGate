@@ -757,6 +757,31 @@ class EvidenceRepository:
             records = [record for record in records if record.target_id == target_id]
         return records
 
+    def save_supervisor_event(self, event: Dict[str, Any]) -> str:
+        if type(event) is not dict:
+            raise ValueError("Invalid supervisor event")
+        serialized = dict(event)
+        serialized["supervisor_event"] = True
+        if "timestamp" not in serialized:
+            serialized["timestamp"] = datetime.now(timezone.utc).isoformat()
+        if "status" not in serialized:
+            serialized["status"] = str(serialized.get("event") or "SUPERVISOR")
+        return self.save_evidence(serialized)
+
+    def load_supervisor_events(self) -> List[Dict[str, Any]]:
+        events = []
+        for event in self.get_all_evidences():
+            if event.get("supervisor_event") is True:
+                events.append(event)
+        return events
+
+    def restore_supervisor_state(self) -> Dict[str, Any]:
+        from sentinelgate.supervisor import SupervisorSession
+
+        session = SupervisorSession(evidence_repository=self)
+        session.restore_from_events(self.load_supervisor_events())
+        return session.snapshot()
+
     def build_context_window(
         self,
         target_id: str,
@@ -775,6 +800,15 @@ class EvidenceRepository:
         pending: List[Dict[str, Any]] = []
         feedback: List[Dict[str, Any]] = []
         findings: List[Dict[str, Any]] = []
+        supervisor_decisions: Dict[str, str] = {}
+        for event in self.get_all_evidences():
+            action_id = str(event.get("action_id") or event.get("proposal_id") or "")
+            status = str(event.get("status") or event.get("event") or "")
+            if action_id and status in {
+                "REJECTED", "SUPERVISOR_REJECTED", "APPROVED",
+                "EDIT_APPROVED", "KILLED", "TERMINATED", "INTERRUPTED",
+            }:
+                supervisor_decisions[action_id] = status
         for event in self.get_all_evidences():
             if event.get("target_id") != target_id:
                 continue
@@ -789,6 +823,8 @@ class EvidenceRepository:
                 secrets=self._secret_values(),
             )
             if status == "AWAITING_APPROVAL":
+                if action_id in supervisor_decisions:
+                    continue
                 pending.append({
                     "action_id": action_id,
                     "rationale": rationale,
@@ -854,6 +890,9 @@ class EvidenceRepository:
                 raise ValueError("Invalid supervisor context")
             for item in supervisor_snapshot.get("pending", []):
                 if type(item) is not dict:
+                    continue
+                action_id = str(item.get("action_id") or "")[:96]
+                if action_id in supervisor_decisions:
                     continue
                 proposal = item.get("proposal")
                 if type(proposal) is not dict:

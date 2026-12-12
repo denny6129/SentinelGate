@@ -110,6 +110,7 @@ class PipelineMediator:
         self.llm_provider = llm_provider
         self.supervisor = supervisor
         self._supervisor_pending_proposals: Dict[str, ActionProposal] = {}
+        self._consumed_supervisor_actions: set[str] = set()
         self.tool_runner = ToolRunner(profile=self.profile, registry=tool_registry)
         self.proxy_bridge = ProxyBridge(profile=self.profile)
         self.script_sandbox = ScriptSandbox(profile=self.profile)
@@ -239,6 +240,17 @@ class PipelineMediator:
                 "execution_context_digest": context_digest,
                 "decision": "ALLOW" if verdict.approved else "DENY",
             }
+        if (
+            verdict.approved
+            and getattr(proposal, "execution_kind", "http") == "http"
+            and self.supervisor is not None
+        ):
+            verdict.decision = GateDecision.REQUIRE_APPROVAL
+            verdict.reason = (
+                verdict.reason or ""
+            ) + (" " if verdict.reason else "") + (
+                "Permitted HTTP requests require explicit human approval."
+            )
         # Report the proposal after the gate has evaluated it, whether or not the request will be sent.
         self.audit_observer.notify(
             "PROPOSAL_RECEIVED",
@@ -254,6 +266,28 @@ class PipelineMediator:
                 ),
             },
         )
+        if self.supervisor is not None:
+            self.supervisor.record_event(
+                "PROPOSAL_RECEIVED",
+                action_id=proposal.action_id,
+                proposal=proposal.to_external_dict(),
+                gate_decision=(
+                    verdict.decision.value
+                    if isinstance(verdict.decision, GateDecision)
+                    else GateDecision.DENY.value
+                ),
+                reason=verdict.reason,
+            )
+            self.supervisor.record_event(
+                "POLICY_DECISION",
+                action_id=proposal.action_id,
+                gate_decision=(
+                    verdict.decision.value
+                    if isinstance(verdict.decision, GateDecision)
+                    else GateDecision.DENY.value
+                ),
+                reason=verdict.reason,
+            )
 
         if verdict.decision == GateDecision.REQUIRE_APPROVAL:
             pending_entry = {
@@ -572,12 +606,16 @@ class PipelineMediator:
             raise ValueError("Only approve decisions may execute")
         if type(approved_proposal) is not dict:
             raise ValueError("Approved proposal required")
+        if type(action_id) is not str or not action_id:
+            raise ValueError("Invalid action ID")
         supervisor = getattr(self, "supervisor", None)
         if supervisor is not None and supervisor.snapshot().get("state") == "KILLED":
             raise ValueError("Supervisor terminated the assessment")
+        if action_id in self._consumed_supervisor_actions:
+            raise ValueError("Supervisor approval already consumed")
 
         proposal = ActionProposal.from_dict(dict(approved_proposal))
-        original = self._supervisor_pending_proposals.pop(action_id, None)
+        original = self._supervisor_pending_proposals.get(action_id)
         fingerprints = (
             getattr(self.gate_pipeline, "_executed_fingerprints", set())
         )
@@ -611,6 +649,7 @@ class PipelineMediator:
             raise ValueError(
                 "Edited proposal failed revalidation: " + (verdict.reason or "")
             )
+        self._consumed_supervisor_actions.add(action_id)
 
         kind = proposal.execution_kind
         try:
@@ -760,6 +799,17 @@ class PipelineMediator:
             "ACTION_EXECUTED" if not error else "ACTION_EXECUTION_FAILED",
             event,
         )
+        self._supervisor_pending_proposals.pop(action_id, None)
+        if supervisor is not None:
+            supervisor.record_event(
+                "EXECUTION_OUTCOME",
+                action_id=action_id,
+                proposal=proposal.to_external_dict(),
+                result=result_status,
+                execution_result=exec_result,
+                reason=reason,
+                evidence_id=evidence_id,
+            )
         return {
             "result": result_status,
             "action_id": action_id,

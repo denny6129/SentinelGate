@@ -99,3 +99,71 @@ def test_supervisor_api_requires_guard_and_revision():
             json={"action_id": "action-1", "decision": "approve",
                   "revision": current_revision},
         ).status_code == 409
+
+
+def test_supervisor_callback_failure_is_atomic():
+    def fail_callback(*args, **kwargs):
+        raise RuntimeError("execution callback failed")
+
+    session = SupervisorSession(decision_callback=fail_callback)
+    session.checkpoint("action-atomic", {"http_method": "POST"})
+    revision = session.snapshot()["revision"]
+
+    try:
+        session.decide("action-atomic", "APPROVE", revision)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("callback failure was not surfaced")
+
+    snapshot = session.snapshot()
+    assert snapshot["revision"] == revision
+    assert snapshot["state"] == "AWAITING_APPROVAL"
+    assert [item["action_id"] for item in snapshot["pending"]] == ["action-atomic"]
+
+
+def test_supervisor_concurrent_revisions_and_edit_revalidation():
+    calls = []
+
+    def callback(action_id, proposal, decision, *, reason=""):
+        calls.append((action_id, proposal, decision))
+        if proposal.get("http_method") == "DELETE":
+            raise ValueError("Edited proposal failed revalidation")
+        return {"result": "success"}
+
+    session = SupervisorSession(decision_callback=callback)
+    session.checkpoint("action-edit", {"http_method": "POST"})
+    revision = session.snapshot()["revision"]
+
+    try:
+        session.decide(
+            "action-edit",
+            "EDIT_AND_APPROVE",
+            revision,
+            edited_proposal={"http_method": "DELETE"},
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("edited proposal should fail callback revalidation")
+
+    assert [item["action_id"] for item in session.snapshot()["pending"]] == ["action-edit"]
+    assert session.snapshot()["revision"] == revision
+
+    second_revision = session.snapshot()["revision"]
+    session.decide(
+        "action-edit",
+        "APPROVE",
+        second_revision,
+        reason="fresh approval",
+    )
+    assert calls == [
+        ("action-edit", {"http_method": "DELETE"}, "edit_approve"),
+        ("action-edit", {"http_method": "POST"}, "approve"),
+    ]
+    try:
+        session.decide("action-edit", "APPROVE", second_revision)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("consumed approval revision was accepted")

@@ -132,3 +132,42 @@ def test_supervised_session_objective_and_feedback(tmp_path, monkeypatch):
     fresh = Assessment(profile, pages, tmp_path / "fresh", model, objective="New session")
     fresh.act("recommend", fresh.revision)
     assert contexts[-1]["outcomes"] == [] and contexts[-1]["feedback"] is None
+
+
+def test_supervisor_restart_marks_pending_interrupted_and_excludes_rejections(tmp_path):
+    from evidence_store.repository import EvidenceRepository
+    from sentinelgate.supervisor import SupervisorSession
+
+    repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+    session = SupervisorSession(evidence_repository=repository)
+    session.checkpoint(
+        "action-rejected",
+        {"target_url": "http://127.0.0.1:3000/profile", "http_method": "POST"},
+        "Human approval required",
+    )
+    revision = session.snapshot()["revision"]
+    session.decide(
+        "action-rejected",
+        "REJECT",
+        revision,
+        reason="operator rejected",
+    )
+
+    restarted = SupervisorSession(evidence_repository=repository)
+    snapshot = restarted.snapshot()
+    assert snapshot["state"] == "INTERRUPTED"
+    assert snapshot["pending"] == []
+    assert any(
+        event.get("event") == "REJECTED"
+        for event in snapshot["history"]
+    )
+
+    context = repository.build_context_window(
+        "fixture",
+        supervisor_snapshot=snapshot,
+    )
+    assert not any(
+        item.get("action_id") == "action-rejected"
+        and "decision" not in item
+        for item in context["pending_supervisor_feedback"]
+    )
