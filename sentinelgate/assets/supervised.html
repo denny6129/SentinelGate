@@ -1951,13 +1951,19 @@ $('history').addEventListener('click',event=>{
   $('verify-dialog').showModal();
 });
 $('verify-cancel').onclick=()=>$('verify-dialog').close();
+// Reloads and cross-document navigations can also fire pagehide.
+let pendingNavigation=null;
+window.navigation?.addEventListener('navigate',event=>{
+  pendingNavigation=event.destination.sameDocument||event.downloadRequest!=null?null:event;
+});
 window.addEventListener('pagehide',event=>{
   $('token').value='';
   $('api-key').value='';
   $('roles-json').value='';
   if(event.persisted){$('logout').onclick();return;}
   if(!token||event.persisted||busy||sessionStartInProgress||newAssessmentActionActive)return;
-  const body=JSON.stringify({token});
+  if(pendingNavigation&&!pendingNavigation.defaultPrevented&&!pendingNavigation.signal.aborted)return;
+  const body=JSON.stringify({token,shutdown_server:true});
   if(navigator.sendBeacon&&navigator.sendBeacon(
     '/api/v1/runtime/cleanup',
     new Blob([body],{type:'application/json'})

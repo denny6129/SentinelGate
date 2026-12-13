@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Body, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.background import BackgroundTask
 
 from sentinelgate.branding import LOGO_SVG
 from contracts.schemas import TargetProfile
@@ -32,6 +33,7 @@ from reasoning.llm_adapter import (
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
+from sentinelgate.workspace_auth import runtime_cleanup_token
 
 _LOGGER = logging.getLogger(__name__)
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -1523,7 +1525,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/runtime/cleanup")
     def runtime_cleanup(request: Request, body: object = Body(...)):
-        supplied = body.get("token") if type(body) is dict and set(body) == {"token"} else None
+        supplied = runtime_cleanup_token(body)
         active_token = getattr(broker, "token", None)
         if (
             type(supplied) is not str
@@ -1559,9 +1561,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
+        shutdown = getattr(request.state, "shutdown_desktop_server", None)
         return JSONResponse(
             {"ok": True},
             headers={"Cache-Control": "no-store"},
+            background=(
+                BackgroundTask(shutdown)
+                if body.get("shutdown_server") is True and shutdown is not None
+                else None
+            ),
         )
 
     @app.post("/api/v1/runtime/docker")

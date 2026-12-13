@@ -8,6 +8,17 @@ from starlette.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 
 
+def runtime_cleanup_token(payload):
+    """Use the same strict body format for beacons and authenticated POSTs."""
+    if (
+        type(payload) is dict
+        and payload.keys() <= {"token", "shutdown_server"}
+        and type(payload.get("shutdown_server", False)) is bool
+    ):
+        return payload.get("token")
+    return None
+
+
 class WorkspaceAuthentication:
     """Protect the API, not merely the visibility of the browser controls."""
 
@@ -59,11 +70,7 @@ class WorkspaceAuthentication:
                         payload = json.loads(request_body.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         payload = None
-                    body_token = (
-                        payload.get("token")
-                        if type(payload) is dict and set(payload) == {"token"}
-                        else None
-                    )
+                    body_token = runtime_cleanup_token(payload)
                     body_allowed = (
                         type(body_token) is str
                         and body_token.isascii()

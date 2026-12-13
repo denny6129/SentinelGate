@@ -1144,6 +1144,24 @@ def test_authenticated_runtime_cleanup_stops_managed_resources(tmp_path, monkeyp
     ] == [["docker", "rm", "-f", container_id]]
 
 
+def test_runtime_cleanup_shutdown_flag_is_strict_and_safe_in_process(tmp_path):
+    app, broker = _runtime_test_app(tmp_path)
+    origin = f"http://127.0.0.1:{broker.port}"
+    path = "/api/v1/runtime/cleanup"
+    with TestClient(app, base_url=origin) as client:
+        for headers in ({"Origin": origin}, {"Origin": origin, "X-SG-Operator-Token": broker.token}):
+            for extra in ({"shutdown_server": 1}, {"shutdown_server": "true"},
+                          {"shutdown_server": None}, {"shutdown_server": True, "extra": 1}):
+                response = client.post(path, json={"token": broker.token, **extra}, headers=headers)
+                assert response.status_code == 403
+            for flag in (True, False):
+                response = client.post(
+                    path, json={"token": broker.token, "shutdown_server": flag}, headers=headers
+                )
+                assert response.status_code == 200
+                assert response.json() == {"ok": True}
+
+
 def test_workspace_shutdown_stops_managed_llm_and_docker_target(
     tmp_path, monkeypatch
 ):

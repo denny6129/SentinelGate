@@ -42,7 +42,8 @@ def launch_desktop(argv=None):
         parser.error("Cannot initialize the private provider directory")
     options = ["--workspace", str(workspace), "--port", str(args.port),
                "--provider-directory", str(providers), "--workspace-login",
-               "--allow-profile-registration", "--managed-backend-status", "--supervised-headers"]
+               "--allow-profile-registration", "--managed-backend-status", "--supervised-headers",
+               "--shutdown-on-cleanup"]
     env_file = Path(__file__).resolve().parent.parent / ".env"
     managed_audit = env_file.parent / "audit_logs"
     if managed_audit.is_dir() and not managed_audit.is_symlink():
@@ -94,6 +95,7 @@ def main(argv=None):
     parser.add_argument("--managed-audit-directory", type=Path,
                         help="Opt in to metadata-only review of existing local managed audit files")
     parser.add_argument("--supervised-headers", action="store_true")
+    parser.add_argument("--shutdown-on-cleanup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--managed-backend-status", action="store_true",
                         help="Opt in to a read-only health check of the local managed backend")
     parser.add_argument("--provider-env-file", type=Path,
@@ -245,13 +247,19 @@ def main(argv=None):
             0,
         )
         app.router.routes.insert(root_index, landing_route)
-    if args.open_browser or args.copy_token:
+    if args.open_browser or args.copy_token or args.shutdown_on_cleanup:
         # Uvicorn sets started only after binding the listening socket. Never
         # open a browser (or copy a token) for a failed or conflicting launch.
         class DesktopServer(uvicorn.Server):
+            async def request_shutdown(self):
+                self.should_exit = True
+
             async def startup(self, sockets=None):
+                if args.shutdown_on_cleanup:
+                    # Uvicorn copies lifespan state only to requests it serves.
+                    self.lifespan.state["shutdown_desktop_server"] = self.request_shutdown
                 await super().startup(sockets=sockets)
-                if self.started:
+                if self.started and (args.open_browser or args.copy_token):
                     threading.Thread(target=_desktop_ready, args=(args.port, token),
                                      kwargs={"open_browser": args.open_browser,
                                              "copy_token": args.copy_token}, daemon=True).start()

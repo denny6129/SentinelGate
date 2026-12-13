@@ -7721,8 +7721,21 @@ def test_sg_desktop_first_launch_without_provider(tmp_path):
             assert denied.value.code == 400
             assert json.load(denied.value)['detail']['code'] == 'UNKNOWN_PROVIDER_ID'
             assert not list((workspace / 'connected').iterdir())
+
+            # Emulate the pagehide beacon without a custom authentication header.
+            for options in ({}, {'shutdown_server': False}, {'shutdown_server': True}):
+                request = Request(
+                    origin + '/api/v1/runtime/cleanup',
+                    data=json.dumps({'token': token, **options}).encode(),
+                    headers={'Origin': origin, 'Content-Type': 'application/json'},
+                )
+                with opener.open(request, timeout=5) as response:
+                    assert response.status == 200
+                    assert json.load(response) == {'ok': True}
+            assert process.wait(timeout=10) == 0
         finally:
-            process.terminate()
+            if process.poll() is None:
+                process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
