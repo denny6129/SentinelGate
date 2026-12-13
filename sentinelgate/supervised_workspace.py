@@ -1,4 +1,5 @@
 """Authenticated browser workflow for human-supervised assessments."""
+import asyncio
 import atexit
 import copy
 import hashlib
@@ -13,12 +14,14 @@ import secrets
 import re
 import shutil
 import socket
+import string
 import subprocess
 import threading
 import tempfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Body, HTTPException, Request
@@ -38,6 +41,8 @@ from sentinelgate.workspace_auth import runtime_cleanup_token
 _LOGGER = logging.getLogger(__name__)
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 _SUPERVISOR_ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
 _LOCAL_LLM_EXECUTABLE_DIRS = (
     Path(r"E:\LLM\bin"),
     Path(r"C:\LLM\bin"),
@@ -50,55 +55,6 @@ _LOCAL_LLM_MODEL_DIRS = (
 )
 
 
-def _discover_local_llm_files(*, windows=None):
-    executables = {}
-    models = {}
-    if windows is None:
-        windows = os.name == "nt"
-    directories = list(_LOCAL_LLM_EXECUTABLE_DIRS)
-    directories.extend(
-        Path(item) for item in os.environ.get("PATH", "").split(os.pathsep) if item
-    )
-    for directory in directories:
-        try:
-            for path in directory.glob("llama-server*"):
-                if (
-                    path.is_file()
-                    and path.stem.casefold().startswith("llama-server")
-                    and _is_local_llm_executable(path, windows=windows)
-                ):
-                    resolved = path.resolve()
-                    executables[str(resolved)] = str(resolved)
-        except (OSError, RuntimeError):
-            continue
-    located = shutil.which("llama-server")
-    if located:
-        path = Path(located)
-        try:
-            if (
-                path.is_file()
-                and path.stem.casefold().startswith("llama-server")
-                and _is_local_llm_executable(path, windows=windows)
-            ):
-                resolved = path.resolve()
-                executables[str(resolved)] = str(resolved)
-        except (OSError, RuntimeError):
-            pass
-
-    for directory in _LOCAL_LLM_MODEL_DIRS:
-        try:
-            for path in directory.rglob("*.gguf"):
-                if path.is_file():
-                    resolved = path.resolve()
-                    models[str(resolved)] = str(resolved)
-        except (OSError, RuntimeError):
-            continue
-    return (
-        sorted(executables.values(), key=str.casefold),
-        sorted(models.values(), key=str.casefold),
-    )
-
-
 def _is_local_llm_executable(path, *, windows=None):
     suffix = Path(path).suffix.casefold()
     if suffix == ".dll":
@@ -106,6 +62,156 @@ def _is_local_llm_executable(path, *, windows=None):
     if windows is None:
         windows = os.name == "nt"
     return not windows or suffix == ".exe"
+
+
+PREFS_PATH = Path(".sentinelgate") / "local_runtime_prefs.json"
+_prefs_lock = threading.Lock()
+
+
+def load_runtime_prefs(prefs_path: Path) -> dict:
+    try:
+        data = json.loads(Path(prefs_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_runtime_prefs(prefs_path: Path, data: dict) -> None:
+    """Merge a partial selection and replace the file in the same directory."""
+    path = Path(prefs_path)
+    with _prefs_lock:
+        prefs = load_runtime_prefs(path)
+        prefs.update(data)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(
+            dir=path.parent, mode="w", encoding="utf-8", delete=False
+        )
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                json.dump(prefs, stream, ensure_ascii=False)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _windows_drives():
+    for letter in string.ascii_uppercase:
+        drive = Path(f"{letter}:/")
+        try:
+            if drive.is_dir():
+                yield drive
+        except OSError:
+            continue
+
+
+def _discover_local_llm_files(*, windows=None, base_dir=None):
+    """Use host discovery by default, or just configured directories for a platform override."""
+    native = windows is None
+    if native:
+        windows = os.name == "nt"
+    binaries, models = {}, {}
+
+    def add(candidate, destination):
+        if not candidate or not isinstance(candidate, (Path, str)):
+            return
+        try:
+            path = Path(candidate).expanduser().resolve(strict=True)
+            if not path.is_file():
+                return
+            suffix = path.suffix.casefold()
+            if destination is models:
+                if suffix != ".gguf":
+                    return
+            elif (not path.stem.casefold().startswith("llama-server")
+                  or not _is_local_llm_executable(path, windows=windows)):
+                return
+            destination[path] = str(path)
+        except (OSError, RuntimeError, ValueError):
+            return
+
+    def scan(directory, recursive=True):
+        for root, dirs, files in os.walk(directory):
+            if not recursive:
+                dirs.clear()
+            dirs.sort(key=str.casefold)
+            for name in sorted(files, key=str.casefold):
+                if name.casefold().endswith(".gguf"):
+                    add(Path(root) / name, models)
+                elif name.casefold() in ("llama-server", "llama-server.exe"):
+                    add(Path(root) / name, binaries)
+
+    if native:
+        prefs = load_runtime_prefs((base_dir or Path.cwd()) / PREFS_PATH)
+        add(prefs.get("binary"), binaries)
+        add(prefs.get("model"), models)
+        add(os.getenv("SENTINELGATE_LLAMA_BIN"), binaries)
+        add(os.getenv("SENTINELGATE_LLAMA_MODEL"), models)
+        for name in ("llama-server", "llama-server.exe"):
+            add(shutil.which(name), binaries)
+        home = Path.home()
+        for relative in ("LLM", "models", "Downloads", ".cache/lm-studio/models"):
+            scan(home / relative)
+        for directory in ("/usr/local/bin", "/opt/homebrew/bin"):
+            scan(directory, recursive=False)
+        if windows:
+            for drive in _windows_drives():
+                add(drive / "LLM/bin/llama-server.exe", binaries)
+                add(drive / "llama.cpp/llama-server.exe", binaries)
+                scan(drive / "LLM/models")
+    directories = list(_LOCAL_LLM_EXECUTABLE_DIRS)
+    directories.extend(Path(item) for item in os.getenv("PATH", "").split(os.pathsep) if item)
+    for directory in directories:
+        try:
+            for path in directory.glob("llama-server*"):
+                add(path, binaries)
+        except (OSError, RuntimeError):
+            continue
+    for directory in _LOCAL_LLM_MODEL_DIRS:
+        try:
+            for path in directory.rglob("*.gguf"):
+                add(path, models)
+        except (OSError, RuntimeError):
+            continue
+    return list(binaries.values()), list(models.values())
+
+
+def discover_local_llm_paths(base_dir: Path | None = None) -> dict:
+    if base_dir is None:
+        binaries, models = _discover_local_llm_files()
+    else:
+        binaries, models = _discover_local_llm_files(base_dir=base_dir)
+    return {
+        "binaries": binaries,
+        "models": models,
+        "default_binary": binaries[0] if binaries else "",
+        "default_model": models[0] if models else "",
+    }
+
+
+async def browse_local_file(kind: Literal["binary", "model"]) -> str:
+    def choose():
+        try:
+            import tkinter as tk
+            from tkinter.filedialog import askopenfilename
+        except (ImportError, OSError):
+            return ""
+        try:
+            root = tk.Tk()
+            try:
+                root.withdraw()
+                root.wm_attributes("-topmost", True)
+                if kind == "model":
+                    filters = [("GGUF model", "*.gguf")]
+                else:
+                    filters = [("llama-server", "*.exe" if os.name == "nt" else "llama-server*")]
+                return askopenfilename(parent=root, filetypes=filters) or ""
+            finally:
+                root.destroy()
+        except (tk.TclError, RuntimeError):
+            return ""
+
+    return await asyncio.to_thread(choose)
 
 
 def _redacted_failure_reason(exc):
@@ -671,7 +777,15 @@ def _browser_provider_config(value):
     if (type(model) is not str or not model.strip() or len(model) > 256
             or any(ord(char) < 32 for char in model)):
         raise ValueError("Invalid model")
-    timeout = value.get("timeout_seconds", 15.0 if kind != "ollama" else 30.0)
+    is_loopback_url = False
+    if isinstance(value.get("base_url"), str):
+        try:
+            _host = (urlsplit(value["base_url"].strip()).hostname or "").casefold().rstrip(".")
+            is_loopback_url = _host == "localhost" or ipaddress.ip_address(_host).is_loopback
+        except ValueError:
+            is_loopback_url = False
+    default_timeout = 90.0 if is_loopback_url else (30.0 if kind == "ollama" else 15.0)
+    timeout = value.get("timeout_seconds", default_timeout)
     if (type(timeout) not in (int, float) or isinstance(timeout, bool)
             or not 0 < timeout <= 120):
         raise ValueError("Invalid provider timeout")
@@ -1044,7 +1158,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     def runtime_snapshot():
         docker_result = _runtime_docker_status()
-        executables, models = _discover_local_llm_files()
+        paths = discover_local_llm_paths()
         return {
             "docker": {
                 "available": docker_result["available"],
@@ -1054,8 +1168,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "code": docker_result["code"],
                 "message": docker_result["message"],
             },
-            "llama_server_executables": executables,
-            "models": models,
+            "llama_server_executables": paths["binaries"],
+            "models": paths["models"],
+            "discovered_binaries": paths["binaries"],
+            "discovered_models": paths["models"],
+            "default_binary": paths["default_binary"],
+            "default_model": paths["default_model"],
             "llm_server": managed_llm_snapshot(),
         }
 
@@ -1523,6 +1641,21 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         runtime_guard(request)
         return JSONResponse(runtime_snapshot(), headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/v1/runtime/browse-file")
+    async def runtime_browse_file(request: Request, body: object = Body(...)):
+        runtime_guard(request)
+        if (type(body) is not dict or set(body) != {"kind"}
+                or body["kind"] not in ("binary", "model")):
+            raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_REQUEST"})
+        kind = body["kind"]
+        path = await browse_local_file(kind)
+        if path:
+            save_runtime_prefs(PREFS_PATH, {kind: path})
+        return JSONResponse(
+            {"path": path, "cancelled": not bool(path)},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/v1/runtime/cleanup")
     def runtime_cleanup(request: Request, body: object = Body(...)):
         supplied = runtime_cleanup_token(body)
@@ -1832,6 +1965,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if not llm_atexit_registered:
                 atexit.register(stop_managed_llm)
                 llm_atexit_registered = True
+            try:
+                save_runtime_prefs(PREFS_PATH, {"binary": str(executable), "model": str(model)})
+            except OSError:
+                _LOGGER.warning("Could not save local runtime preferences.")
         return JSONResponse(
             {"llm_server": managed_llm_snapshot()},
             headers={"Cache-Control": "no-store"},

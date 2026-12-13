@@ -830,6 +830,10 @@ class EvidenceRepository:
             filename,
         )
 
+        # Keep audit writes within MAX_PATH on Windows without long paths enabled.
+        if os.name == "nt" and len(os.path.abspath(filepath)) >= 260:
+            filepath = os.path.join(target_dir, f"evidence_{timestamp}_{uuid4().hex}.json")
+
         descriptor, staged_path = tempfile.mkstemp(
             prefix=".sentinelgate-audit-",
             suffix=".tmp",

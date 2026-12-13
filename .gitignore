@@ -5,6 +5,13 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.sentinelgate/
+/pytest-of-*/
+/.pytest_tmp/
+/.test-tmp/
+.coverage
+.coverage.*
+/htmlcov/
 .env
 .env.*
 *.log

@@ -487,7 +487,7 @@ class SupervisedAssessmentRunner:
             )
             available_roles = getattr(auth_vault, "available_roles", ())
 
-            def generate(guidance):
+            def generate(guidance, *, allow_schema_retry=True):
                 self.supervisor.record_event(
                     "MODEL_ATTEMPT",
                     turn=turn_number,
@@ -504,11 +504,31 @@ class SupervisedAssessmentRunner:
                             list(available_roles) if len(available_roles) > 1 else None
                         ),
                     )
+                except ProviderOutputError as exc:
+                    err_code = getattr(exc, "code", "INVALID_MODEL_OUTPUT")
+                    self.supervisor.record_event(
+                        "MODEL_OUTPUT_INVALID",
+                        turn=turn_number,
+                        stage="MODEL_ATTEMPT",
+                        error_type=type(exc).__name__,
+                        error_code=err_code,
+                    )
+                    if allow_schema_retry and err_code in {"INVALID_JSON", "INVALID_MODEL_OUTPUT"}:
+                        self._record_activity(
+                            f"Model output failed validation ({err_code}); retrying once with stricter JSON schema reminder.",
+                            phase="model_output_retry",
+                            turn=turn_number,
+                        )
+                        schema_hint = (
+                            f"Previous response failed schema validation ({err_code}). "
+                            "Return ONLY one valid JSON object matching the exact schema; "
+                            "set vuln_class='NONE' when specifying a custom or taxonomy vuln_id."
+                        )
+                        return generate(list(guidance) + [schema_hint], allow_schema_retry=False)
+                    raise
                 except Exception as exc:
                     self.supervisor.record_event(
-                        "MODEL_OUTPUT_INVALID"
-                        if isinstance(exc, ProviderOutputError)
-                        else "OPERATIONAL_ERROR",
+                        "OPERATIONAL_ERROR",
                         turn=turn_number,
                         stage="MODEL_ATTEMPT",
                         error_type=type(exc).__name__,

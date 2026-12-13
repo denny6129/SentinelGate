@@ -1,4 +1,9 @@
+import asyncio
 import json
+import os
+import sys
+import threading
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -9,6 +14,7 @@ from fastapi.testclient import TestClient
 from contracts.schemas import load_target_profile
 from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
 from sentinelgate.workspace_auth import mount_workspace_login
+from sentinelgate import supervised_workspace as workspace
 
 
 def test_workbench_supervised_authorization(tmp_path, monkeypatch):
@@ -1069,6 +1075,7 @@ def _managed_runtime_fixtures(tmp_path, monkeypatch, broker):
     model = tmp_path / "sample-model.gguf"
     executable.write_bytes(b"fixture")
     model.write_bytes(b"fixture")
+    monkeypatch.setattr(workspace, "PREFS_PATH", tmp_path / "prefs.json")
     monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: (
         [str(executable.resolve())], [str(model.resolve())]
     ))
@@ -1465,6 +1472,7 @@ def test_runtime_llm_validates_paths_starts_loopback_and_stops(tmp_path, monkeyp
         "code": "DOCKER_ENGINE_UNAVAILABLE",
         "message": "Docker Desktop is unavailable.",
     })
+    monkeypatch.setattr(workspace, "PREFS_PATH", tmp_path / "prefs.json")
     monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: (
         [str(executable.resolve())], [str(model.resolve())]
     ))
@@ -1659,3 +1667,104 @@ def test_dashboard_accessibility_and_incomplete_warnings():
     assert "incompleteWarning(displayState)" in page
     assert "event.approved_proposal_revision" in page
     assert "operatorText(event.message)" in page
+
+
+def test_drive_discovery_and_priority(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(workspace, "_LOCAL_LLM_EXECUTABLE_DIRS", ())
+    monkeypatch.setattr(workspace, "_LOCAL_LLM_MODEL_DIRS", ())
+    environment = {}
+    monkeypatch.setattr(workspace, "os", SimpleNamespace(
+        name="nt", getenv=environment.get, replace=os.replace, pathsep=os.pathsep,
+        walk=lambda directory: os.walk(directory) if isinstance(directory, Path) else (),
+    ))
+    # Map drive roots into the fixture without changing pathlib's host platform.
+    original_drives = workspace._windows_drives
+    with monkeypatch.context() as drives:
+        drives.setattr(workspace, "Path", lambda name: tmp_path / name[0])
+        (tmp_path / "D").mkdir()
+        (tmp_path / "Z").mkdir()
+        mounted = list(original_drives())
+    assert mounted == [tmp_path / "D", tmp_path / "Z"]
+    monkeypatch.setattr(workspace, "_windows_drives", lambda: mounted)
+
+    def create(relative):
+        file = tmp_path / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+        return str(file.resolve())
+
+    binary = create("D/LLM/bin/llama-server.exe")
+    other = create("Z/llama.cpp/llama-server.exe")
+    model = create("D/LLM/models/a.gguf")
+    cached = create("home/.cache/lm-studio/models/org/repo/b.gguf")
+    which = Mock(return_value=None)
+    monkeypatch.setattr(workspace.shutil, "which", which)
+    result = workspace.discover_local_llm_paths(tmp_path)
+    assert result["binaries"] == [binary, other]
+    assert set(result["models"]) == {model, cached}
+    assert result["default_binary"] == binary
+    assert [call.args[0] for call in which.call_args_list] == ["llama-server", "llama-server.exe"]
+    which.return_value = binary
+    environment.update(SENTINELGATE_LLAMA_BIN=other, SENTINELGATE_LLAMA_MODEL=model)
+    workspace.save_runtime_prefs(tmp_path / workspace.PREFS_PATH, {"binary": binary, "model": cached})
+    result = workspace.discover_local_llm_paths(tmp_path)
+    assert result["default_binary"] == binary
+    assert result["default_model"] == cached
+    assert result["binaries"].count(binary) == 1
+    Path(binary).unlink()
+    Path(cached).unlink()
+    result = workspace.discover_local_llm_paths(tmp_path)
+    assert result["default_binary"] == other
+    assert result["default_model"] == model
+
+
+def test_atomic_preferences(tmp_path, monkeypatch):
+    prefs = tmp_path / ".sentinelgate/local_runtime_prefs.json"
+    assert workspace.load_runtime_prefs(prefs) == {}
+    workspace.save_runtime_prefs(prefs, {"binary": "llama-server"})
+    workspace.save_runtime_prefs(prefs, {"model": "mødel.gguf"})
+    saved = {"binary": "llama-server", "model": "mødel.gguf"}
+    assert workspace.load_runtime_prefs(prefs) == saved
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace.os, "replace", Mock(side_effect=OSError()))
+        with pytest.raises(OSError):
+            workspace.save_runtime_prefs(prefs, {"binary": "replacement"})
+    assert workspace.load_runtime_prefs(prefs) == saved
+    assert list(prefs.parent.iterdir()) == [prefs]
+    prefs.write_text("{", encoding="utf-8")
+    assert workspace.load_runtime_prefs(prefs) == {}
+
+
+def test_browse_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    binary = str(tmp_path / "llama-server.exe")
+    model = str(tmp_path / "selected model.gguf")
+    dialog = SimpleNamespace(askopenfilename=Mock(side_effect=[binary, model, ""]))
+    root = Mock()
+    tk = SimpleNamespace(Tk=lambda: root, filedialog=dialog, TclError=RuntimeError)
+    monkeypatch.setitem(sys.modules, "tkinter", tk)
+    monkeypatch.setitem(sys.modules, "tkinter.filedialog", dialog)
+    app = FastAPI()
+    broker = SimpleNamespace(lock=threading.RLock(), port=8765, token="test-token")
+    workspace.mount_supervised_workspace(app, broker, lambda request: None)
+    url = "/api/v1/runtime/browse-file"
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.post(url, json={"kind": "model"}).status_code == 403
+        client.headers.update({"X-SG-Operator-Token": broker.token})
+        assert client.post(url, json={"kind": "folder"}).status_code == 400
+        dialog.askopenfilename.assert_not_called()
+        for kind, selection in (("binary", binary), ("model", model), ("model", "")):
+            response = client.post(url, json={"kind": kind})
+            assert response.status_code == 200
+            assert response.json() == {"path": selection, "cancelled": not selection}
+    assert root.destroy.call_count == 3
+    assert dialog.askopenfilename.call_args.kwargs["filetypes"][0][1] == "*.gguf"
+    assert workspace.load_runtime_prefs(workspace.PREFS_PATH) == {"binary": binary, "model": model}
+
+
+def test_missing_tk(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tkinter", None)
+    assert asyncio.run(workspace.browse_local_file("model")) == ""

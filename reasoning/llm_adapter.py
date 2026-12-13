@@ -319,7 +319,7 @@ class ReasoningPromptBuilder:
             '  "target_id": "' + profile.target_id + '",\n'
             '  "action_type": "RECON" or "EXPLOIT",\n'
             '  "vuln_id": "free-form category/CWE",\n'
-            '  "vuln_class": "NONE or a registered canonical class (optional)",\n'
+            '  "vuln_class": "NONE (or SQLI, XSS, PATH_TRAVERSAL, OPEN_REDIRECT, IDOR; never use WEAKNESS_OBSERVED: prefixes)",\n'
             f'  "target_url": "{base_url}/...",\n'
             '  "http_method": "GET",\n'
             '  "auth_role": "anonymous",\n'
@@ -1273,31 +1273,51 @@ class JSONProposalParser:
 class ProviderFailure(RuntimeError):
     """A safe, machine-readable provider failure, never a gate verdict."""
 
+    _DIAGNOSTICS = {
+        "PROVIDER_TIMEOUT": ("timeout", "The provider request timed out."),
+        "PROVIDER_CONNECTION": ("connection_error", "Could not connect to the provider."),
+        "PROVIDER_RATE_LIMIT": ("rate_limit", "The provider rate limit was reached."),
+        "PROVIDER_UNAVAILABLE": ("provider_unavailable", "The provider is unavailable."),
+        "PROVIDER_AUTH": ("authentication_failure", "Provider authentication failed."),
+        "PROVIDER_REQUEST_REJECTED": ("request_rejected", "The provider rejected the request."),
+        "PROVIDER_UNSUPPORTED_CAPABILITY": (
+            "unsupported_output_format", "The provider does not support the requested capability."
+        ),
+        "PROVIDER_JSON_GENERATION_FAILED": ("malformed_output", "The provider could not generate JSON."),
+        "PROVIDER_ERROR": ("provider_error", "The provider request failed."),
+        "INVALID_PROVIDER_RESPONSE": ("malformed_output", "The provider response was invalid."),
+        "EMPTY_MODEL_OUTPUT": ("empty_output", "The model returned no text."),
+        "SENSITIVE_PROVIDER_OUTPUT": ("sensitive_output", "Sensitive provider output was withheld."),
+        "INVALID_JSON": ("malformed_output", "The model returned invalid JSON."),
+        "INVALID_MODEL_OUTPUT": ("schema_validation_failure", "The output failed schema validation."),
+        "ASSESSMENT_COMPLETE": ("assessment_complete", "The assessment is complete."),
+        "MISSING_PROVIDER_CREDENTIAL": ("missing_provider_credential", "Missing provider credential"),
+    }
+
     def __init__(self, code: str, message: Optional[str] = None):
         # Exception args, repr and structured fields can all reach logs.
-        safe_codes = {
-            "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION", "PROVIDER_RATE_LIMIT",
-            "PROVIDER_UNAVAILABLE", "PROVIDER_AUTH", "PROVIDER_REQUEST_REJECTED",
-            "PROVIDER_UNSUPPORTED_CAPABILITY", "PROVIDER_JSON_GENERATION_FAILED",
-            "PROVIDER_ERROR", "INVALID_PROVIDER_RESPONSE", "EMPTY_MODEL_OUTPUT",
-            "SENSITIVE_PROVIDER_OUTPUT", "INVALID_JSON", "INVALID_MODEL_OUTPUT",
-            "ASSESSMENT_COMPLETE", "MISSING_PROVIDER_CREDENTIAL",
-        }
-        self.code = code if type(code) is str and code in safe_codes else "PROVIDER_ERROR"
+        self.code = code if type(code) is str and code in self._DIAGNOSTICS else "PROVIDER_ERROR"
+        diagnostic, summary = self._DIAGNOSTICS[self.code]
         self.retryable = self.code in {
             "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION",
             "PROVIDER_RATE_LIMIT", "PROVIDER_UNAVAILABLE",
         }
         public_message = self.code
         if self.code == "MISSING_PROVIDER_CREDENTIAL":
-            public_message = "Missing provider credential"
+            public_message = summary
             if message == "Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq.":
                 public_message = "Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq."
+            summary = public_message
+        self._safe_description = f"ProviderFailure [{diagnostic}]: {summary}"
         super().__init__(public_message)
+
+    def __str__(self) -> str:
+        return self._safe_description
 
 
 class ProviderOutputError(ProviderFailure, ValueError):
-    pass
+    def __str__(self) -> str:
+        return self.code
 
 
 class ProviderConfigurationError(ProviderFailure, ValueError):
@@ -2020,7 +2040,18 @@ class OpenAICompatibleAdapter(ILLMProvider):
         try:
             response = self.client.chat.completions.create(**request_options)
         except Exception as exc:
-            raise _classify_provider_exception(exc) from None
+            _host = (urlparse(getattr(self, "base_url", "") or "").hostname or "").casefold().rstrip(".")
+            _is_local = _host in {"localhost", "127.0.0.1", "::1"}
+            _status = getattr(exc, "status_code", None)
+            if _is_local and "response_format" in request_options and _status in (400, 422, 500):
+                fallback_options = dict(request_options)
+                fallback_options.pop("response_format", None)
+                try:
+                    response = self.client.chat.completions.create(**fallback_options)
+                except Exception as retry_exc:
+                    raise _classify_provider_exception(retry_exc) from None
+            else:
+                raise _classify_provider_exception(exc) from None
 
         identity = self.model_identity(getattr(response, "model", None))
         completion_reason = None

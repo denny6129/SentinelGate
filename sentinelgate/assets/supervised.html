@@ -84,6 +84,8 @@
     .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}
     label{display:block;font-weight:700;margin:.85rem 0 .25rem}
     input,select,textarea,button{font:inherit}
+    .runtime-path{display:flex;gap:.5rem}
+    .runtime-path input{min-width:0;flex:1}
     input[type=text],input[type=url],input[type=password],select,textarea{width:100%;padding:.7rem .8rem;border:1px solid var(--control-line);border-radius:.5rem;background:var(--input);color:var(--text)}
     ::placeholder{color:var(--sem-neutral);opacity:1}
     input[type=range]{width:100%;accent-color:var(--brand)}textarea{min-height:5rem}
@@ -310,11 +312,19 @@
           <div class="grid">
             <div>
               <label for="llm-executable" data-i18n="llmExecutableLabel">llama-server executable</label>
-              <select id="llm-executable"></select>
+              <div class="runtime-path">
+                <input id="llm-executable" type="text" list="llm-binaries" placeholder="llama-server" spellcheck="false">
+                <button id="browse-llm-binary" type="button" class="secondary" aria-controls="llm-executable" aria-label="Browse… (llama-server)" data-i18n="llmBrowse">Browse…</button>
+              </div>
+              <datalist id="llm-binaries"></datalist>
             </div>
             <div>
               <label for="llm-model" data-i18n="llmModelLabel">GGUF model</label>
-              <select id="llm-model"></select>
+              <div class="runtime-path">
+                <input id="llm-model" type="text" list="llm-models" placeholder="model.gguf" spellcheck="false">
+                <button id="browse-llm-model" type="button" class="secondary" aria-controls="llm-model" aria-label="Browse… (GGUF)" data-i18n="llmBrowse">Browse…</button>
+              </div>
+              <datalist id="llm-models"></datalist>
             </div>
             <div>
               <label for="llm-port" data-i18n="llmPortLabel">Port</label>
@@ -637,6 +647,7 @@ const I18N={
     dockerStopFailed:'The target could not be stopped.',
     dockerTargetNotReady:'Docker started, but the target is not healthy yet.',
     dockerStopUnconfirmed:'Docker did not confirm that the target stopped.',
+    llmBrowse:'Browse…',
     localModelHeading:'Launch Local GGUF Model (llama-server)',
     localModelDescription:'Launch a discovered llama-server and GGUF model directly from this dashboard.',
     llmNotChecked:'Local model · not checked',llmStarting:'Local model · starting…',
@@ -837,6 +848,7 @@ const I18N={
     dockerStopFailed:'Impossibile arrestare il target.',
     dockerTargetNotReady:'Docker è avviato, ma il target non è ancora integro.',
     dockerStopUnconfirmed:'Docker non ha confermato l’arresto del target.',
+    llmBrowse:'Sfoglia…',
     localModelHeading:'Avvia un modello GGUF locale (llama-server)',
     localModelDescription:'Avvia direttamente da questa dashboard un llama-server e un modello GGUF rilevati.',
     llmNotChecked:'Modello locale · non verificato',llmStarting:'Modello locale · avvio…',
@@ -1145,23 +1157,27 @@ function renderRuntimeStatus(result){
   $('docker-message').dataset.tone=docker.error?'error':
     docker.target_app==='healthy'?'success':stateTone;
   renderLocalLlmStatus(result.llm_server);
-  populateRuntimeOptions($('llm-executable'),result.llama_server_executables,
-    t('llmNoExecutable'));
-  populateRuntimeOptions($('llm-model'),result.models,t('llmNoModel'));
+  populateRuntimeOptions($('llm-executable'),result.discovered_binaries||result.llama_server_executables,
+    result.default_binary);
+  populateRuntimeOptions($('llm-model'),result.discovered_models||result.models,result.default_model);
 }
-function populateRuntimeOptions(select,values,emptyMessage){
-  const previous=select.value;
-  select.replaceChildren();
-  if(!values.length){
-    const option=document.createElement('option');
-    option.value='';option.textContent=emptyMessage;select.append(option);
-    return;
-  }
-  for(const value of values){
-    const option=document.createElement('option');
-    option.value=value;option.textContent=value;select.append(option);
-  }
-  if(values.includes(previous))select.value=previous;
+function populateRuntimeOptions(input,values,preferred){
+  input.list.replaceChildren(...values.map(value=>new Option(value,value)));
+  if(!input.value)input.value=preferred||values[0]||'';
+}
+async function browseLocalFile(kind,input){
+  if(busy)return;
+  setBusy(true);
+  try{
+    const result=await api('/api/v1/runtime/browse-file',{kind});
+    if(result.path){
+      input.value=result.path;
+      input.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+  }catch(error){
+    $('llm-message').textContent=friendlyError(error);
+    $('llm-message').dataset.tone='error';
+  }finally{setBusy(false);}
 }
 function renderLocalLlmStatus(server){
   const stateKeys={starting:'llmStarting',ready:'llmReady',stopped:'llmStopped',error:'llmError'};
@@ -1299,6 +1315,8 @@ function setBusy(value){
   for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
     if($(id))$(id).disabled=value;
   $('test-provider').disabled=value||!token;
+  $('browse-llm-binary').disabled=value||!token;
+  $('browse-llm-model').disabled=value||!token;
 }
 function selectProvider(kind){
   providerChoice=kind;
@@ -1929,6 +1947,8 @@ $('check-target').onclick=checkTarget;
 $('docker-check').onclick=()=>dockerAction('check');
 $('docker-start').onclick=()=>dockerAction('start');
 $('docker-stop').onclick=()=>dockerAction('stop');
+$('browse-llm-binary').onclick=()=>browseLocalFile('binary',$('llm-executable'));
+$('browse-llm-model').onclick=()=>browseLocalFile('model',$('llm-model'));
 $('start-local-model').onclick=startLocalModel;
 $('stop-local-model').onclick=stopLocalModel;
 $('test-provider').onclick=testProvider;

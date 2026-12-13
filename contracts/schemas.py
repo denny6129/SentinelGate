@@ -142,8 +142,12 @@ def _distinct_weakness_identifier(raw):
     if type(raw) is not str:
         return None
 
+    cleaned = raw.strip()
+    if cleaned.upper().startswith("WEAKNESS_OBSERVED:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+
     try:
-        classification = classify_weakness(raw)
+        classification = classify_weakness(cleaned)
     except ValueError:
         # Existing custom plugin identifiers retain their legacy handling.
         return None
