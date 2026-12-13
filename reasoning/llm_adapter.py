@@ -1994,6 +1994,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
         )
         # Display telemetry only. Never retain prompt text on the adapter.
         self.last_prompt_truncated = diagnostics.get("truncated", False)
+        self.last_supervised_identity = None
         proposal, _identity, completion_reason = self._request_proposal(
             [
                 {"role": "system", "content": system_prompt},
@@ -2003,6 +2004,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
             include_completion_reason=True,
             profile=prompt_profile,
         )
+        self.last_supervised_identity = _identity
         return proposal, completion_reason
 
     def generate_fixed_health_proposal(self) -> Tuple[ActionProposal, Dict[str, Any]]:

@@ -35,7 +35,10 @@ from reasoning.llm_adapter import (
 )
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
-from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
+from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api, session_outcome
+from reporting.session_catalog import (
+    assessment_revisions, compare_assessment_reports, load_assessment_report_snapshot,
+)
 from sentinelgate.workspace_auth import runtime_cleanup_token
 
 _LOGGER = logging.getLogger(__name__)
@@ -1337,6 +1340,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 turn_count = 0
             evidence_dir = run_dir / "evidence"
             accounting = {}
+            saved = {}
+            revision_count = 0
+            if report_available:
+                try:
+                    saved = load_assessment_report_snapshot(report_path)
+                    revision_count = len(assessment_revisions(report_path))
+                except (OSError, ValueError):
+                    report_available = False
             if evidence_dir.is_dir() and not evidence_dir.is_symlink():
                 from evidence_store.repository import EvidenceRepository
 
@@ -1363,8 +1374,25 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     is_current_run and supervisor.snapshot()["state"] == "PAUSED"
                 ),
             )
+            if not (current_thread and supervisor_thread.is_alive()):
+                current_snapshot = saved.get("progress_accounting")
+                if (saved.get("report_revision_id") and isinstance(current_snapshot, dict)
+                        and type(current_snapshot.get("persisted_observations")) is int
+                        and current_snapshot.get("revision") == accounting.get("revision")
+                        and saved.get("lifecycle") in {"BUDGET_EXHAUSTED", "FAILED", "STOPPED",
+                                                       "INTERRUPTED", "COMPLETED"}):
+                    accounting = current_snapshot
+                    observation_count = accounting["persisted_observations"]
+                    session_state = saved["lifecycle"]
+                elif status in {"RUNNING", "PAUSED", "AWAITING_APPROVAL", "running", "starting"}:
+                    session_state = "INTERRUPTED"
             reports.append({
                 "run_id": run_id,
+                "revision_count": revision_count,
+                "termination_reason": saved.get("termination_reason") if session_state == saved.get("lifecycle")
+                                      else session_outcome([], session_state)["termination_reason"],
+                "assessment_completeness": (saved.get("assessment_completeness") or "INCOMPLETE")
+                                           if session_state == "COMPLETED" else "INCOMPLETE",
                 "target_id": target_id if isinstance(target_id, str) else None,
                 "status": session_state,
                 "turn_count": turn_count,
@@ -1452,6 +1480,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 and not supervisor_thread.is_alive()
                 and supervisor_repository is not None
                 and supervisor_profile is not None
+                and supervisor_run_dir is not None
+                and (supervisor_run_dir / "sentinelgate-wstg-report.json").is_file()
             )
             runtime["session_state"] = _supervisor_session_state(
                 runtime["status"],
@@ -1461,6 +1491,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 == "AWAITING_APPROVAL",
                 paused=supervisor.snapshot()["state"] == "PAUSED",
             )
+            if runtime["report_available"]:
+                try:
+                    saved = load_assessment_report_snapshot(
+                        supervisor_run_dir / "sentinelgate-wstg-report.json"
+                    )
+                    if saved.get("report_revision_id"):
+                        for field in ("assessment_completeness", "termination_reason",
+                                      "termination_explanation", "report_revision_id", "provider_model_metadata"):
+                            runtime[field] = saved.get(field)
+                        runtime["accounting"] = saved["progress_accounting"]
+                        runtime["observation_count"] = runtime["accounting"]["persisted_observations"]
+                        runtime["session_state"] = saved["lifecycle"]
+                except ValueError:
+                    runtime["report_available"] = False
             activity = []
             for turn in runtime["turns"]:
                 outcome = turn.get("outcome") or {}
@@ -1479,15 +1523,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 })
             verified_evidence_ids = set()
             if supervisor_repository is not None:
-                for event in supervisor_repository.get_all_evidences():
-                    if (
-                        event.get("finding_verified") is True
-                        and event.get("verification_status") == "VERIFIED"
-                    ):
-                        verified_evidence_ids.update(
-                            item for item in event.get("evidence_ids", [])
-                            if isinstance(item, str)
-                        )
+                with supervisor_repository.snapshot_lock():
+                    evaluations = supervisor_repository.get_control_evaluations()
+                    for finding in supervisor_repository.reviewed_findings(evaluations):
+                        verified_evidence_ids.update(finding["evidence_ids"])
             return {
                 "provider_compatibility": provider_compatibility_metadata(),
                 "runner": runtime,
@@ -1500,95 +1539,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "verified_evidence_ids": sorted(verified_evidence_ids),
                 "activity": activity,
             }
-
-    def build_supervisor_report_data(repository, profile):
-        from reporting.assessment_report import (
-            build_repository_report_context,
-            build_verified_findings_report,
-        )
-
-        findings = []
-        for event in repository.get_all_evidences():
-            if event.get("target_id") != profile.target_id:
-                continue
-            if not (
-                event.get("finding_verified") is True
-                or event.get("verification_status") == "VERIFIED"
-            ):
-                continue
-            findings.append({
-                "finding_id": event.get("finding_id"),
-                "verified": True,
-                "vuln_class": event.get("vuln_class") or event.get("weakness"),
-                "evidence_ids": event.get("evidence_ids"),
-                "target_id": event.get("target_id"),
-                **{
-                    key: event[key]
-                    for key in (
-                        "wstg_category", "cwe_id", "severity", "remediation_note"
-                    )
-                    if event.get(key) is not None
-                },
-            })
-        runtime = supervisor.snapshot()
-        identity = {}
-        if supervisor_runner is not None:
-            provider_identity = supervisor_runner.mediator.llm_provider.model_identity()
-            if isinstance(provider_identity, dict):
-                identity = {
-                    key: provider_identity[key]
-                    for key in (
-                        "provider", "requested_model", "reported_model",
-                        "requested_model_source", "reported_model_source",
-                    )
-                    if key in provider_identity
-                }
-        events = repository.load_session_events()
-        termination = next(
-            (
-                event["data"].get("reason") or event["data"].get("status")
-                for event in reversed(events)
-                if event["event"] in {"TERMINATED", "EXECUTION_OUTCOME"}
-            ),
-            None,
-        )
-        report_context = build_repository_report_context(
-            repository,
-            target_id=profile.target_id,
-            authorized_scope={
-                "target_id": profile.target_id,
-                "base_url": profile.base_url,
-                "authorized": profile.authorized,
-                "scope_description": profile.scope_description,
-                "allowed_origins": sorted(profile.allowed_origins),
-                "allowed_methods": sorted(profile.allowed_methods),
-                "allowed_hosts": sorted(profile.allowed_hosts),
-                "allowed_ports": sorted(profile.allowed_ports),
-            },
-            policy_config={
-                "version": "1",
-                "policy_mode": (
-                    supervisor_archive_metadata.get("policy_mode", "UNAVAILABLE")
-                    if supervisor_archive_metadata else "UNAVAILABLE"
-                ),
-                "target_id": profile.target_id,
-                "authorized": profile.authorized,
-            },
-            provider_model_metadata=identity,
-            lifecycle=runtime.get("state", "UNAVAILABLE"),
-            termination_reason=termination,
-        )
-        evaluations = report_context.pop("evaluations")
-        return build_verified_findings_report(
-            findings,
-            repository.get_evidence_records(target_id=profile.target_id),
-            target_id=profile.target_id,
-            coverage_statuses=repository.get_control_coverage_statuses(
-                profile.target_id
-            ),
-            control_evaluations=evaluations,
-            report_context=report_context["context"],
-        ) | {"session_accounting": repository.get_session_accounting()}
 
     mount_supervisor_api(
         app, lambda: supervisor, guard, snapshot_extra=supervisor_snapshot_extra
@@ -2185,7 +2135,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         try:
             client.client.models.list()
             return JSONResponse(
-                {"ok": True, "message": "AI provider is reachable and accepted the connection check."},
+                {"ok": True, "connectivity": "REACHABLE", "compatibility": "UNVERIFIED",
+                 "diagnostic_classification": "MODELS_LIST_ACCEPTED",
+                 "message": "Provider reachable. Model compatibility remains unverified."},
                 headers={"Cache-Control": "no-store"},
             )
         except Exception as exc:
@@ -2199,7 +2151,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "PROVIDER_UNAVAILABLE": "The provider is temporarily unavailable.",
             }
             return JSONResponse(
-                {"ok": False, "message": messages.get(
+                {"ok": False, "diagnostic_classification": failure.code,
+                 "compatibility": "UNVERIFIED", "message": messages.get(
                     failure.code, "The AI provider connection check failed."
                 )},
                 headers={"Cache-Control": "no-store"},
@@ -2545,6 +2498,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "Supervised runtime must retain its operator authorization boundary"
                 )
             restricted_provider = _SupervisedScopeProvider(model_provider)
+            restricted_provider.provider_kind = provider_config["kind"]
+            restricted_provider.configuration_source = "SUPERVISED_WORKSPACE"
+            repository.set_secret_provider(lambda: tuple(
+                value for value in (broker.token, *mediator._auth_secret_values(),
+                                    credential if credential != "local" else None)
+                if value
+            ))
             mediator.llm_provider = restricted_provider
             runner = SupervisedAssessmentRunner(
                 restricted_provider,
@@ -2631,14 +2591,18 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             run_dir, supervisor_archive_metadata
                         )
                 except Exception as exc:
-                    _LOGGER.exception("Supervised loopback assessment failed")
+                    _LOGGER.error("Supervised assessment failed (%s)", type(exc).__name__)
                     runner.status = "failed"
-                    supervisor.record_event(
-                        "OPERATIONAL_ERROR",
-                        stage="SUPERVISED_RUNNER",
-                        error_type=type(exc).__name__,
-                        target_id=profile.target_id,
-                    )
+                    if not any(item.get("event") == "EXECUTION_OUTCOME" and item.get("lifecycle") == "FAILED"
+                               for item in supervisor.snapshot()["history"]):
+                        supervisor.record_event(
+                            "OPERATIONAL_ERROR", stage="SUPERVISED_RUNNER",
+                            error_type=type(exc).__name__, target_id=profile.target_id,
+                        )
+                        supervisor.record_event(
+                            "EXECUTION_OUTCOME", status="failed", lifecycle="FAILED",
+                            termination_reason="INTERNAL_ERROR", target_id=profile.target_id,
+                        )
                     approved_steps = sum(
                         1
                         for turn in runner.turns
@@ -2678,12 +2642,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         ),
                         reason=failure_reason,
                     )
-                    supervisor.record_event(
-                        "EXECUTION_OUTCOME",
-                        status="failed",
-                        target_id=profile.target_id,
-                        reason=failure_reason,
-                    )
+                    if callable(getattr(runner, "_export_report", None)):
+                        supervisor.record_event("TERMINATED", target_id=profile.target_id)
+                        try:
+                            runner._export_report()
+                        except (OSError, ValueError):
+                            _LOGGER.error("Unable to publish failed session report")
                 finally:
                     can_continue = (
                         callable(getattr(runner, "extend_step_budget", None))
@@ -2699,6 +2663,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             status="TERMINATED",
                             target_id=profile.target_id,
                         )
+                    if not can_continue:
                         close_supervisor_resources()
 
             supervisor_worker = run_supervised_assessment
@@ -2744,7 +2709,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
         result = supervisor.snapshot()
         result.update(supervisor_snapshot_extra())
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        return JSONResponse(repository.redact(result), headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/operator-focus")
     def update_supervisor_operator_focus(request: Request, body: object = Body(...)):
@@ -2838,7 +2803,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             supervisor_runtime["status"] = "running"
             if supervisor_archive_metadata is not None:
                 supervisor_archive_metadata.update({
-                    "status": "running",
+                    "status": "running", "session_state": "RUNNING",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 })
                 persist_supervisor_archive(
@@ -2855,6 +2820,91 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/api/v1/supervisor/evidence/{evidence_id}")
+    def evidence_detail(request: Request, evidence_id: str, session_id: str):
+        guard(request)
+        with supervisor_lock:
+            repo = supervisor_repository
+            if repo and supervisor_profile:
+                events = repo.load_session_events()
+                if events and events[0]["session_id"] == session_id:
+                    for record in repo.get_evidence_records(target_id=supervisor_profile.target_id):
+                        if record.evidence_id == evidence_id:
+                            return JSONResponse(repo.redact({
+                                "excerpt": record.response_snippet, "status_code": record.status_code,
+                                "auth_role": record.auth_role, "asset": record.endpoint,
+                            }), headers={"Cache-Control": "no-store"})
+        raise HTTPException(404, detail={"code": "EVIDENCE_NOT_FOUND"})
+
+    def publish_review():
+        if supervisor.snapshot().get("assessment_completeness") == "COMPLETE":
+            supervisor.record_event("REVIEW_REOPENED", target_id=supervisor_profile.target_id)
+        supervisor_runner._export_report()
+
+    @app.post("/api/v1/supervisor/review/complete")
+    def complete_review(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        with supervisor_lock:
+            if (not supervisor_repository or not supervisor_thread or supervisor_thread.is_alive()
+                    or supervisor_runner.status != "provider_complete" or not supervisor_profile.authorized
+                    or type(body) is not dict or set(body) != {"session_id", "revision"}
+                    or type(body["revision"]) is not int):
+                raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
+            events = supervisor_repository.load_session_events()
+            if (not events or events[-1]["session_id"] != body["session_id"]
+                    or events[-1]["revision"] != body["revision"]
+                    or not any(row["event"] == "AUTHORIZATION_CONFIRMED"
+                               and row["data"].get("target_id") == supervisor_profile.target_id for row in events)
+                    or not supervisor_repository.get_session_accounting()["evaluated_wstg_controls"]
+                    or supervisor_repository.get_evidence_integrity()["integrity_issues"]
+                    or supervisor.snapshot()["assessment_completeness"] == "COMPLETE"):
+                raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
+            supervisor.record_event("REVIEW_COMPLETED", target_id=supervisor_profile.target_id,
+                                    reviewer_id="authenticated-supervisor-operator")
+            supervisor_runner._export_report()
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/supervisor/evaluations")
+    def review_control(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        required = {"session_id", "revision", "control_id", "status", "reason",
+                    "asset_identity", "evidence_ids", "decision_ids"}
+        if (type(body) is not dict or not required <= set(body)
+                or set(body) - required - {"applicability_justification"}
+                or type(body["revision"]) is not int
+                or type(body["asset_identity"]) is not dict
+                or set(body["asset_identity"]) != {"route", "auth_role"}
+                or type(body["asset_identity"]["route"]) is not str
+                or not re.fullmatch(r"/(?!/)[^?#\s]{0,511}", body["asset_identity"]["route"])):
+            raise HTTPException(400, detail={"code": "INVALID_CONTROL_REVIEW"})
+        with supervisor_lock:
+            repo = supervisor_repository
+            profile = supervisor_profile
+            if (not repo or not profile or not profile.authorized or not supervisor_thread
+                    or supervisor_thread.is_alive()):
+                raise HTTPException(409, detail={"code": "REVIEW_REQUIRES_ENDED_SESSION"})
+            events = repo.load_session_events()
+            if (not events or events[0]["session_id"] != body["session_id"]
+                    or events[-1]["revision"] != body["revision"]):
+                raise HTTPException(409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"})
+            if not any(event["event"] == "AUTHORIZATION_CONFIRMED"
+                       and event["data"].get("target_id") == profile.target_id for event in events):
+                raise HTTPException(403, detail={"code": "AUTHORIZATION_REQUIRED"})
+            try:
+                entry = repo.record_control_evaluation(
+                    target_id=profile.target_id, reviewer_id="authenticated-supervisor-operator",
+                    **{k: v for k, v in body.items() if k not in {"session_id", "revision"}},
+                )
+            except ValueError as exc:
+                raise HTTPException(400, detail={"code": "INVALID_CONTROL_REVIEW",
+                                                "message": str(exc)}) from None
+            publish_review()
+            return JSONResponse(entry, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/v1/supervisor/findings/verify")
     def verify_supervisor_finding(request: Request, body: object = Body(...)):
         guard(request)
@@ -2863,7 +2913,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         required_fields = {
             "evidence_id", "vuln_class", "severity", "remediation_note"
         }
-        if type(body) is not dict or set(body) != required_fields:
+        if type(body) is not dict or set(body) - {"run_id"} != required_fields:
             raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
 
         evidence_id = body["evidence_id"]
@@ -2892,6 +2942,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             auth_vault = supervisor_auth_vault
             if repository is None or profile is None or auth_vault is None:
                 raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            if ("run_id" in body and body["run_id"] != supervisor_runtime["run_id"]):
+                raise HTTPException(409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"})
+            if not profile.authorized or not any(
+                event["event"] == "AUTHORIZATION_CONFIRMED"
+                and event["data"].get("target_id") == profile.target_id
+                for event in repository.load_session_events()
+            ):
+                raise HTTPException(403, detail={"code": "AUTHORIZATION_REQUIRED"})
             records = repository.get_evidence_records(target_id=profile.target_id)
             if not any(record.evidence_id == evidence_id for record in records):
                 raise HTTPException(404, detail={"code": "EXECUTED_EVIDENCE_NOT_FOUND"})
@@ -2907,7 +2965,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 raise HTTPException(400, detail={"code": "UNSUPPORTED_VULN_CLASS"})
             safe_remediation = auth_vault.redact(remediation_note.strip())
             finding_id = "finding-" + secrets.token_urlsafe(16)
-            repository.save_evidence({
+            finding = {
                 "status": "FINDING_VERIFIED",
                 "finding_id": finding_id,
                 "finding_verified": True,
@@ -2921,7 +2979,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "remediation_note": safe_remediation,
                 "evidence_id": evidence_id,
                 "evidence_ids": [evidence_id],
-            })
+            }
             record = next(
                 item for item in records if item.evidence_id == evidence_id
             )
@@ -2935,27 +2993,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 status="VERIFIED",
                 evidence_ids=[evidence_id],
                 decision_ids=[finding_id],
+                _finding=finding,
                 reason="Finding verified by an authenticated supervisor operator.",
                 reviewer_id="authenticated-supervisor-operator",
             )
-            if supervisor_run_dir is not None:
-                from reporting.assessment_report import persist_verified_findings_report
-
-                supervisor.record_event(
-                    "REPORT_GENERATED",
-                    target_id=profile.target_id,
-                    assessment_state=_supervisor_session_state(
-                        supervisor_runner.status if supervisor_runner else "running",
-                        running=bool(supervisor_thread and supervisor_thread.is_alive()),
-                        awaiting_approval=supervisor.snapshot()["state"]
-                        == "AWAITING_APPROVAL",
-                    ),
-                    reason="Verified finding report refreshed.",
-                )
-                persist_verified_findings_report(
-                    build_supervisor_report_data(repository, profile),
-                    supervisor_run_dir / "sentinelgate-wstg-report.json",
-                )
+            publish_review()
 
         return JSONResponse(
             {
@@ -2985,7 +3027,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         )
 
     @app.get("/api/v1/supervisor/reports/{run_id}")
-    def historical_supervisor_report(request: Request, run_id: str, format: str = "json"):
+    def historical_supervisor_report(
+        request: Request, run_id: str, format: str = "json",
+        revision: int | None = None, compare_to: int | None = None,
+    ):
         guard(request)
         if format not in {"json", "html"}:
             raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
@@ -3004,9 +3049,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         ):
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
         try:
-            from reporting.session_catalog import load_assessment_report_snapshot
-
-            report_data = load_assessment_report_snapshot(report_path)
+            revisions = assessment_revisions(report_path)
+            if any(index is not None and not 1 <= index <= len(revisions)
+                   for index in (revision, compare_to)):
+                raise HTTPException(404, detail={"code": "REVISION_NOT_FOUND"})
+            report_data = load_assessment_report_snapshot(
+                revisions[revision - 1] if revision else report_path
+            )
+            if compare_to:
+                return JSONResponse(compare_assessment_reports(
+                    load_assessment_report_snapshot(revisions[compare_to - 1]), report_data
+                ), headers={"Cache-Control": "no-store"})
         except ValueError:
             _LOGGER.exception(
                 "Could not read historical supervisor report %s", run_id
@@ -3025,12 +3078,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             ),
         }
         if format == "json":
-            return FileResponse(
-                report_path,
-                media_type="application/json",
-                filename="sentinelgate-wstg-report.json",
-                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-            )
+            return JSONResponse(report_data, headers=headers)
         from reporting.assessment_report import render_assessment_html
 
         return HTMLResponse(render_assessment_html(report_data), headers=headers)

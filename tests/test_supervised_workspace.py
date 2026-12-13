@@ -424,6 +424,11 @@ def test_local_provider_preserves_finish_reason(monkeypatch):
 
     proposal, reason = adapter.generate_supervised_decision([])
 
+    from reporting.assessment_report import provider_details
+    identity = provider_details(adapter, llm_adapter.ContextBudget.for_profile("compact_local"))
+    assert identity["reported_model"] == "qwen3:4b"
+    assert identity["reported_model_source"] == "PROVIDER_RESPONSE"
+    assert identity["independently_verified"] is False
     assert proposal is None
     assert reason == "No further useful passive endpoint is available."
 
@@ -651,6 +656,23 @@ def test_max_turns_session_continues_with_existing_observations(
     with ThreadPoolExecutor(max_workers=1) as pool:
         first_result = approve_next(pool, edit=True)
         assert first_result["status"] == "max_turns"
+        report = first_result["report"]
+        assert report["lifecycle"] == report["termination_reason"] == "BUDGET_EXHAUSTED"
+        assert report["assessment_completeness"] == "INCOMPLETE"
+        assert report["budget"] == {"steps_completed": 1, "max_steps": 1}
+        identity = report["provider_model_metadata"]
+        assert identity["reported_model"] is None
+        assert identity["identity_verification_status"] == "UNAVAILABLE"
+        edited = next(event for event in report["event_timeline"] if event["event"] == "EDIT_APPROVED")
+        assert edited["proposal_revision"] != edited["approved_proposal_revision"]
+        ordered = [event for event in report["event_timeline"] if event.get("approval_id") == edited["approval_id"]]
+        assert [event["event"] for event in ordered] == [
+            "HUMAN_DECISION_RECEIVED", "EDIT_APPROVED", "POLICY_REVALIDATED",
+            "OPERATION_OUTCOME", "EXECUTED", "EXECUTION_OUTCOME", "OUTCOME_RECONCILED",
+        ]
+        timestamps = [event["timestamp"] for event in ordered]
+        assert timestamps == sorted(timestamps)
+        assert not report["evidence_integrity"]["integrity_issues"]
         assert first_result["turns"][0]["outcome"]["result"] == "success"
         assert repository.get_session_accounting()["edited_approvals"] == 1
         assert repository.get_session_accounting()["persisted_observations"] == 2
@@ -712,6 +734,12 @@ def test_max_turns_session_continues_with_existing_observations(
         for record in provider.calls[-1]["context_evidence"]
     } >= {"ev-001", "ev-002"}
     assert continued_result["report"]["coverage_ledger"] == first_ledger
+    from reporting.assessment_report import load_verified_findings_history
+
+    revisions = load_verified_findings_history(runner.report_out)
+    assert revisions[0] == report
+    assert len({item["report_revision_id"] for item in revisions}) == 3
+    assert revisions[-1]["termination_reason"] == "INCOMPLETE_REVIEW"
 
 
 def test_corrupt_supervisor_archive_metadata_is_skipped_once(
@@ -1768,3 +1796,49 @@ def test_browse_file(tmp_path, monkeypatch):
 def test_missing_tk(monkeypatch):
     monkeypatch.setitem(sys.modules, "tkinter", None)
     assert asyncio.run(workspace.browse_local_file("model")) == ""
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_failure_classification_survives_restart(tmp_path, monkeypatch, invalid):
+    from reasoning.llm_adapter import ProviderFailure, ProviderOutputError
+    from evidence_store.repository import EvidenceRepository
+
+    _, _, repository, _, provider, runner = _make_supervised_runner(tmp_path, monkeypatch, [])
+    error = ProviderOutputError("INVALID_MODEL_OUTPUT") if invalid else ProviderFailure("PROVIDER_TIMEOUT")
+    monkeypatch.setattr(provider, "generate_supervised_decision", Mock(side_effect=error))
+    with pytest.raises(ProviderFailure):
+        runner.run()
+    restored = EvidenceRepository(storage_dir=str(repository.storage_dir))
+    state = restored.restore_supervisor_state()
+    assert state["state"] == "FAILED"
+    assert state["termination_reason"] == ("INVALID_MODEL_OUTPUT" if invalid else "PROVIDER_UNAVAILABLE")
+    assert restored.get_session_accounting()["operational_errors"] == 1
+
+
+def test_supervised_redaction_lengths_and_duplicate_event_recovery(tmp_path):
+    from evidence_store.repository import EvidenceRepository
+
+    secret = "REDACTION-FIXTURE"
+    repository = EvidenceRepository(storage_dir=str(tmp_path), secret_provider=lambda: (secret,))
+    repository.enable_session_ledger()
+    repository.save_http_observation({
+        "action_id": "id", "proposal_id": "prop", "target_id": "fixture",
+        "endpoint": "/", "http_method": "GET", "evidence_id": "ev-001",
+        "status": "EXECUTED", "observed_http_response": True, "evidence_provenance": "HTTP_RESPONSE",
+        "execution_result": {"response_data": "z" * 800, "response_length": 800, "status_code": 200},
+    })
+    repository.record_control_evaluation(
+        target_id="fixture", asset_identity="/", control_id="WSTG-INFO-01",
+        evidence_ids=["ev-001"], status="OBSERVED", reason="Manual review " + secret,
+    )
+    path = tmp_path / "session-events.jsonl"
+    log = path.read_text(encoding="utf-8")
+    assert secret not in log
+    rows = [json.loads(line) for line in log.splitlines()]
+    data = rows[0]["data"]
+    assert data["retained_content_length"] == 800 and not data["retained_truncated"]
+    assert data["displayed_excerpt_length"] == 500 and data["excerpt_truncated"]
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(dict(rows[0], revision=3)) + "\n")
+    restored = EvidenceRepository(storage_dir=str(tmp_path))
+    assert "INVALID_OR_DUPLICATE_EVENT_ID" in restored.get_evidence_integrity()["integrity_issues"]
+    assert restored.get_session_accounting()["persisted_observations"] == 1

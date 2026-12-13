@@ -8,6 +8,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from html import escape
 import json
+import os
+import tempfile
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -121,13 +123,52 @@ WSTG_CHILD_CONTROLS = frozenset(
 ASSESSMENT_REPORT_SECTIONS = (
     "executive_summary", "session_id", "authorized_scope", "policy_config",
     "provider_model_metadata", "lifecycle", "termination_reason",
-    "progress_accounting", "human_approval_history",
+    "progress_accounting", "event_timeline", "human_approval_history",
     "deterministic_decision_history", "evidence_inventory",
     "wstg_coverage_matrix", "verified_findings", "remediation_notes",
     "inconclusive_evaluations", "unevaluated_controls",
     "applicability_exclusions", "assessment_limitations",
-    "evidence_integrity", "report_revision_history",
+    "evidence_integrity", "report_revision_history", "assessment_completeness",
+    "termination_explanation", "budget",
 )
+
+
+def latest_reviews(evaluations):
+    latest = {}
+    for item in evaluations:
+        asset = item.get("asset_identity")
+        route = asset.get("route") if isinstance(asset, dict) else asset
+        role = asset.get("auth_role") if isinstance(asset, dict) else None
+        latest[item.get("target_id"), item["control_id"], route, role] = item
+    return list(latest.values())
+
+
+def coverage_summary(evaluations):
+    """Count current, evidence-backed top-level families once, across roles and assets."""
+    current = latest_reviews(evaluations)
+    evaluated = {item["control_id"].split(".")[0] for item in current
+                 if item["status"] in {"OBSERVED", "NOT_OBSERVED", "VERIFIED", "INCONCLUSIVE"}
+                 and item.get("evidence_ids")}
+    total = len(WSTG_CONTROLS) - len(WSTG_CHILD_CONTROLS)
+    return {
+        "wstg_control_evaluations": len(evaluations),
+        "evaluated_wstg_controls": len(evaluated),
+        "evaluated_controls": len(evaluated),
+        "wstg_total": total,
+        "coverage_percent": round(100 * len(evaluated) / total, 2),
+    }
+
+
+def combine_statuses(values):
+    active = set(values) - {"NOT_ASSESSED"}
+    if not active:
+        return "NOT_ASSESSED"
+    if len(active) == 1:
+        return next(iter(active))
+    if "INCONCLUSIVE" in active and active <= {"OBSERVED", "INCONCLUSIVE", "NOT_OBSERVED"}:
+        if not {"OBSERVED", "NOT_OBSERVED"} <= active:
+            return "INCONCLUSIVE"
+    return "REVIEW_REQUIRED"
 
 
 def map_verified_finding(vuln_class):
@@ -302,42 +343,57 @@ def build_verified_findings_report(
     evaluations_by_control = {control: [] for control in WSTG_CONTROLS}
     if evaluation_rows is not None:
         for evaluation in evaluation_rows:
-            evaluations_by_control[evaluation["control_id"]].append(evaluation)
+            control = evaluation["control_id"]
+            if target_id and evaluation.get("target_id", target_id) != target_id:
+                raise ValueError("Foreign evaluation target")
+            asset = evaluation.get("asset_identity")
+            route = asset.get("route") if isinstance(asset, dict) else asset
+            role = asset.get("auth_role") if isinstance(asset, dict) else None
+            if evaluation["status"] in {"OBSERVED", "VERIFIED", "NOT_OBSERVED"} and not evaluation["evidence_ids"]:
+                raise ValueError("Missing evaluation evidence")
+            for key in evaluation["evidence_ids"]:
+                record = records.get(key)
+                if (record is None or record.target_id != evaluation.get("target_id", target_id)
+                        or role != record.auth_role or route not in {record.route_template, record.endpoint}):
+                    raise ValueError("Missing or unrelated evaluation evidence")
+            if evaluation["status"] == "VERIFIED" and not any(
+                key in finding_ids_by_control[control] for key in evaluation["decision_ids"]
+            ):
+                raise ValueError("VERIFIED requires a linked verified finding")
+            evaluations_by_control[control].append(evaluation)
+            evidence_ids_by_control[control].extend(evaluation["evidence_ids"])
 
-    def aggregate_parent(control):
-        children = WSTG_PARENT_CONTROLS.get(control)
-        if not children:
-            return statuses[control]
-        if statuses[control] == "VERIFIED":
-            return "VERIFIED"
-        child_statuses = [statuses[child] for child in children]
-        if all(value == child_statuses[0] for value in child_statuses):
-            return child_statuses[0]
-        if "BLOCKED_BY_POLICY" in child_statuses and all(
-            value in {"BLOCKED_BY_POLICY", "NOT_ASSESSED"} for value in child_statuses
-        ):
-            return "BLOCKED_BY_POLICY"
-        if "REVIEW_REQUIRED" in child_statuses:
-            return "REVIEW_REQUIRED"
-        if "INCONCLUSIVE" in child_statuses:
-            return "INCONCLUSIVE"
-        return "INCONCLUSIVE"
+    current = latest_reviews(evaluation_rows or [])
+    direct = {}
+    for control in WSTG_CONTROLS:
+        values = {item["status"] for item in current if item["control_id"] == control}
+        direct[control] = values or {statuses[control]}
 
     coverage_ledger = []
     for control in WSTG_CONTROLS:
-        is_parent = control in WSTG_PARENT_CONTROLS
-        row_status = aggregate_parent(control) if is_parent else statuses[control]
+        children = WSTG_PARENT_CONTROLS.get(control, ())
+        members = (control, *children)
+        values = set().union(*(direct[key] for key in members))
+        active = values - {"NOT_ASSESSED"}
+        partial = bool(children and direct[control] == {"NOT_ASSESSED"}
+                       and active and any(direct[key] == {"NOT_ASSESSED"} for key in children))
+        row_status = combine_statuses(values)
+        if partial and row_status in {"NOT_APPLICABLE", "NOT_OBSERVED"}:
+            row_status = "INCONCLUSIVE"
         coverage_ledger.append({
             "control_id": control,
             "status": row_status,
-            "direct_status": statuses[control] if is_parent else None,
-            "aggregate": is_parent,
+            "direct_status": combine_statuses(direct[control]),
+            "current_statuses": sorted(active),
+            "conflicting_results": len(active) > 1,
+            "partial": partial,
+            "aggregate": bool(children),
             "counted_in_summary": control not in WSTG_CHILD_CONTROLS,
-            "finding_ids": finding_ids_by_control[control],
-            "evidence_ids": list(dict.fromkeys(evidence_ids_by_control[control])),
-            "evaluations": [
-                deepcopy(item) for item in evaluations_by_control[control]
-            ],
+            "finding_ids": list(dict.fromkeys(
+                value for key in members for value in finding_ids_by_control[key])),
+            "evidence_ids": list(dict.fromkeys(
+                value for key in members for value in evidence_ids_by_control[key])),
+            "evaluations": deepcopy(evaluations_by_control[control]),
         })
     coverage_counts = dict.fromkeys(sorted(WSTG_COVERAGE_STATUSES), 0)
     for row in coverage_ledger:
@@ -370,10 +426,10 @@ def build_verified_findings_report(
     for name in (
         "session_id", "authorized_scope", "policy_config",
         "provider_model_metadata", "lifecycle", "termination_reason",
-        "progress_accounting", "human_approval_history",
+        "progress_accounting", "event_timeline", "human_approval_history",
         "deterministic_decision_history", "evidence_inventory",
         "assessment_limitations", "evidence_integrity",
-        "report_revision_history",
+        "report_revision_history", "assessment_completeness", "termination_explanation", "budget",
     ):
         report[name] = deepcopy(context.get(name))
     if report["assessment_limitations"] is None:
@@ -381,17 +437,18 @@ def build_verified_findings_report(
     report["executive_summary"] = deepcopy(context.get("executive_summary") or {
         "target_id": target_id,
         "verified_findings": len(exported),
-        "evaluated_controls": sum(
-            1 for row in coverage_ledger
-            if row["control_id"] not in WSTG_CHILD_CONTROLS
-            and row["status"] != "NOT_ASSESSED"
-        ),
+        **(report.get("progress_accounting") or coverage_summary(evaluation_rows or [])),
+        "assessment_completeness": report.get("assessment_completeness") or "INCOMPLETE",
         "execution_authorized": False,
     })
     report["wstg_coverage_matrix"] = {
         "version": WSTG_VERSION,
         "controls": coverage_ledger,
         "counts": coverage_counts,
+        "summary": coverage_summary(evaluation_rows or []),
+        "denominator": "97 top-level controls. A family counts once when a current observed, "
+                       "not observed, verified or inconclusive evaluation cites evidence. "
+                       "This measures review activity, not compliance.",
         "aggregation_counts_each_parent_and_its_subcontrols_once": True,
     }
     report["verified_findings"] = exported
@@ -400,12 +457,12 @@ def build_verified_findings_report(
         for finding in exported
     ]
     report["inconclusive_evaluations"] = [
-        item for item in (evaluation_rows or [])
+        item for item in current
         if item.get("status") in {"INCONCLUSIVE", "REVIEW_REQUIRED"}
     ]
     report["unevaluated_controls"] = [
         row["control_id"] for row in coverage_ledger
-        if row["status"] == "NOT_ASSESSED"
+        if row["direct_status"] == "NOT_ASSESSED"
     ]
     report["applicability_exclusions"] = [
         {
@@ -413,7 +470,7 @@ def build_verified_findings_report(
             "evaluation_id": item["evaluation_id"],
             "justification": item["applicability_justification"],
         }
-        for item in (evaluation_rows or [])
+        for item in current
         if item.get("status") == "NOT_APPLICABLE"
     ]
     return report
@@ -430,7 +487,8 @@ def build_repository_report_context(
     termination_reason=None,
 ):
     """Build bounded, non-content metadata for the shared assessment snapshot."""
-    events = repository.load_session_events()
+    events = [event for event in repository.load_session_events()
+              if event["data"].get("target_id") in (None, target_id)]
     evaluations = repository.get_control_evaluations(target_id=target_id)
     evidence = repository.get_evidence_records(target_id=target_id)
     inventory = repository.get_application_inventory(target_id=target_id)
@@ -442,9 +500,19 @@ def build_repository_report_context(
             "revision": event["revision"],
             "timestamp": event["timestamp"],
             "event": event["event"],
+            **{key: data.get(key) for key in (
+                "occurrence_id", "decision_id", "policy_decision_id", "approval_id",
+                "revalidation_id", "request_revision_sha256",
+                "proposal_revision", "approved_proposal_revision", "evidence_id",
+                "target_id", "asset_identity", "auth_role", "operation_status",
+                "finding_id", "lifecycle", "termination_reason", "turn", "failed_stage",
+            )},
+            "evaluation_id": (data.get("evaluation") or {}).get("evaluation_id")
+                             if isinstance(data.get("evaluation"), dict) else None,
             "action_id": data.get("action_id"),
             "proposal_id": data.get("proposal_id"),
             "decision": data.get("decision") or data.get("status"),
+            "model_summary": data.get("message") if data.get("category") == "ai_decision" else None,
             "rule_code": data.get("rule_code"),
             "reason": (
                 data.get("reason_code") or data.get("gate_reason")
@@ -458,14 +526,15 @@ def build_repository_report_context(
         if event["data"].get("supervisor_event") is True
         and event["event"] in {
             "AWAITING_APPROVAL", "APPROVED", "EDIT_APPROVED", "REJECTED",
-            "PAUSED", "RESUMED", "KILLED", "TERMINATED",
+            "PAUSE", "RESUME", "KILL", "PAUSED", "RESUMED", "KILLED", "TERMINATED",
+            "HUMAN_DECISION_RECEIVED", "OUTCOME_RECONCILED",
         }
     ]
     decision_events = [
         event_projection(event) for event in events
         if event["event"] in {
             "POLICY_APPROVED", "POLICY_REJECTED", "POLICY_DECISION",
-            "FINDING_VERIFIED",
+            "POLICY_REVALIDATED",
         }
     ]
     inventory_rows = [
@@ -480,9 +549,18 @@ def build_repository_report_context(
         }
         for item in inventory
     ]
+    sources = {
+        event["data"]["evidence_id"]: event["data"] for event in events
+        if event["data"].get("status") == "EXECUTED"
+        and isinstance(event["data"].get("evidence_id"), str)
+    }
     evidence_rows = [
         {
             "evidence_id": record.evidence_id,
+            **{key: sources.get(record.evidence_id, {}).get(key) for key in (
+                "occurrence_id", "policy_decision_id", "approval_id", "revalidation_id",
+                "retained_truncated", "excerpt_truncated",
+            )},
             "target_id": record.target_id,
             "asset_identity": record.route_template or record.endpoint,
             "auth_role": record.auth_role,
@@ -500,6 +578,7 @@ def build_repository_report_context(
     ]
     revisions = [
         {
+            "report_revision_id": event["event_id"],
             "session_revision": event["revision"],
             "event_id": event["event_id"],
             "timestamp": event["timestamp"],
@@ -507,12 +586,7 @@ def build_repository_report_context(
         }
         for event in events if event["event"] == "REPORT_GENERATED"
     ]
-    accounting = repository.get_session_accounting()
-    accounting["wstg_control_evaluations"] = len(evaluations)
-    accounting["evaluated_wstg_controls"] = len({
-        item["control_id"] for item in evaluations
-        if item["status"] != "NOT_ASSESSED"
-    })
+    accounting = repository.get_session_accounting(target_id=target_id)
     return {
         "context": {
             "session_id": events[0]["session_id"] if events else None,
@@ -522,6 +596,7 @@ def build_repository_report_context(
             "lifecycle": lifecycle,
             "termination_reason": termination_reason,
             "progress_accounting": accounting,
+            "event_timeline": [event_projection(event) for event in events],
             "human_approval_history": human_events,
             "deterministic_decision_history": decision_events,
             "evidence_inventory": {
@@ -530,15 +605,97 @@ def build_repository_report_context(
             },
             "assessment_limitations": [
                 "A successful HTTP status alone never establishes compliance or a vulnerability.",
+                "Finding classifications use local WSTG associations. Review applicability for each asset and role.",
                 "Missing evidence is not proof that a control or vulnerability is absent.",
                 "Model claims are not promoted to VERIFIED without an independent review decision.",
                 "Content hashes detect byte changes only when the corresponding bytes are retained; they do not prove capture authenticity.",
             ],
-            "evidence_integrity": repository.get_evidence_integrity(),
+            "evidence_integrity": repository.get_evidence_integrity(target_id=target_id),
             "report_revision_history": revisions,
         },
         "evaluations": evaluations,
     }
+
+
+def provider_details(provider, budget, diagnostic=None):
+    """Expose only allowlisted attribution, never provider configuration or prompts."""
+    adapter = getattr(provider, "_provider", provider)
+    identity = getattr(adapter, "last_supervised_identity", None) or provider.model_identity()
+    identity = identity if isinstance(identity, dict) else {}
+    reported = identity.get("reported_model")
+    if identity.get("reported_model_source") != "PROVIDER_RESPONSE":
+        reported = None
+    requested = identity.get("requested_model")
+    return {
+        "provider": getattr(provider, "provider_kind", None) or type(adapter).__name__,
+        "runtime_type": type(adapter).__name__,
+        "requested_model": requested,
+        "requested_model_source": identity.get("requested_model_source", "UNAVAILABLE"),
+        "configuration_source": getattr(provider, "configuration_source", "RUNTIME"),
+        "reported_model": reported,
+        "reported_model_source": "PROVIDER_RESPONSE" if reported else "UNAVAILABLE",
+        "identity_verification_status": "UNAVAILABLE" if not reported else (
+            "REPORTED_MISMATCH" if requested and requested != reported else "PROVIDER_REPORTED"
+        ),
+        "independently_verified": False,
+        "effective_context_limits": budget.to_dict(),
+        "diagnostic_classification": diagnostic or "NO_RECORDED_FAILURE",
+        "compatibility": "NOT_INDEPENDENTLY_VERIFIED",
+    }
+
+
+def build_session_report(repository, profile, config, provider_metadata, lifecycle, budget):
+    from sentinelgate.supervisor import session_outcome
+
+    target = profile.target_id
+    with repository.snapshot_lock():
+        outcome = session_outcome(repository.load_supervisor_events(), lifecycle)
+        context = build_repository_report_context(
+            repository, target_id=target,
+            authorized_scope={
+                "target_id": target, "base_url": profile.base_url,
+                "authorized": profile.authorized, "scope_description": profile.scope_description,
+                **{field: sorted(getattr(profile, field)) for field in (
+                    "allowed_origins", "allowed_methods", "allowed_hosts", "allowed_ports",
+                    "allowed_ip_cidrs",
+                )},
+            },
+            policy_config={
+                "version": "1", "target_id": target, "policy_mode": config.policy_mode,
+                "authorized": config.authorized, "max_payload_length": config.max_payload_length,
+            },
+            provider_model_metadata=provider_metadata, lifecycle=outcome["lifecycle"],
+        )
+        evaluations = context["evaluations"]
+        details = context["context"]
+        details.update(outcome, budget=budget)
+        report = build_verified_findings_report(
+            repository.reviewed_findings(evaluations, target),
+            repository.get_evidence_records(target_id=target), target_id=target,
+            control_evaluations=evaluations, report_context=details,
+        )
+        report["assessment_state"] = outcome["lifecycle"]
+        report["session_accounting"] = report["progress_accounting"]
+        history = report["report_revision_history"]
+        report["report_revision_id"] = history[-1]["event_id"] if history else None
+        return repository.redact(report)
+
+
+def _publish(path, text, *, immutable=False):
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("Unsafe assessment report path")
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if immutable:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def persist_verified_findings_report(report, path):
@@ -554,10 +711,10 @@ def persist_verified_findings_report(report, path):
     archive_name = f"{destination.stem}-{timestamp}-{uuid4().hex[:8]}"
     archived_json = history_dir / f"{archive_name}.json"
     archived_html = history_dir / f"{archive_name}.html"
-    archived_json.write_text(json_text, encoding="utf-8")
-    archived_html.write_text(html_text, encoding="utf-8")
-    destination.write_text(json_text, encoding="utf-8")
-    destination.with_suffix(".html").write_text(html_text, encoding="utf-8")
+    _publish(archived_html, html_text, immutable=True)
+    _publish(archived_json, json_text, immutable=True)
+    _publish(destination.with_suffix(".html"), html_text)
+    _publish(destination, json_text)
     return history_dir
 
 
@@ -565,13 +722,16 @@ def load_verified_findings_history(path):
     """Reload timestamped reports from disk; malformed historical files are errors."""
     destination = Path(path)
     history_dir = destination.parent / (destination.stem + "_history")
+    if history_dir.is_symlink():
+        raise ValueError("Unsafe history directory")
     if not history_dir.is_dir():
         return []
     reports = []
     for item in sorted(history_dir.glob("*.json")):
         if item.is_symlink() or not item.is_file():
             raise ValueError("Invalid historical assessment report path")
-        report = json.loads(item.read_text(encoding="utf-8"))
+        from reporting.session_catalog import load_assessment_report_snapshot
+        report = load_assessment_report_snapshot(item)
         if type(report) is not dict or report.get("wstg_version") != WSTG_VERSION:
             raise ValueError("Invalid historical assessment report")
         reports.append(report)
@@ -816,6 +976,54 @@ def build_connected_assessment_package(report, journal_path, catalog=None):
     return package
 
 
+def _readable_section(section, value):
+    """Accessible reading view with the exact source section available alongside it."""
+    def label(key):
+        return escape(str(key).replace("_", " ").capitalize())
+
+    def render(item):
+        if item is None:
+            return "Unavailable"
+        if isinstance(item, dict):
+            return "<dl>" + "".join(
+                f"<dt>{label(k)}</dt><dd>{render(v)}</dd>" for k, v in item.items()
+            ) + "</dl>"
+        if isinstance(item, list):
+            if not item:
+                return "None recorded"
+            if all(isinstance(v, str) for v in item):
+                return escape(", ".join(item))
+            return "<ol>" + "".join(f"<li>{render(v)}</li>" for v in item) + "</ol>"
+        return escape(str(item))
+
+    if section == "wstg_coverage_matrix" and isinstance(value, dict):
+        rows = []
+        for row in value.get("controls", []):
+            details = render(row.get("evaluations", []))
+            if row.get("evaluations"):
+                details = "<details><summary>Review history</summary>" + details + "</details>"
+            suffix = " (partial)" if row.get("partial") else ""
+            if row.get("conflicting_results"):
+                suffix += " (mixed results)"
+            rows.append(
+                "<tr><th scope='row'>" + render(row["control_id"]) + "</th><td>"
+                + render(row.get("direct_status")) + "</td><td>" + render(row["status"])
+                + suffix + "</td><td>" + render(row.get("evidence_ids", [])) + details + "</td></tr>"
+            )
+        return (render(value.get("summary")) + "<p>" + render(value.get("denominator"))
+                + "</p><table><caption>WSTG control reviews</caption>"
+                "<thead><tr><th>Control</th><th>Direct</th><th>Summary</th><th>Evidence</th></tr></thead>"
+                "<tbody>" + "".join(rows) + "</tbody></table>")
+    if section == "event_timeline" and isinstance(value, list):
+        return "<ol>" + "".join(
+            "<li>" + render(event.get("timestamp")) + " ? <strong>" + render(event.get("event"))
+            + "</strong> " + render(event.get("operation_status") or event.get("reason") or "")
+            + " ? " + render(event.get("occurrence_id") or event.get("event_id")) + "</li>"
+            for event in value
+        ) + "</ol>" if value else "No recorded events"
+    return render(value)
+
+
 def render_assessment_html(report, *, package=None):
     """Render a static report from the same JSON snapshot that is persisted."""
     if "assessment_overview" not in report:
@@ -832,6 +1040,9 @@ def render_assessment_html(report, *, package=None):
             "lifecycle": report.get("lifecycle") or report.get("assessment_state"),
             "termination_reason": report.get("termination_reason"),
             "progress_accounting": report.get("progress_accounting") or report.get("session_accounting"),
+            **{name: report.get(name) for name in (
+                "event_timeline", "assessment_completeness", "termination_explanation", "budget"
+            )},
             "human_approval_history": report.get("human_approval_history"),
             "deterministic_decision_history": report.get("deterministic_decision_history"),
             "evidence_inventory": report.get("evidence_inventory"),
@@ -856,7 +1067,9 @@ def render_assessment_html(report, *, package=None):
             )
             rendered_sections.append(
                 f"<section><h2 id='{section}'>{escape(section.replace('_', ' ').title())}</h2>"
-                f"<pre data-report-section='{section}'>{escape(serialized)}</pre></section>"
+                + _readable_section(section, values[section])
+                + f"<details><summary>Source data</summary><pre data-report-section='{section}'>"
+                f"{escape(serialized)}</pre></details></section>"
             )
         return (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
@@ -864,10 +1077,14 @@ def render_assessment_html(report, *, package=None):
             "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
             "<title>SentinelGate assessment report</title>"
             "<style>body{font:15px/1.5 system-ui,sans-serif;margin:0 auto;padding:1rem;max-width:76rem;color:#14283a}"
-            "h1{font-size:1.8rem}section{margin:1.5rem 0;break-inside:avoid}pre{white-space:pre-wrap;"
+            "h1{font-size:1.8rem}h2{border-top:2px solid #087770;padding-top:.7rem}"
+            "section{margin:1.5rem 0;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:32% 1fr}"
+            "dt,dd,li,th,td{margin:0;padding:.4rem;border-bottom:1px solid #c8dce2;vertical-align:top}"
+            "dt,th{background:#edf4f6;font-weight:600}dd{min-width:0}table{width:100%;border-collapse:collapse;"
+            "table-layout:fixed;text-align:left}summary{cursor:pointer;color:#075b62}pre{white-space:pre-wrap;"
             "overflow-wrap:anywhere;background:#f3f6f7;padding:1rem;border-radius:.4rem}"
             "@media(max-width:40rem){body{padding:.75rem}pre{font-size:.82rem;padding:.65rem}}"
-            "@media print{body{max-width:none;padding:0;color:#000}section{break-inside:avoid}pre{"
+            "@media print{body{max-width:none;padding:0;color:#000}details:not([open])>summary{display:none}tr,li{break-inside:avoid}pre{"
             "background:#fff;border:1px solid #bbb}a{color:#000}}</style></head><body>"
             "<h1>SentinelGate assessment report</h1>"
             f"<p>OWASP WSTG {escape(str(report.get('wstg_version', WSTG_VERSION)))}. "

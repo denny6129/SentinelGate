@@ -1,6 +1,7 @@
 """Coordinate reasoning, gate approval, execution and audit evidence."""
 
 import json
+from uuid import uuid4
 from dataclasses import replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -117,6 +118,8 @@ class PipelineMediator:
         if supervisor is not None:
             if not hasattr(supervisor, "checkpoint") or not hasattr(supervisor, "decide"):
                 raise ValueError("Invalid supervisor session")
+            if supervisor.persistence_callback is None:
+                supervisor.attach_evidence_repository(self.evidence_repo)
             supervisor.decision_callback = self.execute_supervisor_decision
         # Failed proposals stay available for the next prompt, so the LLM can change course instead of looping.
         self.rejection_history: List[GateVerdict] = []
@@ -209,7 +212,7 @@ class PipelineMediator:
         if supervisor is None:
             return None
         state = supervisor.snapshot().get("state")
-        if state not in {"PAUSED", "KILLED"}:
+        if state in {"RUNNING", "AWAITING_APPROVAL"}:
             return None
         result = "session_paused" if state == "PAUSED" else "session_killed"
         reason = "Supervisor paused the assessment." if state == "PAUSED" else (
@@ -225,9 +228,10 @@ class PipelineMediator:
         self,
         proposal: ActionProposal,
         verdict: Optional[GateVerdict] = None,
+        *, occurrence_id=None,
     ) -> Dict[str, Any]:
         proposal = self._normalize_proposal_target(proposal)
-        return self._process_proposal(proposal, verdict=verdict)
+        return self._process_proposal(proposal, verdict=verdict, occurrence_id=occurrence_id)
 
     def _normalize_proposal_target(self, proposal: ActionProposal) -> ActionProposal:
         if not isinstance(proposal, ActionProposal):
@@ -244,6 +248,7 @@ class PipelineMediator:
         verdict: Optional[GateVerdict] = None,
         *,
         passive_seed: bool = False,
+        occurrence_id=None,
     ) -> Dict[str, Any]:
         # Ignore external approvals. Every request gets a fresh gate verdict.
         if verdict is not None:
@@ -337,12 +342,20 @@ class PipelineMediator:
                 ),
             },
         )
+        action_id = proposal.action_id
         if self.supervisor is not None:
+            occurrence_id = occurrence_id or uuid4().hex
+            decision_id = uuid4().hex
+            audit_binding.update(occurrence_id=occurrence_id, policy_decision_id=decision_id)
+            if action_id in self._supervisor_pending_proposals or action_id in self._consumed_supervisor_actions:
+                action_id = "action-" + occurrence_id
             self.supervisor.record_event(
                 "POLICY_APPROVED" if verdict.approved else "POLICY_REJECTED",
                 target_id=self.profile.target_id,
                 proposal_id=proposal.proposal_id,
-                control_id=proposal.proposal_id,
+                occurrence_id=occurrence_id, decision_id=decision_id, action_id=action_id,
+                asset_identity=urlparse(proposal.target_url).path or "/",
+                auth_role=proposal.auth_role, http_method=proposal.http_method,
                 reason=verdict.reason or "",
                 failed_stage=verdict.failed_stage,
             )
@@ -352,7 +365,7 @@ class PipelineMediator:
         ):
             pending_entry = {
                 **audit_binding,
-                "action_id": proposal.action_id,
+                "action_id": action_id,
                 "proposal_id": proposal.proposal_id,
                 "status": "AWAITING_APPROVAL",
                 "target_id": self.profile.target_id,
@@ -363,18 +376,14 @@ class PipelineMediator:
             self.evidence_repo.save_evidence(pending_entry)
             self.audit_observer.notify("AWAITING_APPROVAL", pending_entry)
             if self.supervisor is not None:
-                try:
-                    self.supervisor.checkpoint(
-                        proposal.action_id,
-                        proposal.to_external_dict(),
-                        verdict.reason,
-                    )
-                    self._supervisor_pending_proposals[proposal.action_id] = proposal
-                except ValueError:
-                    raise
+                self._supervisor_pending_proposals[action_id] = proposal
+                self.supervisor.checkpoint(
+                    action_id, proposal.to_external_dict(), verdict.reason,
+                    occurrence_id=occurrence_id, policy_decision_id=decision_id,
+                )
             return {
                 "result": "awaiting_approval",
-                "action_id": proposal.action_id,
+                "action_id": action_id,
                 "gate_decision": GateDecision.REQUIRE_APPROVAL.value,
                 "reason": verdict.reason,
                 "verdict": _to_serializable(verdict),
@@ -724,6 +733,9 @@ class PipelineMediator:
         supervisor = getattr(self, "supervisor", None)
         if supervisor is not None and supervisor.snapshot().get("state") == "KILLED":
             raise ValueError("Supervisor terminated the assessment")
+        if supervisor is None or action_id not in self._supervisor_pending_proposals:
+            raise ValueError("Missing supervised request")
+        binding_fields = supervisor.authorization_binding(action_id, approved_proposal)
         if action_id in self._consumed_supervisor_actions:
             raise ValueError("Supervisor approval already consumed")
 
@@ -766,10 +778,18 @@ class PipelineMediator:
                     proposal, same_target_records, binding
                 )
             )
+        revalidation_id = uuid4().hex
+        supervisor.record_event(
+            "POLICY_REVALIDATED", **binding_fields, target_id=self.profile.target_id,
+            decision_id=revalidation_id, decision="ALLOW" if verdict.approved else "DENY",
+            auth_role=proposal.auth_role, asset_identity=urlparse(proposal.target_url).path or "/",
+            reason=verdict.reason or "",
+        )
         if not verdict.approved:
             raise ValueError(
                 "Edited proposal failed revalidation: " + (verdict.reason or "")
             )
+        binding_fields["revalidation_id"] = revalidation_id
         self._consumed_supervisor_actions.add(action_id)
 
         kind = proposal.execution_kind
@@ -910,11 +930,14 @@ class PipelineMediator:
                     response_tags.append(FindingTag(raw_tag).value)
                 except (TypeError, ValueError):
                     continue
-        timestamp = datetime.now(timezone.utc).isoformat()
         finding_map = map_verified_finding(proposal.vuln_class)
+        supervisor.record_event(
+            "OPERATION_OUTCOME", **binding_fields, operation_status=result_status,
+            target_id=self.profile.target_id,
+        )
         event = {
+            **binding_fields,
             "evidence_id": evidence_id,
-            "action_id": action_id,
             "proposal_id": proposal.proposal_id,
             "status": "EXECUTED" if not error else "EXECUTION_FAILED",
             "target_id": self.profile.target_id,
@@ -947,7 +970,7 @@ class PipelineMediator:
             "proposal_metadata": proposal.report_metadata(),
             "execution_result": exec_result,
             "supervisor_reason": reason,
-            "timestamp": timestamp,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         if kind == "http" and observed:
             self.evidence_repo.save_http_observation(event)
@@ -961,10 +984,9 @@ class PipelineMediator:
         if supervisor is not None:
             supervisor.record_event(
                 "EXECUTION_OUTCOME",
-                action_id=action_id,
-                proposal=proposal.to_external_dict(),
+                **binding_fields,
+                operation_status=result_status,
                 result=result_status,
-                execution_result=exec_result,
                 reason=reason,
                 evidence_id=evidence_id,
             )

@@ -108,6 +108,51 @@ are `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
 | `BLOCKED_BY_POLICY` | Policy prevented the evaluation. |
 | `REVIEW_REQUIRED` | A reviewer must resolve the result. |
 
+### Review a saved observation
+
+1. After the worker ends, open **Reports & History**. Check the sticky
+   session status, budget, termination explanation and review completeness.
+   In **Chronological audit trail**, filter policy or human decisions.
+   Model summaries are unverified. For an edited approval, check the original
+   and edited revisions, the revalidation and the corresponding observation.
+2. Select the latest revision of the current session and a persisted
+   observation. Read the redacted excerpt as untrusted text. Confirm its
+   route and role, choose a WSTG control and enter a specific review reason.
+   **Record evaluation** records an operator review without creating a finding.
+   For an operator-only record, select no observation and enter a scoped path
+   and the applicable role. The authenticated workspace operator is the reviewer.
+3. OBSERVED requires evidence. NOT_OBSERVED also needs a related approval.
+   BLOCKED_BY_POLICY needs a denial. INCONCLUSIVE and REVIEW_REQUIRED require
+   evidence or a decision. NOT_APPLICABLE needs a justification. NOT_ASSESSED
+   resets the current status without references. VERIFIED requires a matching
+   independently verified finding. Never infer absence from missing evidence.
+4. Confirm the review. Refresh a stale revision before submitting.
+   Select **Review revisions** and compare the latest snapshot with an earlier
+   one. The report shows count changes and status transitions. Zero findings
+   can coexist with reviewed controls. Review coverage counts a top-level
+   family once across roles and children, out of 97. Evidence-backed observed,
+   not observed, inconclusive and verified reviews contribute. The 107 rows
+   include ten children. Expand a row's review history in the HTML export.
+5. When the planner has finished and at least one family has supporting
+   evidence, the operator can sign off on the reviewed evidence if integrity
+   checks are clear. Open controls remain open. Further evaluation or a
+   continuation reopens review. A budget stop never grants sign-off.
+
+Approval persistence precedes the callback. A failed persistence step blocks
+dispatch. If a session is interrupted, inspect the timeline for authorization,
+operation outcome, evidence and final reconciliation. The app does not retry
+an uncertain operation. Previous sessions remain available for read-only
+inspection after restart. New evaluations and excerpts are available for the
+current session only. The session-state cache can lag a durable event if a
+write fails. Check the ledger revision before relying on an export.
+
+Original HTTP length, retained length and displayed length are character
+counts. Retention and excerpt clipping have distinct flags. Retained hashes
+can detect a local mismatch. Original bytes may have been discarded. Neither
+hash attests to origin. Provider response names are self-reported, and a
+missing name stays unavailable even when a requested name is configured.
+See [accounting and integrity details](../README.md#supervised-governance-and-evidence-review).
+
 ### Offline fixture and troubleshooting
 
 From the repository root, use the bundled fictional capture. This command

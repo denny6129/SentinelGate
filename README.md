@@ -2601,7 +2601,7 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
    after approval the response is stored once as `ev-001` for Turn 1's model
    context. Balanced mode still requires the explicit exact-origin authorization
    confirmation before its seed observation. Block 4's
-   **Session Activity & AI Reasoning** feed reports this observation, planner
+   **Session Activity & Decision Summaries** feed reports this observation, planner
    decisions, gate rejections, and proposals waiting for approval.
 5. Inspect each proposal before acting. Approve only requests you intend to make to
    this local Juice Shop; reject anything outside `127.0.0.1:3000`. After approval,
@@ -2613,10 +2613,9 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
    Every supervised run stores a revisioned event log and accounting state beside
    its evidence. Dashboard counters, saved-session summaries, and generated
    reports are derived from that record. `BUDGET_EXHAUSTED` means the recommendation
-   limit was reached; it is not a completed compliance assessment. Zero approvals
-   means no action was approved or executed and does not establish that the target
-   has no vulnerabilities. Continue adds eight bounded steps without resetting
-   session history or execution authorization.
+   limit was reached. Zero human approvals can coexist with policy-authorized
+   observations. Continue adds eight bounded steps and preserves earlier reports.
+   Every new approval request requires a fresh decision.
 
    The default verification chain has five handlers, in order:
    `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
@@ -2634,3 +2633,101 @@ The importer records the source digest and each inline result's driver name and
 ruleId. It accepts up to 256 total results within the existing 512 KiB limit.
 External result sets and results without ruleId are unsupported. Imported
 labels are unverified tool output. Importing an export grants no tool privileges.
+
+## Supervised governance and evidence review
+
+The fifth dashboard block displays the current session and saved revisions.
+See [the review workflow](docs/QUICKSTART.md#review-a-saved-observation).
+A review reads local evidence and never dispatches a request.
+
+### Session and authorization records
+
+The workspace binds each human decision to one pending occurrence and its
+proposal digest. Edited approvals retain the original and approved digests.
+HUMAN_DECISION_RECEIVED precedes APPROVED, EDIT_APPROVED or REJECTED.
+The supervisor serializes decisions, persists the authorization before invoking
+the callback and requires fresh deterministic revalidation. A failed write stops
+dispatch. OPERATION_OUTCOME, the observation or failure, and OUTCOME_RECONCILED
+distinguish the operation from its final reconciliation. After an interruption,
+inspect the timeline for the last durable step. An unreconciled approval has an
+unknown outcome. Recovery never replays it.
+
+RUNNING, AWAITING_APPROVAL and PAUSED describe active work. A lost
+worker leaves INTERRUPTED. STOPPED reflects an operator stop or initial
+authorization refusal. FAILED has a separate classification for unavailable
+providers, invalid output, policy restriction or internal error.
+BUDGET_EXHAUSTED leaves review incomplete. COMPLETED can mean that the
+planner finished while the review still needs sign-off. Explicit operator
+sign-off covers the reviewed evidence only. Additional reviews or continuation
+reopen the assessment. Report creation alone supplies no sign-off.
+
+Model labels are untrusted metadata. Join on session ID and occurrence ID,
+then follow the policy decision, approval, revalidation, evidence, evaluation
+and finding IDs. An event ID identifies a single ledger entry. A report revision
+uses its publication event ID. The browser run ID selects a session directory.
+Earlier snapshots retain their original fields. Missing historical links cannot
+be reconstructed reliably from repeated labels.
+
+### Reading the numbers
+
+| Measure | Counting rule |
+| --- | --- |
+| Model attempts | One per recorded planner invocation, including schema retries. Valid outputs include explicit finishes. Valid proposals exclude finishes. Invalid outputs and provider failures are separate. |
+| Policy decisions | Initial approvals plus rejections, including the fixed seed. Fresh authorization checks are listed separately as revalidations. A policy subject is a distinct target, method, path and role. |
+| Human decisions | Requested, approved unchanged, approved with edits and rejected are separate counts. Consumed approvals can have an interrupted outcome. |
+| Observations and assets | Count validated observations once per session evidence ID. Assets use target and route. Role-specific reviews stay separate. |
+| Operational errors | Recorded error and execution failure events. Policy denials alone are excluded. |
+| WSTG records | Every validated review revision, including resets, exclusions and pending reviews. |
+| Evaluated controls | Distinct top-level families with a current evidence-backed OBSERVED, NOT_OBSERVED, INCONCLUSIVE or VERIFIED review. The percentage is this count divided by 97, rounded to two decimals. |
+| Verified findings | Explicit, mapped finding records with matching evidence and independently reviewed VERIFIED evaluations. |
+
+For example, 28 model proposals plus an initial policy check can yield 29
+decisions (4 approvals and 25 rejections). Four observations on two assets
+and three exports still give zero evaluated controls without a qualifying
+review. A successful response or a model claim never establishes compliance.
+
+### Catalog and aggregation
+
+The [pinned OWASP WSTG v4.2 contents](https://github.com/OWASP/wstg/blob/v4.2/document/README.md)
+supply the chapter 4 test numbering. Exclude introductory material, including
+4.10.0. The top-level counts in chapter order are INFO 10, CONF 11, IDNT 5,
+ATHN 10, ATHZ 4, SESS 9, INPV 19, ERRH 2, CRYP 4, BUSL 9, CLNT 13 and APIT 1.
+The 107 ledger rows also include eight INPV-05 children and two INPV-11
+children. These ten appear in the matrix without adding to the denominator.
+Applicability exclusions remain visible and do not shrink the denominator.
+
+The latest evaluation per target, control, route and role determines current
+status. Direct parent reviews survive empty children. Mixed current results
+are flagged and summarized as REVIEW_REQUIRED or INCONCLUSIVE. Partial
+child coverage cannot imply family-wide absence or exclusion. Rows retain
+historical evidence IDs and nested reviews, including superseded revisions.
+The 31 local finding associations are reporting aids. In particular,
+IDNT-01 concerns role definitions and APIT-01 concerns GraphQL. The legacy
+privilege and function-authorization associations require an applicability
+check before verification. Review the specific applicable control independently.
+
+### Storage, integrity and limits
+
+A supervised session has one writer. Its authoritative file is
+**evidence/session-events.jsonl**. The repository stages and flushes a complete
+ledger before replacement, then publishes a derived session-state cache.
+The finding and its verification review are committed together. Reopening
+uses the ledger. Malformed events, duplicate identities, invalid transitions,
+missing references and retained-content mismatches can appear in the
+integrity section. Protect the audit directory against concurrent external
+writers. A filesystem or process failure between publications can leave the
+cache or an export behind the ledger. Inspect revisions before relying on it.
+
+HTTP lengths count characters of decoded original text, redacted retained
+text and the displayed excerpt. Separate clipping indicators describe each
+reduction. Redaction itself may change length. The legacy truncated flag
+compares original and displayed lengths. SHA-256 covers original response
+bytes when available and retained UTF-8 bytes separately. Only retained
+bytes can be rechecked locally. Hashes provide no proof of origin, capture
+authenticity or resistance to an attacker rewriting the directory.
+
+Current JSON and HTML are individually published from one snapshot. New
+history files are created without overwriting prior versions. These files
+are ordinary local files, with no external signature or write-once storage.
+Historical inspection is read-only. Protect exports and keep credentials
+out of free text. Literal redaction cannot cover every encoded secret.

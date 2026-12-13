@@ -40,6 +40,40 @@ def load_assessment_report_snapshot(path):
     return report
 
 
+def assessment_revisions(path):
+    """Return server-selected paths only. User input can select an ordinal."""
+    path = Path(path)
+    directory = path.parent / (path.stem + "_history")
+    if directory.is_symlink() or path.parent.is_symlink():
+        raise ValueError("Unsafe report history")
+    paths = sorted(directory.glob(path.stem + "-*.json"))
+    if any(item.is_symlink() or not item.is_file() for item in paths):
+        raise ValueError("Unsafe archived revision")
+    return paths or [path]
+
+
+def compare_assessment_reports(previous, current):
+    if (previous.get("session_id") != current.get("session_id")
+            or previous.get("target_id") != current.get("target_id")):
+        raise ValueError("Unrelated assessments")
+    before = previous.get("progress_accounting") or previous.get("session_accounting") or {}
+    after = current.get("progress_accounting") or current.get("session_accounting") or {}
+    changes = {key: round(value - before[key], 2) for key, value in after.items()
+               if key != "revision" and type(value) in (int, float)
+               and type(before.get(key)) in (int, float)}
+    old = {row["control_id"]: row["status"] for row in previous.get("coverage_ledger", [])}
+    return {
+        "from": previous.get("report_revision_id"), "to": current.get("report_revision_id"),
+        "changes": changes,
+        "controls": [
+            {"control_id": row["control_id"], "from": old.get(row["control_id"]), "to": row["status"]}
+            for row in current.get("coverage_ledger", [])
+            if old.get(row["control_id"]) != row["status"]
+        ],
+        "lifecycle": [previous.get("lifecycle"), current.get("lifecycle")],
+    }
+
+
 def list_session_integrity(
     audit_root: Union[str, Path],
     session: Optional[str] = None,

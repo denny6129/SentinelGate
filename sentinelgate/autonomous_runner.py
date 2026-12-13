@@ -3,6 +3,7 @@
 import os
 import re
 import threading
+from uuid import uuid4
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -12,8 +13,8 @@ from evidence_store.repository import EvidenceRepository, sanitize_external_obse
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import ContextBudget, ILLMProvider, ProviderOutputError
 from reporting.assessment_report import (
-    build_repository_report_context,
-    build_verified_findings_report,
+    build_session_report,
+    provider_details,
     persist_verified_findings_report,
 )
 from sentinelgate.supervisor import SupervisorSession
@@ -242,13 +243,15 @@ class SupervisedAssessmentRunner:
     def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
         while True:
             snapshot = self.supervisor.snapshot()
+            if snapshot["state"] == "INTERRUPTED":
+                return {"state": "INTERRUPTED", "feedback": None}
             for event in reversed(snapshot["history"]):
                 if (
                     event.get("action_id") == action_id
                     and event.get("event")
-                    in {"APPROVED", "EDIT_APPROVED", "REJECTED"}
+                    in {"OUTCOME_RECONCILED", "REJECTED"}
                 ):
-                    decision = event["event"]
+                    decision = event.get("decision", event["event"])
                     return {
                         "state": snapshot["state"],
                         "feedback": {
@@ -270,7 +273,7 @@ class SupervisedAssessmentRunner:
     def _wait_if_paused(self) -> bool:
         while True:
             snapshot = self.supervisor.snapshot()
-            if snapshot["state"] == "KILLED":
+            if snapshot["state"] in {"KILLED", "INTERRUPTED"}:
                 return False
             if snapshot["state"] != "PAUSED":
                 return True
@@ -280,98 +283,50 @@ class SupervisedAssessmentRunner:
         if self.report_out is None:
             return None
 
-        self.supervisor.record_event(
-            "REPORT_GENERATED",
-            target_id=self.mediator.profile.target_id,
-            assessment_state=self.lifecycle_state,
-        )
-        findings = []
-        target_id = self.mediator.profile.target_id
-        for event in self.evidence_repository.get_all_evidences():
-            if event.get("target_id") != target_id:
-                continue
-            if not (
-                event.get("finding_verified") is True
-                or event.get("verification_status") == "VERIFIED"
-            ):
-                continue
-            finding = {
-                "finding_id": event.get("finding_id"),
-                "verified": True,
-                "vuln_class": event.get("vuln_class") or event.get("weakness"),
-                "evidence_ids": event.get("evidence_ids"),
-                "target_id": event.get("target_id"),
-            }
-            for field in ("wstg_category", "cwe_id", "severity"):
-                if event.get(field) is not None:
-                    finding[field] = event[field]
-            findings.append(finding)
-
-        profile = self.mediator.profile
-        gate_config = self.mediator.gate_pipeline.config
-        identity = self.llm_provider.model_identity()
-        provider_metadata = {
-            key: identity[key]
-            for key in (
-                "provider", "requested_model", "reported_model",
-                "requested_model_source", "reported_model_source",
+        with self.supervisor.lock, self.evidence_repository.snapshot_lock():
+            self.supervisor.record_event(
+                "REPORT_GENERATED", target_id=self.mediator.profile.target_id,
+                assessment_state=self.lifecycle_state,
             )
-            if isinstance(identity, dict) and key in identity
-        }
-        events = self.evidence_repository.load_session_events()
-        termination = next(
-            (
-                event["data"].get("reason") or event["data"].get("status")
-                for event in reversed(events)
-                if event["event"] in {"TERMINATED", "EXECUTION_OUTCOME"}
-            ),
-            None,
-        )
-        report_context = build_repository_report_context(
-            self.evidence_repository,
-            target_id=target_id,
-            authorized_scope={
-                "target_id": profile.target_id,
-                "base_url": profile.base_url,
-                "authorized": profile.authorized,
-                "scope_description": profile.scope_description,
-                "allowed_origins": sorted(profile.allowed_origins),
-                "allowed_methods": sorted(profile.allowed_methods),
-                "allowed_hosts": sorted(profile.allowed_hosts),
-                "allowed_ports": sorted(profile.allowed_ports),
-            },
-            policy_config={
-                "version": "1",
-                "policy_mode": gate_config.policy_mode,
-                "target_id": gate_config.target_id,
-                "authorized": gate_config.authorized,
-                "max_payload_length": gate_config.max_payload_length,
-            },
-            provider_model_metadata=provider_metadata,
-            lifecycle=self.lifecycle_state,
-            termination_reason=termination,
-        )
-        evaluations = report_context.pop("evaluations")
-        report = build_verified_findings_report(
-            findings,
-            self.evidence_repository.get_evidence_records(
-                target_id=target_id
-            ),
-            target_id=target_id,
-            coverage_statuses=self.evidence_repository.get_control_coverage_statuses(
-                target_id
-            ),
-            control_evaluations=evaluations,
-            report_context=report_context["context"],
-        )
-        report["assessment_state"] = self.lifecycle_state
-        report["session_accounting"] = (
-            self.evidence_repository.get_session_accounting()
-        )
-        persist_verified_findings_report(report, self.report_out)
-        return report
+            report = build_session_report(
+                self.evidence_repository, self.mediator.profile,
+                self.mediator.gate_pipeline.config,
+                provider_details(self.llm_provider, self.context_budget,
+                                 getattr(self, "provider_diagnostic", None)),
+                self.lifecycle_state,
+                {"steps_completed": self.steps_completed, "max_steps": self.max_turns},
+            )
+            persist_verified_findings_report(report, self.report_out)
+            return report
 
     def run(self) -> Dict[str, Any]:
+        from reasoning.llm_adapter import ProviderFailure
+
+        self.provider_diagnostic = None
+        try:
+            return self._run()
+        except Exception as exc:
+            self.status = "failed"
+            history = self.supervisor.snapshot()["history"]
+            last = history[-1] if history else {}
+            reason = "INTERNAL_ERROR"
+            if isinstance(exc, ProviderOutputError) or last.get("event") == "MODEL_OUTPUT_INVALID":
+                reason = "INVALID_MODEL_OUTPUT"
+            elif isinstance(exc, ProviderFailure) or last.get("stage") == "MODEL_ATTEMPT":
+                reason = "PROVIDER_UNAVAILABLE"
+            if reason != "INTERNAL_ERROR":
+                self.provider_diagnostic = getattr(exc, "code", reason)
+            if last.get("event") != "OPERATIONAL_ERROR":
+                self.supervisor.record_event("OPERATIONAL_ERROR", stage="RUNNER",
+                                             error_type=type(exc).__name__)
+            self.supervisor.record_event(
+                "EXECUTION_OUTCOME", status="failed", lifecycle="FAILED",
+                termination_reason=reason, target_id=self.mediator.profile.target_id,
+                steps_completed=self.steps_completed, max_steps=self.max_turns,
+            )
+            raise
+
+    def _run(self) -> Dict[str, Any]:
         turns = self.turns
         operator_guidance: List[str] = []
         secret_values = self.evidence_repository._secret_values()
@@ -487,6 +442,8 @@ class SupervisedAssessmentRunner:
             )
             available_roles = getattr(auth_vault, "available_roles", ())
 
+            occurrence_id = uuid4().hex
+
             def generate(guidance, *, allow_schema_retry=True):
                 self.supervisor.record_event(
                     "MODEL_ATTEMPT",
@@ -559,6 +516,7 @@ class SupervisedAssessmentRunner:
                         "MODEL_OUTPUT_VALID",
                         turn=turn_number,
                         proposal_id=proposal_result.proposal_id,
+                        occurrence_id=occurrence_id,
                     )
                 else:
                     self.supervisor.record_event(
@@ -653,7 +611,7 @@ class SupervisedAssessmentRunner:
                 decision=proposal.action_type.value,
                 proposal_id=proposal.proposal_id,
             )
-            outcome = self.mediator.process_proposal(proposal)
+            outcome = self.mediator.process_proposal(proposal, occurrence_id=occurrence_id)
             turn = {
                 "turn": turn_number,
                 "proposal_id": proposal.proposal_id,
@@ -669,9 +627,9 @@ class SupervisedAssessmentRunner:
                     turn=turn_number,
                     proposal_id=proposal.proposal_id,
                 )
-                resolved = self._wait_until_resolved(proposal.action_id)
+                resolved = self._wait_until_resolved(outcome["action_id"])
                 turn["supervisor"] = resolved
-                if resolved["state"] == "KILLED":
+                if resolved["state"] in {"KILLED", "INTERRUPTED"}:
                     status = "killed"
                     break
                 feedback = resolved.get("feedback") or {}
@@ -745,14 +703,11 @@ class SupervisedAssessmentRunner:
                 if guidance:
                     operator_guidance.append(guidance)
 
+        if self.supervisor.snapshot()["state"] == "INTERRUPTED":
+            status = "interrupted"
         self.status = status
-        approved_steps = sum(
-            1
-            for turn in turns
-            if (
-                (turn.get("supervisor") or {}).get("feedback") or {}
-            ).get("decision") in {"APPROVED", "EDIT_APPROVED"}
-        )
+        counters = self.evidence_repository.get_session_accounting()
+        approved_steps = counters["human_approvals"] + counters["edited_approvals"]
         approved_summary = (
             f"{approved_steps} approved "
             f"{'step' if approved_steps == 1 else 'steps'}"
@@ -760,8 +715,7 @@ class SupervisedAssessmentRunner:
         completion = f"Assessment ended with {approved_summary} (status: {status})."
         if approved_steps == 0:
             completion += (
-                " No actions were approved or executed; this does not establish "
-                "that the target has no vulnerabilities."
+                " No human approvals were recorded. Check the separate observation count."
             )
             if last_gate_rejection:
                 completion += " Last gate rejection: " + last_gate_rejection + "."
@@ -770,10 +724,17 @@ class SupervisedAssessmentRunner:
             )
         self.supervisor.record_event(
             "EXECUTION_OUTCOME",
-            status=status,
+            status=status, lifecycle=self.lifecycle_state,
+            termination_reason={
+                "max_turns": "BUDGET_EXHAUSTED", "killed": "OPERATOR_STOPPED",
+                "stopped": "OPERATOR_STOPPED", "interrupted": "INTERRUPTED",
+                "provider_complete": "INCOMPLETE_REVIEW", "completed": "COMPLETED_REVIEW",
+                "failed": "POLICY_RESTRICTION" if (self.initial_observation or {}).get("result") == "rejected" else "INTERNAL_ERROR",
+            }.get(status),
+            steps_completed=self.steps_completed, max_steps=self.max_turns,
             target_id=self.mediator.profile.target_id,
         )
-        if status in {"killed", "stopped"}:
+        if status in {"killed", "stopped", "failed", "interrupted"}:
             self.supervisor.record_event(
                 "TERMINATED",
                 status="TERMINATED",

@@ -1055,6 +1055,7 @@ class TestFeatureSecurity:
 
         reloaded = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
         record = reloaded.get_evidence_records(target_id=profile.target_id)[0]
+        assert result["retained_truncated"] is True and result["excerpt_truncated"] is True
         assert record.original_response_length == 5000
         assert record.retained_content_length == 1000
         assert record.displayed_excerpt_length == 500
@@ -2677,6 +2678,51 @@ class TestBrowserSupervisorIntegration:
                 threading.Event().wait(0.01)
             report_html = client.get("/api/v1/supervisor/report?format=html")
             final_snapshot = client.get("/api/v1/supervisor").json()
+            if decision == "approve":
+                initial = report_json.json()
+                assert initial["progress_accounting"] == final_snapshot["runner"]["accounting"]
+                assert initial["event_timeline"]
+                assert initial["assessment_completeness"] == "INCOMPLETE"
+                record = initial["evidence_inventory"]["observations"][0]
+                review = {
+                    "session_id": initial["session_id"],
+                    "revision": initial["progress_accounting"]["revision"],
+                    "control_id": "WSTG-INPV-05",
+                    "status": "OBSERVED", "reason": "Manual review of stored evidence.",
+                    "asset_identity": {"route": record["asset_identity"], "auth_role": record["auth_role"]},
+                    "evidence_ids": [record["evidence_id"]], "decision_ids": [],
+                }
+                base = "/api/v1/supervisor/"
+                detail = client.get(base + "evidence/" + record["evidence_id"],
+                                    params={"session_id": initial["session_id"]})
+                assert detail.status_code == 200 and "excerpt" in detail.json()
+                assert client.post(base + "evaluations", json=dict(review, session_id="foreign")).status_code == 409
+                assert client.post(base + "evaluations", json=review).status_code == 200
+                assert client.post(base + "evaluations", json=review).status_code == 409
+                updated = client.get(base + "report").json()
+                assert updated["finding_count"] == 0
+                catalog = client.get(base + "reports").json()["reports"][0]
+                assert catalog["revision_count"] == 2
+                counts = updated["progress_accounting"]
+                assert counts["evaluated_controls"] == counts["wstg_control_evaluations"] == 1
+                assert counts == catalog["accounting"] == client.get(base.rstrip("/")).json()["runner"]["accounting"]
+                parser = _ReportSectionParser()
+                parser.feed(client.get(base + "report?format=html").text)
+                assert json.loads("".join(parser.values["progress_accounting"])) == counts
+                path = base + "reports/" + catalog["run_id"]
+                assert client.get(path + "?revision=1").json() == initial
+                diff = client.get(path + "?revision=2&compare_to=1").json()
+                assert diff["changes"]["evaluated_wstg_controls"] == 1
+                assert diff["changes"]["persisted_observations"] == 0
+                assert diff["controls"] == [{"control_id": "WSTG-INPV-05",
+                                              "from": "NOT_ASSESSED", "to": "OBSERVED"}]
+                signoff = {"session_id": updated["session_id"], "revision": counts["revision"]}
+                assert client.post(base + "review/complete", json=signoff).status_code == 200
+                final = client.get(base + "report").json()
+                assert final["assessment_completeness"] == "COMPLETE"
+                assert final["termination_reason"] == "COMPLETED_REVIEW"
+                assert final["progress_accounting"]["evaluated_controls"] == 1
+                assert client.get(path + "?revision=2").json() == updated
 
         assert report_json.status_code == 200
         assert report_json.json()["wstg_version"] == "4.2"
@@ -3776,3 +3822,148 @@ def test_report_html_is_escaped_and_semantically_matches_saved_json(tmp_path):
         assert json.loads("".join(parser.values[section])) == saved[section]
     assert "&lt;script&gt;" in html
     assert "<script>alert" not in html
+
+@pytest.mark.parametrize("decision,event", [("approve", "APPROVED"), ("edit_approve", "EDIT_APPROVED")])
+def test_durable_authorization_before_callback_and_one_consumer(tmp_path, decision, event):
+    from concurrent.futures import ThreadPoolExecutor
+
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    calls = []
+
+    def callback(action_id, proposal, name, **kwargs):
+        stored = EvidenceRepository(storage_dir=str(tmp_path)).load_session_events()
+        assert [row["event"] for row in stored][-2:] == ["HUMAN_DECISION_RECEIVED", event]
+        assert stored[-1]["data"]["proposal"] == proposal
+        calls.append(stored[-1]["data"]["approval_id"])
+        return {"result": "success"}
+
+    session = SupervisorSession(decision_callback=callback, evidence_repository=repo)
+    session.checkpoint("same-label", {"version": 1})
+    revision = session.revision
+
+    def decide(_):
+        try:
+            session.decide("same-label", decision, revision, edited_proposal={"version": 2})
+            return True
+        except ValueError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(decide, range(2))) == 1
+    assert len(calls) == 1
+    assert repo.load_session_events()[-1]["data"]["approval_id"] == calls[0]
+
+
+def test_authorization_write_failure_and_uncertain_operation_never_replay(tmp_path):
+    calls = []
+
+    def persist(record):
+        if record["event"] == "APPROVED":
+            raise OSError("storage unavailable")
+
+    session = SupervisorSession(persistence_callback=persist, decision_callback=lambda *a, **k: calls.append(1))
+    session.checkpoint("request", {})
+    with pytest.raises(OSError):
+        session.decide("request", "approve", session.revision)
+    assert not calls and session.state == "INTERRUPTED"
+
+    def interrupted(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("no response")
+
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    session = SupervisorSession(decision_callback=interrupted, evidence_repository=repo)
+    session.checkpoint("request", {})
+    revision = session.revision
+    with pytest.raises(RuntimeError):
+        session.decide("request", "approve", revision)
+    restored = SupervisorSession(decision_callback=interrupted, evidence_repository=repo)
+    assert restored.state == "INTERRUPTED" and not restored.pending
+    assert "OUTCOME_RECONCILED" not in [row["event"] for row in repo.load_session_events()]
+    with pytest.raises(ValueError):
+        restored.decide("request", "approve", revision)
+    assert calls == [1]
+
+
+def test_accounting_repeated_labels_budget_and_restart(tmp_path):
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    session = SupervisorSession(evidence_repository=repo)
+    for i in range(29):
+        if i:
+            session.record_event("MODEL_ATTEMPT")
+            session.record_event("MODEL_OUTPUT_VALID", proposal_id="prop-005")
+        session.record_event("POLICY_APPROVED" if i < 4 else "POLICY_REJECTED",
+                             proposal_id="prop-005", control_id="prop-005",
+                             target_id="a", asset_identity="/page" + str(i % 2))
+        if i < 4:
+            session.checkpoint("prop-005", {})
+            session.decide("prop-005", "approve", session.revision)
+            repo.save_http_observation({
+                "target_id": "a", "action_id": "prop-005", "proposal_id": "prop-005",
+                "evidence_id": repo.next_evidence_id(), "status": "EXECUTED",
+                "endpoint": "/page" + str(i % 2), "http_method": "GET",
+                "observed_http_response": True, "evidence_provenance": "HTTP_RESPONSE",
+                "execution_result": {"response_data": "ok", "response_length": 2, "status_code": 200},
+            })
+    session.record_event("EXECUTION_OUTCOME", status="max_turns", lifecycle="BUDGET_EXHAUSTED",
+                         termination_reason="BUDGET_EXHAUSTED")
+    for _ in range(3):
+        session.record_event("REPORT_GENERATED", assessment_state="BUDGET_EXHAUSTED")
+    restored = EvidenceRepository(storage_dir=str(tmp_path))
+    counts = restored.get_session_accounting()
+    assert counts["model_attempts"] == counts["valid_model_outputs"] == 28
+    assert counts["invalid_outputs"] == counts["evaluated_controls"] == counts["verified_findings"] == 0
+    assert counts["policy_decisions"] == 29 and counts["policy_rejections"] == 25
+    assert counts["human_approvals"] == counts["policy_approvals"] == counts["persisted_observations"] == 4
+    assert counts["distinct_assets"] == counts["distinct_policy_subjects"] == 2
+    events = restored.load_session_events()
+    policies = [row["data"] for row in events if row["event"].startswith("POLICY_")]
+    for field in ("decision_id", "occurrence_id"):
+        assert len({item[field] for item in policies}) == 29
+    assert events[-4]["data"]["status"] == "max_turns"
+    assert restored.restore_supervisor_state()["state"] == "BUDGET_EXHAUSTED"
+    assert restored.load_session_events() == events
+
+
+def test_review_role_conflicts_direct_parents_and_reference_integrity(tmp_path):
+    repo = _repository_with_observation(tmp_path, auth_role="reader")
+    source = repo.load_session_events()[0]["data"]
+    repo.save_http_observation(dict(source, evidence_id="ev-002", auth_role="editor"))
+    decision = repo.append_session_event({
+        "event": "POLICY_APPROVED", "target_id": "target-a", "auth_role": "editor",
+        "asset_identity": "/search", "proposal_id": "untrusted",
+    })["data"]["decision_id"]
+
+    def review(role, control, status, evidence, decisions):
+        return repo.record_control_evaluation(
+            target_id="target-a", asset_identity={"route": "/search", "auth_role": role},
+            control_id=control, status=status, evidence_ids=[evidence], decision_ids=decisions,
+            reviewer_id="operator", reason="Reviewed retained fixture.",
+        )
+
+    parent = "WSTG-INPV-05"
+    review("reader", parent, "OBSERVED", "ev-001", [])
+    with pytest.raises(ValueError):
+        review("reader", parent, "NOT_OBSERVED", "ev-001", [decision])
+    with pytest.raises(ValueError):
+        review("editor", parent, "NOT_OBSERVED", "ev-002", ["untrusted"])
+
+    def parent_row():
+        report = build_verified_findings_report(
+            [], repo.get_evidence_records(), target_id="target-a",
+            control_evaluations=repo.get_control_evaluations(),
+        )
+        assert report["executive_summary"]["evaluated_controls"] == 1
+        assert sum(report["coverage_counts"].values()) == 97
+        assert len(report["coverage_ledger"]) == 107
+        return next(row for row in report["coverage_ledger"] if row["control_id"] == parent)
+
+    assert parent_row()["status"] == "OBSERVED"
+    assert parent_row()["evidence_ids"] == ["ev-001"]
+    review("editor", parent, "NOT_OBSERVED", "ev-002", [decision])
+    review("reader", parent + ".1", "OBSERVED", "ev-001", [])
+    row = parent_row()
+    assert row["conflicting_results"] and row["status"] == "REVIEW_REQUIRED"
+    assert row["evidence_ids"] == ["ev-001", "ev-002"]
+    assert {item["asset_identity"]["auth_role"] for item in row["evaluations"]} == {"reader", "editor"}
+    assert repo.get_session_accounting()["wstg_control_evaluations"] == 3

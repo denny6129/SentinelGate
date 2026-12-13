@@ -7,6 +7,7 @@ before execution.
 
 import hashlib
 import json
+import re
 import secrets
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -27,6 +28,8 @@ class PendingAction:
     action_id: str
     proposal: Dict[str, Any]
     gate_reason: str
+    occurrence_id: str = field(default_factory=lambda: secrets.token_hex(16))
+    policy_decision_id: Optional[str] = None
     proposal_revision: str = ""
     status: str = "AWAITING_APPROVAL"
     created_at: str = field(
@@ -45,6 +48,58 @@ def _proposal_revision(proposal: Dict[str, Any]) -> str:
     return hashlib.sha256(serialized).hexdigest()
 
 
+TERMINATION_REASONS = {
+    "BUDGET_EXHAUSTED": "The step budget was used up. Review remains incomplete.",
+    "OPERATOR_STOPPED": "The operator stopped the session or declined the initial observation.",
+    "INTERRUPTED": "The session ended without a reconciled outcome. No operation was retried.",
+    "PROVIDER_UNAVAILABLE": "The provider could not complete the request.",
+    "INVALID_MODEL_OUTPUT": "The model output failed validation.",
+    "POLICY_RESTRICTION": "Policy prevented further progress.",
+    "INTERNAL_ERROR": "An internal error stopped the session.",
+    "COMPLETED_REVIEW": "The operator completed the review.",
+    "INCOMPLETE_REVIEW": "The planner finished without an explicit review sign-off.",
+}
+
+
+def session_outcome(events, lifecycle=None):
+    """Project terminal state from session events, ignoring individual operations."""
+    reason = None
+    signed_off = None
+    for event in reversed(events):
+        name = event.get("event")
+        if name in {"SESSION_CONTINUED", "SESSION_CREATED", "BUDGET_AMENDED"}:
+            break
+        if name in {"REVIEW_COMPLETED", "REVIEW_REOPENED"} and signed_off is None:
+            signed_off = name == "REVIEW_COMPLETED"
+        if name == "REPORT_GENERATED" and not lifecycle:
+            lifecycle = event.get("assessment_state")
+        if name in {"KILL", "INTERRUPTED"}:
+            lifecycle = "STOPPED" if name == "KILL" else "INTERRUPTED"
+            break
+        if name == "EXECUTION_OUTCOME" and not event.get("action_id"):
+            lifecycle = event.get("lifecycle") or {
+                "max_turns": "BUDGET_EXHAUSTED", "provider_complete": "COMPLETED",
+                "completed": "COMPLETED", "failed": "FAILED", "killed": "STOPPED",
+                "stopped": "STOPPED", "interrupted": "INTERRUPTED",
+            }.get(event.get("status"), lifecycle)
+            reason = event.get("termination_reason")
+            break
+    if lifecycle == "COMPLETED" and signed_off is not None:
+        reason = "COMPLETED_REVIEW" if signed_off else "INCOMPLETE_REVIEW"
+    if reason not in TERMINATION_REASONS:
+        reason = {
+            "STOPPED": "OPERATOR_STOPPED", "INTERRUPTED": "INTERRUPTED",
+            "BUDGET_EXHAUSTED": "BUDGET_EXHAUSTED", "FAILED": "INTERNAL_ERROR",
+            "COMPLETED": "INCOMPLETE_REVIEW",
+        }.get(lifecycle)
+    return {
+        "lifecycle": lifecycle,
+        "termination_reason": reason,
+        "termination_explanation": TERMINATION_REASONS.get(reason, "Review in progress."),
+        "assessment_completeness": "COMPLETE" if reason == "COMPLETED_REVIEW" else "INCOMPLETE",
+    }
+
+
 class SupervisorSession:
     def __init__(self, decision_callback=None, persistence_callback=None, evidence_repository=None) -> None:
         self.lock = RLock()
@@ -54,6 +109,7 @@ class SupervisorSession:
         self.pending: Dict[str, PendingAction] = {}
         self.history: list[dict[str, Any]] = []
         self.feedback: Optional[dict[str, Any]] = None
+        self._authorization = None
         self.decision_callback = decision_callback
         self.persistence_callback = persistence_callback
         if evidence_repository is not None:
@@ -66,6 +122,7 @@ class SupervisorSession:
         if not callable(getattr(repository, "save_supervisor_event", None)):
             raise ValueError("Invalid evidence repository")
         self.persistence_callback = repository.save_supervisor_event
+        self._redact = getattr(repository, "redact", None)
         enable_ledger = getattr(repository, "enable_session_ledger", None)
         if callable(enable_ledger):
             enable_ledger()
@@ -73,6 +130,13 @@ class SupervisorSession:
     def record_event(self, event: str, **fields: Any) -> Dict[str, Any]:
         with self.lock:
             self._record(event, **fields)
+            if event == "EXECUTION_OUTCOME" and not fields.get("action_id") and fields.get("lifecycle"):
+                self.state = fields["lifecycle"]
+                self.pending.clear()
+                self.revision = secrets.token_urlsafe(32)
+                self._changed.notify_all()
+            elif event in {"SESSION_CONTINUED", "BUDGET_AMENDED"}:
+                self.state = "RUNNING"
             return self.snapshot()
 
     def restore_from_events(self, events: list[dict[str, Any]]) -> Dict[str, Any]:
@@ -87,8 +151,6 @@ class SupervisorSession:
                 self.state = "RUNNING"
                 self.revision = secrets.token_urlsafe(32)
                 return self.snapshot()
-            pending_ids: set[str] = set()
-            decided_ids: set[str] = set()
             feedback = None
             history: list[dict[str, Any]] = []
             for event in events:
@@ -100,16 +162,8 @@ class SupervisorSession:
                     "event": name,
                     "time": event.get("timestamp") or event.get("time") or "",
                     **{key: value for key, value in event.items()
-                       if key not in {"event", "status", "timestamp", "time"}},
+                       if key not in {"event", "timestamp", "time"}},
                 })
-                if name in {"AWAITING_APPROVAL", "PROPOSAL_RECEIVED"} and type(action_id) is str:
-                    pending_ids.add(action_id)
-                if name in {
-                    "APPROVED", "EDIT_APPROVED", "REJECTED",
-                    "KILL", "KILLED", "TERMINATED", "INTERRUPTED",
-                } and type(action_id) is str:
-                    decided_ids.add(action_id)
-                    pending_ids.discard(action_id)
                 if name in {"APPROVED", "EDIT_APPROVED", "REJECTED", "PAUSE", "RESUME", "KILL"}:
                     feedback = {
                         "decision": "EDIT_APPROVED" if name == "EDIT_APPROVED" else (
@@ -122,10 +176,14 @@ class SupervisorSession:
             self.pending = {}
             self.history = history
             self.feedback = feedback
-            self.state = "INTERRUPTED"
+            outcome = session_outcome(events)
+            self.state = outcome["lifecycle"] or "INTERRUPTED"
             self.revision = secrets.token_urlsafe(32)
-            self._record("INTERRUPTED",
-                         reason="Recovered session after process restart")
+            if self.state not in {"COMPLETED", "BUDGET_EXHAUSTED", "STOPPED", "FAILED", "INTERRUPTED"}:
+                self.state = "INTERRUPTED"
+            if self.state == "INTERRUPTED" and history and history[-1]["event"] != "INTERRUPTED":
+                self._record("INTERRUPTED", reason="Recovered session after process restart",
+                             termination_reason="INTERRUPTED", lifecycle=self.state)
             return self.snapshot()
 
     def checkpoint(
@@ -133,11 +191,15 @@ class SupervisorSession:
         action_id: str,
         proposal: Dict[str, Any],
         gate_reason: str = "",
+        *, occurrence_id=None, policy_decision_id=None,
     ) -> PendingAction:
         if type(action_id) is not str or not action_id.strip():
             raise ValueError("Invalid action ID")
         if type(proposal) is not dict:
             raise ValueError("Invalid proposal")
+        if any(re.search(r"<\s*/?\s*think\b", str(proposal.get(key, "")), re.I)
+               for key in ("reasoning_note", "rationale")):
+            raise ValueError("Private reasoning is not accepted")
         with self.lock:
             if self.state not in ("RUNNING", "PAUSED"):
                 raise ValueError("Supervisor session is closed")
@@ -149,6 +211,8 @@ class SupervisorSession:
             item = PendingAction(
                 action_id=action_id,
                 proposal=proposal_copy,
+                occurrence_id=occurrence_id or secrets.token_hex(16),
+                policy_decision_id=policy_decision_id,
                 gate_reason=gate_reason,
                 proposal_revision=_proposal_revision(proposal_copy),
             )
@@ -156,7 +220,10 @@ class SupervisorSession:
             self.state = "AWAITING_APPROVAL"
             self.revision = secrets.token_urlsafe(32)
             self._record("AWAITING_APPROVAL", action_id=action_id,
-                         proposal=dict(proposal), reason=gate_reason)
+                         target_id=proposal_copy.get("target_id"),
+                         proposal=proposal_copy, reason=gate_reason,
+                         proposal_revision=item.proposal_revision,
+                         occurrence_id=item.occurrence_id, policy_decision_id=policy_decision_id)
             self._changed.notify_all()
         return item
 
@@ -164,11 +231,13 @@ class SupervisorSession:
         with self.lock:
             return {
                 "state": self.state,
+                **session_outcome(self.history, self.state),
                 "revision": self.revision,
                 "pending": [
                     {
                         "action_id": item.action_id,
                         "proposal": deepcopy(item.proposal),
+                        "occurrence_id": item.occurrence_id,
                         "proposal_revision": item.proposal_revision,
                         "gate_reason": item.gate_reason,
                         "status": item.status,
@@ -241,53 +310,60 @@ class SupervisorSession:
             item = self.pending[action_id]
             if _proposal_revision(item.proposal) != item.proposal_revision:
                 raise ValueError("Pending proposal changed after approval request")
-            if decision == "approve":
-                result = deepcopy(item.proposal)
-                execution_result = None
-                if callable(self.decision_callback):
-                    execution_result = self.decision_callback(
-                        action_id, result, "approve", reason=reason
-                    )
-                item.status = "APPROVED"
-                self.pending.pop(action_id)
-                self.feedback = {"decision": "APPROVED", "reason": reason,
-                                 "action_id": action_id,
-                                 "execution_result": execution_result}
-                self.revision = secrets.token_urlsafe(32)
-                self._record("APPROVED", action_id=action_id,
-                             proposal=result, reason=reason,
-                             execution_result=execution_result,
-                             proposal_revision=item.proposal_revision,
-                             approved_proposal_revision=_proposal_revision(result))
-            elif decision == "edit_approve":
-                if type(edited_proposal) is not dict:
-                    raise ValueError("Edited proposal required")
-                result = deepcopy(edited_proposal)
-                execution_result = None
-                if callable(self.decision_callback):
-                    execution_result = self.decision_callback(
-                        action_id, result, "edit_approve", reason=reason
-                    )
-                item.status = "APPROVED"
-                self.pending.pop(action_id)
-                self.feedback = {"decision": "EDIT_APPROVED", "reason": reason,
-                                 "action_id": action_id,
-                                 "execution_result": execution_result}
-                self.revision = secrets.token_urlsafe(32)
-                self._record("EDIT_APPROVED", action_id=action_id,
-                             proposal=result, reason=reason,
-                             execution_result=execution_result,
-                             proposal_revision=item.proposal_revision,
-                             approved_proposal_revision=_proposal_revision(result))
-            else:
-                result = None
-                item.status = "REJECTED"
-                self.pending.pop(action_id)
-                self.feedback = {"decision": "REJECTED", "reason": reason,
-                                 "action_id": action_id}
-                self.revision = secrets.token_urlsafe(32)
-                self._record("REJECTED", action_id=action_id, reason=reason)
-
+            if type(reason) is not str or len(reason) > 2000:
+                raise ValueError("Invalid human feedback")
+            if decision == "edit_approve" and type(edited_proposal) is not dict:
+                raise ValueError("Edited proposal required")
+            if self._authorization is not None:
+                raise ValueError("Decision already in progress")
+            name = {"approve": "APPROVED", "edit_approve": "EDIT_APPROVED",
+                    "reject": "REJECTED"}[decision]
+            result = None if decision == "reject" else deepcopy(
+                edited_proposal if decision == "edit_approve" else item.proposal
+            )
+            binding = {
+                "action_id": action_id, "occurrence_id": item.occurrence_id,
+                "policy_decision_id": item.policy_decision_id,
+                "approval_id": secrets.token_hex(16),
+                "request_revision_sha256": hashlib.sha256(revision.encode()).hexdigest(),
+                "proposal_revision": item.proposal_revision,
+                "approved_proposal_revision": _proposal_revision(result) if result is not None else None,
+            }
+            feedback = {"decision": name, "reason": reason, "action_id": action_id}
+            durable = callable(self.persistence_callback)
+            try:
+                self._record("HUMAN_DECISION_RECEIVED", decision=name, **binding)
+                self._record(name, reason=reason, proposal=result,
+                             target_id=item.proposal.get("target_id"), **binding)
+                if result is not None:
+                    self._authorization = binding
+                    outcome = None
+                    if callable(self.decision_callback):
+                        outcome = self.decision_callback(
+                            action_id, deepcopy(result), decision, reason=reason
+                        )
+                    feedback["execution_result"] = outcome
+                    self._record("OUTCOME_RECONCILED", decision=name, reason=reason,
+                                 operation_status=(outcome or {}).get("result")
+                                 if isinstance(outcome, dict) else "NO_RESULT",
+                                 evidence_id=outcome.get("evidence_id") if isinstance(outcome, dict) else None,
+                                 **binding)
+                    # Keep callback feedback available to the waiting runner only.
+                    self.history[-1]["execution_result"] = deepcopy(outcome)
+            except Exception:
+                if durable:
+                    self._interrupt()
+                else:
+                    # In-memory decision simulations have no durable side effects.
+                    self.history = [row for row in self.history
+                                    if row.get("approval_id") != binding["approval_id"]]
+                raise
+            finally:
+                self._authorization = None
+            self.feedback = feedback
+            item.status = name
+            self.pending.pop(action_id)
+            self.revision = secrets.token_urlsafe(32)
             self.state = "RUNNING" if not self.pending else "AWAITING_APPROVAL"
             self._changed.notify_all()
             return {
@@ -327,19 +403,44 @@ class SupervisorSession:
             )
             return self.snapshot()
 
+    def _interrupt(self):
+        self.pending.clear()
+        self.state = "INTERRUPTED"
+        self.feedback = None
+        self.revision = secrets.token_urlsafe(32)
+        self._changed.notify_all()
+
+    def authorization_binding(self, action_id, proposal):
+        with self.lock:
+            binding = self._authorization
+            if (not binding or binding["action_id"] != action_id
+                    or binding["approved_proposal_revision"] != _proposal_revision(proposal)):
+                raise ValueError("Missing or stale authorization")
+            return dict(binding)
+
     def _record(self, event: str, **fields: Any) -> None:
         record = {
             "event": event,
             "time": datetime.now(timezone.utc).isoformat(),
             **deepcopy(fields),
         }
-        self.history.append(record)
+        proposal = record.get("proposal")
+        if isinstance(proposal, dict):
+            for key in ("reasoning_note", "rationale"):
+                if re.search(r"<\s*/?\s*think\b", str(proposal.get(key, "")), re.I):
+                    proposal[key] = "Private reasoning omitted."
         if callable(self.persistence_callback):
-            persisted = dict(record)
+            persisted = deepcopy(record)
             persisted["timestamp"] = persisted.pop("time")
             persisted["supervisor_event"] = True
-            persisted["status"] = event
-            self.persistence_callback(persisted)
+            persisted.setdefault("status", event)
+            try:
+                if self.persistence_callback(persisted) is False:
+                    raise OSError("Supervisor event was not persisted")
+            except Exception:
+                self._interrupt()
+                raise
+        self.history.append(record)
 
 
 def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_extra=None):
@@ -348,8 +449,9 @@ def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_ext
     from fastapi.responses import JSONResponse
 
     def no_store(value):
+        redact = getattr(get_session(), "_redact", None)
         return JSONResponse(
-            value,
+            redact(value) if callable(redact) else value,
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
 
@@ -404,9 +506,10 @@ def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_ext
                 edited_proposal=body.get("edited_proposal"),
                 reason=body.get("reason", ""),
             ))
-        except ValueError as exc:
-            raise HTTPException(409, detail={"code": "INVALID_SUPERVISOR_DECISION",
-                                             "reason": str(exc)}) from None
+        except ValueError:
+            raise HTTPException(409, detail={"code": "INVALID_SUPERVISOR_DECISION"}) from None
+        except (OSError, RuntimeError):
+            raise HTTPException(503, detail={"code": "DECISION_INTERRUPTED"}) from None
 
     @app.post("/api/v1/supervisor/resume")
     def resume(request: Request, body: dict = Body(...)):

@@ -1,6 +1,7 @@
 """Persist compact evidence records and audit events for each test session."""
 
 from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -197,6 +198,7 @@ class EvidenceRepository:
         self._ledger_directory: Optional[str] = None
         self._ledger_events: List[Dict[str, Any]] = []
         self._ledger_revision = 0
+        self._ledger_stamp = None
         self._ledger_session_id: Optional[str] = None
         self._session_ledger_enabled = False
         self._integrity_issues: List[str] = []
@@ -208,6 +210,27 @@ class EvidenceRepository:
         # Test runs should have a directory ready even if no request gets executed.
         elif os.getenv("PYTEST_CURRENT_TEST"):
             self._ensure_session_dir()
+
+    @contextmanager
+    def snapshot_lock(self):
+        """Keep all projections of one revision consistent with concurrent writes."""
+        with self._ledger_lock:
+            yield
+
+    def redact(self, value):
+        secrets = sorted(self._secret_values(), key=len, reverse=True)
+
+        def clean(item):
+            if isinstance(item, str):
+                for secret in secrets:
+                    item = item.replace(secret, "[REDACTED]")
+            elif isinstance(item, dict):
+                return {clean(k): clean(v) for k, v in item.items()}
+            elif isinstance(item, list):
+                return [clean(v) for v in item]
+            return item
+
+        return clean(value)
 
     def set_secret_provider(
         self, secret_provider: Optional[Callable[[], tuple[str, ...]]]
@@ -246,18 +269,7 @@ class EvidenceRepository:
                 response_snippet, max_chars=1200, secrets=secrets
             )
 
-        def redact(value: Any) -> Any:
-            if isinstance(value, str):
-                for secret in secrets:
-                    value = value.replace(secret, "[REDACTED]")
-                return value
-            if isinstance(value, dict):
-                return {key: redact(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [redact(item) for item in value]
-            return value
-
-        redacted = redact(serialized)
+        redacted = self.redact(serialized)
         if redacted.get("evidence_provenance") == "HTTP_RESPONSE":
             execution = redacted.get("execution_result")
             if isinstance(execution, dict):
@@ -270,20 +282,18 @@ class EvidenceRepository:
                     ).hexdigest()
                     execution["retained_content_sha256"] = retained_digest
                     redacted["retained_content_sha256"] = retained_digest
-            excerpt = redacted.get("response_snippet")
-            if isinstance(excerpt, str):
-                displayed = len(excerpt)
-                redacted["displayed_excerpt_length"] = displayed
-                original = redacted.get(
-                    "original_response_length",
-                    redacted.get("response_length"),
-                )
-                if type(original) is int and original >= 0:
-                    is_truncated = original > displayed
-                    redacted["truncated"] = is_truncated
-                    if isinstance(execution, dict):
-                        execution["displayed_excerpt_length"] = displayed
-                        execution["truncated"] = is_truncated
+                    excerpt = retained[:500]
+                    original = redacted.get("original_response_length",
+                        execution.get("original_response_length", execution.get("response_length")))
+                    redacted["response_snippet"] = excerpt
+                    if type(original) is int and original >= 0:
+                        for part in (execution, redacted):
+                            part.update(
+                                displayed_excerpt_length=len(excerpt),
+                                retained_truncated=execution.get("retained_truncated", original > len(retained)),
+                                excerpt_truncated=len(retained) > len(excerpt),
+                                truncated=original > len(excerpt),
+                            )
         return redacted
 
     def _build_subfolder_name(self, context_key: str) -> str:
@@ -482,7 +492,7 @@ class EvidenceRepository:
             "original_response_length",
             "retained_content_length",
             "displayed_excerpt_length",
-            "truncated",
+            "truncated", "retained_truncated", "excerpt_truncated",
             "content_sha256",
             "retained_content_sha256",
         ):
@@ -574,7 +584,16 @@ class EvidenceRepository:
             or execution.get("output")
             or json.dumps(execution, ensure_ascii=False)
         )
+        if isinstance(execution.get("response_data"), str):
+            body = execution["response_data"]
         snippet = str(body)[:500]
+        if "excerpt_truncated" in data and (
+            data.get("excerpt_truncated") is not (len(str(body)) > len(snippet))
+            or type(data.get("retained_truncated")) is not bool
+            or displayed_length != len(snippet)
+            or data.get("response_snippet") != snippet
+        ):
+            return None
         if retained_length is None and isinstance(execution.get("response_data"), str):
             retained_length = len(execution["response_data"])
         if displayed_length is None:
@@ -665,10 +684,10 @@ class EvidenceRepository:
 
 
     def next_evidence_id(self) -> str:
-        self._ensure_session_dir()
-        # IDs only need to be unique within the current session folder.
-        self._counter += 1
-        return f"ev-{self._counter:03d}"
+        with self._ledger_lock:
+            self._ensure_session_dir()
+            self._counter += 1
+            return f"ev-{self._counter:03d}"
 
     def save_record(
         self,
@@ -784,6 +803,10 @@ class EvidenceRepository:
             create=True
         )
 
+        if self._session_ledger_enabled:
+            self.append_session_event(serialized)
+            return os.path.join(target_dir, "session-events.jsonl")
+
         timestamp = datetime.now(
             timezone.utc
         ).strftime("%Y%m%d_%H%M%S_%f")
@@ -861,9 +884,7 @@ class EvidenceRepository:
             except FileNotFoundError:
                 pass
 
-        if self._session_ledger_enabled:
-            self.append_session_event(serialized)
-        # A record becomes Gate-citable only after its ledger event is durable.
+        # Legacy per-file sessions register only after publication.
         if candidate is not None:
             self._records[candidate.evidence_id] = candidate
         return filepath
@@ -895,11 +916,22 @@ class EvidenceRepository:
         with self._ledger_lock:
             self._session_ledger_enabled = True
             directory = self._ensure_session_dir(create=True)
-            self._load_session_ledger(directory)
+            if self._ledger_directory != directory:
+                self._load_session_ledger(directory)
+
+    @staticmethod
+    def _log_stamp(path):
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
     def _load_session_ledger(self, directory: str) -> None:
         log_path = os.path.join(directory, "session-events.jsonl")
+        self._session_ledger_enabled = True
         events: List[Dict[str, Any]] = []
+        seen_ids = set()
         revision = 0
         session_id = "session-" + uuid4().hex
         if os.path.lexists(log_path) and os.path.islink(log_path):
@@ -922,6 +954,11 @@ class EvidenceRepository:
                     ):
                         self._integrity_issues.append("INVALID_SESSION_EVENT")
                         continue
+                    event_id = event.get("event_id")
+                    if type(event_id) is not str or not event_id or event_id in seen_ids:
+                        self._integrity_issues.append("INVALID_OR_DUPLICATE_EVENT_ID")
+                        continue
+                    seen_ids.add(event_id)
                     if event.get("session_id") != session_id and events:
                         self._integrity_issues.append("SESSION_IDENTITY_MISMATCH")
                         continue
@@ -981,8 +1018,55 @@ class EvidenceRepository:
         self._ledger_events = events
         self._ledger_revision = revision
         self._ledger_session_id = session_id
-        if events:
-            self._write_session_state()
+        self._ledger_stamp = self._log_stamp(log_path)
+
+    @staticmethod
+    def _decision_index(events):
+        index = {}
+        for event in events:
+            data = event["data"]
+            if event["event"] in {"POLICY_APPROVED", "POLICY_REJECTED", "POLICY_REVALIDATED"}:
+                keys = [event["event_id"], data.get("decision_id")]
+            elif (event["event"] == "FINDING_VERIFIED" and data.get("finding_verified") is True
+                  and data.get("verification_status") == "VERIFIED"
+                  and type(data.get("evidence_ids")) is list
+                  and all(type(value) is str for value in data["evidence_ids"])):
+                keys = [data.get("finding_id")]
+            else:
+                continue
+            for key in keys:
+                if isinstance(key, str) and key:
+                    index[key] = None if key in index and index[key] is not event else event
+        return index
+
+    @staticmethod
+    def _valid_decisions(entry, index, before):
+        asset = entry["asset_identity"]
+        role = asset.get("auth_role") if isinstance(asset, dict) else None
+        route = asset["route"] if isinstance(asset, dict) else asset
+        supported = set()
+        for key in entry["decision_ids"]:
+            event = index.get(key)
+            if not event or event["revision"] >= before:
+                return False
+            data = event["data"]
+            if data.get("target_id") != entry["target_id"]:
+                return False
+            if event["event"] == "FINDING_VERIFIED":
+                if (data.get("wstg_category", entry["control_id"]) != entry["control_id"]
+                        or not set(entry["evidence_ids"])
+                        or not set(entry["evidence_ids"]) <= set(data["evidence_ids"])):
+                    return False
+                supported.add("VERIFIED")
+            else:
+                if data.get("auth_role") != role or data.get("asset_identity", route) != route:
+                    return False
+                if event["event"] == "POLICY_REJECTED" or data.get("decision") == "DENY":
+                    supported.add("BLOCKED_BY_POLICY")
+                else:
+                    supported.add("NOT_OBSERVED")
+        return (entry["status"] not in {"VERIFIED", "BLOCKED_BY_POLICY", "NOT_OBSERVED"}
+                or entry["status"] in supported)
 
     def record_control_evaluation(
         self,
@@ -997,6 +1081,7 @@ class EvidenceRepository:
         rule_version: str = "release-b-1",
         reviewer_id: Optional[str] = None,
         applicability_justification: Optional[str] = None,
+        _finding: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Append a validated, target-scoped WSTG control evaluation."""
         from reporting.assessment_report import (
@@ -1107,45 +1192,6 @@ class EvidenceRepository:
                 }:
                     raise ValueError("Control evaluation crosses asset identity")
 
-            if decision_ids:
-                known_decisions = set()
-                verified_findings = {}
-                for event in self.load_session_events():
-                    data = event["data"]
-                    is_decision = (
-                        event["event"] in {
-                            "POLICY_APPROVED", "POLICY_REJECTED", "APPROVED",
-                            "EDIT_APPROVED", "REJECTED", "FINDING_VERIFIED",
-                        }
-                        or data.get("finding_verified") is True
-                    )
-                    if is_decision:
-                        known_decisions.update(
-                            value for value in (
-                                event.get("event_id"), data.get("decision_id"),
-                                data.get("action_id"), data.get("proposal_id"),
-                                data.get("finding_id"),
-                            ) if isinstance(value, str) and value
-                        )
-                    if (
-                        data.get("finding_verified") is True
-                        and data.get("verification_status") == "VERIFIED"
-                        and isinstance(data.get("finding_id"), str)
-                    ):
-                        verified_findings[data["finding_id"]] = data
-                if any(value not in known_decisions for value in decision_ids):
-                    raise ValueError("Control evaluation references a missing decision")
-                if status == "VERIFIED" and not any(
-                    finding_id in verified_findings
-                    and verified_findings[finding_id].get("target_id") == target_id
-                    and set(verified_findings[finding_id].get("evidence_ids", []))
-                    >= set(evidence_ids)
-                    for finding_id in decision_ids
-                ):
-                    raise ValueError(
-                        "VERIFIED requires a linked, independently recorded finding"
-                    )
-
             entry = {
                 "evaluation_id": "eval-" + uuid4().hex,
                 "session_id": self._ledger_session_id,
@@ -1159,7 +1205,7 @@ class EvidenceRepository:
                 "decision_ids": list(decision_ids),
                 "reason": reason.strip(),
                 "rule_version": rule_version,
-                "reviewer_id": reviewer_id.strip() if reviewer_id else None,
+                "reviewer_id": reviewer_id.strip() if reviewer_id else "UNSPECIFIED",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "revision": (existing[-1]["revision"] + 1) if existing else 1,
                 "applicability_justification": (
@@ -1167,12 +1213,30 @@ class EvidenceRepository:
                     if applicability_justification else None
                 ),
             }
-            self.append_session_event({
+            preceding = []
+            if _finding is not None:
+                from reporting.assessment_report import map_verified_finding
+
+                mapping = map_verified_finding(_finding.get("vuln_class"))
+                if (status != "VERIFIED" or not mapping or mapping[0] != control_id
+                        or _finding.get("target_id") != target_id
+                        or _finding.get("evidence_ids") != evidence_ids
+                        or _finding.get("finding_id") not in decision_ids):
+                    raise ValueError("Invalid finding binding")
+                preceding.append(self._new_event(_finding))
+            if not self._valid_decisions(
+                entry, self._decision_index([*self._ledger_events, *preceding]),
+                self._ledger_revision + len(preceding) + 1,
+            ):
+                if status == "VERIFIED":
+                    raise ValueError("VERIFIED requires a linked, independently recorded finding")
+                raise ValueError("Missing or unrelated deterministic decision")
+            persisted = self.append_session_event({
                 "event": "CONTROL_EVALUATION",
                 "target_id": target_id,
                 "evaluation": entry,
-            })
-            return deepcopy(entry)
+            }, _preceding=preceding)
+            return persisted["data"]["evaluation"]
 
     def get_control_evaluations(
         self,
@@ -1195,28 +1259,12 @@ class EvidenceRepository:
         evidence_by_id = {
             record.evidence_id: record for record in self.get_evidence_records()
         }
-        known_decisions = set()
-        verified_findings = {}
-        for event in session_events:
-            data = event["data"]
-            if event["event"] in {
-                "POLICY_APPROVED", "POLICY_REJECTED", "APPROVED",
-                "EDIT_APPROVED", "REJECTED",
-            }:
-                known_decisions.update(
-                    value for value in (
-                        event["event_id"], data.get("decision_id"),
-                        data.get("action_id"), data.get("proposal_id"),
-                    ) if isinstance(value, str) and value
-                )
-            if (
-                data.get("finding_verified") is True
-                and data.get("verification_status") == "VERIFIED"
-                and isinstance(data.get("finding_id"), str)
-            ):
-                verified_findings[data["finding_id"]] = data
-                known_decisions.add(data["finding_id"])
-
+        index = self._decision_index(session_events)
+        evidence_revisions = {
+            event["data"]["evidence_id"]: event["revision"] for event in session_events
+            if event["data"].get("status") == "EXECUTED"
+            and isinstance(event["data"].get("evidence_id"), str)
+        }
         for event in session_events:
             if event["event"] != "CONTROL_EVALUATION":
                 continue
@@ -1236,7 +1284,7 @@ class EvidenceRepository:
                     or entry.get("wstg_version") != WSTG_VERSION
                     or type(entry.get("target_id")) is not str
                     or not entry["target_id"].strip()
-                    or not entry["target_id"].strip()
+                    or entry["target_id"] != event["data"].get("target_id")
                     or type(entry.get("control_id")) is not str
                     or entry["control_id"] not in WSTG_CONTROLS
                     or type(entry.get("status")) is not str
@@ -1307,6 +1355,7 @@ class EvidenceRepository:
                 all(
                     type(value) is str
                     and value in evidence_by_id
+                    and evidence_revisions.get(value, event["revision"]) < event["revision"]
                     and evidence_by_id[value].target_id == entry["target_id"]
                     and evidence_by_id[value].evidence_provenance in {
                         "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
@@ -1336,28 +1385,11 @@ class EvidenceRepository:
                     )
                     for value in entry["evidence_ids"]
                 )
-                and all(
-                    type(value) is str and value in known_decisions
-                    for value in entry["decision_ids"]
-                )
+                and self._valid_decisions(entry, index, event["revision"])
             )
             if not references_valid:
                 self._integrity_issues.append("INVALID_CONTROL_REFERENCE")
                 continue
-            if entry["status"] == "VERIFIED":
-                verified = [
-                    verified_findings[value]
-                    for value in entry["decision_ids"]
-                    if value in verified_findings
-                ]
-                if not entry.get("reviewer_id") or not any(
-                    item.get("target_id") == entry["target_id"]
-                    and item.get("wstg_category") == entry["control_id"]
-                    and set(item.get("evidence_ids", [])) >= set(entry["evidence_ids"])
-                    for item in verified
-                ):
-                    self._integrity_issues.append("INVALID_VERIFIED_CONTROL")
-                    continue
             if (
                 (entry["status"] == "NOT_ASSESSED"
                  and (entry["evidence_ids"] or entry["decision_ids"]))
@@ -1384,29 +1416,7 @@ class EvidenceRepository:
                     or entry["previous_status"] != (previous["status"] if previous else "NOT_ASSESSED")):
                 self._integrity_issues.append("INVALID_CONTROL_TRANSITION")
                 continue
-            if entry["status"] == "NOT_APPLICABLE" and not entry.get("applicability_justification"):
-                self._integrity_issues.append("INVALID_CONTROL_APPLICABILITY")
-                continue
-            if entry["status"] == "NOT_ASSESSED" and (
-                entry["evidence_ids"] or entry["decision_ids"]
-            ):
-                self._integrity_issues.append("INVALID_CONTROL_EVIDENCE")
-                continue
-            if entry["status"] in {"OBSERVED", "NOT_OBSERVED", "VERIFIED"} and not entry["evidence_ids"]:
-                self._integrity_issues.append("INVALID_CONTROL_EVIDENCE")
-                continue
-            if entry["status"] in {"NOT_OBSERVED", "BLOCKED_BY_POLICY", "VERIFIED"} and not entry["decision_ids"]:
-                self._integrity_issues.append("INVALID_CONTROL_DECISION")
-                continue
             if entry["status"] == "VERIFIED" and not entry.get("reviewer_id"):
-                self._integrity_issues.append("INVALID_CONTROL_REVIEWER")
-                continue
-            if entry["status"] in {"INCONCLUSIVE", "REVIEW_REQUIRED"} and not (
-                entry["evidence_ids"] or entry["decision_ids"]
-            ):
-                self._integrity_issues.append("INVALID_CONTROL_CONTEXT")
-                continue
-            if entry["status"] == "NOT_APPLICABLE" and not entry.get("reviewer_id"):
                 self._integrity_issues.append("INVALID_CONTROL_REVIEWER")
                 continue
             latest[key] = entry
@@ -1421,10 +1431,12 @@ class EvidenceRepository:
 
     def get_control_coverage_statuses(self, target_id: str) -> Dict[str, str]:
         """Return the latest status per WSTG control without inferring absence."""
-        latest = {}
-        for entry in self.get_control_evaluations(target_id=target_id):
-            latest[entry["control_id"]] = entry["status"]
-        return latest
+        from reporting.assessment_report import combine_statuses, latest_reviews
+
+        statuses = {}
+        for entry in latest_reviews(self.get_control_evaluations(target_id=target_id)):
+            statuses.setdefault(entry["control_id"], set()).add(entry["status"])
+        return {key: combine_statuses(values) for key, values in statuses.items()}
 
     def save_application_inventory(
         self,
@@ -1558,9 +1570,42 @@ class EvidenceRepository:
                 entries.append(deepcopy(entry))
         return entries
 
-    def get_evidence_integrity(self) -> Dict[str, Any]:
+    def get_evidence_integrity(self, target_id=None) -> Dict[str, Any]:
         """Summarize local consistency checks, not capture authenticity."""
-        records = self.get_evidence_records()
+        records = self.get_evidence_records(target_id=target_id)
+        if self._ledger_events:
+            self.get_control_evaluations(target_id=target_id)
+            seen = set()
+            approvals = {}
+            decisions = {}
+            for event in self._ledger_events:
+                data = event["data"]
+                name = event["event"]
+                occurrence = data.get("occurrence_id")
+                approval = data.get("approval_id")
+                evidence = data.get("evidence_id")
+                if name in {"POLICY_APPROVED", "POLICY_REVALIDATED"}:
+                    if isinstance(data.get("decision_id"), str):
+                        decisions[data["decision_id"]] = data
+                if name in {"APPROVED", "EDIT_APPROVED"} and isinstance(approval, str):
+                    approvals[approval] = data
+                if name == "EXECUTED" and isinstance(evidence, str) and evidence in self._records:
+                    seen.add(evidence)
+                    if occurrence:
+                        decision = decisions.get(str(data.get("revalidation_id") or data.get("policy_decision_id")))
+                        if (not decision or decision.get("occurrence_id") != occurrence
+                                or decision.get("decision") == "DENY"
+                                or decision.get("auth_role") != data.get("auth_role")
+                                or decision.get("target_id") != data.get("target_id")):
+                            self._integrity_issues.append("INVALID_OBSERVATION_DECISION")
+                    if approval:
+                        authorized = approvals.get(str(approval))
+                        if (not authorized or authorized.get("occurrence_id") != occurrence
+                                or authorized.get("approved_proposal_revision") != data.get("approved_proposal_revision")):
+                            self._integrity_issues.append("INVALID_OBSERVATION_APPROVAL")
+                if (name == "OUTCOME_RECONCILED" and data.get("operation_status") == "success"
+                        and evidence and str(evidence) not in seen):
+                    self._integrity_issues.append("MISSING_OUTCOME_EVIDENCE")
         return {
             "evidence_records": len(records),
             "original_content_hashes_present": sum(
@@ -1579,91 +1624,88 @@ class EvidenceRepository:
             ),
         }
 
-    @staticmethod
-    def _session_accounting(events: List[Dict[str, Any]]) -> Dict[str, Any]:
-        counters = {
-            "model_attempts": 0,
-            "valid_proposals": 0,
-            "invalid_outputs": 0,
-            "policy_approvals": 0,
-            "policy_rejections": 0,
-            "human_approval_requests": 0,
-            "human_approvals": 0,
-            "edited_approvals": 0,
-            "human_rejections": 0,
-            "persisted_observations": 0,
-            "distinct_assets": 0,
-            "evaluated_controls": 0,
-            "verified_findings": 0,
-            "operational_errors": 0,
-        }
-        assets = set()
-        controls = set()
-        observations = set()
-        findings = set()
-        for event in events:
+    def reviewed_findings(self, evaluations, target_id=None):
+        """Only explicit verification records corroborated by a reviewed evaluation."""
+        from reporting.assessment_report import map_verified_finding
+
+        linked = {decision: item for item in evaluations if item["status"] == "VERIFIED"
+                  for decision in item["decision_ids"]}
+        result = []
+        for event in self._ledger_events:
+            if event["event"] != "FINDING_VERIFIED":
+                continue
             data = event["data"]
-            name = event["event"]
-            if name == "MODEL_ATTEMPT":
-                counters["model_attempts"] += 1
-            elif name == "MODEL_OUTPUT_VALID":
-                counters["valid_proposals"] += 1
-            elif name == "MODEL_OUTPUT_INVALID":
-                counters["invalid_outputs"] += 1
-            elif name == "POLICY_APPROVED":
-                counters["policy_approvals"] += 1
-            elif name == "POLICY_REJECTED":
-                counters["policy_rejections"] += 1
-            elif data.get("supervisor_event") is True:
-                if name == "AWAITING_APPROVAL":
-                    counters["human_approval_requests"] += 1
-                elif name == "APPROVED":
-                    counters["human_approvals"] += 1
-                elif name == "EDIT_APPROVED":
-                    counters["edited_approvals"] += 1
-                elif name == "REJECTED":
-                    counters["human_rejections"] += 1
+            if target_id is not None and data.get("target_id") != target_id:
+                continue
+            if type(data.get("finding_id")) is not str:
+                self._integrity_issues.append("INVALID_FINDING_ID")
+                continue
+            item = linked.get(data.get("finding_id"))
+            mapping = map_verified_finding(data.get("vuln_class") or data.get("weakness"))
+            if (not item or not mapping or mapping[0] != item["control_id"]
+                    or data.get("target_id") != item["target_id"]
+                    or data.get("finding_verified") is not True
+                    or data.get("verification_status") != "VERIFIED"
+                    or set(data.get("evidence_ids", [])) != set(item["evidence_ids"])):
+                self._integrity_issues.append("UNRECONCILED_FINDING")
+                continue
+            result.append(deepcopy(data))
+        return result
 
-            if (
-                data.get("status") == "EXECUTED"
-                and data.get("evidence_provenance") in {
-                    "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
-                }
-                and isinstance(data.get("evidence_id"), str)
-            ):
-                observations.add(data["evidence_id"])
-                if isinstance(data.get("endpoint"), str):
-                    assets.add((data.get("target_id"), data["endpoint"]))
-            if name in {"POLICY_APPROVED", "POLICY_REJECTED"}:
-                control = data.get("control_id") or data.get("proposal_id")
-                if isinstance(control, str) and control:
-                    controls.add(control)
-            if (
-                data.get("finding_verified") is True
-                or data.get("verification_status") == "VERIFIED"
-            ):
-                finding_id = data.get("finding_id") or data.get("evidence_id")
-                if isinstance(finding_id, str) and finding_id:
-                    findings.add(finding_id)
-            if name in {
-                "ERROR", "SESSION_ERROR", "OPERATIONAL_ERROR",
-                "REASONING_FAILED", "EXECUTION_FAILED"
-            } or data.get("status") in {
-                "ERROR", "REASONING_FAILED", "EXECUTION_FAILED"
-            }:
-                counters["operational_errors"] += 1
+    def _session_accounting(self, events, target_id=None):
+        from collections import Counter
+        from reporting.assessment_report import coverage_summary
 
-        counters["persisted_observations"] = len(observations)
-        counters["distinct_assets"] = len(assets)
-        counters["evaluated_controls"] = len(controls)
-        counters["verified_findings"] = len(findings)
-        return counters
+        counts = Counter(event["event"] for event in events)
+        human = Counter(event["event"] for event in events
+                        if event["data"].get("supervisor_event") is True)
+        subjects = set()
+        for event in events:
+            if event["event"] not in {"POLICY_APPROVED", "POLICY_REJECTED"}:
+                continue
+            data = event["data"]
+            subject = data.get("asset_identity")
+            if subject:
+                subjects.add(tuple(str(value) for value in (
+                    data.get("target_id"), data.get("http_method"), subject, data.get("auth_role")
+                )))
+        observations = [r for r in self._records.values() if target_id is None or r.target_id == target_id]
+        evaluations = self.get_control_evaluations(target_id=target_id) if counts["CONTROL_EVALUATION"] else []
+        findings = self.reviewed_findings(evaluations, target_id) if counts["FINDING_VERIFIED"] else []
+        return {
+            "model_attempts": counts["MODEL_ATTEMPT"],
+            "valid_proposals": counts["MODEL_OUTPUT_VALID"],
+            "valid_model_outputs": counts["MODEL_OUTPUT_VALID"] + counts["MODEL_OUTPUT_EMPTY"],
+            "invalid_outputs": counts["MODEL_OUTPUT_INVALID"],
+            "policy_decisions": counts["POLICY_APPROVED"] + counts["POLICY_REJECTED"],
+            "policy_approvals": counts["POLICY_APPROVED"],
+            "policy_rejections": counts["POLICY_REJECTED"],
+            "policy_revalidations": counts["POLICY_REVALIDATED"],
+            "distinct_policy_subjects": len(subjects),
+            "human_approval_requests": human["AWAITING_APPROVAL"],
+            "human_approvals": human["APPROVED"],
+            "edited_approvals": human["EDIT_APPROVED"],
+            "human_rejections": human["REJECTED"],
+            "persisted_observations": len(observations),
+            "distinct_assets": len({(r.target_id, r.route_template or r.endpoint)
+                                    for r in observations}),
+            **coverage_summary(evaluations),
+            "verified_findings": len(findings),
+            "operational_errors": sum(counts[name] for name in (
+                "ERROR", "SESSION_ERROR", "OPERATIONAL_ERROR", "REASONING_FAILED", "EXECUTION_FAILED"
+            )),
+        }
 
     def _write_session_state(self) -> None:
         directory = self._ledger_directory
         if directory is None:
             return
+        from sentinelgate.supervisor import session_outcome
+
+        outcome = session_outcome([event["data"] for event in self._ledger_events
+                                   if event["data"].get("supervisor_event")], "RUNNING")
         state = {
+            **outcome,
             "version": 1,
             "session_id": self._ledger_session_id,
             "revision": self._ledger_revision,
@@ -1684,7 +1726,28 @@ class EvidenceRepository:
             os.fsync(stream.fileno())
         os.replace(temporary, destination)
 
-    def append_session_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+    def _new_event(self, event):
+        data = self._sanitize_persisted_evidence(_to_serializable(dict(event)))
+        name = str(data.get("event") or data.get("status") or "SESSION_EVENT")
+        if name in {"POLICY_APPROVED", "POLICY_REJECTED", "POLICY_REVALIDATED"}:
+            data.setdefault("decision_id", uuid4().hex)
+            data.setdefault("occurrence_id", uuid4().hex)
+        for key in ("decision_id", "finding_id"):
+            if data.get(key) and any(
+                existing["data"].get(key) == data[key] for existing in self._ledger_events
+            ):
+                raise ValueError("Duplicate decision identity")
+        return {
+            "session_id": self._ledger_session_id,
+            "revision": self._ledger_revision + 1,
+            "event_id": uuid4().hex,
+            # Keep source observation time inside data. The envelope records ledger order.
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": name,
+            "data": data,
+        }
+
+    def append_session_event(self, event: Dict[str, Any], *, _preceding=()) -> Dict[str, Any]:
         """Append one durable, revisioned event and publish its accounting state."""
         if type(event) is not dict:
             raise ValueError("Invalid session event")
@@ -1693,22 +1756,16 @@ class EvidenceRepository:
             directory = self._ensure_session_dir(create=True)
             if directory != self._ledger_directory:
                 self._load_session_ledger(directory)
-            data = self._sanitize_persisted_evidence(
-                _to_serializable(dict(event))
-            )
-            name = str(data.get("event") or data.get("status") or "SESSION_EVENT")
-            record = {
-                "session_id": self._ledger_session_id,
-                "revision": self._ledger_revision + 1,
-                "event_id": uuid4().hex,
-                "timestamp": data.get("timestamp")
-                or datetime.now(timezone.utc).isoformat(),
-                "event": name,
-                "data": data,
-            }
+            record = self._new_event(event)
+            data = record["data"]
             log_path = os.path.join(directory, "session-events.jsonl")
             if os.path.islink(log_path):
                 raise OSError("Unsafe session event log")
+            if self._log_stamp(log_path) != self._ledger_stamp:
+                raise OSError("Session changed outside this writer")
+            candidate = self._dict_to_evidence_record(data)
+            if candidate is not None and candidate.evidence_id in self._records:
+                raise ValueError("Duplicate evidence record ID")
             records = []
             if (
                 "CORRUPTED_SESSION_EVENT" in self._integrity_issues
@@ -1726,8 +1783,10 @@ class EvidenceRepository:
                     "data": {"integrity_issue": "CORRUPTED_SESSION_EVENT"},
                 }
                 records.append(recovery)
-                record["revision"] += 1
+            records.extend(_preceding)
             records.append(record)
+            for offset, item in enumerate(records, 1):
+                item["revision"] = self._ledger_revision + offset
             combined = [*self._ledger_events, *records]
             descriptor, staged_path = tempfile.mkstemp(
                 prefix=".sentinelgate-events-",
@@ -1746,6 +1805,10 @@ class EvidenceRepository:
                     os.unlink(staged_path)
                 except FileNotFoundError:
                     pass
+            self._ledger_stamp = self._log_stamp(log_path)
+            if candidate is not None:
+                self._records[candidate.evidence_id] = candidate
+                self._counter = max(self._counter, int(candidate.evidence_id[3:]))
             self._ledger_events.extend(records)
             self._ledger_revision = record["revision"]
             self._write_session_state()
@@ -1761,12 +1824,15 @@ class EvidenceRepository:
                 self._load_session_ledger(directory)
             return deepcopy(self._ledger_events)
 
-    def get_session_accounting(self) -> Dict[str, Any]:
-        events = self.load_session_events()
-        return {
-            "revision": self._ledger_revision,
-            **self._session_accounting(events),
-        }
+    def get_session_accounting(self, target_id=None) -> Dict[str, Any]:
+        with self._ledger_lock:
+            self._ensure_session_dir()
+            events = self._ledger_events
+            if target_id is not None:
+                events = [event for event in events
+                          if event["data"].get("target_id") in (None, target_id)]
+            return {"revision": self._ledger_revision,
+                    **self._session_accounting(events, target_id)}
 
     def load_supervisor_events(self) -> List[Dict[str, Any]]:
         events = [
@@ -1786,7 +1852,6 @@ class EvidenceRepository:
         from sentinelgate.supervisor import SupervisorSession
 
         session = SupervisorSession(evidence_repository=self)
-        session.restore_from_events(self.load_supervisor_events())
         return session.snapshot()
 
     def build_context_window(

@@ -1149,6 +1149,8 @@ class HTTPClient:
                 "retained_content_length": len(retained_content),
                 "displayed_excerpt_length": len(displayed_excerpt),
                 "truncated": len(body) > len(displayed_excerpt),
+                "retained_truncated": len(body) > 1000 or len(safe_body) > len(retained_content),
+                "excerpt_truncated": len(retained_content) > len(displayed_excerpt),
                 "content_sha256": hashlib.sha256(raw_content).hexdigest(),
                 "duration_ms": elapsed_ms,
                 "resolved_url": url,
