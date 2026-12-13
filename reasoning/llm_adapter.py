@@ -8,6 +8,7 @@ import math
 import os
 import re
 import time
+from inspect import signature
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, TypeVar
@@ -358,6 +359,7 @@ class ReasoningPromptBuilder:
         context_memory: Optional[Dict[str, Any]] = None,
         operator_guidance: Optional[List[str]] = None,
         budget: Optional[ContextBudget] = None,
+        diagnostics: Optional[Dict[str, bool]] = None,
     ) -> str:
         # The user prompt changes each turn: recent findings, recent mistakes, and the next useful direction.
         profile = profile or resolve_profile()
@@ -383,7 +385,8 @@ class ReasoningPromptBuilder:
         except ValueError:
             max_records = 5
         # Scope first, truncate second: foreign records never enter the prompt.
-        context_evidence = _scoped_evidence(context_evidence, profile)[-max_records:]
+        scoped = _scoped_evidence(context_evidence, profile)
+        context_evidence = scoped[-max_records:]
         base_url = profile.base_url
 
         family_records: Dict[str, List[EvidenceRecord]] = {}
@@ -564,6 +567,13 @@ class ReasoningPromptBuilder:
         if len(prompt) > budget.max_context_chars:
             marker = "\n[TRUNCATED: context exceeds configured character budget]"
             prompt = prompt[:max(0, budget.max_context_chars - len(marker))] + marker
+        if diagnostics is not None:
+            diagnostics["truncated"] = (
+                len(scoped) > max_records
+                or len(rejection_history or []) > 2
+                or len(operator_guidance or []) > 4
+                or "[TRUNCATED" in prompt
+            )
         return prompt
 
 
@@ -1264,12 +1274,26 @@ class ProviderFailure(RuntimeError):
     """A safe, machine-readable provider failure, never a gate verdict."""
 
     def __init__(self, code: str, message: Optional[str] = None):
-        self.code = code
-        self.retryable = code in {
+        # Exception args, repr and structured fields can all reach logs.
+        safe_codes = {
+            "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION", "PROVIDER_RATE_LIMIT",
+            "PROVIDER_UNAVAILABLE", "PROVIDER_AUTH", "PROVIDER_REQUEST_REJECTED",
+            "PROVIDER_UNSUPPORTED_CAPABILITY", "PROVIDER_JSON_GENERATION_FAILED",
+            "PROVIDER_ERROR", "INVALID_PROVIDER_RESPONSE", "EMPTY_MODEL_OUTPUT",
+            "SENSITIVE_PROVIDER_OUTPUT", "INVALID_JSON", "INVALID_MODEL_OUTPUT",
+            "ASSESSMENT_COMPLETE", "MISSING_PROVIDER_CREDENTIAL",
+        }
+        self.code = code if type(code) is str and code in safe_codes else "PROVIDER_ERROR"
+        self.retryable = self.code in {
             "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION",
             "PROVIDER_RATE_LIMIT", "PROVIDER_UNAVAILABLE",
         }
-        super().__init__(message or code)
+        public_message = self.code
+        if self.code == "MISSING_PROVIDER_CREDENTIAL":
+            public_message = "Missing provider credential"
+            if message == "Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq.":
+                public_message = "Missing LLM_API_KEY or OPENAI_API_KEY environment variable for Groq."
+        super().__init__(public_message)
 
 
 class ProviderOutputError(ProviderFailure, ValueError):
@@ -1939,13 +1963,17 @@ class OpenAICompatibleAdapter(ILLMProvider):
             prompt_profile, available_roles=available_roles
         )
         system_prompt += catalog_block
+        diagnostics = {}
         user_prompt = ReasoningPromptBuilder.build_user_prompt(
             context_evidence=context_evidence,
             rejection_history=[v.reason or "" for v in (rejection_history or [])],
             profile=prompt_profile,
             context_memory=context_memory,
             operator_guidance=operator_guidance,
+            diagnostics=diagnostics,
         )
+        # Display telemetry only. Never retain prompt text on the adapter.
+        self.last_prompt_truncated = diagnostics.get("truncated", False)
         proposal, _identity, completion_reason = self._request_proposal(
             [
                 {"role": "system", "content": system_prompt},
@@ -2492,6 +2520,28 @@ class DeterministicMockLLMProvider(ILLMProvider):
             cited_evidence_ids=[],
             reasoning_note="Surface exhausted.",
         )
+
+
+def provider_compatibility_metadata() -> Dict[str, Any]:
+    """Return a detached offline description, without reading settings or credentials."""
+    adapters = (
+        OpenAICompatibleAdapter, OpenAICompatibleLLMAdapter, GroqLLMAdapter,
+        OllamaLLMAdapter, CircuitBreakerLLMDecorator, DeterministicMockLLMProvider,
+    )
+    return {
+        "adapters": {
+            adapter.__name__: {"configuration_fields": list(signature(adapter).parameters)}
+            for adapter in adapters
+        },
+        "context_profiles": {
+            name: ContextBudget.for_profile(name).to_dict()
+            for name in ContextBudget._PROFILES
+        },
+        "connectivity": (
+            "models.list() verifies endpoint connectivity only. "
+            "Model availability, generation and JSON output remain untested."
+        ),
+    }
 
 
 def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile,

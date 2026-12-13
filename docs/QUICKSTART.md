@@ -6,6 +6,21 @@ penetration-testing model, a transparent interception proxy, or a proof that a
 website is vulnerable. A compatible application must explicitly use the gate;
 prevent direct model/tool access to the target outside the trusted boundary.
 
+## Credential lifetime
+
+The supervised page keeps the operator token in memory. It removes the old
+`sg_workspace_token` entry from session storage on load. Language and theme
+preferences still use local storage. Reloading requires signing in again.
+
+Locking clears the page's operator token, API key and role credential fields.
+The server token remains valid. Replacing a supervised session invalidates
+the old role vault. This is a session boundary, with no timer for idle expiry.
+
+Keep secrets out of free text, URLs and report notes. Literal redaction cannot
+guarantee removal of encoded or partial credentials. Check exports before
+sharing them. Browser extensions, clipboard history and terminal output are
+outside the dashboard's storage controls.
+
 ## Install and choose a mode
 
 Use Python 3.11 or newer. From a dedicated environment, install the provided
@@ -36,8 +51,9 @@ From a source checkout, create an environment and start the local dashboard:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python main.py
 ```
 
 The dashboard opens on loopback and prints a private session token. First
@@ -46,12 +62,71 @@ Every Step** to require a separate explicit human approval for each proposed
 action before dispatch. Model output and a gate decision are never substitutes
 for either authorization stage. In this strict mode the initial target GET is
 also queued for explicit approval; once approved, its response is registered
-once as `ev-001` for Turn 1. The recommendation limit is 64 steps per session;
+once as `ev-001` for Turn 1. The initial recommendation limit is 64 steps;
 reaching it is `BUDGET_EXHAUSTED`, not a completed compliance assessment.
 Continue adds eight steps without clearing the revisioned per-session event
 ledger or accounting. A restart does not resume an interrupted run, but
 authoritative observation counts and historical reports remain available in
 the dashboard.
+
+If PowerShell blocks activation, skip that line and replace `python` in the
+last two commands with `.\.venv\Scripts\python.exe`. Use the printed loopback
+URL and the current terminal token. The source requirements include all extras
+for Python 3.11+. The dashboard with provider support uses the `service` and
+`providers` extras. The offline CLI needs neither.
+
+**Test AI Connection** calls `models.list()` for endpoint connectivity only.
+If generation fails after a successful check, confirm the model identifier
+and JSON support. The offline panel lists Python constructor fields without
+values. The dashboard defaults to `compact_local` (6,000 context / 1,500 snippet
+characters). `standard_cloud` allows 24,000 / 6,000. The runner determines
+the effective limits independently of the provider name. A truncation warning
+means some input was shortened or omitted. Review the saved evidence for details.
+
+Review the pending revision before approving. If a revision is stale, refresh
+and review the current proposal. Edited approvals record both revisions.
+`BUDGET_EXHAUSTED`, `PAUSED`, `INTERRUPTED` and `FAILED` indicate incomplete
+sessions. `COMPLETED` describes the run, without certifying coverage.
+
+The five dashboard blocks cover target authorization, AI provider settings,
+governance and session limits, human supervision, and reports and history.
+The default deterministic chain stops at the first rejection. Its five stages
+are `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
+`DuplicateActionSuppressionFilter`, `EvidenceCitationIntegrityFilter` and
+`VulnerabilityStrategyFilter`. A policy approval cannot replace human consent.
+
+### OWASP WSTG v4.2 report statuses
+
+| SentinelGate status | Interpretation |
+| --- | --- |
+| `VERIFIED` | A reviewer confirmed an evidence-linked finding. |
+| `OBSERVED` | Evidence shows the condition without independent confirmation. |
+| `NOT_OBSERVED` | The evaluation found no indication in the evidence reviewed. |
+| `INCONCLUSIVE` | Available evidence cannot resolve the test. |
+| `NOT_APPLICABLE` | The test does not apply to this context. |
+| `NOT_ASSESSED` | No qualifying evaluation is recorded. |
+| `BLOCKED_BY_POLICY` | Policy prevented the evaluation. |
+| `REVIEW_REQUIRED` | A reviewer must resolve the result. |
+
+### Offline fixture and troubleshooting
+
+From the repository root, use the bundled fictional capture. This command
+needs no provider, credentials, Docker or target connection. Choose a fresh
+output path if the file exists.
+
+```powershell
+python -m sentinelgate.cli passive-assessment --profile docs/examples/capture-review/policy.json --observations docs/examples/capture-review/observations.json --out offline-report.json
+```
+
+If Windows denies access to pytest's shared temporary folder, use a unique
+directory for each run.
+
+```powershell
+$base = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+python -m pytest -q -p no:cacheprovider --basetemp=$base
+```
+
+### Local provider setup
 
 For a local OpenAI-compatible `llama.cpp` server, run it separately and bind it
 to loopback:
@@ -162,7 +237,7 @@ Close the service with Ctrl+C and clear the token from the second terminal.
 
 ## Assessment workflow
 
-The top navigation separates four steps: **Website**, **Model**, **Review &
+The separate decision-only workbench has four steps: **Website**, **Model**, **Review &
 start**, and **Reporter**. Choose a saved authorized website or register a
 policy in Website. Choose an operator-configured provider in Model. Review the
 exact selected origin, allowed methods and model, then explicitly confirm one

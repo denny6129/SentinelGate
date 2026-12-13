@@ -1792,6 +1792,7 @@ class EvidenceRepository:
         max_chars: int = 6000,
         max_actions: int = 12,
         supervisor_snapshot: Optional[Dict[str, Any]] = None,
+        diagnostics: Optional[Dict[str, bool]] = None,
     ) -> Dict[str, Any]:
         """Return a bounded, target-scoped summary of actions, feedback, and verified findings."""
         if (type(target_id) is not str or not target_id.strip()
@@ -1941,6 +1942,13 @@ class EvidenceRepository:
             if not largest:
                 break
             largest.pop(0)
+        if diagnostics is not None:
+            diagnostics["memory_truncated"] = (
+                sum(len(window[key]) for key in (
+                    "completed_actions", "pending_supervisor_feedback", "confirmed_findings"
+                )) < len(completed) + len(pending) + len(feedback) + len(findings)
+                or "[TRUNCATED]" in json.dumps(window)
+            )
         return window
 
     def get_all_evidences(self) -> List[Dict[str, Any]]:

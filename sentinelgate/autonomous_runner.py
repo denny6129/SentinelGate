@@ -1,6 +1,7 @@
 """Human-supervised multi-turn assessment orchestration."""
 
 import os
+import re
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -76,6 +77,7 @@ class SupervisedAssessmentRunner:
         self.max_turns = max_turns
         self.report_out = Path(report_out) if report_out is not None else None
         self.context_budget = budget
+        self.context_diagnostics = None
         self.status = "ready"
         self.turns: List[Dict[str, Any]] = []
         self.initial_observation: Optional[Dict[str, Any]] = None
@@ -163,6 +165,12 @@ class SupervisedAssessmentRunner:
         closing = "\n<<<END UNTRUSTED EXTERNAL DATA>>>"
 
         def safe_text(value: str, max_chars: int = 1000) -> str:
+            # Strip private reasoning before the HTML sanitizer discards its delimiters.
+            if re.search(r"<\s*/?\s*think\b", value, re.I):
+                value = re.sub(r"<\s*think\b[^>]*>.*?<\s*/\s*think\s*>", "", value,
+                               flags=re.I | re.S)
+                if re.search(r"<\s*/?\s*think\b", value, re.I):
+                    return "Private reasoning omitted."
             bounded = sanitize_external_observation(
                 value,
                 max_chars=max_chars,
@@ -213,11 +221,19 @@ class SupervisedAssessmentRunner:
             used_chars += cost
         bounded.reverse()
 
+        diagnostics = {
+            "evidence_omitted": len(bounded) < len(records),
+            "snippet_truncated": any(
+                "[TRUNCATED]" in record.response_snippet for record in bounded
+            ),
+        }
         memory = self.evidence_repository.build_context_window(
             profile.target_id,
             max_chars=max(256, self.context_budget.max_context_chars // 3),
             supervisor_snapshot=self.supervisor.snapshot(),
+            diagnostics=diagnostics,
         )
+        self.context_diagnostics = diagnostics
         memory["_sentinelgate_budget"] = self.context_budget.to_dict()
         memory["_sentinelgate_active_target_profile"] = profile
         memory["_sentinelgate_operator_focus"] = self.operator_focus

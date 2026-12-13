@@ -1317,6 +1317,8 @@ def test_supervisor_failure_reason_is_redacted_from_session_snapshot(
                 break
             time.sleep(0.01)
 
+    assert "models.list()" in snapshot["provider_compatibility"]["connectivity"]
+    assert snapshot["runner"]["context"]["profile"] == "compact_local"
     runner_state = snapshot["runner"]
     assert runner_state["failure_reason"] == (
         "Assessment stopped because of RuntimeError."
@@ -1521,3 +1523,121 @@ def test_dependency_files_match_pyproject_extras():
         if line.strip() and not line.lstrip().startswith("#")
     }
     assert requirements == declared
+
+
+def test_vault_replacement_and_redaction():
+    from execution.http_client import SessionAuthVault
+
+    secret = "PRIVATE_ROLE_SENTINEL"
+    first = SessionAuthVault({"user": {"bearer_token": secret}})
+    second = SessionAuthVault()
+    assert secret not in first.redact("token=" + secret)
+    assert secret not in second.secret_values()
+    first.invalidate()
+    first.invalidate()
+    assert not first.secret_values()
+    assert secret not in first.redact(secret)
+    with pytest.raises(RuntimeError, match="expired"):
+        first.request_auth()
+    with pytest.raises(RuntimeError, match="expired"):
+        first.register_role("user")
+    assert second.available_roles
+    with pytest.raises(ValueError) as caught:
+        SessionAuthVault({"user": {secret: secret}})
+    assert secret not in repr(caught.value)
+
+
+def test_dashboard_credential_storage():
+    page = (Path(__file__).resolve().parents[1] /
+            "sentinelgate/assets/supervised.html").read_text(encoding="utf-8")
+    assert "sessionStorage.setItem" not in page
+    assert "sessionStorage.getItem" not in page
+    assert "sessionStorage.removeItem('sg_workspace_token')" in page
+    for line in page.splitlines():
+        if "localStorage.setItem" in line:
+            assert "'sg_theme'" in line or "'sg_lang'" in line
+    logout = page.split("$('logout').onclick=()=>{")[1].split("};\n")[0]
+    for field in ("api-key", "roles-json", "token"):
+        assert f"$('{field}').value=''" in logout
+
+
+def test_private_workspace_responses_are_not_cacheable():
+    app = FastAPI()
+    secret = "PRIVATE_OPERATOR_SENTINEL"
+    mount_workspace_login(app, port=8000, token=secret)
+
+    @app.get("/api/private")
+    def private():
+        return {"ok": True}
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        for value, status in [(secret, 200), ("invalid", 403)]:
+            response = client.get("/api/private", headers={"x-sg-operator-token": value})
+            assert response.status_code == status
+            assert response.headers["cache-control"] == "no-store"
+            assert secret not in response.text
+
+
+def test_dashboard_context_and_private_reasoning(tmp_path, monkeypatch):
+    from dataclasses import make_dataclass
+    from reasoning.llm_adapter import ContextBudget
+    from sentinelgate.supervised_workspace import _dashboard_context
+
+    _, _, repository, supervisor, provider, runner = _make_supervised_runner(
+        tmp_path, monkeypatch, []
+    )
+    assert _dashboard_context(runner, provider)["truncated"] is None
+    runner._context()
+    assert _dashboard_context(runner, provider)["truncated"] is False
+    runner.context_budget = ContextBudget("compact_local", 1000, 150)
+    Record = make_dataclass("Record", ["response_snippet", "endpoint"])
+    monkeypatch.setattr(repository, "get_evidence_records", lambda **kw: [
+        Record("x" * 800, "/") for _ in range(3)
+    ])
+    _, memory = runner._context()
+    assert "diagnostics" not in memory
+    assert runner.context_diagnostics["evidence_omitted"]
+    assert runner.context_diagnostics["snippet_truncated"]
+    assert _dashboard_context(runner, provider) == {
+        "profile": "compact_local", "max_context_chars": 1000,
+        "max_snippet_chars": 150, "truncated": True,
+    }
+    runner._record_activity("<THINK>private text</THINK>Public summary")
+    runner._record_activity("<think>private text")
+    history = supervisor.snapshot()["history"]
+    assert history[-2]["message"].strip() == "Public summary"
+    assert "private text" not in str(history)
+
+
+def test_dashboard_accessibility_and_incomplete_warnings():
+    from html.parser import HTMLParser
+    from sentinelgate.supervised_workspace import _supervisor_session_state
+
+    elements = {}
+
+    class Dashboard(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if "id" in attributes:
+                elements[attributes["id"]] = attributes
+
+    page = (Path(__file__).resolve().parents[1] /
+            "sentinelgate/assets/supervised.html").read_text(encoding="utf-8")
+    Dashboard().feed(page)
+    for name in ("setup", "ai-setup", "governance", "live", "reports"):
+        assert elements[name]["aria-labelledby"] in elements
+    for name in ("history", "session-activity-feed"):
+        assert elements[name]["tabindex"] == "0"
+        assert "aria-label" in elements[name] or elements[name]["aria-labelledby"] in elements
+    assert ".timeline:focus-visible" in page
+    assert elements["report-warning"]["role"] == "status"
+    for prefix in ("session", "provider"):
+        assert prefix + "-context" in elements and prefix + "-decision" in elements
+    warning = page.split("function incompleteWarning(state){")[1].split("}", 1)[0]
+    for status in ("max_turns", "paused", "interrupted", "failed"):
+        assert _supervisor_session_state(status) in warning
+    assert "COMPLETED" not in warning
+    assert "incompleteWarning(report.status)" in page
+    assert "incompleteWarning(displayState)" in page
+    assert "event.approved_proposal_revision" in page
+    assert "operatorText(event.message)" in page

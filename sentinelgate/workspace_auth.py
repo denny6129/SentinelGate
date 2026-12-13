@@ -5,6 +5,7 @@ import json
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 
 
 class WorkspaceAuthentication:
@@ -96,6 +97,14 @@ class WorkspaceAuthentication:
                     await response(scope, receive, send)
                     return
                 receive = downstream_receive
+            if protected:
+                async def send_private(message):
+                    if message["type"] == "http.response.start":
+                        MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                    await send(message)
+
+                await self.app(scope, receive, send_private)
+                return
         await self.app(scope, receive, send)
 
 

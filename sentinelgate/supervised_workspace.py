@@ -26,7 +26,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from sentinelgate.branding import LOGO_SVG
 from contracts.schemas import TargetProfile
-from reasoning.llm_adapter import ILLMProvider, build_configured_provider
+from reasoning.llm_adapter import (
+    ContextBudget, ILLMProvider, build_configured_provider, provider_compatibility_metadata,
+)
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
@@ -109,6 +111,20 @@ def _redacted_failure_reason(exc):
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_name):
         error_name = "unexpected error"
     return f"Assessment stopped because of {error_name}."
+
+
+def _dashboard_context(runner, provider):
+    budget = getattr(runner, "context_budget", None)
+    if not isinstance(budget, ContextBudget):
+        budget = ContextBudget.for_profile("compact_local")
+    diagnostics = getattr(runner, "context_diagnostics", None)
+    truncated = None
+    if isinstance(diagnostics, dict):
+        truncated = (
+            any(diagnostics.values())
+            or getattr(provider, "last_prompt_truncated", False) is True
+        )
+    return {**budget.to_dict(), "truncated": truncated}
 
 
 def _supervisor_session_state(
@@ -595,6 +611,10 @@ class _SupervisedScopeProvider(ILLMProvider):
 
     def __init__(self, provider):
         self._provider = provider
+
+    @property
+    def last_prompt_truncated(self):
+        return getattr(self._provider, "last_prompt_truncated", False) is True
 
     def model_identity(self):
         return self._provider.model_identity()
@@ -1242,6 +1262,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def supervisor_snapshot_extra():
         with supervisor_lock:
             runtime = copy.deepcopy(supervisor_runtime)
+            runtime["context"] = _dashboard_context(
+                supervisor_runner, getattr(supervisor_runner, "llm_provider", None)
+            )
             if supervisor_runner is not None:
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
@@ -1346,6 +1369,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             if isinstance(item, str)
                         )
             return {
+                "provider_compatibility": provider_compatibility_metadata(),
                 "runner": runtime,
                 "runner_status": runtime["status"],
                 "turn_count": runtime["turn_count"],
@@ -2211,6 +2235,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_profile = None
                 supervisor_http_client = None
                 supervisor_provider = None
+                if supervisor_auth_vault is not None:
+                    supervisor_auth_vault.invalidate()
                 supervisor_auth_vault = None
                 supervisor_tool_registry = None
                 supervisor_thread = None
@@ -2266,6 +2292,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     (target_url, provider_config.get("model", ""),
                      provider_config.get("base_url", "")),
                 )
+            if any(
+                reserved and reserved in value
+                for reserved in (broker.token, credential)
+                for value in auth_vault.secret_values()
+            ):
+                raise ValueError("Invalid role credentials")
             if credential and any(
                 credential in value
                 for value in (

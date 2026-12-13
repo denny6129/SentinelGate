@@ -2180,7 +2180,7 @@ class TestLauncherAndUX:
             'data-help="editApproveHelp"', 'data-help="rejectHelp"',
             'data-help="pauseHelp"', 'data-help="resumeHelp"',
             'data-help="stopHelp"', 'data-help="downloadHelp"',
-            'id="show-token"', 'sessionStorage.setItem(\'sg_workspace_token\'',
+            'id="show-token"', 'sessionStorage.removeItem(\'sg_workspace_token\'',
             'data-i18n="doubleCheck"', 'data-i18n="readOnly"',
             'id="registered-target-actions" class="target-note" hidden',
             'id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer"',

@@ -45,9 +45,12 @@ confirm authorization for that exact origin. Choose **Double-Check Every Step**
 to require approval for every proposed action. The dashboard pins the resolved
 address for the run and provides the target-open link after registration. Ollama
 is preselected; set the model name to one installed locally and use **Test AI
-Connection** before starting the review. Cloud-provider options are also available
-for later API testing; credentials are configured by environment-variable name,
-not pasted into the page. Use `--port PORT`, `--no-browser` or `--no-clipboard`
+Connection** before starting the review. The cloud provider form accepts an API key or configured credentials.
+Keep the provider key, role credentials and operator token separate.
+Reloading the dashboard requires signing in again. See the
+[credential lifetime notes](docs/QUICKSTART.md#credential-lifetime).
+
+Use `--port PORT`, `--no-browser` or `--no-clipboard`
 to override desktop defaults. Stop the dashboard with Ctrl+C and stop Compose
 services with `python main.py --stop`.
 
@@ -56,8 +59,8 @@ and spaces target requests by at least 250 ms per origin. Authorization is
 two-stage: first confirm permission for the exact target origin before starting;
 then review and explicitly approve each pending action before it is dispatched.
 Choose **Double-Check Every Step** when every proposed step must wait for human
-approval. The gate and provider cannot authorize an action. The recommendation
-limit is 64 steps per session and does not expand the registered target scope.
+approval. The gate and provider cannot authorize an action. The initial recommendation
+limit is 64 steps and does not expand the registered target scope.
 Its optional Roles & Tools section accepts role credentials as JSON for the
 current process only; validated manifest files in the workspace `tools/`
 directory populate the catalog but do not grant execution permission. Executed
@@ -126,9 +129,32 @@ dependency file:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python main.py
 ```
+
+If PowerShell blocks activation, skip that line and replace `python` in the
+last two commands with `.\.venv\Scripts\python.exe`. Use the printed loopback
+URL and the current terminal token. The source requirements include all extras
+for Python 3.11+. The dashboard with provider support uses the `service` and
+`providers` extras. The offline CLI needs neither.
+
+**Test AI Connection** calls `models.list()` for endpoint connectivity only.
+If generation fails after a successful check, confirm the model identifier
+and JSON support. The offline panel lists Python constructor fields without
+values. The dashboard defaults to `compact_local` (6,000 context / 1,500 snippet
+characters). `standard_cloud` allows 24,000 / 6,000. The runner determines
+the effective limits independently of the provider name. A truncation warning
+means some input was shortened or omitted. Review the saved evidence for details.
+
+Review the pending revision before approving. If a revision is stale, refresh
+and review the current proposal. Edited approvals record both revisions.
+`BUDGET_EXHAUSTED`, `PAUSED`, `INTERRUPTED` and `FAILED` indicate incomplete
+sessions. `COMPLETED` describes the run, without certifying coverage.
+
+See the [WSTG v4.2 status table](docs/QUICKSTART.md#owasp-wstg-v42-report-statuses)
+and [offline capture example and troubleshooting](docs/QUICKSTART.md#offline-fixture-and-troubleshooting).
 
 ## Application architecture
 

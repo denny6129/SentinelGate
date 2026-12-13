@@ -395,10 +395,13 @@ def test_mock_provider_and_prompt_builder(full_evidence_store):
     assert "ev-sqli" in prompt_text
     assert "ev-xss" in prompt_text
 
+    diagnostics = {}
     compact_prompt = ReasoningPromptBuilder.build_user_prompt(
         [replace(full_evidence_store[0], response_snippet="x" * 10000)],
         budget=ContextBudget.for_profile("compact_local"),
+        diagnostics=diagnostics,
     )
+    assert diagnostics == {"truncated": True}
     assert len(compact_prompt) <= 6000
 
 
@@ -9110,3 +9113,40 @@ def test_sg_report_metadata_unknown_declaration(profile):
     assert metadata["declared_weakness"] == "OTHER_DECLARED"
     assert metadata["http_method"] == "OTHER"
     assert "custom-private-weakness" not in str(metadata)
+
+
+def test_provider_exception_does_not_store_private_diagnostics():
+    from reasoning.llm_adapter import ProviderFailure
+
+    secret = "PRIVATE_PROVIDER_SENTINEL"
+    for code in (secret, "PROVIDER_AUTH", "MISSING_PROVIDER_CREDENTIAL"):
+        exc = ProviderFailure(code, secret)
+        assert secret not in repr((str(exc), exc, exc.args, vars(exc)))
+
+
+def test_offline_provider_compatibility_metadata(monkeypatch):
+    from reasoning import llm_adapter as adapters
+
+    monkeypatch.setenv("OPENAI_API_KEY", "never-export-this")
+    metadata = adapters.provider_compatibility_metadata()
+    assert "never-export-this" not in str(metadata)
+    assert "models.list() verifies endpoint connectivity only" in metadata["connectivity"]
+    assert set(metadata["adapters"]) == {
+        "OpenAICompatibleAdapter", "OpenAICompatibleLLMAdapter", "GroqLLMAdapter",
+        "OllamaLLMAdapter", "CircuitBreakerLLMDecorator", "DeterministicMockLLMProvider",
+    }
+    for name, field in (
+        ("OpenAICompatibleAdapter", "max_output_tokens"),
+        ("OpenAICompatibleLLMAdapter", "api_key_env"),
+        ("GroqLLMAdapter", "api_key"),
+        ("OllamaLLMAdapter", "base_url"),
+        ("CircuitBreakerLLMDecorator", "failure_threshold"),
+        ("DeterministicMockLLMProvider", "scripted_proposals"),
+    ):
+        assert field in metadata["adapters"][name]["configuration_fields"]
+    assert metadata["context_profiles"] == {
+        name: {"profile": name, "max_context_chars": total, "max_snippet_chars": snippet}
+        for name, total, snippet in (("compact_local", 6000, 1500), ("standard_cloud", 24000, 6000))
+    }
+    metadata["context_profiles"].clear()
+    assert len(adapters.provider_compatibility_metadata()["context_profiles"]) == 2

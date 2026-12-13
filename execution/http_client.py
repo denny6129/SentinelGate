@@ -466,6 +466,7 @@ class SessionAuthVault:
     ) -> None:
         if roles is not None and type(roles) is not dict:
             raise ValueError("Authentication roles must be a mapping")
+        self._expired = False
         empty_role = self._normalize_role({})
         self._roles: Dict[str, Dict[str, Any]] = {
             "anonymous": empty_role,
@@ -476,6 +477,9 @@ class SessionAuthVault:
             if name == "anonymous":
                 self._roles[name] = self._normalize_role(config)
             else:
+                if type(config) is not dict or "role_name" in config:
+                    raise ValueError("Invalid role configuration")
+                self._normalize_role(config)
                 self.register_role(name, **config)
         self._active_role = "anonymous"
         self.set_role(active_role)
@@ -538,6 +542,16 @@ class SessionAuthVault:
             "csrf_cookie_names": tuple(csrf_cookie_names),
         }
 
+    def invalidate(self) -> None:
+        """End this vault's lifetime, including for outstanding references."""
+        self._expired = True
+        self._roles.clear()
+        self._active_role = "anonymous"
+
+    def _require_active(self) -> None:
+        if self._expired:
+            raise RuntimeError("Credential vault expired")
+
     def register_role(
         self,
         role_name: str,
@@ -550,6 +564,7 @@ class SessionAuthVault:
         csrf_header_name: str = "X-CSRF-Token",
         csrf_cookie_names: Optional[tuple] = None,
     ) -> None:
+        self._require_active()
         if type(role_name) is not str or self._ROLE_PATTERN.fullmatch(role_name) is None:
             raise ValueError("Invalid authentication role name")
         config: Dict[str, Any] = {
@@ -569,11 +584,13 @@ class SessionAuthVault:
         return self._active_role
 
     def set_role(self, role_name: str) -> None:
+        self._require_active()
         if type(role_name) is not str or role_name not in self._roles:
             raise ValueError("Unknown authentication role")
         self._active_role = role_name
 
     def request_auth(self) -> tuple[Dict[str, str], Dict[str, str]]:
+        self._require_active()
         role = self._roles[self._active_role]
         headers = dict(role["headers"])
         token = role["bearer_token"] or role["jwt_token"]
@@ -584,6 +601,7 @@ class SessionAuthVault:
         return headers, dict(role["cookies"])
 
     def refresh(self, response: Any) -> None:
+        self._require_active()
         role = self._roles[self._active_role]
         response_headers = getattr(response, "headers", {}) or {}
         csrf_token = ""
@@ -693,6 +711,8 @@ class SessionAuthVault:
     def redact(self, value: str) -> str:
         if not isinstance(value, str):
             return value
+        if self._expired:
+            return "[REDACTED]"
         for secret in self.secret_values():
             value = value.replace(secret, "[REDACTED]")
         return value
