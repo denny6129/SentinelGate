@@ -6,23 +6,31 @@
   <meta name="color-scheme" content="dark light">
   <title>SentinelGate · Unlock Workspace</title>
   <style>
-    :root{font:16px/1.5 system-ui,sans-serif}
+    :root{
+      font:16px/1.5 system-ui,sans-serif;
+      --good:var(--sem-success);--warn:var(--sem-warning);--danger:var(--sem-danger);
+      --ai:var(--sem-info);--muted:var(--sem-neutral)
+    }
     :root[data-theme="dark"]{
-      color-scheme:dark;--page:#101820;--surface:#18252f;--surface-raised:#21323e;
-      --text:#edf5f7;--muted:#b3c3ca;--line:#40535e;--brand:#70ddd2;
-      --brand-ink:#092b31;--start:#35c98a;--start-ink:#062d20;
-      --ai:#62b7ff;--ai-ink:#082943;--warn:#ffc45e;--warn-ink:#3a2a05;
-      --danger:#ff777d;--danger-ink:#3b1014;--export:#a99cff;--export-ink:#251d4b;
-      --good:#8de2b6;--warn-bg:#493b1e;--good-bg:#183c30;
-      --input:#101a21;--shadow:#0007
+      color-scheme:dark;--page:#0d1521;--surface:#152131;--surface-raised:#1f3044;
+      --text:#f2f7ff;--line:#374c65;--control-line:#7189a2;--brand:#72e4db;
+      --sem-success:#62e1ac;--sem-warning:#ffce70;--sem-danger:#ff929e;
+      --sem-info:#7dceff;--sem-neutral:#b6c6d9;
+      --brand-ink:#092b31;--start:var(--sem-success);--start-ink:#062d20;
+      --ai-ink:#082943;--warn-ink:#3a2a05;--danger-ink:#3b1014;
+      --export:#bfb5ff;--export-ink:#251d4b;
+      --warn-bg:#49381e;--good-bg:#153a32;--danger-bg:#40212e;
+      --input:#0e1928;--shadow:#0004
     }
     :root[data-theme="light"]{
-      color-scheme:light;--page:#f3f7f8;--surface:#fff;--surface-raised:#edf4f5;
-      --text:#142d3b;--muted:#526a76;--line:#c8d8dc;--brand:#12627b;
-      --brand-ink:#fff;--start:#087a50;--start-ink:#fff;
-      --ai:#075db5;--ai-ink:#fff;--warn:#8a5700;--warn-ink:#fff;
-      --danger:#a9333c;--danger-ink:#fff;--export:#5145a6;--export-ink:#fff;
-      --good:#145c44;--warn-bg:#fff0c8;--good-bg:#e1f4eb;
+      color-scheme:light;--page:#f3f6fb;--surface:#fff;--surface-raised:#edf3fa;
+      --text:#152a42;--line:#c9d6e5;--control-line:#72849a;--brand:#066963;
+      --sem-success:#046544;--sem-warning:#804c00;--sem-danger:#ac1d38;
+      --sem-info:#0d54b1;--sem-neutral:#485e76;
+      --brand-ink:#fff;--start:var(--sem-success);--start-ink:#fff;
+      --ai-ink:#fff;--warn-ink:#fff;--danger-ink:#fff;
+      --export:#5145a6;--export-ink:#fff;
+      --warn-bg:#fff1cd;--good-bg:#def6eb;--danger-bg:#fff0f2;
       --input:#fff;--shadow:#153d4c12
     }
     *{box-sizing:border-box}
@@ -32,7 +40,7 @@
     header{position:sticky;top:0;z-index:2;background:color-mix(in srgb,var(--page) 94%,transparent);backdrop-filter:blur(8px);padding:.5rem 0 1rem}
     .topbar,.statusbar,.actions,.chips,.heading-row,.brand,.header-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem}
     .topbar{justify-content:space-between}.brand{gap:.65rem}.brand-name{font-size:1.35rem;font-weight:800}
-    .sg-brand-mark{color:var(--brand);flex:none}.header-actions{justify-content:flex-end}
+    .sg-brand-mark{color:var(--brand);flex:none}.header-actions{position:relative;justify-content:flex-end}
     .progress-nav{flex:1;min-width:min(100%,32rem);margin:0 1rem}
     .progress-list{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.3rem;list-style:none;padding:0;margin:0}
     .progress-item{display:flex;align-items:center;gap:.35rem;color:var(--muted);font-size:.76rem;font-weight:750}
@@ -76,7 +84,8 @@
     .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}
     label{display:block;font-weight:700;margin:.85rem 0 .25rem}
     input,select,textarea,button{font:inherit}
-    input[type=text],input[type=url],input[type=password],select,textarea{width:100%;padding:.7rem .8rem;border:1px solid var(--line);border-radius:.5rem;background:var(--input);color:var(--text)}
+    input[type=text],input[type=url],input[type=password],select,textarea{width:100%;padding:.7rem .8rem;border:1px solid var(--control-line);border-radius:.5rem;background:var(--input);color:var(--text)}
+    ::placeholder{color:var(--sem-neutral);opacity:1}
     input[type=range]{width:100%;accent-color:var(--brand)}textarea{min-height:5rem}
     button{border:1px solid transparent;border-radius:.55rem;background:var(--brand);color:var(--brand-ink);padding:.65rem .95rem;font-weight:750;cursor:pointer}
     button.secondary{background:var(--surface-raised);color:var(--text);border-color:var(--line)}
@@ -101,7 +110,7 @@
     .badge.low{background:var(--good-bg);color:var(--good)}.target-note{padding:.75rem;background:var(--surface-raised);border-radius:.6rem}
     .pending{border:1px solid var(--line);border-left:3px solid var(--warn);border-top:3px solid var(--warn)}
     .pending>.heading-row{margin:-.35rem -.55rem .65rem;padding:.35rem .55rem;border-radius:.45rem;background:color-mix(in srgb,var(--warn) 12%,var(--surface))}
-    .mandatory-review{border-left:3px solid var(--warn);padding:.55rem .75rem;background:var(--warn-bg);color:var(--warn-ink);font-weight:750}
+    .mandatory-review{border-left:3px solid var(--warn);padding:.55rem .75rem;background:var(--warn-bg);color:var(--warn);font-weight:750}
     .historical-report{display:flex;align-items:center;justify-content:space-between;gap:.65rem;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:.6rem 0}
     .historical-report-actions{display:flex;gap:.4rem;flex-wrap:wrap}
     .historical-report-actions button{padding:.4rem .65rem}
@@ -111,19 +120,35 @@
     #session-activity-feed,#history{max-height:280px;overflow-y:auto;overscroll-behavior:contain}
     .timeline li strong{display:block}.summary{display:flex;gap:.8rem;flex-wrap:wrap}.metric{background:var(--surface-raised);border-radius:.6rem;padding:.65rem .9rem}
     .small{font-size:.9rem}[hidden]{display:none!important}
-    .login-view{max-width:34rem;margin:clamp(2rem,10vh,7rem) auto 2rem;text-align:center;padding:clamp(1.3rem,5vw,2.4rem)}
-    .login-logo{width:4rem;height:4rem;margin:0 auto .5rem}.login-view h1{font-size:1.65rem}
-    .login-view label{text-align:left}.login-form{display:grid;gap:.75rem;text-align:left}.token-row{display:flex;gap:.5rem}
+    body:has(#workspace[hidden]) .progress-nav{display:none}
+    .login-view{max-width:33rem;margin:clamp(1rem,9vh,6rem) auto 2rem;padding:clamp(1.1rem,5vw,2.25rem);box-shadow:0 18px 56px var(--shadow)}
+    .login-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:1.25rem}
+    .login-logo{display:grid;place-items:center;width:3.5rem;height:3.5rem;border-radius:1rem;background:var(--surface-raised)}
+    .login-logo svg{width:2.5rem;height:2.5rem}
+    .login-locked{display:inline-flex;align-items:center;gap:.4rem;font-size:.875rem;font-weight:700;color:var(--sem-neutral)}
+    .login-view h1{font-size:clamp(1.5rem,5vw,2rem);letter-spacing:-.03em}
+    .login-form{display:grid;grid-template-columns:minmax(0,1fr);gap:.6rem;margin-top:1.5rem}
+    .login-form label{margin:0}.token-row{display:flex;gap:.5rem}
     .token-row input{min-width:0}.token-row button{flex:none}.login-submit{width:100%;margin-top:.25rem}
+    #token[aria-invalid=true]{border:2px solid var(--sem-danger)}
+    #login-status{font-size:.94rem;font-weight:500;color:var(--sem-neutral);margin:0}
+    #login-status[data-tone=info]{color:var(--sem-info)}
+    .login-alert{background:var(--danger-bg);border:1px solid var(--sem-danger);border-inline-start-width:4px;padding:.9rem 1rem;border-radius:.65rem;overflow-wrap:anywhere}
+    .login-alert strong,.login-alert summary{color:var(--sem-danger)}
+    .login-alert .badge{background:var(--sem-danger);color:var(--danger-ink);font-size:.8rem}
+    .login-alert summary{font-weight:650;cursor:pointer}
+    .login-alert code{display:block;margin-top:.4rem;font-size:.9rem}
+    .login-privacy{border-top:1px solid var(--line);padding-top:1rem;margin:1.25rem 0 0;font-size:.9rem}
     .action-help{display:inline-flex;align-items:center;gap:.35rem}
     .help-wrap{position:relative;display:inline-flex;align-items:center}
-    .help-button{width:1.2rem;height:1.2rem;min-width:1.2rem;min-height:1.2rem;flex:none;padding:0;border:1px solid color-mix(in srgb,var(--muted) 55%,transparent);border-radius:50%;background:transparent;color:var(--muted);font-size:.7rem;font-weight:600;line-height:1}
+    .help-button{width:1.6rem;height:1.6rem;min-width:24px;min-height:24px;flex:none;padding:0;border:1px solid var(--control-line);border-radius:50%;background:transparent;color:var(--muted);font-size:.75rem;font-weight:650;line-height:1}
     .help-button:hover,.help-button:focus-visible{border-color:var(--ai);background:color-mix(in srgb,var(--ai) 12%,transparent);color:var(--ai);outline-color:var(--ai)}
     .tooltip{visibility:hidden;opacity:0;position:absolute;z-index:30;left:50%;bottom:calc(100% + .55rem);transform:translateX(-50%);width:max-content;max-width:15.5rem;padding:.4rem .6rem;border:1px solid var(--line);border-radius:.45rem;background:var(--surface-raised);color:var(--text);box-shadow:0 5px 18px var(--shadow);font-size:.78rem;line-height:1.35;font-weight:400;text-align:left;overflow-wrap:anywhere;transition:opacity .12s}
     .help-wrap:hover .tooltip,.help-button:focus-visible+.tooltip,.help-wrap[data-open="true"] .tooltip{visibility:visible;opacity:1}
     .help-wrap[data-dismissed="true"] .tooltip{visibility:hidden;opacity:0}
     .help-wrap[data-open="true"] .tooltip{pointer-events:auto}
-    .header-actions .tooltip{left:auto;right:0;transform:none}
+    .header-actions .help-wrap{position:static}
+    .header-actions .tooltip{inset:calc(100% + .5rem) 0 auto auto;transform:none;max-width:min(100%,16rem)}
     .compact-details{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
     .compact-details summary{cursor:pointer;font-weight:750}
     .compact-details textarea{min-height:6rem}
@@ -140,6 +165,15 @@
     .target-link:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
     @media(max-width:700px){.progress-nav{order:3;flex-basis:100%;margin:.5rem 0 0}.progress-item{justify-content:center;flex-direction:column;text-align:center;font-size:.66rem}.progress-item .progress-label{max-width:4.5rem}}
     @media(max-width:600px){body{padding:.65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:auto;right:0;transform:none;max-width:calc(100vw - 1.5rem)}}
+    @media(max-height:520px){header{position:static}}
+    @media(max-width:600px){
+      .login-view{margin-top:1rem}.login-view .tooltip{max-width:min(14rem,65vw)}
+      .login-form .token-row{flex-wrap:wrap}
+      .login-form .token-row input{flex:1 1 8rem}
+      .login-form .heading-row .tooltip{left:0;right:auto}
+      .login-form .heading-row .help-wrap{order:-1}
+      .token-row .secondary{padding-inline:.5rem}
+    }
     @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
   </style>
 </head>
@@ -171,24 +205,45 @@
   </header>
 
   <section id="login-view" class="card login-view" aria-labelledby="login-title">
-    <div class="login-logo">__SG_LOGO__</div>
-    <h1 id="login-title" data-i18n="loginTitle">SentinelGate — Unlock Workspace</h1>
-    <p class="muted" data-i18n="loginDescription">Enter your local session token to open this workspace. The token stays in this browser session and is never sent to the target website.</p>
+    <div class="login-heading">
+      <div class="login-logo" aria-hidden="true">__SG_LOGO__</div>
+      <span class="login-locked">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/>
+        </svg>
+        <span data-i18n="locked">Locked</span>
+      </span>
+    </div>
+    <h1 id="login-title" data-i18n="loginTitle">Unlock workspace</h1>
+    <p class="muted" data-i18n="loginDescription">Enter the session token printed in the terminal when SentinelGate started.</p>
     <form id="login" class="login-form">
-      <label for="token"><span data-i18n="tokenLabel">Workspace session token</span>
+      <div class="heading-row">
+        <label for="token"><span data-i18n="tokenLabel">Workspace session token</span></label>
         <span class="help-wrap"><button class="help-button" type="button" data-help="loginHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="loginHelp"></span></span>
-      </label>
+      </div>
       <div class="token-row">
-        <input id="token" type="password" autocomplete="off" required data-i18n-placeholder="tokenPlaceholder" placeholder="Paste your session token">
-        <span class="action-help"><button id="show-token" class="secondary" type="button" data-i18n="show">Show</button>
+        <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required aria-describedby="login-status" data-i18n-placeholder="tokenPlaceholder" placeholder="Paste your session token">
+        <span class="action-help"><button id="show-token" class="secondary" type="button" aria-controls="token" data-i18n="show">Show</button>
           <span class="help-wrap"><button class="help-button" type="button" data-help="showTokenHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="showTokenHelp"></span></span>
         </span>
       </div>
-      <span class="action-help login-submit-wrap"><button class="login-submit" type="submit" data-i18n="unlock">Unlock Workspace / Log In</button>
+      <p id="login-status" class="status" role="status" aria-live="polite" data-i18n="loginPrompt">The token may already be on your clipboard.</p>
+      <div id="login-alert" class="login-alert" role="alert" aria-atomic="true" hidden>
+        <div class="heading-row">
+          <span class="badge" data-i18n="loginError">Error</span>
+          <strong id="login-error-title"></strong>
+        </div>
+        <p id="login-error-fix"></p>
+        <details id="login-diagnostics">
+          <summary data-i18n="loginDetails">Technical details</summary>
+          <code id="login-error-code"></code>
+        </details>
+      </div>
+      <span class="action-help login-submit-wrap"><button class="login-submit" type="submit" data-i18n="unlock">Unlock workspace</button>
         <span class="help-wrap"><button class="help-button" type="button" data-help="loginActionHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="loginActionHelp"></span></span>
       </span>
     </form>
-    <p id="login-status" class="status" role="status" aria-live="polite" data-i18n="loginPrompt">Your session token is printed in the terminal or copied to your clipboard on startup.</p>
+    <p class="muted login-privacy" data-i18n="loginPrivacy">This page keeps the token in memory only. Lock the workspace before leaving your device.</p>
   </section>
 
   <main id="workspace" hidden>
@@ -542,13 +597,19 @@ const I18N={
     themeLight:'Light theme',themeDark:'Dark theme',    languageHelp:'Switch the dashboard language between English and Italian. Your choice is saved on this device.',
     changeLanguage:'Change language',sessionStatus:'Session status',providerType:'AI provider type',
     themeHelp:'Switch between a bright and a dim color scheme. Your choice is saved on this device.',logout:'Lock / Log Out',logoutHelp:'Lock the dashboard now. This clears credentials from the page and returns to sign-in.',
-    tagline:'A careful, human-led review of one registered page at a time.',loginTitle:'SentinelGate — Unlock Workspace',
-    loginDescription:'Enter your local session token to open this workspace. The token stays in this browser session and is never sent to the target website.',
+    tagline:'A careful, human-led review of one registered page at a time.',loginTitle:'Unlock workspace',locked:'Locked',
+    loginDescription:'Enter the session token printed in the terminal when SentinelGate started.',
+    loginPrivacy:'This page keeps the token in memory only. Lock the workspace before leaving your device.',
+    loginError:'Error',loginDetails:'Technical details',
+    loginMissingTitle:'Session token required',loginMissing:'Paste the token from the terminal into the field above.',
+    loginInvalidTitle:'Token not recognized',loginFailedTitle:'Workspace unavailable',
+    loginDeniedTitle:'Sign-in blocked',loginDenied:'This page could not verify the local sign-in request. Open the address printed by SentinelGate and try again.',
     tokenLabel:'Workspace session token',tokenPlaceholder:'Paste your session token',helpAria:'Show help',loginHelp:'Find the session token printed in the terminal when SentinelGate starts, or copied to your clipboard on startup.',
     show:'Show',hide:'Hide',showTokenHelp:'Show or hide the token characters while you enter them.',
-    unlock:'Unlock Workspace / Log In',loginActionHelp:'Check your token and open the workspace. A wrong token leaves this screen locked.',
-    loginPrompt:'Your session token is printed in the terminal or copied to your clipboard on startup.',loginChecking:'Checking your session token…',
-    loginInvalid:'That token is not valid. Use the session token printed in the terminal or copied on startup.',loginFailed:'Could not unlock the workspace. Check the local service and try again.',
+    unlock:'Unlock workspace',loginActionHelp:'Check your token and open the workspace. A wrong token leaves this screen locked.',
+    loginPrompt:'The token may already be on your clipboard.',loginChecking:'Checking your session token…',
+    loginInvalid:'The token did not match this session. Copy the full token from the current terminal and try again.',
+    loginFailed:'The local service did not finish opening the workspace. Check that SentinelGate is running and try again.',
     gateActive:'Gate Active · strict scope checks',brainNotChecked:'AI Brain Status · not checked',brainChecking:'AI Brain Status · checking…',
     brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
     testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
@@ -732,14 +793,19 @@ const I18N={
     changeLanguage:'Cambia lingua',sessionStatus:'Stato della sessione',providerType:'Tipo di provider AI',
     logoutHelp:'Blocca subito la dashboard. Rimuove le credenziali dalla pagina e torna alla schermata di accesso.',
     tagline:'Una revisione prudente, guidata da una persona, di una pagina registrata alla volta.',
-    loginTitle:'SentinelGate — Sblocca workspace',
-    loginDescription:'Inserisci il token della sessione locale per aprire questo workspace. Il token resta in questa sessione del browser e non viene inviato al sito da esaminare.',
+    loginTitle:'Sblocca workspace',locked:'Bloccato',
+    loginDescription:'Inserisci il token di sessione mostrato nel terminale all’avvio di SentinelGate.',
+    loginPrivacy:'Questa pagina conserva il token solo in memoria. Blocca il workspace prima di allontanarti dal dispositivo.',
+    loginError:'Errore',loginDetails:'Dettagli tecnici',
+    loginMissingTitle:'Token di sessione obbligatorio',loginMissing:'Incolla il token del terminale nel campo qui sopra.',
+    loginInvalidTitle:'Token non riconosciuto',loginFailedTitle:'Workspace non disponibile',
+    loginDeniedTitle:'Accesso bloccato',loginDenied:'Impossibile verificare la richiesta di accesso locale. Apri l’indirizzo indicato da SentinelGate e riprova.',
     tokenLabel:'Token della sessione workspace',tokenPlaceholder:'Incolla il token della sessione',helpAria:'Mostra aiuto',
     loginHelp:'Trovi il token della sessione nel terminale all’avvio di SentinelGate oppure copiato negli appunti all’avvio.',
     show:'Mostra',hide:'Nascondi',showTokenHelp:'Mostra o nascondi i caratteri del token mentre lo inserisci.',
-    unlock:'Sblocca workspace / Accedi',
+    unlock:'Sblocca workspace',
     loginActionHelp:'Verifica il token e apre il workspace. Con un token errato questa schermata resta bloccata.',
-    loginPrompt:'Il token della sessione è stampato nel terminale o copiato negli appunti all’avvio.',
+    loginPrompt:'Il token potrebbe già essere negli appunti.',
     loginChecking:'Verifica del token della sessione…',
     loginInvalid:'Token non valido. Usa il token stampato nel terminale o copiato all’avvio.',
     loginFailed:'Impossibile sbloccare il workspace. Controlla il servizio locale e riprova.',
@@ -971,7 +1037,7 @@ function applyTranslations(){
   for(const button of document.querySelectorAll('button[data-help]')){
     button.setAttribute('aria-label',t('helpAria')+' '+t(button.dataset.help));
   }
-  $('lang-toggle').textContent=language.toUpperCase();
+  $('lang-toggle').textContent=language==='en'?'IT':'EN';
   $('theme-toggle').textContent=t(theme==='dark'?'themeLight':'themeDark');
   $('show-token').textContent=t($('token').type==='password'?'show':'hide');
   $('api-key').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
@@ -986,10 +1052,9 @@ function applyTranslations(){
   if(queueState)renderQueue();
 }
 function setStatus(message,tone='info'){
-  for(const id of ['login-status','workspace-status']){
-    $(id).textContent=message;
-    $(id).dataset.tone=tone;
-  }
+  // Workspace messages must never appear on the lock screen.
+  $('workspace-status').textContent=message;
+  $('workspace-status').dataset.tone=tone;
 }
 function updateProgress(activeStep){
   document.querySelectorAll('[data-progress-step]').forEach(item=>{
@@ -1685,16 +1750,50 @@ async function continueAssessment(){
   }catch(error){setStatus(friendlyError(error),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 }
+function loginFeedback(key='loginPrompt',diagnostic=''){
+  const failed=Boolean(diagnostic);
+  const invalid=key==='loginMissing'||key==='loginInvalid';
+  const status=$('login-status');
+  status.hidden=failed;
+  status.dataset.i18n=failed?'loginPrompt':key;
+  status.textContent=t(status.dataset.i18n);
+  status.dataset.tone=key==='loginChecking'?'info':'neutral';
+  $('token').setAttribute('aria-invalid',String(invalid));
+  $('token').setAttribute('aria-describedby',failed?'login-error-title login-error-fix':'login-status');
+  $('login-diagnostics').open=false;
+  $('login-error-code').textContent=diagnostic;
+  if(failed){
+    $('login-error-title').dataset.i18n=key+'Title';
+    $('login-error-title').textContent=t(key+'Title');
+    $('login-error-fix').dataset.i18n=key;
+    $('login-error-fix').textContent=t(key);
+  }
+  $('login-alert').hidden=!failed;
+  if(failed)$('token').focus();
+}
+$('token').addEventListener('invalid',event=>{
+  event.preventDefault();
+  loginFeedback('loginMissing','TOKEN_REQUIRED');
+});
+$('token').addEventListener('input',()=>{
+  if(!$('login-alert').hidden&&$('token').value.trim())loginFeedback();
+});
 async function unlockWorkspace(candidate){
-  $('login-status').textContent=t('loginChecking');
-  $('login-status').dataset.tone='warning';
+  loginFeedback('loginChecking');
   const response=await fetch('/api/v1/supervisor/auth/login',{
     method:'POST',headers:{'Accept':'application/json','Content-Type':'application/json'},
     cache:'no-store',body:JSON.stringify({token:candidate})
   });
-  let data={};
-  try{data=await response.json();}catch(error){throw Error('LOGIN_INVALID');}
-  if(!response.ok)throw Error(response.status===401?'LOGIN_INVALID':'loginFailed');
+  if(!response.ok){
+    const key=response.status===401?'loginInvalid':response.status===403?'loginDenied':'loginFailed';
+    loginFeedback(key,'HTTP '+response.status);
+    return;
+  }
+  const data=await response.json();
+  if(data?.authenticated!==true){
+    loginFeedback('loginFailed','INVALID_LOGIN_RESPONSE');
+    return;
+  }
   token=candidate;
   setupData={};
   await refresh();
@@ -1709,15 +1808,26 @@ $('login').addEventListener('submit',async event=>{
   if(busy)return;
   const candidate=$('token').value.trim();
   $('token').value='';
+  $('token').type='password';
+  $('show-token').textContent=t('show');
+  if(!candidate){loginFeedback('loginMissing','TOKEN_REQUIRED');return;}
+  $('token').readOnly=true;
+  $('show-token').disabled=true;
+  $('login').querySelector('[type=submit]').disabled=true;
   setBusy(true);
   try{
     await unlockWorkspace(candidate);
-    $('token').value='';
   }catch(error){
+    const diagnostic=token?'WORKSPACE_LOAD_FAILED':error instanceof SyntaxError?'INVALID_LOGIN_RESPONSE':'LOGIN_UNAVAILABLE';
     token='';
-    $('login-status').textContent=error.message==='LOGIN_INVALID'?t('loginInvalid'):t('loginFailed');
-    $('login-status').dataset.tone='error';
-  }finally{setBusy(false);if(queueState)renderQueue();}
+    loginFeedback('loginFailed',diagnostic);
+  }finally{
+    $('token').readOnly=false;
+    $('show-token').disabled=false;
+    $('login').querySelector('[type=submit]').disabled=false;
+    setBusy(false);
+    if(queueState)renderQueue();
+  }
 });
 $('show-token').onclick=()=>{
   const visible=$('token').type==='password';
@@ -1738,7 +1848,7 @@ $('logout').onclick=()=>{
   $('docker-engine-status').textContent=t('dockerNotChecked');$('docker-engine-status').dataset.tone='warning';
   $('docker-target-status').textContent=t('targetNotChecked');$('docker-target-status').dataset.tone='warning';
   $('brain-status').textContent=t('brainNotChecked');$('brain-status').dataset.tone='warning';
-  $('login-status').textContent=t('loginPrompt');$('login-status').dataset.tone='info';$('token').value='';$('token').type='password';
+  loginFeedback();$('token').value='';$('token').type='password';
   $('show-token').textContent=t('show');$('token').focus();
 };
 $('start-form').addEventListener('submit',async event=>{
@@ -1991,11 +2101,12 @@ window.setInterval(()=>{
     $('llm-message').dataset.tone='error';
   });
 },3000);
-const fragment=new URLSearchParams(location.hash.slice(1));
-const fragmentToken=fragment.get('token');
-if(fragmentToken){
-  $('token').value=fragmentToken;
-  history.replaceState(null,'',location.pathname+location.search);
+{
+  const fragmentToken=new URLSearchParams(location.hash.slice(1)).get('token');
+  if(fragmentToken){
+    $('token').value=fragmentToken;
+    history.replaceState(null,'',location.pathname+location.search);
+  }
 }
 applyTranslations();
 selectProvider('ollama');
