@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from html import escape
 import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 import re
@@ -681,8 +682,37 @@ def build_session_report(repository, profile, config, provider_metadata, lifecyc
         return repository.redact(report)
 
 
+def is_report_link(path):
+    """Include Windows junctions, even on Python versions before Path.is_junction."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def check_report_path(path):
+    path = path.absolute()
+    for component in (*reversed(path.parents), path):
+        if is_report_link(component):
+            raise ValueError("Unsafe assessment report path")
+
+
+def audit_report_dir(run_dir):
+    """Return the same local archive destination for publication, display and deletion."""
+    root = os.getenv("AUDIT_LOG_DIR") or Path(__file__).resolve().parents[1] / "audit_logs"
+    folder = Path(run_dir).absolute().name
+    if folder in {"", ".", ".."}:
+        raise ValueError("Invalid assessment run folder")
+    destination = Path(root).absolute() / "reports" / folder
+    check_report_path(destination)
+    return destination
+
+
 def _publish(path, text, *, immutable=False):
-    if path.is_symlink() or path.parent.is_symlink():
+    if is_report_link(path) or is_report_link(path.parent):
         raise ValueError("Unsafe assessment report path")
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
@@ -698,23 +728,63 @@ def _publish(path, text, *, immutable=False):
         Path(temporary).unlink(missing_ok=True)
 
 
-def persist_verified_findings_report(report, path):
-    """Write a current JSON/HTML pair and immutable timestamped history copies."""
-    destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    snapshot = json.loads(json.dumps(report, ensure_ascii=False, allow_nan=False))
-    json_text = json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"
-    html_text = render_assessment_html(snapshot)
+def _publish_report_pair(destination, json_text, html_text, revision):
     history_dir = destination.parent / (destination.stem + "_history")
-    history_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    archive_name = f"{destination.stem}-{timestamp}-{uuid4().hex[:8]}"
+    check_report_path(history_dir)
+    history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    archive_name = f"{destination.stem}-{revision}"
     archived_json = history_dir / f"{archive_name}.json"
     archived_html = history_dir / f"{archive_name}.html"
     _publish(archived_html, html_text, immutable=True)
     _publish(archived_json, json_text, immutable=True)
     _publish(destination.with_suffix(".html"), html_text)
     _publish(destination, json_text)
+    return history_dir
+
+
+def _report_diagnostics(snapshot):
+    categories = {
+        "operational_and_model_errors": {
+            "OPERATIONAL_ERROR", "MODEL_OUTPUT_INVALID", "PROVIDER_ERROR", "SESSION_FAILED",
+        },
+        "policy_gate_blocks": {"POLICY_REJECTED"},
+        "human_rejections": {"HUMAN_REJECTED", "APPROVAL_REJECTED"},
+    }
+    events = snapshot.get("event_timeline") or []
+    groups = {
+        key: [row for row in events if row.get("event") in names]
+        for key, names in categories.items()
+    }
+    return {**groups, "counts": {key: len(rows) for key, rows in groups.items()}}
+
+
+def mirror_supervisor_session(run_dir):
+    """Refresh metadata when the supervisor finalizes a published session."""
+    source = run_dir / "supervisor-session.json"
+    check_report_path(source)
+    if source.is_file():
+        destination = audit_report_dir(run_dir) / source.name
+        if destination != source.absolute():
+            _publish(destination, source.read_bytes().decode("utf-8"))
+
+
+def persist_verified_findings_report(report, path):
+    """Publish identical current and immutable report pairs in both archives."""
+    destination = Path(path)
+    snapshot = json.loads(json.dumps(report, ensure_ascii=False, allow_nan=False))
+    json_text = json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"
+    html_text = render_assessment_html(snapshot)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    revision = f"{timestamp}-{uuid4().hex[:8]}"
+    history_dir = _publish_report_pair(destination, json_text, html_text, revision)
+
+    mirror = audit_report_dir(destination.parent)
+    mirrored_report = mirror / "sentinelgate-wstg-report.json"
+    if mirrored_report != destination.absolute():
+        _publish_report_pair(mirrored_report, json_text, html_text, revision)
+    mirror_supervisor_session(destination.parent)
+    diagnostics = json.dumps(_report_diagnostics(snapshot), ensure_ascii=False, indent=2)
+    _publish(mirror / "errors-and-blocks.json", diagnostics + "\n")
     return history_dir
 
 
@@ -1016,9 +1086,9 @@ def _readable_section(section, value):
                 "<tbody>" + "".join(rows) + "</tbody></table>")
     if section == "event_timeline" and isinstance(value, list):
         return "<ol>" + "".join(
-            "<li>" + render(event.get("timestamp")) + " ? <strong>" + render(event.get("event"))
+            "<li>" + render(event.get("timestamp")) + " · <strong>" + render(event.get("event"))
             + "</strong> " + render(event.get("operation_status") or event.get("reason") or "")
-            + " ? " + render(event.get("occurrence_id") or event.get("event_id")) + "</li>"
+            + " · " + render(event.get("occurrence_id") or event.get("event_id")) + "</li>"
             for event in value
         ) + "</ol>" if value else "No recorded events"
     return render(value)

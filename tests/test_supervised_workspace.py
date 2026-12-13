@@ -864,6 +864,199 @@ def _runtime_test_app(tmp_path):
     return app, broker
 
 
+def test_audit_report_default_mirror_is_project_relative(tmp_path, monkeypatch):
+    from reporting import assessment_report
+
+    monkeypatch.delenv("AUDIT_LOG_DIR", raising=False)
+    monkeypatch.setattr(assessment_report, "__file__", str(tmp_path / "reporting" / "assessment_report.py"))
+    work = tmp_path / "workspace"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    report = assessment_report.build_verified_findings_report([], [], target_id="fixture")
+    history = assessment_report.persist_verified_findings_report(report, Path("run") / "custom.json")
+    assert history == Path("run") / "custom_history"
+    archive = tmp_path / "audit_logs" / "reports" / "run"
+    assert (archive / "sentinelgate-wstg-report.json").read_bytes() == Path("run/custom.json").read_bytes()
+    assert not (archive / "supervisor-session.json").exists()
+
+
+def test_audit_report_mirror_revisions_and_diagnostics(tmp_path, monkeypatch):
+    from reporting.assessment_report import (
+        build_verified_findings_report, persist_verified_findings_report,
+    )
+
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    run = tmp_path / "source" / ("sg-" + "a" * 32)
+    run.mkdir(parents=True)
+    metadata = run / "supervisor-session.json"
+    metadata.write_bytes(b'{"version":1}\r\n')
+    path = run / "sentinelgate-wstg-report.json"
+    report = build_verified_findings_report([], [], target_id="fixture")
+    events = [
+        {"event": event, "revision": n, "reason": "same rule"}
+        for n, event in enumerate((
+            "OPERATIONAL_ERROR", "POLICY_REJECTED", "MODEL_OUTPUT_INVALID",
+            "HUMAN_REJECTED", "PROVIDER_ERROR", "POLICY_REJECTED",
+            "SESSION_FAILED", "APPROVAL_REJECTED", "POLICY_APPROVED",
+        ))
+    ]
+    report["event_timeline"] = events
+    history = persist_verified_findings_report(report, path)
+    mirror = tmp_path / "audit" / "reports" / run.name
+    snapshots = mirror / history.name
+    first = {file.name: file.read_bytes() for file in snapshots.iterdir()}
+    assert len(first) == 2
+    for file in (path, path.with_suffix(".html"), metadata):
+        assert (mirror / file.name).read_bytes() == file.read_bytes()
+    diagnostics = mirror / "errors-and-blocks.json"
+    assert json.loads(diagnostics.read_text(encoding="utf-8")) == {
+        "operational_and_model_errors": events[:7:2],
+        "policy_gate_blocks": [events[1], events[5]],
+        "human_rejections": [events[3], events[7]],
+        "counts": {"operational_and_model_errors": 4, "policy_gate_blocks": 2, "human_rejections": 2},
+    }
+
+    report["event_timeline"] = []
+    persist_verified_findings_report(report, path)
+    assert (mirror / path.name).read_bytes() == path.read_bytes()
+    assert len(list(snapshots.iterdir())) == 4
+    for file in history.iterdir():
+        assert file.read_bytes() == (snapshots / file.name).read_bytes()
+    for name, contents in first.items():
+        assert (snapshots / name).read_bytes() == contents
+    assert not any(json.loads(diagnostics.read_text(encoding="utf-8"))["counts"].values())
+
+
+def test_supervisor_delete_requires_operator_and_exact_origin(tmp_path, monkeypatch):
+    from reporting.assessment_report import (
+        build_verified_findings_report, persist_verified_findings_report,
+    )
+
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    app, broker = _runtime_test_app(tmp_path)
+    run_id = "a" * 32
+    run = broker.root / ("sg-" + run_id)
+    mirror = tmp_path / "audit" / "reports" / run.name
+    persist_verified_findings_report(
+        build_verified_findings_report([], [], target_id="fixture"),
+        run / "sentinelgate-wstg-report.json",
+    )
+    other = broker.root / ("sg-" + "b" * 32)
+    other.mkdir()
+    url = "/api/v1/supervisor/reports/" + run_id
+    origin = "http://127.0.0.1:8000"
+    auth = {"X-SG-Operator-Token": broker.token}
+    headers = {**auth, "Origin": origin}
+    with TestClient(app, base_url=origin) as client:
+        assert client.delete(url, headers={"Origin": origin}).status_code == 403
+        assert client.delete(url, headers=auth).status_code == 403
+        assert client.delete(url, headers={**auth, "Origin": "https://other.invalid"}).status_code == 403
+        assert client.delete(url, headers=[*headers.items(), ("Origin", origin)]).status_code == 403
+        assert client.delete(url + "0", headers=headers).status_code == 404
+        assert run.is_dir() and mirror.is_dir()
+        catalog = client.get("/api/v1/supervisor/reports", headers=headers).json()
+        assert catalog["reports"][0]["audit_report_dir"] == str(mirror)
+        assert client.delete(url, headers=headers).status_code == 200
+        assert not run.exists() and not mirror.exists() and other.is_dir()
+        assert client.delete(url, headers=headers).status_code == 404
+        assert client.get(url, headers=headers).status_code == 404
+
+
+def test_supervisor_mirror_and_delete_reject_linked_archive(tmp_path, monkeypatch):
+    from reporting.assessment_report import (
+        build_verified_findings_report, persist_verified_findings_report,
+    )
+
+    app, broker = _runtime_test_app(tmp_path)
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    run_id = "c" * 32
+    run = broker.root / ("sg-" + run_id)
+    external = tmp_path / "outside"
+    external.mkdir()
+    link = tmp_path / "audit" / "reports"
+    link.parent.mkdir()
+    try:
+        link.symlink_to(external, target_is_directory=True)
+    except OSError:
+        # Windows can restrict symlink creation to developer mode.
+        import reporting.assessment_report as reporting
+        original = reporting.is_report_link
+        monkeypatch.setattr(reporting, "is_report_link", lambda path: path == link or original(path))
+    with pytest.raises(ValueError, match="Unsafe"):
+        persist_verified_findings_report(
+            build_verified_findings_report([], [], target_id="fixture"),
+            run / "sentinelgate-wstg-report.json",
+        )
+    origin = "http://127.0.0.1:8000"
+    headers = {"X-SG-Operator-Token": broker.token, "Origin": origin}
+    with TestClient(app, base_url=origin) as client:
+        response = client.delete("/api/v1/supervisor/reports/" + run_id, headers=headers)
+        assert response.status_code == 404
+    assert run.is_dir() and not list(external.iterdir())
+
+
+def test_supervisor_active_delete_and_completed_archive_reset(tmp_path, monkeypatch):
+    import time
+    from reporting.assessment_report import (
+        build_verified_findings_report, persist_verified_findings_report,
+    )
+
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    app, broker = _runtime_test_app(tmp_path)
+    profile = load_target_profile(
+        Path(__file__).resolve().parents[1] / "docs/examples/supervised/profile.json"
+    )
+    monkeypatch.setattr(workspace, "_browser_supervisor_profile",
+                        lambda _: (profile, profile.base_url + "/"))
+    provider = SimpleNamespace(max_output_tokens=0, client=None, model_identity=lambda: "fixture")
+    monkeypatch.setattr(workspace, "build_configured_provider", lambda *a, **k: provider)
+    finish = threading.Event()
+
+    class LocalRunner:
+        def __init__(self, *args, report_out, **kwargs):
+            self.report_out = report_out
+            self.status = "running"
+            self.turns = []
+
+        def run(self):
+            assert finish.wait(10)
+            self.status = "provider_complete"
+            persist_verified_findings_report(
+                build_verified_findings_report([], [], target_id=profile.target_id), self.report_out
+            )
+            return {"status": self.status, "turns": []}
+
+    monkeypatch.setattr("sentinelgate.autonomous_runner.SupervisedAssessmentRunner", LocalRunner)
+    origin = "http://127.0.0.1:8000"
+    headers = {"X-SG-Operator-Token": broker.token, "Origin": origin}
+    with TestClient(app, base_url=origin, headers=headers) as client:
+        try:
+            started = client.post("/api/v1/supervisor/start", json={
+                "target_url": profile.base_url + "/", "authorized_scope": True,
+                "policy_mode": "double_check_all", "provider": {"kind": "mock"}, "max_steps": 1,
+            })
+            assert started.status_code == 200
+            run_id = started.json()["runner"]["run_id"]
+            url = "/api/v1/supervisor/reports/" + run_id
+            denied = client.delete(url)
+            assert denied.status_code == 409 and denied.json()["detail"]["code"] == "SESSION_ACTIVE"
+        finally:
+            finish.set()
+        for _ in range(100):
+            runtime = client.get("/api/v1/supervisor").json()["runner"]
+            if runtime["report_available"]:
+                break
+            time.sleep(0.01)
+        run = broker.root / ("sg-" + run_id)
+        mirror = tmp_path / "audit" / "reports" / run.name
+        assert runtime["report_available"] and runtime["audit_report_dir"] == str(mirror)
+        assert (mirror / "supervisor-session.json").read_bytes() == (run / "supervisor-session.json").read_bytes()
+        assert client.delete(url).status_code == 200
+        state = client.get("/api/v1/supervisor").json()["runner"]
+        assert not state["started"] and not state["report_available"]
+        assert not run.exists() and not mirror.exists()
+
+
 def _make_supervised_runner(
     tmp_path, monkeypatch, proposals, *, max_turns=1, finish_reasons=None,
     policy_mode="balanced",
@@ -1668,10 +1861,13 @@ def test_dashboard_accessibility_and_incomplete_warnings():
     from sentinelgate.supervised_workspace import _supervisor_session_state
 
     elements = {}
+    cards = []
 
     class Dashboard(HTMLParser):
         def handle_starttag(self, tag, attrs):
             attributes = dict(attrs)
+            if "report-block" in attributes.get("class", "").split():
+                cards.append(attributes["aria-labelledby"])
             if "id" in attributes:
                 elements[attributes["id"]] = attributes
 
@@ -1685,6 +1881,14 @@ def test_dashboard_accessibility_and_incomplete_warnings():
         assert "aria-label" in elements[name] or elements[name]["aria-labelledby"] in elements
     assert ".timeline:focus-visible" in page
     assert elements["report-warning"]["role"] == "status"
+    assert "report-block" in elements["review-panel"]["class"].split()
+    assert cards == ["summary-heading", "diagnostics-heading", "review-heading", "trail-heading"]
+    for name in ("audit-report-path", "diagnostics-badge", "operational-error-list",
+                 "policy-block-list", "revision-select", "review-form", "coverage-rows",
+                 "historical-report-list", "audit-events"):
+        assert name in elements
+    assert " ? " not in page
+
     for prefix in ("session", "provider"):
         assert prefix + "-context" in elements and prefix + "-decision" in elements
     warning = page.split("function incompleteWarning(state){")[1].split("}", 1)[0]

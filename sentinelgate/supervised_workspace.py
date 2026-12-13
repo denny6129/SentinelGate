@@ -36,6 +36,9 @@ from reasoning.llm_adapter import (
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api, session_outcome
+from reporting.assessment_report import (
+    audit_report_dir, check_report_path, is_report_link, mirror_supervisor_session,
+)
 from reporting.session_catalog import (
     assessment_revisions, compare_assessment_reports, load_assessment_report_snapshot,
 )
@@ -1009,7 +1012,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     run = None
     provider = None
     supervisor_lock = threading.RLock()
-    supervisor_runtime = {
+    idle_runtime = {
         "started": False,
         "status": "idle",
         "turns": [],
@@ -1024,6 +1027,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "observation_count": 0,
         "initial_observation": None,
     }
+    supervisor_runtime = copy.deepcopy(idle_runtime)
     supervisor_runner = None
     supervisor_repository = None
     supervisor_profile = None
@@ -1271,6 +1275,29 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     atexit.register(close_supervisor_resources)
 
+    def reset_supervisor_session():
+        nonlocal supervisor
+        nonlocal supervisor_runner, supervisor_repository, supervisor_profile
+        nonlocal supervisor_thread, supervisor_worker
+        nonlocal supervisor_auth_vault, supervisor_tool_registry
+        nonlocal supervisor_run_dir, supervisor_archive_metadata
+        close_supervisor_resources()
+        supervisor = SupervisorSession()
+        broker.supervisor_session = supervisor
+        supervisor_runner = None
+        supervisor_repository = None
+        supervisor_profile = None
+        if supervisor_auth_vault is not None:
+            supervisor_auth_vault.invalidate()
+        supervisor_auth_vault = None
+        supervisor_tool_registry = None
+        supervisor_thread = None
+        supervisor_worker = None
+        supervisor_run_dir = None
+        supervisor_archive_metadata = None
+        supervisor_runtime.clear()
+        supervisor_runtime.update(copy.deepcopy(idle_runtime))
+
     def persist_supervisor_archive(run_dir, metadata):
         destination = run_dir / "supervisor-session.json"
         temporary = run_dir / ".supervisor-session.json.tmp"
@@ -1281,6 +1308,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             encoding="utf-8",
         )
         temporary.replace(destination)
+        if (run_dir / "sentinelgate-wstg-report.json").is_file():
+            try:
+                mirror_supervisor_session(run_dir)
+            except (OSError, ValueError):
+                _LOGGER.warning("Unable to update mirrored supervisor metadata for %s", run_dir.name)
 
     def supervisor_archive_reports():
         root = Path(broker.root)
@@ -1386,8 +1418,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     session_state = saved["lifecycle"]
                 elif status in {"RUNNING", "PAUSED", "AWAITING_APPROVAL", "running", "starting"}:
                     session_state = "INTERRUPTED"
+            archive = None
+            if report_available:
+                try:
+                    mirror = audit_report_dir(run_dir)
+                    if mirror.is_dir():
+                        archive = str(mirror)
+                except (OSError, ValueError):
+                    pass
             reports.append({
                 "run_id": run_id,
+                "audit_report_dir": archive,
                 "revision_count": revision_count,
                 "termination_reason": saved.get("termination_reason") if session_state == saved.get("lifecycle")
                                       else session_outcome([], session_state)["termination_reason"],
@@ -1505,6 +1546,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         runtime["session_state"] = saved["lifecycle"]
                 except ValueError:
                     runtime["report_available"] = False
+            if runtime["report_available"]:
+                try:
+                    runtime["audit_report_dir"] = str(audit_report_dir(supervisor_run_dir))
+                except (OSError, ValueError):
+                    _LOGGER.warning("Unsafe or inaccessible supervisor report mirror")
             activity = []
             for turn in runtime["turns"]:
                 outcome = turn.get("outcome") or {}
@@ -2249,7 +2295,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/start")
     def start_supervisor(request: Request, body: object = Body(...)):
-        nonlocal supervisor
         nonlocal supervisor_runner, supervisor_repository, supervisor_profile
         nonlocal supervisor_http_client, supervisor_provider, supervisor_thread
         nonlocal supervisor_auth_vault, supervisor_tool_registry
@@ -2325,37 +2370,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         target_id=supervisor_profile.target_id
                         if supervisor_profile is not None else None,
                     )
-                close_supervisor_resources()
-                supervisor = SupervisorSession()
-                broker.supervisor_session = supervisor
-                supervisor_runner = None
-                supervisor_repository = None
-                supervisor_profile = None
-                supervisor_http_client = None
-                supervisor_provider = None
-                if supervisor_auth_vault is not None:
-                    supervisor_auth_vault.invalidate()
-                supervisor_auth_vault = None
-                supervisor_tool_registry = None
-                supervisor_thread = None
-                supervisor_worker = None
-                supervisor_run_dir = None
-                supervisor_archive_metadata = None
-                supervisor_runtime.update({
-                    "started": False,
-                    "status": "idle",
-                    "turns": [],
-                    "policy_mode": None,
-                    "target_id": None,
-                    "resolved_ip": [],
-                    "allowed_cidr": [],
-                    "tools": [],
-                    "error": None,
-                    "failure_reason": None,
-                    "run_id": None,
-                    "observation_count": 0,
-                    "initial_observation": None,
-                })
+                reset_supervisor_session()
             else:
                 current = supervisor.snapshot()
                 if (
@@ -2421,10 +2436,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             from mediator.pipeline_mediator import PipelineMediator
             from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
 
-            run_dir.mkdir(mode=0o700, exist_ok=False)
-            if run_dir.is_symlink() or run_dir.resolve() != run_dir:
-                raise ValueError("Unsafe supervisor report directory")
-            supervisor_run_dir = run_dir
+            with supervisor_lock:
+                run_dir.mkdir(mode=0o700, exist_ok=False)
+                if run_dir.is_symlink() or run_dir.resolve() != run_dir:
+                    raise ValueError("Unsafe supervisor report directory")
+                supervisor_run_dir = run_dir
             now = datetime.now(timezone.utc).isoformat()
             supervisor_archive_metadata = {
                 "version": 1,
@@ -2666,13 +2682,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     if not can_continue:
                         close_supervisor_resources()
 
-            supervisor_worker = run_supervised_assessment
-            supervisor_thread = threading.Thread(
-                target=supervisor_worker,
-                name="sentinelgate-supervisor-runner",
-                daemon=True,
-            )
-            supervisor_thread.start()
+            with supervisor_lock:
+                supervisor_worker = run_supervised_assessment
+                supervisor_thread = threading.Thread(
+                    target=supervisor_worker,
+                    name="sentinelgate-supervisor-runner",
+                    daemon=True,
+                )
+                supervisor_thread.start()
         except (OSError, ValueError, RuntimeError, TypeError, UnicodeError) as exc:
             if target_client is not None:
                 close = getattr(getattr(target_client, "_session", None), "close", None)
@@ -3015,7 +3032,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def supervisor_reports(request: Request):
         guard(request)
         try:
-            reports = supervisor_archive_reports()
+            with supervisor_lock:
+                reports = supervisor_archive_reports()
         except OSError:
             _LOGGER.exception("Could not list supervised assessment reports")
             raise HTTPException(
@@ -3025,6 +3043,50 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             {"reports": reports},
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.delete("/api/v1/supervisor/reports/{run_id}")
+    def delete_supervisor_report(request: Request, run_id: str):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        if _SUPERVISOR_ARCHIVE_ID.fullmatch(run_id) is None:
+            raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+
+        run_dir = Path(broker.root) / f"sg-{run_id}"
+        with supervisor_lock:
+            current = run_dir == supervisor_run_dir
+            if current and (
+                (supervisor_thread is not None and supervisor_thread.is_alive())
+                or (supervisor_thread is None and supervisor_runtime["started"])
+            ):
+                raise HTTPException(409, detail={"code": "SESSION_ACTIVE"})
+            try:
+                # Check both trees before removing either. Delete the catalog entry last
+                # so the operator can retry if removal of the mirror fails.
+                check_report_path(run_dir)
+                mirror = audit_report_dir(run_dir)
+                folders = []
+                for folder in dict.fromkeys((mirror, run_dir)):
+                    if not folder.exists():
+                        continue
+                    if not folder.is_dir() or folder.resolve() != folder:
+                        raise ValueError("Invalid archive folder")
+                    if any(is_report_link(child) for child in folder.rglob("*")):
+                        raise ValueError("Unsafe archive entry")
+                    folders.append(folder)
+                if not folders:
+                    raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+                for folder in folders:
+                    shutil.rmtree(folder)
+            except ValueError:
+                raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"}) from None
+            except OSError:
+                _LOGGER.exception("Could not delete supervised report %s", run_id)
+                raise HTTPException(503, detail={"code": "REPORT_DELETE_FAILED"}) from None
+            if current:
+                reset_supervisor_session()
+            invalid_archive_metadata_logged.discard(run_id)
+        return JSONResponse({"ok": True, "run_id": run_id}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/supervisor/reports/{run_id}")
     def historical_supervisor_report(

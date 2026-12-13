@@ -179,11 +179,21 @@
     @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
     .review-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:.8rem}
     .review-grid label{display:grid;gap:.35rem;align-content:start}
-    #review-panel{overflow-wrap:anywhere}
-    #review-panel .timeline{max-height:23rem;overflow:auto}
-    #review-panel li{padding:.65rem;border-bottom:1px solid var(--line)}
-    #review-panel summary{cursor:pointer;font-weight:650}
-    #review-panel details{padding-block:.65rem}
+    .report-block{overflow-wrap:anywhere;padding:clamp(.85rem,2vw,1.4rem);box-shadow:none}
+    .report-block>h3,.report-block>.heading-row h3{margin:0;color:var(--export)}
+    .report-block .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.5rem;margin-top:1rem}
+    .report-block .metric{display:flex;align-items:center;justify-content:space-between;gap:.5rem;font-size:.9rem}
+    .report-block .metric strong{font-variant-numeric:tabular-nums}
+    .report-block .timeline:not(#history){max-height:23rem;overflow:auto}
+    .report-block summary{cursor:pointer;font-weight:650}
+    .report-block details{padding-block:.8rem;border-top:1px solid var(--line)}
+    .report-path{display:flex;gap:.75rem;align-items:baseline;flex-wrap:wrap;background:var(--surface-raised);padding:.75rem;border-radius:.6rem}
+    #audit-report-path{user-select:all;min-width:0}
+    .diagnostics-grid>div{min-width:0}
+    #operational-error-list li{border-color:var(--danger)}
+    #policy-block-list li{border-color:var(--warn)}
+    .diagnostics-grid li:only-child.empty{border-color:var(--line);color:var(--muted)}
+    #review-status:empty{display:none}
     #review-panel pre{white-space:pre-wrap;overflow-wrap:anywhere}
     #persistent-state{margin-top:.4rem}
     #review-panel select{min-width:0;width:100%}
@@ -537,43 +547,110 @@
         <div class="heading-row"><h2 id="reports-heading" data-i18n="activityHeading">Activity and findings</h2>
           <span class="help-wrap"><button class="help-button" type="button" data-help="activityHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="activityHelp"></span></span>
         </div>
-        <div class="summary">
-          <span class="metric"><span data-i18n="responseObservations">Response observations:</span> <strong id="observed-count" data-counter="persisted_observations">0</strong></span>
-          <span class="metric"><span data-i18n="modelAttempts">Model attempts:</span> <strong data-counter="model_attempts">0</strong></span>
-          <span class="metric">Valid outputs <strong data-counter="valid_model_outputs">0</strong></span>
-          <span class="metric"><span data-i18n="validProposals">Valid proposals:</span> <strong data-counter="valid_proposals">0</strong></span>
-          <span class="metric"><span data-i18n="invalidOutputs">Invalid outputs:</span> <strong data-counter="invalid_outputs">0</strong></span>
-          <span class="metric">Policy decisions <strong data-counter="policy_decisions">0</strong></span>
-          <span class="metric">Policy subjects <strong data-counter="distinct_policy_subjects">0</strong></span>
-          <span class="metric"><span data-i18n="policyApprovals">Policy approvals:</span> <strong data-counter="policy_approvals">0</strong></span>
-          <span class="metric"><span data-i18n="policyRejections">Policy rejections:</span> <strong data-counter="policy_rejections">0</strong></span>
-          <span class="metric"><span data-i18n="humanApprovalRequests">Human approval requests:</span> <strong data-counter="human_approval_requests">0</strong></span>
-          <span class="metric"><span data-i18n="humanApprovals">Human approvals:</span> <strong data-counter="human_approvals">0</strong></span>
-          <span class="metric"><span data-i18n="editedApprovals">Edited approvals:</span> <strong data-counter="edited_approvals">0</strong></span>
-          <span class="metric"><span data-i18n="humanRejections">Human rejections:</span> <strong data-counter="human_rejections">0</strong></span>
-          <span class="metric"><span data-i18n="distinctAssets">Distinct assets:</span> <strong data-counter="distinct_assets">0</strong></span>
-          <span class="metric">WSTG records <strong data-counter="wstg_control_evaluations">0</strong></span>
-          <span class="metric"><span data-i18n="evaluatedControls">Evaluated controls:</span> <strong data-counter="evaluated_controls">0</strong></span>
-          <span class="metric"><span data-i18n="verifiedFindings">Verified findings:</span> <strong id="verified-count" data-counter="verified_findings">0</strong></span>
-          <span class="metric"><span data-i18n="operationalErrors">Operational errors:</span> <strong data-counter="operational_errors">0</strong></span>
-          <span class="metric"><span data-i18n="scope">Scope:</span> <strong data-i18n="scopeValue">exact origin · policy-gated methods</strong></span>
-        </div>
-        <p id="tools-summary" class="small muted"></p>
-        <section id="historical-reports" class="card" aria-labelledby="historical-reports-heading">
-          <h3 id="historical-reports-heading" data-i18n="historicalReportsHeading">Previous session reports</h3>
-          <p id="historical-reports-status" class="status" role="status" data-i18n="historicalReportsLoading">Loading saved session records…</p>
-          <ol id="historical-report-list" class="timeline"></ol>
-        </section>
-        <p id="review-status" role="status" aria-live="polite"></p>
-        <article class="card" id="review-panel" hidden>
-          <h3 id="revision-heading">Review saved evidence</h3>
-          <div class="review-grid">
-            <label>Report revision<select id="revision-select"></select></label>
-            <label>Compare with<select id="revision-base"></select></label>
+        <article class="card report-block" aria-labelledby="summary-heading">
+          <h3 id="summary-heading" data-i18n="summaryHeading">5A · Summary &amp; Disk Export</h3>
+          <p id="report-selection" class="muted"></p>
+          <div class="actions">
+            <span class="action-help"><button id="download-html" class="secondary" type="button" data-i18n="downloadHtml">Download Report (HTML)</button>
+              <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
+            </span>
+            <span class="action-help"><button id="download-json" class="secondary" type="button" data-i18n="downloadJson">Download Report (JSON)</button>
+              <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
+            </span>
           </div>
-          <p id="revision-delta" role="status"></p>
-          <p id="revision-summary"></p>
-          <p id="provider-attribution" class="muted"></p>
+          <p class="report-path"><strong data-i18n="archiveFolder">Archive folder</strong><code id="audit-report-path"></code></p>
+          <div class="summary">
+            <span class="metric"><span data-i18n="responseObservations">Response observations:</span> <strong id="observed-count" data-counter="persisted_observations">0</strong></span>
+            <span class="metric"><span data-i18n="modelAttempts">Model attempts:</span> <strong data-counter="model_attempts">0</strong></span>
+            <span class="metric">Valid outputs <strong data-counter="valid_model_outputs">0</strong></span>
+            <span class="metric"><span data-i18n="validProposals">Valid proposals:</span> <strong data-counter="valid_proposals">0</strong></span>
+            <span class="metric">Policy decisions <strong data-counter="policy_decisions">0</strong></span>
+            <span class="metric">Policy subjects <strong data-counter="distinct_policy_subjects">0</strong></span>
+            <span class="metric"><span data-i18n="policyApprovals">Policy approvals:</span> <strong data-counter="policy_approvals">0</strong></span>
+            <span class="metric"><span data-i18n="humanApprovalRequests">Human approval requests:</span> <strong data-counter="human_approval_requests">0</strong></span>
+            <span class="metric"><span data-i18n="humanApprovals">Human approvals:</span> <strong data-counter="human_approvals">0</strong></span>
+            <span class="metric"><span data-i18n="editedApprovals">Edited approvals:</span> <strong data-counter="edited_approvals">0</strong></span>
+            <span class="metric"><span data-i18n="distinctAssets">Distinct assets:</span> <strong data-counter="distinct_assets">0</strong></span>
+            <span class="metric">WSTG records <strong data-counter="wstg_control_evaluations">0</strong></span>
+            <span class="metric"><span data-i18n="evaluatedControls">Evaluated controls:</span> <strong data-counter="evaluated_controls">0</strong></span>
+            <span class="metric"><span data-i18n="verifiedFindings">Verified findings:</span> <strong id="verified-count" data-counter="verified_findings">0</strong></span>
+            <span class="metric"><span data-i18n="scope">Scope:</span> <strong data-i18n="scopeValue">exact origin · policy-gated methods</strong></span>
+          </div>
+          <p id="tools-summary" class="small muted"></p>
+        </article>
+
+        <article class="card report-block" aria-labelledby="diagnostics-heading">
+          <div class="heading-row">
+            <h3 id="diagnostics-heading" data-i18n="diagnosticsHeading">5B · Diagnostics</h3>
+            <span class="pill" id="diagnostics-badge" role="status"></span>
+          </div>
+          <div class="summary">
+            <span class="metric"><span data-i18n="operationalErrors">Operational errors:</span> <strong data-counter="operational_errors">0</strong></span>
+            <span class="metric"><span data-i18n="invalidOutputs">Invalid outputs:</span> <strong data-counter="invalid_outputs">0</strong></span>
+            <span class="metric"><span data-i18n="policyRejections">Policy rejections:</span> <strong data-counter="policy_rejections">0</strong></span>
+            <span class="metric"><span data-i18n="humanRejections">Human rejections:</span> <strong data-counter="human_rejections">0</strong></span>
+          </div>
+          <div class="review-grid diagnostics-grid">
+            <div>
+              <h4 id="errors-heading" data-i18n="errorsHeading">Operational &amp; Model Format Errors</h4>
+              <ol id="operational-error-list" class="timeline" tabindex="0" aria-labelledby="errors-heading"></ol>
+            </div>
+            <div>
+              <h4 id="blocks-heading" data-i18n="blocksHeading">Deterministic Policy Gate Blocks (Grouped)</h4>
+              <ol id="policy-block-list" class="timeline" tabindex="0" aria-labelledby="blocks-heading"></ol>
+            </div>
+          </div>
+        </article>
+
+        <article class="card report-block" id="review-panel" aria-labelledby="review-heading">
+          <h3 id="review-heading" data-i18n="reviewHeading">5C · Review &amp; Control Matrix</h3>
+          <p id="review-status" role="status" aria-live="polite"></p>
+          <p id="review-empty" class="muted" data-i18n="reviewEmpty">Select a saved run to review its revisions.</p>
+          <div id="review-content" hidden>
+            <h3 id="revision-heading">Review saved evidence</h3>
+            <div class="review-grid">
+              <label>Report revision<select id="revision-select"></select></label>
+              <label>Compare with<select id="revision-base"></select></label>
+            </div>
+            <p id="revision-delta" role="status"></p>
+            <p id="revision-summary"></p>
+            <p id="provider-attribution" class="muted"></p>
+            <h3>Evidence and control review</h3>
+            <label for="review-evidence">Persisted observation</label><select id="review-evidence"></select>
+            <pre id="evidence-detail" aria-live="polite"></pre>
+            <form id="review-form" hidden>
+              <p class="muted">Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.</p>
+              <div class="review-grid">
+                <label>Asset path<input id="review-route" required maxlength="512" placeholder="/"></label>
+                <label>Role<input id="review-role" maxlength="64" placeholder="Unspecified"></label>
+                <label>Control<select id="review-control" required></select></label>
+                <label>Status<select id="review-outcome"></select></label>
+                <label>Related decision<select id="review-decision"></select></label>
+              </div>
+              <label for="review-reason">Review reason or applicability justification</label>
+              <textarea required id="review-reason" maxlength="2000" rows="3"></textarea>
+              <button type="submit">Record evaluation</button>
+            </form>
+            <button type="button" class="secondary" id="complete-review" hidden>Sign off on reviewed evidence</button>
+            <h3>WSTG v4.2 coverage</h3>
+            <p id="coverage-description"></p>
+            <progress id="coverage-progress" max="100" value="0" aria-label="Evidence-backed review coverage"></progress>
+            <div class="review-grid">
+              <label>Filter controls, roles or assets<input type="search" id="coverage-search"></label>
+              <label>Status<select id="coverage-filter"></select></label>
+            </div>
+            <ol id="coverage-rows" class="timeline" tabindex="0" aria-label="WSTG coverage matrix"></ol>
+          </div>
+        </article>
+
+        <article class="card report-block" aria-labelledby="trail-heading">
+          <h3 id="trail-heading" data-i18n="trailHeading">5D · Audit Trail &amp; Saved Runs</h3>
+          <section id="historical-reports" class="inner-section" aria-labelledby="historical-reports-heading">
+            <h4 id="historical-reports-heading" data-i18n="historicalReportsHeading">Previous session reports</h4>
+            <p id="historical-reports-status" class="status" role="status" data-i18n="historicalReportsLoading">Loading saved session records…</p>
+            <p id="delete-error" class="status" role="alert" data-tone="error" hidden></p>
+            <ol id="historical-report-list" class="timeline"></ol>
+          </section>
           <details>
             <summary>Chronological audit trail</summary>
             <div class="review-grid">
@@ -585,41 +662,11 @@
             </div>
             <ol id="audit-events" class="timeline" tabindex="0" aria-label="Filtered chronological audit events"></ol>
           </details>
-          <h3>Evidence and control review</h3>
-          <label for="review-evidence">Persisted observation</label><select id="review-evidence"></select>
-          <pre id="evidence-detail" aria-live="polite"></pre>
-          <form id="review-form" hidden>
-            <p class="muted">Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.</p>
-            <div class="review-grid">
-              <label>Asset path<input id="review-route" required maxlength="512" placeholder="/"></label>
-              <label>Role<input id="review-role" maxlength="64" placeholder="Unspecified"></label>
-              <label>Control<select id="review-control" required></select></label>
-              <label>Status<select id="review-outcome"></select></label>
-              <label>Related decision<select id="review-decision"></select></label>
-            </div>
-            <label for="review-reason">Review reason or applicability justification</label>
-            <textarea required id="review-reason" maxlength="2000" rows="3"></textarea>
-            <button type="submit">Record evaluation</button>
-          </form>
-          <button type="button" class="secondary" id="complete-review" hidden>Sign off on reviewed evidence</button>
-          <h3>WSTG v4.2 coverage</h3>
-          <p id="coverage-description"></p>
-          <progress id="coverage-progress" max="100" value="0" aria-label="Evidence-backed review coverage"></progress>
-          <div class="review-grid">
-            <label>Filter controls, roles or assets<input type="search" id="coverage-search"></label>
-            <label>Status<select id="coverage-filter"></select></label>
-          </div>
-          <ol id="coverage-rows" class="timeline" tabindex="0" aria-label="WSTG coverage matrix"></ol>
+          <details>
+            <summary data-i18n="sessionHistory">Current session timeline</summary>
+            <ol id="history" class="timeline" tabindex="0" aria-label="Event timeline" data-i18n-aria="timelineLabel"><li data-i18n="noActivity">No activity yet.</li></ol>
+          </details>
         </article>
-        <ol id="history" class="timeline" tabindex="0" aria-label="Event timeline" data-i18n-aria="timelineLabel"><li data-i18n="noActivity">No activity yet.</li></ol>
-        <div class="actions">
-          <span class="action-help"><button id="download-html" class="secondary" type="button" data-i18n="downloadHtml">Download Report (HTML)</button>
-            <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
-          </span>
-          <span class="action-help"><button id="download-json" class="secondary" type="button" data-i18n="downloadJson">Download Report (JSON)</button>
-            <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
-          </span>
-        </div>
         <div class="actions recovery-actions">
           <button id="new-assessment-reports" type="button" disabled data-i18n="newAssessment">New Assessment / Back to Setup</button>
         </div>
@@ -826,6 +873,13 @@ const I18N={
     historicalReportsEmpty:'No saved session reports were found.',historicalReportsFailed:'Saved session reports are unavailable.',
     historicalReportRun:'Run',historicalReportStatus:'Status',historicalReportTurns:'steps',historicalReportObservations:'HTTP observations',
     historicalReportDownloadJson:'JSON',historicalReportDownloadHtml:'HTML',
+    summaryHeading:'5A · Summary & Disk Export',archiveFolder:'Archive folder',noArchive:'No saved copy available',
+    diagnosticsHeading:'5B · Diagnostics',errorsHeading:'Operational & Model Format Errors',
+    blocksHeading:'Deterministic Policy Gate Blocks (Grouped)',noErrors:'No errors recorded',noBlocks:'No policy blocks recorded',
+    errorsFound:'Errors recorded',blocksOnly:'Policy blocks without errors',noReason:'No reason recorded',
+    reviewHeading:'5C · Review & Control Matrix',reviewEmpty:'Select a saved run to review its revisions.',
+    trailHeading:'5D · Audit Trail & Saved Runs',sessionHistory:'Current session timeline',
+    deleteReport:'Delete',deleteConfirm:'Permanently delete run {id}, including all evidence, revisions and the audit copy?',
     pinnedPrefix:'Pinned target: ',allowedCidrLabel:'Allowed CIDR: ',loadedTools:'Loaded tools: ',noLoadedTools:'none',
     executedEvidence:'Executed evidence',promoteVerified:'Promote to Verified Finding',promoteHelp:'Operator confirmation links this executed observation to a WSTG finding in the report.',
     verifyHeading:'Promote to verified finding',verifyHelp:'Only executed HTTP evidence from this session can be promoted. Classification, severity, and remediation are recorded as operator-confirmed.',
@@ -1033,6 +1087,13 @@ const I18N={
     historicalReportsEmpty:'Nessun report di sessione salvato.',historicalReportsFailed:'I report salvati non sono disponibili.',
     historicalReportRun:'Sessione',historicalReportStatus:'Stato',historicalReportTurns:'passaggi',historicalReportObservations:'osservazioni HTTP',
     historicalReportDownloadJson:'JSON',historicalReportDownloadHtml:'HTML',
+    summaryHeading:'5A · Riepilogo ed esportazione',archiveFolder:'Cartella archivio',noArchive:'Nessuna copia disponibile',
+    diagnosticsHeading:'5B · Diagnostica',errorsHeading:'Errori operativi e di formato del modello',
+    blocksHeading:'Blocchi della politica raggruppati per motivo',noErrors:'Nessun errore registrato',noBlocks:'Nessun blocco registrato',
+    errorsFound:'Errori registrati',blocksOnly:'Blocchi senza errori',noReason:'Motivo non registrato',
+    reviewHeading:'5C · Revisione e matrice dei controlli',reviewEmpty:'Seleziona una sessione salvata per esaminare le revisioni.',
+    trailHeading:'5D · Registro di audit e sessioni salvate',sessionHistory:'Cronologia della sessione corrente',
+    deleteReport:'Elimina',deleteConfirm:'Eliminare definitivamente la sessione {id}, incluse evidenze, revisioni e copia di audit?',
     pinnedPrefix:'Obiettivo bloccato: ',allowedCidrLabel:'CIDR consentito: ',loadedTools:'Strumenti caricati: ',noLoadedTools:'nessuno',
     executedEvidence:'Evidenza eseguita',promoteVerified:'Promuovi a risultato verificato',promoteHelp:'La conferma dell’operatore collega questa osservazione eseguita a un risultato WSTG nel report.',
     verifyHeading:'Promuovi a risultato verificato',verifyHelp:'È possibile promuovere solo evidenze HTTP eseguite in questa sessione. Classificazione, gravità e correzione sono registrate come confermate dall’operatore.',
@@ -1370,9 +1431,9 @@ function friendlyError(error){
   };
   return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
 }
-async function api(path,body){
+async function api(path,body,method=body?'POST':'GET'){
   const headers={'X-SG-Operator-Token':token,'Accept':'application/json'};
-  const options={method:body?'POST':'GET',headers,cache:'no-store'};
+  const options={method,headers,cache:'no-store'};
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
@@ -1432,14 +1493,76 @@ function reviewStatus(message,error=false){
   $('review-status').textContent=message;
   $('review-status').dataset.tone=error?'error':'info';
 }
-function renderReviewList(id,lines){
+function renderReviewList(id,lines,empty='No matching records.'){
   const list=$(id);
   list.replaceChildren();
-  for(const text of lines.length?lines:['No matching records.']){
+  for(const text of lines.length?lines:[empty]){
     const row=document.createElement('li');
+    if(!lines.length)row.className='empty';
     row.textContent=text;
     list.append(row);
   }
+}
+function renderReportSummary(){
+  const selected=reviewDocument?reviewRun:null;
+  const current=!selected||selected.run_id===runState?.run_id;
+  const counts=selected
+    ?reviewDocument.progress_accounting||reviewDocument.session_accounting||{}
+    :runState?.accounting||{};
+  $('report-selection').textContent=selected?$('revision-heading').textContent:
+    runState?.run_id?t('historicalReportRun')+' '+runState.run_id:'';
+  $('audit-report-path').textContent=selected?.audit_report_dir||
+    (current&&runState?.audit_report_dir)||t('noArchive');
+  $('tools-summary').hidden=!current;
+  const loading=reviewRun&&!reviewDocument;
+  $('download-html').disabled=$('download-json').disabled=!!loading||(!selected&&!queueState?.report_available);
+
+  const events=selected?reviewDocument.event_timeline||[]:queueState?.history||[];
+  const errors=[],blocks=new Map();
+  const totals={operational_errors:0,invalid_outputs:0,policy_rejections:0,human_rejections:0};
+  for(const event of events){
+    const reason=event.reason||event.reason_code||event.gate_reason||event.rule_code;
+    if(event.event==='POLICY_REJECTED'){
+      const key=reason||t('noReason');
+      blocks.set(key,(blocks.get(key)||0)+1);
+      totals.policy_rejections++;
+    }else if(['OPERATIONAL_ERROR','MODEL_OUTPUT_INVALID','PROVIDER_ERROR','SESSION_FAILED'].includes(event.event)){
+      totals[event.event==='MODEL_OUTPUT_INVALID'?'invalid_outputs':'operational_errors']++;
+      errors.push([event.timestamp,event.event,event.stage,event.error_type,reason].filter(Boolean).join(' · '));
+    }else if(['HUMAN_REJECTED','APPROVAL_REJECTED'].includes(event.event)){
+      totals.human_rejections++;
+    }
+  }
+  renderReviewList('operational-error-list',errors,t('noErrors'));
+  renderReviewList('policy-block-list',Array.from(blocks,([reason,n])=>n+' × '+reason),t('noBlocks'));
+  const badge=$('diagnostics-badge');
+  const hasErrors=errors.length||counts.operational_errors||counts.invalid_outputs;
+  const hasBlocks=blocks.size||counts.policy_rejections;
+  badge.dataset.tone=hasErrors?'error':hasBlocks?'warning':'success';
+  badge.textContent=t(hasErrors?'errorsFound':hasBlocks?'blocksOnly':'noErrors');
+
+  const observed=Number.isSafeInteger(runState?.observation_count)
+    ?runState.observation_count:(runState?.turns||[]).filter(
+      turn=>turn.outcome?.observed_http_response===true
+    ).length;
+
+  for(const node of document.querySelectorAll('[data-counter]')){
+    const metric=node.dataset.counter;
+    const value=counts[metric];
+    const fallback=metric==='persisted_observations'&&!selected?observed:0;
+    node.textContent=String(Math.max(totals[metric]||0,Number.isSafeInteger(value)?value:fallback));
+  }
+}
+function clearReview(){
+  reviewSequence++;
+  reviewDocument=null;
+  reviewRun=null;
+  $('review-content').hidden=true;
+  $('review-empty').hidden=false;
+  $('audit-events').replaceChildren();
+  $('evidence-detail').textContent='';
+  $('review-reason').value='';
+  reviewStatus('');
 }
 function filterAudit(){
   const query=$('audit-search').value.toLowerCase(),filter=$('audit-filter').value;
@@ -1449,7 +1572,7 @@ function filterAudit(){
     JSON.stringify(event).toLowerCase().includes(query)
   ).map(event=>[event.revision,event.timestamp,event.event,event.proposal_id?'Model label '+event.proposal_id:'',
     event.operation_status,event.reason,event.model_summary?'Unverified model summary '+event.model_summary:'',event.evidence_id,event.occurrence_id,event.decision_id,event.approval_id,
-    event.evaluation_id,event.event_id].filter(Boolean).join(' ? ')));
+    event.evaluation_id,event.event_id].filter(Boolean).join(' · ')));
 }
 function filterCoverage(){
   const query=$('coverage-search').value.toLowerCase(),filter=$('coverage-filter').value;
@@ -1459,10 +1582,10 @@ function filterCoverage(){
     const reviews=(row.evaluations||[]).map(entry=>[
       'r'+entry.revision,entry.asset_identity?.route||entry.asset_identity,
       entry.asset_identity?.auth_role||'Unspecified role',entry.status,entry.reason,entry.reviewer_id,
-      entry.timestamp,entry.evaluation_id].join(' ? '));
+      entry.timestamp,entry.evaluation_id].join(' · '));
     return [row.control_id,row.status,row.aggregate?'Direct '+row.direct_status:'',
       row.partial?'Partial':'',row.conflicting_results?'Mixed results':'',
-      (row.evidence_ids||[]).join(', '),...reviews].filter(Boolean).join(' ? ');
+      (row.evidence_ids||[]).join(', '),...reviews].filter(Boolean).join(' · ');
   }));
 }
 function reviewPath(){
@@ -1475,13 +1598,13 @@ async function compareRevisions(){
   const path=reviewPath();
   try{
     const diff=await api(path+'&compare_to='+base);
-    if(path!==reviewPath()||base!==$('revision-base').value)return;
+    if(!reviewRun||path!==reviewPath()||base!==$('revision-base').value)return;
     const changes=Object.entries(diff.changes).filter(([,n])=>n)
       .map(([key,n])=>key.replaceAll('_',' ')+' '+(n>0?'+':'')+n);
-    const controls=diff.controls.map(row=>row.control_id+' '+row.from+' ? '+row.to);
-    $('revision-delta').textContent=[diff.lifecycle.join(' ? '),...changes,...controls,
+    const controls=diff.controls.map(row=>row.control_id+' '+row.from+' → '+row.to);
+    $('revision-delta').textContent=[diff.lifecycle.join(' → '),...changes,...controls,
       !diff.changes.persisted_observations?'No change in evidence count.':'',
-      !diff.changes.wstg_control_evaluations?'No change in evaluation count.':''].filter(Boolean).join(' ? ');
+      !diff.changes.wstg_control_evaluations?'No change in evaluation count.':''].filter(Boolean).join(' · ');
   }catch(error){reviewStatus(friendlyError(error),true);}
 }
 async function showEvidence(){
@@ -1497,19 +1620,24 @@ async function showEvidence(){
   detail.textContent=[key,row.asset_identity,row.auth_role||'Unspecified role',row.timestamp,
     'Original '+(row.original_length??'unknown'),'Retained '+(row.retained_length??'unknown'),
     'Excerpt '+(row.displayed_excerpt_length??'unknown'),row.retained_truncated?'Retention clipped':'',
-    row.excerpt_truncated?'Excerpt clipped':'',row.retained_content_sha256].filter(Boolean).join(' ? ');
+    row.excerpt_truncated?'Excerpt clipped':'',row.retained_content_sha256].filter(Boolean).join(' · ');
   if(!canReview())return;
   try{
     const result=await api('/api/v1/supervisor/evidence/'+encodeURIComponent(key)+'?session_id='+encodeURIComponent(doc.session_id));
     if(doc===reviewDocument&&key===$('review-evidence').value)
-      detail.textContent+='\nUntrusted excerpt ? '+result.excerpt;
+      detail.textContent+='\nUntrusted excerpt · '+result.excerpt;
   }catch(error){reviewStatus(friendlyError(error),true);}
 }
 async function loadRevision(){
   const sequence=++reviewSequence;
   reviewDocument=null;
   $('review-form').hidden=true;
-  reviewStatus('Loading revision?');
+  $('complete-review').hidden=true;
+  $('review-empty').hidden=true;
+  $('review-content').hidden=true;
+  $('download-html').disabled=$('download-json').disabled=true;
+  $('audit-events').replaceChildren();
+  reviewStatus('Loading revision…');
   try{
     const doc=await api(reviewPath());
     if(sequence!==reviewSequence)return;
@@ -1517,15 +1645,15 @@ async function loadRevision(){
     const counts=doc.progress_accounting||doc.session_accounting||{};
     const matrix=doc.wstg_coverage_matrix||{};
     const identity=doc.provider_model_metadata||{};
-    $('revision-heading').textContent='Session '+reviewRun.run_id+' ? Revision '+$('revision-select').value;
+    $('revision-heading').textContent='Session '+reviewRun.run_id+' · Revision '+$('revision-select').value;
     $('revision-summary').textContent=[doc.lifecycle,doc.assessment_completeness,doc.termination_explanation,
       (counts.persisted_observations||0)+' observations',(counts.wstg_control_evaluations||0)+' evaluations',
-      (doc.finding_count||0)+' verified findings'].filter(Boolean).join(' ? ');
+      (doc.finding_count||0)+' verified findings'].filter(Boolean).join(' · ');
     $('provider-attribution').textContent=[identity.provider,'Requested '+(identity.requested_model||'unknown'),
       'Reported '+(identity.reported_model||'unavailable'),identity.identity_verification_status,
-      identity.diagnostic_classification].filter(Boolean).join(' ? ');
-    $('coverage-description').textContent=(counts.coverage_percent??'?')+'% ? '+(counts.evaluated_wstg_controls??'?')+
-      ' / '+(counts.wstg_total??'?')+' ? '+(matrix.denominator||'Historical summary');
+      identity.diagnostic_classification].filter(Boolean).join(' · ');
+    $('coverage-description').textContent=(counts.coverage_percent??'—')+'% · '+(counts.evaluated_wstg_controls??'—')+
+      ' / '+(counts.wstg_total??'—')+' · '+(matrix.denominator||'Historical summary');
     $('coverage-progress').value=counts.coverage_percent||0;
     const statuses=Object.keys(doc.coverage_counts||{});
     $('coverage-filter').replaceChildren(new Option('All statuses',''),...statuses.map(v=>new Option(v,v)));
@@ -1533,23 +1661,26 @@ async function loadRevision(){
     $('review-outcome').required=true;
     $('review-control').replaceChildren(new Option('Select control',''),...(doc.coverage_ledger||[]).map(row=>new Option(row.control_id,row.control_id)));
     $('review-evidence').replaceChildren(new Option('No observation',''),...(doc.evidence_inventory?.observations||[])
-      .map(row=>new Option([row.evidence_id,row.asset_identity,row.auth_role].filter(Boolean).join(' ? '),row.evidence_id)));
+      .map(row=>new Option([row.evidence_id,row.asset_identity,row.auth_role].filter(Boolean).join(' · '),row.evidence_id)));
     const decisions=(doc.deterministic_decision_history||[]).map(row=>new Option(
-      [row.event,row.asset_identity,row.auth_role,row.decision_id||row.event_id].filter(Boolean).join(' ? '),row.decision_id||row.event_id));
+      [row.event,row.asset_identity,row.auth_role,row.decision_id||row.event_id].filter(Boolean).join(' · '),row.decision_id||row.event_id));
     $('review-decision').replaceChildren(new Option('None',''),...decisions,...(doc.findings||[]).map(row=>
-      new Option(row.wstg_category+' ? '+row.finding_id,row.finding_id)));
+      new Option(row.wstg_category+' · '+row.finding_id,row.finding_id)));
     $('review-reason').value='';
     $('review-form').hidden=!canReview();
     $('complete-review').hidden=!canReview()||runState.status!=='provider_complete'||
       !counts.evaluated_wstg_controls||doc.assessment_completeness==='COMPLETE'||!!doc.evidence_integrity?.integrity_issues?.length;
-    $('review-panel').hidden=false;
+    $('review-content').hidden=false;
+    renderReportSummary();
     filterAudit();filterCoverage();showEvidence();
     reviewStatus([!counts.persisted_observations?'No recorded evidence.':'',
       !counts.wstg_control_evaluations?'No recorded WSTG evaluations.':'',
       !canReview()?'Read-only revision.':''].filter(Boolean).join(' '));
     await compareRevisions();
   }catch(error){
-    $('review-panel').hidden=true;
+    if(sequence!==reviewSequence)return;
+    clearReview();
+    renderReportSummary();
     lastPublished=null;
     reviewStatus(friendlyError(error),true);
   }
@@ -1596,6 +1727,25 @@ $('review-form').onsubmit=async event=>{
   }catch(error){reviewStatus(friendlyError(error),true);}
   finally{setBusy(false);renderQueue();}
 };
+async function deleteHistoricalReport(report){
+  if(busy||!await confirmReview(t('deleteConfirm').replace('{id}',report.run_id)))return;
+  setBusy(true);
+  try{
+    $('delete-error').hidden=true;
+    await api('/api/v1/supervisor/reports/'+encodeURIComponent(report.run_id),null,'DELETE');
+    if(reviewRun?.run_id===report.run_id)clearReview();
+    if(runState?.run_id===report.run_id)lastPublished=null;
+    historicalReports=null;
+    $('historical-report-list').replaceChildren();
+    await refresh();
+  }catch(error){
+    $('delete-error').textContent=friendlyError(error);
+    $('delete-error').hidden=false;
+  }finally{
+    setBusy(false);
+    if(queueState)renderQueue();
+  }
+}
 function renderHistoricalReports(){
   const list=$('historical-report-list');
   if(list.contains(document.activeElement))return;
@@ -1614,9 +1764,9 @@ function renderHistoricalReports(){
       ' · '+report.turn_count+' '+t('historicalReportTurns')+
       ' · '+report.observation_count+' '+t('historicalReportObservations');
     item.append(summary);
+    const actions=document.createElement('span');
+    actions.className='historical-report-actions';
     if(report.report_available){
-      const actions=document.createElement('span');
-      actions.className='historical-report-actions';
       const inspect=document.createElement('button');
       inspect.textContent='Review revisions ('+(report.revision_count||1)+')';
       inspect.type='button';
@@ -1632,8 +1782,16 @@ function renderHistoricalReports(){
           ?'historicalReportDownloadJson':'historicalReportDownloadHtml');
         actions.append(button);
       }
-      item.append(actions);
     }
+    const remove=document.createElement('button');
+    remove.type='button';
+    remove.className='secondary danger-outline';
+    remove.textContent=t('deleteReport');
+    remove.setAttribute('aria-label',t('deleteReport')+' '+report.run_id);
+    remove.disabled=report.run_id===runState?.run_id&&['starting','running'].includes(runState.status);
+    remove.onclick=()=>deleteHistoricalReport(report);
+    actions.append(remove);
+    item.append(actions);
     list.append(item);
   }
 }
@@ -1711,8 +1869,8 @@ function renderQueue(){
     CREATED:'stateCreated',READY:'stateReady'
   }[displayState]||'stateNotStarted';
   $('persistent-state').hidden=!runState?.started;
-  $('persistent-state').textContent=t(stateKey)+' ? Review '+(runState?.assessment_completeness||'INCOMPLETE')+
-    ' ? Budget '+(runState?.steps_completed||0)+' / '+(runState?.max_turns||0);
+  $('persistent-state').textContent=t(stateKey)+' · Review '+(runState?.assessment_completeness||'INCOMPLETE')+
+    ' · Budget '+(runState?.steps_completed||0)+' / '+(runState?.max_turns||0);
   $('run-state').dataset.state=displayState;
   $('run-state').dataset.tone=displayState==='FAILED'?'error':incompleteWarning(displayState)?'warning':'info';
   const warning=incompleteWarning(displayState);
@@ -1750,7 +1908,7 @@ function renderQueue(){
     if(event.phase==='gate_rejection')activity.classList.add('outcome-denied');
     else if(event.phase==='proposal_queued')activity.classList.add('outcome-awaiting');
     else if(event.phase==='assessment_completed')activity.classList.add('outcome-executed');
-    activity.textContent=(event.category==='ai_decision'?'Model summary (unverified) ? ':'')+operatorText(event.message);
+    activity.textContent=(event.category==='ai_decision'?'Model summary (unverified) · ':'')+operatorText(event.message);
     sessionActivity.append(activity);
   }
   if(!sessionActivity.children.length){
@@ -1824,24 +1982,12 @@ function renderQueue(){
   $('pause').disabled=busy||terminal||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
   $('resume').disabled=busy||queueState.state!=='PAUSED';
   $('stop').disabled=busy||terminal||queueState.state==='STOPPED';
-  $('download-html').disabled=!queueState.report_available;
-  $('download-json').disabled=!queueState.report_available;
   const history=$('history');
   const historyWasAtBottom=
     history.scrollHeight-history.clientHeight-history.scrollTop<24;
   const historyScrollTop=history.scrollTop;
 
-  const observed=Number.isSafeInteger(runState?.observation_count)
-    ?runState.observation_count:(runState?.turns||[]).filter(
-      turn=>turn.outcome?.observed_http_response===true
-    ).length;
-
-  for(const node of document.querySelectorAll('[data-counter]')){
-    const metric=node.dataset.counter;
-    const value=runState?.accounting?.[metric];
-    const fallback=metric==='persisted_observations'?observed:0;
-    node.textContent=String(Number.isSafeInteger(value)?value:fallback);
-  }
+  renderReportSummary();
   // Keep the focused evidence button mounted while polling.
   if(history.contains(document.activeElement)&&history!==document.activeElement){
     renderHistoricalReports();
@@ -2041,6 +2187,8 @@ async function continueAssessment(){
       continuation_id:continuationRequestId
     });
     continuationRequestId=null;
+    clearReview();
+    lastPublished=null;
     await refresh();
     setStatus(t('updated'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}
@@ -2135,10 +2283,10 @@ $('logout').onclick=()=>{
   token='';setupData=null;queueState=null;runState=null;
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
-  reviewSequence++;
-  reviewDocument=null;reviewRun=null;lastPublished=null;
-  $('review-panel').hidden=true;$('persistent-state').hidden=true;
-  $('evidence-detail').textContent='';$('review-reason').value='';
+  clearReview();
+  $('delete-error').hidden=true;
+  lastPublished=null;
+  $('persistent-state').hidden=true;
   dockerState=null;dockerActionName='check';brainStatusKey='brainNotChecked';brainTone='warning';
   configuredLlmEndpoint='';
   returningToSetup=false;
@@ -2185,6 +2333,8 @@ $('start-form').addEventListener('submit',async event=>{
       body.tool_manifests=toolManifests;
     }
     await api('/api/v1/supervisor/start',body);
+    clearReview();
+    lastPublished=null;
     returningToSetup=false;
     $('registered-target-link').href=body.target_url;
     $('registered-target-actions').hidden=false;
@@ -2337,7 +2487,7 @@ async function downloadReport(format,runId=null){
   try{
     const path=runId
       ?'/api/v1/supervisor/reports/'+encodeURIComponent(runId)+'?format='+format
-      :'/api/v1/supervisor/report?format='+format;
+      :reviewDocument?reviewPath()+'&format='+format:'/api/v1/supervisor/report?format='+format;
     const response=await fetch(path,{
       headers:{'X-SG-Operator-Token':token},cache:'no-store'
     });
