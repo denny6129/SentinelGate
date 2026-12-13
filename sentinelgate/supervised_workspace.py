@@ -1358,7 +1358,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             }
 
     def build_supervisor_report_data(repository, profile):
-        from reporting.assessment_report import build_verified_findings_report
+        from reporting.assessment_report import (
+            build_repository_report_context,
+            build_verified_findings_report,
+        )
 
         findings = []
         for event in repository.get_all_evidences():
@@ -1383,13 +1386,65 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     if event.get(key) is not None
                 },
             })
+        runtime = supervisor.snapshot()
+        identity = {}
+        if supervisor_runner is not None:
+            provider_identity = supervisor_runner.mediator.llm_provider.model_identity()
+            if isinstance(provider_identity, dict):
+                identity = {
+                    key: provider_identity[key]
+                    for key in (
+                        "provider", "requested_model", "reported_model",
+                        "requested_model_source", "reported_model_source",
+                    )
+                    if key in provider_identity
+                }
+        events = repository.load_session_events()
+        termination = next(
+            (
+                event["data"].get("reason") or event["data"].get("status")
+                for event in reversed(events)
+                if event["event"] in {"TERMINATED", "EXECUTION_OUTCOME"}
+            ),
+            None,
+        )
+        report_context = build_repository_report_context(
+            repository,
+            target_id=profile.target_id,
+            authorized_scope={
+                "target_id": profile.target_id,
+                "base_url": profile.base_url,
+                "authorized": profile.authorized,
+                "scope_description": profile.scope_description,
+                "allowed_origins": sorted(profile.allowed_origins),
+                "allowed_methods": sorted(profile.allowed_methods),
+                "allowed_hosts": sorted(profile.allowed_hosts),
+                "allowed_ports": sorted(profile.allowed_ports),
+            },
+            policy_config={
+                "version": "1",
+                "policy_mode": (
+                    supervisor_archive_metadata.get("policy_mode", "UNAVAILABLE")
+                    if supervisor_archive_metadata else "UNAVAILABLE"
+                ),
+                "target_id": profile.target_id,
+                "authorized": profile.authorized,
+            },
+            provider_model_metadata=identity,
+            lifecycle=runtime.get("state", "UNAVAILABLE"),
+            termination_reason=termination,
+        )
+        evaluations = report_context.pop("evaluations")
         return build_verified_findings_report(
             findings,
             repository.get_evidence_records(target_id=profile.target_id),
             target_id=profile.target_id,
-        ) | {
-            "session_accounting": repository.get_session_accounting(),
-        }
+            coverage_statuses=repository.get_control_coverage_statuses(
+                profile.target_id
+            ),
+            control_evaluations=evaluations,
+            report_context=report_context["context"],
+        ) | {"session_accounting": repository.get_session_accounting()}
 
     mount_supervisor_api(
         app, lambda: supervisor, guard, snapshot_extra=supervisor_snapshot_extra
@@ -2690,6 +2745,22 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "evidence_id": evidence_id,
                 "evidence_ids": [evidence_id],
             })
+            record = next(
+                item for item in records if item.evidence_id == evidence_id
+            )
+            repository.record_control_evaluation(
+                target_id=profile.target_id,
+                asset_identity={
+                    "route": record.route_template or record.endpoint,
+                    "auth_role": record.auth_role,
+                },
+                control_id=mapped[0],
+                status="VERIFIED",
+                evidence_ids=[evidence_id],
+                decision_ids=[finding_id],
+                reason="Finding verified by an authenticated supervisor operator.",
+                reviewer_id="authenticated-supervisor-operator",
+            )
             if supervisor_run_dir is not None:
                 from reporting.assessment_report import persist_verified_findings_report
 
@@ -2756,8 +2827,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         ):
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
         try:
-            report_data = json.loads(report_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
+            from reporting.session_catalog import load_assessment_report_snapshot
+
+            report_data = load_assessment_report_snapshot(report_path)
+        except ValueError:
             _LOGGER.exception(
                 "Could not read historical supervisor report %s", run_id
             )
@@ -2797,24 +2870,23 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         with supervisor_lock:
             if supervisor_thread is None or supervisor_thread.is_alive():
                 raise HTTPException(409, detail={"code": "REPORT_NOT_READY"})
-            repository = supervisor_repository
-            profile = supervisor_profile
-        if repository is None or profile is None:
+            report_path = (
+                supervisor_run_dir / "sentinelgate-wstg-report.json"
+                if supervisor_run_dir is not None else None
+            )
+        if report_path is None or report_path.is_symlink() or not report_path.is_file():
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
 
         from reporting.assessment_report import render_assessment_html
+        from reporting.session_catalog import load_assessment_report_snapshot
 
-        supervisor.record_event(
-            "REPORT_GENERATED",
-            target_id=profile.target_id,
-            assessment_state=_supervisor_session_state(
-                supervisor_runner.status if supervisor_runner else "running",
-                running=False,
-                awaiting_approval=supervisor.snapshot()["state"]
-                == "AWAITING_APPROVAL",
-            ),
-        )
-        report_data = build_supervisor_report_data(repository, profile)
+        try:
+            report_data = load_assessment_report_snapshot(report_path)
+        except ValueError:
+            _LOGGER.exception("Could not read current supervisor report")
+            raise HTTPException(
+                503, detail={"code": "REPORT_UNAVAILABLE"}
+            ) from None
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
         if format == "json":
             return JSONResponse(

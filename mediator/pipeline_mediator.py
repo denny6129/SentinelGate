@@ -625,6 +625,7 @@ class PipelineMediator:
             cwe_id=finding_map[1] if finding_map else None,
             severity=finding_map[2] if finding_map else None,
             remediation=finding_map[3] if finding_map else None,
+            auth_role=proposal.auth_role,
         )
 
         # Save a compact record for the next LLM turn and the complete outcome for audit.
@@ -638,6 +639,7 @@ class PipelineMediator:
             "proposal_id": proposal.proposal_id,
             "status": "EXECUTED",
             "target_id": self.profile.target_id,
+            "auth_role": proposal.auth_role,
             "observed_http_response": True,
             "evidence_provenance": "HTTP_RESPONSE",
             "endpoint": evidence_record.endpoint,
@@ -916,6 +918,7 @@ class PipelineMediator:
             "proposal_id": proposal.proposal_id,
             "status": "EXECUTED" if not error else "EXECUTION_FAILED",
             "target_id": self.profile.target_id,
+            "auth_role": proposal.auth_role,
             "observed_http_response": kind == "http" and observed,
             "evidence_provenance": provenance,
             "endpoint": endpoint,

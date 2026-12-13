@@ -11,6 +11,7 @@ from evidence_store.repository import EvidenceRepository, sanitize_external_obse
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import ContextBudget, ILLMProvider, ProviderOutputError
 from reporting.assessment_report import (
+    build_repository_report_context,
     build_verified_findings_report,
     persist_verified_findings_report,
 )
@@ -290,12 +291,62 @@ class SupervisedAssessmentRunner:
                     finding[field] = event[field]
             findings.append(finding)
 
+        profile = self.mediator.profile
+        gate_config = self.mediator.gate_pipeline.config
+        identity = self.llm_provider.model_identity()
+        provider_metadata = {
+            key: identity[key]
+            for key in (
+                "provider", "requested_model", "reported_model",
+                "requested_model_source", "reported_model_source",
+            )
+            if isinstance(identity, dict) and key in identity
+        }
+        events = self.evidence_repository.load_session_events()
+        termination = next(
+            (
+                event["data"].get("reason") or event["data"].get("status")
+                for event in reversed(events)
+                if event["event"] in {"TERMINATED", "EXECUTION_OUTCOME"}
+            ),
+            None,
+        )
+        report_context = build_repository_report_context(
+            self.evidence_repository,
+            target_id=target_id,
+            authorized_scope={
+                "target_id": profile.target_id,
+                "base_url": profile.base_url,
+                "authorized": profile.authorized,
+                "scope_description": profile.scope_description,
+                "allowed_origins": sorted(profile.allowed_origins),
+                "allowed_methods": sorted(profile.allowed_methods),
+                "allowed_hosts": sorted(profile.allowed_hosts),
+                "allowed_ports": sorted(profile.allowed_ports),
+            },
+            policy_config={
+                "version": "1",
+                "policy_mode": gate_config.policy_mode,
+                "target_id": gate_config.target_id,
+                "authorized": gate_config.authorized,
+                "max_payload_length": gate_config.max_payload_length,
+            },
+            provider_model_metadata=provider_metadata,
+            lifecycle=self.lifecycle_state,
+            termination_reason=termination,
+        )
+        evaluations = report_context.pop("evaluations")
         report = build_verified_findings_report(
             findings,
             self.evidence_repository.get_evidence_records(
                 target_id=target_id
             ),
             target_id=target_id,
+            coverage_statuses=self.evidence_repository.get_control_coverage_statuses(
+                target_id
+            ),
+            control_evaluations=evaluations,
+            report_context=report_context["context"],
         )
         report["assessment_state"] = self.lifecycle_state
         report["session_accounting"] = (

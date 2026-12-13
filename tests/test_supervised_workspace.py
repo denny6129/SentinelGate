@@ -648,7 +648,26 @@ def test_max_turns_session_continues_with_existing_observations(
         assert first_result["turns"][0]["outcome"]["result"] == "success"
         assert repository.get_session_accounting()["edited_approvals"] == 1
         assert repository.get_session_accounting()["persisted_observations"] == 2
-        first_ledger = first_result["report"]["coverage_ledger"]
+        first_record = repository.get_evidence_records(
+            target_id=profile.target_id
+        )[0]
+        repository.record_control_evaluation(
+            target_id=profile.target_id,
+            asset_identity={
+                "route": first_record.route_template or first_record.endpoint,
+                "auth_role": first_record.auth_role,
+            },
+            control_id="WSTG-INPV-05.1",
+            status="OBSERVED",
+            evidence_ids=[first_record.evidence_id],
+            reason="A response was explicitly evaluated.",
+        )
+        first_ledger = runner._export_report()["coverage_ledger"]
+        evaluated_control = next(
+            row for row in first_ledger
+            if row["control_id"] == "WSTG-INPV-05.1"
+        )
+        assert evaluated_control["status"] == "OBSERVED"
         first_ids = {
             record.evidence_id
             for record in repository.get_evidence_records(

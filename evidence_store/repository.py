@@ -4,9 +4,11 @@ from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
@@ -197,6 +199,7 @@ class EvidenceRepository:
         self._ledger_revision = 0
         self._ledger_session_id: Optional[str] = None
         self._session_ledger_enabled = False
+        self._integrity_issues: List[str] = []
         self.set_secret_provider(secret_provider)
 
         if self._explicit_custom_dir:
@@ -262,6 +265,11 @@ class EvidenceRepository:
                 if isinstance(retained, str):
                     execution["retained_content_length"] = len(retained)
                     redacted["retained_content_length"] = len(retained)
+                    retained_digest = hashlib.sha256(
+                        retained.encode("utf-8")
+                    ).hexdigest()
+                    execution["retained_content_sha256"] = retained_digest
+                    redacted["retained_content_sha256"] = retained_digest
             excerpt = redacted.get("response_snippet")
             if isinstance(excerpt, str):
                 displayed = len(excerpt)
@@ -342,6 +350,7 @@ class EvidenceRepository:
 
             self._records = {}
             self._counter = 0
+            self._integrity_issues = []
 
             if create:
                 os.makedirs(
@@ -379,8 +388,19 @@ class EvidenceRepository:
         candidates = {}
         duplicate_ids = set()
         for data in source:
-            record = self._dict_to_evidence_record(data)
+            try:
+                record = self._dict_to_evidence_record(data)
+            except (TypeError, ValueError, OverflowError):
+                record = None
             if record is None:
+                if (
+                    isinstance(data, dict)
+                    and data.get("status") == "EXECUTED"
+                    and data.get("evidence_provenance") in {
+                        "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
+                    }
+                ):
+                    self._integrity_issues.append("INVALID_EVIDENCE_RECORD")
                 continue
             evidence_id = record.evidence_id
             if evidence_id in candidates:
@@ -397,24 +417,28 @@ class EvidenceRepository:
                 )
         for evidence_id in duplicate_ids:
             candidates.pop(evidence_id, None)
+            self._integrity_issues.append("DUPLICATE_EVIDENCE_ID")
         self._records.update(candidates)
         self._counter = max(self._counter, len(self._records))
 
-    @staticmethod
-    def _iter_legacy_evidence(directory: str):
+    def _iter_legacy_evidence(self, directory: str):
         for filename in sorted(os.listdir(directory)):
             if not filename.endswith(".json") or filename == "session-state.json":
                 continue
             filepath = os.path.join(directory, filename)
             if os.path.islink(filepath) or not os.path.isfile(filepath):
+                self._integrity_issues.append("UNSAFE_EVIDENCE_PATH")
                 continue
             try:
                 with open(filepath, "r", encoding="utf-8") as stream:
                     data = json.load(stream)
-            except (OSError, UnicodeError, json.JSONDecodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+                self._integrity_issues.append("CORRUPTED_EVIDENCE_RECORD")
                 continue
             if type(data) is dict:
                 yield data
+            else:
+                self._integrity_issues.append("INVALID_EVIDENCE_RECORD")
 
 
     @staticmethod
@@ -460,6 +484,7 @@ class EvidenceRepository:
             "displayed_excerpt_length",
             "truncated",
             "content_sha256",
+            "retained_content_sha256",
         ):
             if field in data and field in execution and data[field] != execution[field]:
                 return None
@@ -560,6 +585,11 @@ class EvidenceRepository:
         content_sha256 = data.get(
             "content_sha256", execution.get("content_sha256")
         )
+        retained_digest = data.get(
+            "retained_content_sha256",
+            execution.get("retained_content_sha256"),
+        )
+        response_data = execution.get("response_data")
         if (
             type(response_length) is not int or response_length < 0
             or type(original_length) is not int or original_length < 0
@@ -570,6 +600,16 @@ class EvidenceRepository:
             or (content_sha256 is not None
                 and (type(content_sha256) is not str
                      or re.fullmatch(r"[0-9a-f]{64}", content_sha256) is None))
+            or (retained_digest is not None
+                and (type(retained_digest) is not str
+                     or re.fullmatch(r"[0-9a-f]{64}", retained_digest) is None))
+            or (isinstance(response_data, str)
+                and retained_length is not None
+                and retained_length != len(response_data))
+            or (isinstance(response_data, str)
+                and retained_digest is not None
+                and hashlib.sha256(response_data.encode("utf-8")).hexdigest()
+                != retained_digest)
         ):
             return None
 
@@ -619,6 +659,8 @@ class EvidenceRepository:
             cwe_id=data.get("cwe_id"),
             severity=data.get("severity"),
             remediation=data.get("remediation"),
+            auth_role=data.get("auth_role", execution.get("auth_role")),
+            retained_content_sha256=retained_digest,
         )
 
 
@@ -720,6 +762,9 @@ class EvidenceRepository:
             candidate = self._dict_to_evidence_record(
                 serialized
             )
+
+        if candidate is not None and candidate.evidence_id in self._records:
+            raise ValueError("Duplicate evidence record ID")
 
         # Validate JSON before creating or writing any file.
         content = json.dumps(
@@ -856,27 +901,38 @@ class EvidenceRepository:
         if os.path.lexists(log_path) and os.path.islink(log_path):
             raise OSError("Unsafe session event log")
         if os.path.isfile(log_path):
-            with open(log_path, "r", encoding="utf-8") as stream:
-                for line in stream:
+            with open(log_path, "rb") as stream:
+                for raw_line in stream:
                     try:
+                        line = raw_line.decode("utf-8")
                         event = json.loads(line)
-                    except (json.JSONDecodeError, UnicodeError):
-                        raise ValueError("Invalid session event log") from None
+                    except (json.JSONDecodeError, UnicodeError, RecursionError):
+                        self._integrity_issues.append("CORRUPTED_SESSION_EVENT")
+                        continue
                     if (
                         type(event) is not dict
                         or type(event.get("revision")) is not int
-                        or event["revision"] != revision + 1
+                        or event["revision"] <= revision
                         or type(event.get("event")) is not str
                         or type(event.get("data")) is not dict
                     ):
-                        raise ValueError("Invalid session event log revision")
-                    if event.get("session_id") != session_id and revision:
-                        raise ValueError("Session event log changes session identity")
+                        self._integrity_issues.append("INVALID_SESSION_EVENT")
+                        continue
+                    if event.get("session_id") != session_id and events:
+                        self._integrity_issues.append("SESSION_IDENTITY_MISMATCH")
+                        continue
                     session_id = event.get("session_id")
                     if type(session_id) is not str or not session_id:
-                        raise ValueError("Invalid session event identity")
+                        self._integrity_issues.append("INVALID_SESSION_IDENTITY")
+                        continue
+                    if event["revision"] != revision + 1:
+                        self._integrity_issues.append("SESSION_REVISION_GAP")
                     revision = event["revision"]
                     events.append(event)
+                    if event["event"] == "INTEGRITY_RECOVERY":
+                        issue = event["data"].get("integrity_issue")
+                        if isinstance(issue, str):
+                            self._integrity_issues.append(issue)
         else:
             for filename in sorted(os.listdir(directory)):
                 if (
@@ -890,9 +946,11 @@ class EvidenceRepository:
                 try:
                     with open(filepath, "r", encoding="utf-8") as stream:
                         data = json.load(stream)
-                except (OSError, UnicodeError, json.JSONDecodeError):
+                except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+                    self._integrity_issues.append("CORRUPTED_EVIDENCE_RECORD")
                     continue
                 if type(data) is not dict:
+                    self._integrity_issues.append("INVALID_EVIDENCE_RECORD")
                     continue
                 revision += 1
                 events.append({
@@ -921,6 +979,601 @@ class EvidenceRepository:
         self._ledger_session_id = session_id
         if events:
             self._write_session_state()
+
+    def record_control_evaluation(
+        self,
+        *,
+        target_id: str,
+        asset_identity: Union[str, Dict[str, Any]],
+        control_id: str,
+        status: str,
+        evidence_ids: Optional[List[str]] = None,
+        decision_ids: Optional[List[str]] = None,
+        reason: str,
+        rule_version: str = "release-b-1",
+        reviewer_id: Optional[str] = None,
+        applicability_justification: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Append a validated, target-scoped WSTG control evaluation."""
+        from reporting.assessment_report import (
+            WSTG_CONTROLS,
+            WSTG_COVERAGE_STATUSES,
+            WSTG_VERSION,
+        )
+
+        if (type(target_id) is not str or not target_id.strip()
+                or type(control_id) is not str or control_id not in WSTG_CONTROLS
+                or type(status) is not str or status not in WSTG_COVERAGE_STATUSES
+                or type(reason) is not str or not reason.strip() or len(reason) > 2000
+                or type(rule_version) is not str or not rule_version.strip()
+                or len(rule_version) > 64):
+            raise ValueError("Invalid control evaluation")
+        if isinstance(asset_identity, str):
+            asset = asset_identity.strip()
+            if not asset or len(asset) > 512:
+                raise ValueError("Invalid asset identity")
+            asset_value: Union[str, Dict[str, Any]] = asset
+        elif type(asset_identity) is dict:
+            if (
+                type(asset_identity.get("route")) is not str
+                or not asset_identity["route"]
+                or "auth_role" not in asset_identity
+                or (
+                    asset_identity["auth_role"] is not None
+                    and (
+                        type(asset_identity["auth_role"]) is not str
+                        or not asset_identity["auth_role"].strip()
+                    )
+                )
+                or len(json.dumps(
+                    asset_identity, ensure_ascii=False, allow_nan=False
+                )) > 2048
+            ):
+                raise ValueError("Invalid asset identity")
+            if any(type(key) is not str for key in asset_identity):
+                raise ValueError("Invalid asset identity")
+            asset_value = deepcopy(asset_identity)
+        else:
+            raise ValueError("Invalid asset identity")
+
+        evidence_ids = [] if evidence_ids is None else evidence_ids
+        decision_ids = [] if decision_ids is None else decision_ids
+        if (type(evidence_ids) is not list or len(evidence_ids) > 64
+                or any(type(value) is not str or not value.strip() for value in evidence_ids)
+                or len(set(evidence_ids)) != len(evidence_ids)
+                or type(decision_ids) is not list or len(decision_ids) > 64
+                or any(type(value) is not str or not value.strip() for value in decision_ids)
+                or len(set(decision_ids)) != len(decision_ids)):
+            raise ValueError("Invalid control evaluation references")
+        if reviewer_id is not None and (
+            type(reviewer_id) is not str or not reviewer_id.strip() or len(reviewer_id) > 128
+        ):
+            raise ValueError("Invalid reviewer identity")
+        if applicability_justification is not None and (
+            type(applicability_justification) is not str
+            or not applicability_justification.strip()
+            or len(applicability_justification) > 2000
+        ):
+            raise ValueError("Invalid applicability justification")
+        if status == "NOT_APPLICABLE" and not applicability_justification:
+            raise ValueError("NOT_APPLICABLE requires an applicability justification")
+        if status == "NOT_ASSESSED" and (evidence_ids or decision_ids):
+            raise ValueError("NOT_ASSESSED cannot cite evaluation evidence")
+        if status in {"OBSERVED", "NOT_OBSERVED", "VERIFIED"} and not evidence_ids:
+            raise ValueError(f"{status} requires supporting evidence")
+        if status in {"NOT_OBSERVED", "BLOCKED_BY_POLICY", "VERIFIED"} and not decision_ids:
+            raise ValueError(f"{status} requires a deterministic decision reference")
+        if status in {"INCONCLUSIVE", "REVIEW_REQUIRED"} and not (
+            evidence_ids or decision_ids
+        ):
+            raise ValueError(f"{status} requires supporting context")
+        if status == "NOT_APPLICABLE" and not reviewer_id:
+            raise ValueError("NOT_APPLICABLE requires a reviewer identity")
+        if status == "VERIFIED" and not reviewer_id:
+            raise ValueError("VERIFIED requires a reviewer identity")
+
+        with self._ledger_lock:
+            self.enable_session_ledger()
+            existing = self.get_control_evaluations(
+                target_id=target_id, control_id=control_id, asset_identity=asset_value
+            )
+            previous = existing[-1]["status"] if existing else "NOT_ASSESSED"
+            records = {record.evidence_id: record for record in
+                       self.get_evidence_records(target_id=target_id)}
+            for evidence_id in evidence_ids:
+                record = records.get(evidence_id)
+                if record is None:
+                    raise ValueError("Control evaluation references missing or foreign evidence")
+                if record.evidence_provenance not in {
+                    "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
+                }:
+                    raise ValueError("Control evaluation evidence is not observed evidence")
+                if isinstance(asset_value, dict):
+                    role = asset_value.get("auth_role")
+                    evidence_role = record.auth_role
+                    if role != evidence_role:
+                        raise ValueError("Control evaluation crosses evidence roles")
+                    route = asset_value.get("route")
+                    if route is not None and route not in {
+                        record.route_template, record.endpoint
+                    }:
+                        raise ValueError("Control evaluation crosses asset identity")
+                elif record.auth_role is not None or asset_value not in {
+                    record.route_template, record.endpoint
+                }:
+                    raise ValueError("Control evaluation crosses asset identity")
+
+            if decision_ids:
+                known_decisions = set()
+                verified_findings = {}
+                for event in self.load_session_events():
+                    data = event["data"]
+                    is_decision = (
+                        event["event"] in {
+                            "POLICY_APPROVED", "POLICY_REJECTED", "APPROVED",
+                            "EDIT_APPROVED", "REJECTED", "FINDING_VERIFIED",
+                        }
+                        or data.get("finding_verified") is True
+                    )
+                    if is_decision:
+                        known_decisions.update(
+                            value for value in (
+                                event.get("event_id"), data.get("decision_id"),
+                                data.get("action_id"), data.get("proposal_id"),
+                                data.get("finding_id"),
+                            ) if isinstance(value, str) and value
+                        )
+                    if (
+                        data.get("finding_verified") is True
+                        and data.get("verification_status") == "VERIFIED"
+                        and isinstance(data.get("finding_id"), str)
+                    ):
+                        verified_findings[data["finding_id"]] = data
+                if any(value not in known_decisions for value in decision_ids):
+                    raise ValueError("Control evaluation references a missing decision")
+                if status == "VERIFIED" and not any(
+                    finding_id in verified_findings
+                    and verified_findings[finding_id].get("target_id") == target_id
+                    and set(verified_findings[finding_id].get("evidence_ids", []))
+                    >= set(evidence_ids)
+                    for finding_id in decision_ids
+                ):
+                    raise ValueError(
+                        "VERIFIED requires a linked, independently recorded finding"
+                    )
+
+            entry = {
+                "evaluation_id": "eval-" + uuid4().hex,
+                "session_id": self._ledger_session_id,
+                "target_id": target_id,
+                "asset_identity": asset_value,
+                "wstg_version": WSTG_VERSION,
+                "control_id": control_id,
+                "previous_status": previous,
+                "status": status,
+                "evidence_ids": list(evidence_ids),
+                "decision_ids": list(decision_ids),
+                "reason": reason.strip(),
+                "rule_version": rule_version,
+                "reviewer_id": reviewer_id.strip() if reviewer_id else None,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "revision": (existing[-1]["revision"] + 1) if existing else 1,
+                "applicability_justification": (
+                    applicability_justification.strip()
+                    if applicability_justification else None
+                ),
+            }
+            self.append_session_event({
+                "event": "CONTROL_EVALUATION",
+                "target_id": target_id,
+                "evaluation": entry,
+            })
+            return deepcopy(entry)
+
+    def get_control_evaluations(
+        self,
+        *,
+        target_id: Optional[str] = None,
+        control_id: Optional[str] = None,
+        asset_identity: Optional[Union[str, Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return independently checked control evaluations for this session."""
+        from reporting.assessment_report import (
+            WSTG_CONTROLS,
+            WSTG_COVERAGE_STATUSES,
+            WSTG_VERSION,
+        )
+
+        result = []
+        latest = {}
+        evaluation_ids = set()
+        session_events = self.load_session_events()
+        evidence_by_id = {
+            record.evidence_id: record for record in self.get_evidence_records()
+        }
+        known_decisions = set()
+        verified_findings = {}
+        for event in session_events:
+            data = event["data"]
+            if event["event"] in {
+                "POLICY_APPROVED", "POLICY_REJECTED", "APPROVED",
+                "EDIT_APPROVED", "REJECTED",
+            }:
+                known_decisions.update(
+                    value for value in (
+                        event["event_id"], data.get("decision_id"),
+                        data.get("action_id"), data.get("proposal_id"),
+                    ) if isinstance(value, str) and value
+                )
+            if (
+                data.get("finding_verified") is True
+                and data.get("verification_status") == "VERIFIED"
+                and isinstance(data.get("finding_id"), str)
+            ):
+                verified_findings[data["finding_id"]] = data
+                known_decisions.add(data["finding_id"])
+
+        for event in session_events:
+            if event["event"] != "CONTROL_EVALUATION":
+                continue
+            entry = event["data"].get("evaluation")
+            if type(entry) is not dict:
+                self._integrity_issues.append("INVALID_CONTROL_EVALUATION")
+                continue
+            required = {
+                "evaluation_id", "session_id", "target_id", "asset_identity",
+                "wstg_version", "control_id", "previous_status", "status",
+                "evidence_ids", "decision_ids", "reason", "rule_version",
+                "reviewer_id", "timestamp", "revision",
+                "applicability_justification",
+            }
+            if (set(entry) != required
+                    or entry.get("session_id") != event.get("session_id")
+                    or entry.get("wstg_version") != WSTG_VERSION
+                    or type(entry.get("target_id")) is not str
+                    or not entry["target_id"].strip()
+                    or not entry["target_id"].strip()
+                    or type(entry.get("control_id")) is not str
+                    or entry["control_id"] not in WSTG_CONTROLS
+                    or type(entry.get("status")) is not str
+                    or entry["status"] not in WSTG_COVERAGE_STATUSES
+                    or type(entry.get("evaluation_id")) is not str
+                    or not entry["evaluation_id"].startswith("eval-")
+                    or type(entry.get("rule_version")) is not str
+                    or not entry["rule_version"].strip()
+                    or type(entry.get("timestamp")) is not str
+                    or type(entry.get("revision")) is not int
+                    or entry["revision"] < 1
+                    or type(entry.get("evidence_ids")) is not list
+                    or type(entry.get("decision_ids")) is not list
+                    or any(type(value) is not str for value in entry["evidence_ids"])
+                    or len(set(entry["evidence_ids"])) != len(entry["evidence_ids"])
+                    or any(type(value) is not str for value in entry["decision_ids"])
+                    or len(set(entry["decision_ids"])) != len(entry["decision_ids"])
+                    or type(entry.get("reason")) is not str
+                    or not entry["reason"].strip()
+                    or (
+                        entry.get("reviewer_id") is not None
+                        and (
+                            type(entry["reviewer_id"]) is not str
+                            or not entry["reviewer_id"].strip()
+                        )
+                    )
+                    or (
+                        entry.get("applicability_justification") is not None
+                        and (
+                            type(entry["applicability_justification"]) is not str
+                            or not entry["applicability_justification"].strip()
+                        )
+                    )
+                    or type(entry.get("asset_identity")) not in (str, dict)
+                    or (
+                        type(entry.get("asset_identity")) is str
+                        and not entry["asset_identity"].strip()
+                    )
+                    or (
+                        type(entry.get("asset_identity")) is dict
+                        and (
+                            type(entry["asset_identity"].get("route")) is not str
+                            or not entry["asset_identity"]["route"]
+                            or "auth_role" not in entry["asset_identity"]
+                            or (
+                                entry["asset_identity"]["auth_role"] is not None
+                                and (
+                                    type(entry["asset_identity"]["auth_role"]) is not str
+                                    or not entry["asset_identity"]["auth_role"].strip()
+                                )
+                            )
+                        )
+                    )):
+                self._integrity_issues.append("INVALID_CONTROL_EVALUATION")
+                continue
+            try:
+                evaluation_time = datetime.fromisoformat(entry["timestamp"])
+                if evaluation_time.utcoffset() is None:
+                    raise ValueError("Naive timestamp")
+            except (ValueError, OverflowError):
+                self._integrity_issues.append("INVALID_CONTROL_TIMESTAMP")
+                continue
+            if entry["evaluation_id"] in evaluation_ids:
+                self._integrity_issues.append("DUPLICATE_CONTROL_EVALUATION_ID")
+                continue
+            evaluation_ids.add(entry["evaluation_id"])
+            references_valid = (
+                all(
+                    type(value) is str
+                    and value in evidence_by_id
+                    and evidence_by_id[value].target_id == entry["target_id"]
+                    and evidence_by_id[value].evidence_provenance in {
+                        "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
+                    }
+                    and (
+                        (
+                            isinstance(entry["asset_identity"], dict)
+                            and (
+                                entry["asset_identity"].get("route") in {
+                                    evidence_by_id[value].route_template,
+                                    evidence_by_id[value].endpoint,
+                                }
+                            )
+                            and (
+                                entry["asset_identity"].get("auth_role")
+                                == evidence_by_id[value].auth_role
+                            )
+                        )
+                        or (
+                            isinstance(entry["asset_identity"], str)
+                            and evidence_by_id[value].auth_role is None
+                            and entry["asset_identity"] in {
+                                evidence_by_id[value].route_template,
+                                evidence_by_id[value].endpoint,
+                            }
+                        )
+                    )
+                    for value in entry["evidence_ids"]
+                )
+                and all(
+                    type(value) is str and value in known_decisions
+                    for value in entry["decision_ids"]
+                )
+            )
+            if not references_valid:
+                self._integrity_issues.append("INVALID_CONTROL_REFERENCE")
+                continue
+            if entry["status"] == "VERIFIED":
+                verified = [
+                    verified_findings[value]
+                    for value in entry["decision_ids"]
+                    if value in verified_findings
+                ]
+                if not entry.get("reviewer_id") or not any(
+                    item.get("target_id") == entry["target_id"]
+                    and item.get("wstg_category") == entry["control_id"]
+                    and set(item.get("evidence_ids", [])) >= set(entry["evidence_ids"])
+                    for item in verified
+                ):
+                    self._integrity_issues.append("INVALID_VERIFIED_CONTROL")
+                    continue
+            if (
+                (entry["status"] == "NOT_ASSESSED"
+                 and (entry["evidence_ids"] or entry["decision_ids"]))
+                or (entry["status"] in {"OBSERVED", "NOT_OBSERVED", "VERIFIED"}
+                    and not entry["evidence_ids"])
+                or (entry["status"] in {"NOT_OBSERVED", "BLOCKED_BY_POLICY", "VERIFIED"}
+                    and not entry["decision_ids"])
+                or (entry["status"] in {"INCONCLUSIVE", "REVIEW_REQUIRED"}
+                    and not (entry["evidence_ids"] or entry["decision_ids"]))
+                or (entry["status"] == "NOT_APPLICABLE"
+                    and (
+                        not entry.get("applicability_justification")
+                        or not entry.get("reviewer_id")
+                    ))
+            ):
+                self._integrity_issues.append("INVALID_CONTROL_SEMANTICS")
+                continue
+            key = (
+                entry["target_id"], entry["control_id"],
+                json.dumps(entry["asset_identity"], sort_keys=True, ensure_ascii=False),
+            )
+            previous = latest.get(key)
+            if (entry["revision"] != (previous["revision"] + 1 if previous else 1)
+                    or entry["previous_status"] != (previous["status"] if previous else "NOT_ASSESSED")):
+                self._integrity_issues.append("INVALID_CONTROL_TRANSITION")
+                continue
+            if entry["status"] == "NOT_APPLICABLE" and not entry.get("applicability_justification"):
+                self._integrity_issues.append("INVALID_CONTROL_APPLICABILITY")
+                continue
+            if entry["status"] == "NOT_ASSESSED" and (
+                entry["evidence_ids"] or entry["decision_ids"]
+            ):
+                self._integrity_issues.append("INVALID_CONTROL_EVIDENCE")
+                continue
+            if entry["status"] in {"OBSERVED", "NOT_OBSERVED", "VERIFIED"} and not entry["evidence_ids"]:
+                self._integrity_issues.append("INVALID_CONTROL_EVIDENCE")
+                continue
+            if entry["status"] in {"NOT_OBSERVED", "BLOCKED_BY_POLICY", "VERIFIED"} and not entry["decision_ids"]:
+                self._integrity_issues.append("INVALID_CONTROL_DECISION")
+                continue
+            if entry["status"] == "VERIFIED" and not entry.get("reviewer_id"):
+                self._integrity_issues.append("INVALID_CONTROL_REVIEWER")
+                continue
+            if entry["status"] in {"INCONCLUSIVE", "REVIEW_REQUIRED"} and not (
+                entry["evidence_ids"] or entry["decision_ids"]
+            ):
+                self._integrity_issues.append("INVALID_CONTROL_CONTEXT")
+                continue
+            if entry["status"] == "NOT_APPLICABLE" and not entry.get("reviewer_id"):
+                self._integrity_issues.append("INVALID_CONTROL_REVIEWER")
+                continue
+            latest[key] = entry
+            result.append(deepcopy(entry))
+
+        return [
+            entry for entry in result
+            if (target_id is None or entry["target_id"] == target_id)
+            and (control_id is None or entry["control_id"] == control_id)
+            and (asset_identity is None or entry["asset_identity"] == asset_identity)
+        ]
+
+    def get_control_coverage_statuses(self, target_id: str) -> Dict[str, str]:
+        """Return the latest status per WSTG control without inferring absence."""
+        latest = {}
+        for entry in self.get_control_evaluations(target_id=target_id):
+            latest[entry["control_id"]] = entry["status"]
+        return latest
+
+    def save_application_inventory(
+        self,
+        *,
+        target_id: str,
+        inventory_type: str,
+        content: Union[str, Dict[str, Any], List[Any]],
+        context_status: str = "known",
+        redacted: bool = False,
+        asset_identity: Optional[Union[str, Dict[str, Any]]] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Persist operator-supplied inventory metadata and bounded content."""
+        allowed_types = {
+            "route_manifest", "openapi_spec", "api_inventory",
+            "redacted_http_capture", "qa_record", "frontend_route_definition",
+            "approved_config_export",
+        }
+        allowed_statuses = {
+            "known", "evaluated", "unevaluated",
+            "incomplete_evidence", "unsupported_context",
+        }
+        if (type(target_id) is not str or not target_id.strip()
+                or type(inventory_type) is not str or inventory_type not in allowed_types
+                or type(context_status) is not str or context_status not in allowed_statuses
+                or type(redacted) is not bool
+                or type(reason) is not str or len(reason) > 2000):
+            raise ValueError("Invalid application inventory entry")
+        if inventory_type == "redacted_http_capture" and not redacted:
+            raise ValueError("HTTP captures must be explicitly redacted")
+        if context_status == "evaluated" and not reason.strip():
+            raise ValueError("Evaluated inventory context requires a reason")
+        if type(content) not in (str, dict, list):
+            raise ValueError("Invalid application inventory content")
+        try:
+            text = content if isinstance(content, str) else json.dumps(
+                content, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("Invalid application inventory content") from None
+        if len(text.encode("utf-8")) > 1024 * 1024:
+            raise ValueError("Application inventory entry exceeds size limit")
+        safe_content = text
+        for secret in sorted(self._secret_values(), key=len, reverse=True):
+            safe_content = safe_content.replace(secret, "[REDACTED]")
+        if asset_identity is not None:
+            if type(asset_identity) not in (str, dict):
+                raise ValueError("Invalid asset identity")
+            try:
+                asset_identity_size = len(json.dumps(
+                    asset_identity, ensure_ascii=False, allow_nan=False
+                ))
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError("Invalid asset identity") from None
+            if asset_identity_size > 2048:
+                raise ValueError("Invalid asset identity")
+        self.enable_session_ledger()
+        retained = safe_content.encode("utf-8")
+        entry = {
+            "inventory_id": "inv-" + uuid4().hex,
+            "session_id": self._ledger_session_id,
+            "target_id": target_id,
+            "asset_identity": deepcopy(asset_identity),
+            "inventory_type": inventory_type,
+            "context_status": context_status,
+            "operator_supplied": True,
+            "redacted": redacted,
+            "reason": reason.strip(),
+            "original_length": len(text.encode("utf-8")),
+            "retained_length": len(retained),
+            "content_sha256": hashlib.sha256(retained).hexdigest(),
+            "content": safe_content,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        self.append_session_event({
+            "event": "APPLICATION_INVENTORY",
+            "target_id": target_id,
+            "inventory": entry,
+        })
+        return deepcopy(entry)
+
+    def get_application_inventory(
+        self, *, target_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return only inventory records from the active repository session."""
+        entries = []
+        for event in self.load_session_events():
+            if event["event"] != "APPLICATION_INVENTORY":
+                continue
+            entry = event["data"].get("inventory")
+            if (type(entry) is not dict
+                    or entry.get("session_id") != event.get("session_id")
+                    or type(entry.get("target_id")) is not str
+                    or type(entry.get("inventory_type")) is not str
+                    or entry.get("inventory_type") not in {
+                        "route_manifest", "openapi_spec", "api_inventory",
+                        "redacted_http_capture", "qa_record",
+                        "frontend_route_definition", "approved_config_export",
+                    }
+                    or type(entry.get("context_status")) is not str
+                    or entry["context_status"] not in {
+                        "known", "evaluated", "unevaluated",
+                        "incomplete_evidence", "unsupported_context",
+                    }
+                    or entry.get("operator_supplied") is not True
+                    or type(entry.get("redacted")) is not bool
+                    or (
+                        entry.get("inventory_type") == "redacted_http_capture"
+                        and entry.get("redacted") is not True
+                    )
+                    or type(entry.get("original_length")) is not int
+                    or entry["original_length"] < 0
+                    or type(entry.get("retained_length")) is not int
+                    or entry["retained_length"] < 0
+                    or type(entry.get("content")) is not str
+                    or type(entry.get("content_sha256")) is not str
+                    or (
+                        entry.get("context_status") == "evaluated"
+                        and not entry.get("reason")
+                    )
+                    or type(entry.get("timestamp")) is not str
+                    or hashlib.sha256(
+                        entry["content"].encode("utf-8")
+                    ).hexdigest() != entry.get("content_sha256")
+                    or len(entry["content"].encode("utf-8"))
+                    != entry.get("retained_length")):
+                self._integrity_issues.append("INVALID_APPLICATION_INVENTORY")
+                continue
+            if target_id is None or entry.get("target_id") == target_id:
+                entries.append(deepcopy(entry))
+        return entries
+
+    def get_evidence_integrity(self) -> Dict[str, Any]:
+        """Summarize local consistency checks, not capture authenticity."""
+        records = self.get_evidence_records()
+        return {
+            "evidence_records": len(records),
+            "original_content_hashes_present": sum(
+                1 for record in records if record.content_sha256 is not None
+            ),
+            "retained_content_hashes_checked": sum(
+                1 for record in records
+                if record.retained_content_sha256 is not None
+            ),
+            "integrity_issues": sorted(set(self._integrity_issues)),
+            "hashes_prove_capture_authenticity": False,
+            "interpretation": (
+                "Retained-content hashes are checked against persisted UTF-8 bytes. "
+                "Original response hashes may refer to bytes no longer retained; "
+                "neither hash proves capture authenticity or origin."
+            ),
+        }
 
     @staticmethod
     def _session_accounting(events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1052,11 +1705,44 @@ class EvidenceRepository:
             log_path = os.path.join(directory, "session-events.jsonl")
             if os.path.islink(log_path):
                 raise OSError("Unsafe session event log")
-            with open(log_path, "a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            self._ledger_events.append(record)
+            records = []
+            if (
+                "CORRUPTED_SESSION_EVENT" in self._integrity_issues
+                and not any(
+                    item["event"] == "INTEGRITY_RECOVERY"
+                    for item in self._ledger_events
+                )
+            ):
+                recovery = {
+                    "session_id": self._ledger_session_id,
+                    "revision": record["revision"],
+                    "event_id": uuid4().hex,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "event": "INTEGRITY_RECOVERY",
+                    "data": {"integrity_issue": "CORRUPTED_SESSION_EVENT"},
+                }
+                records.append(recovery)
+                record["revision"] += 1
+            records.append(record)
+            combined = [*self._ledger_events, *records]
+            descriptor, staged_path = tempfile.mkstemp(
+                prefix=".sentinelgate-events-",
+                suffix=".tmp",
+                dir=directory,
+            )
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    for item in combined:
+                        stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(staged_path, log_path)
+            finally:
+                try:
+                    os.unlink(staged_path)
+                except FileNotFoundError:
+                    pass
+            self._ledger_events.extend(records)
             self._ledger_revision = record["revision"]
             self._write_session_state()
             return deepcopy(record)

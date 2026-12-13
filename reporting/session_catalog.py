@@ -3,8 +3,9 @@
 Never accepts arbitrary filesystem paths; never creates or seals a session.
 """
 
-from pathlib import Path
+import json
 import re
+from pathlib import Path
 from typing import Optional, Union
 
 from reporting.integrity_manifest import verify_audit_directory
@@ -13,6 +14,30 @@ _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MAX_SESSIONS = 40
 OFFLINE_EVENT_MAX_BYTES = 1024 * 1024
 OFFLINE_JOURNAL_MAX_BYTES = 32 * 1024 * 1024
+ASSESSMENT_REPORT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def load_assessment_report_snapshot(path):
+    """Load one bounded persisted JSON snapshot for either renderer."""
+    report_path = Path(path)
+    if report_path.is_symlink() or not report_path.is_file():
+        raise ValueError("Invalid assessment report path")
+    try:
+        resolved_path = report_path.resolve(strict=True)
+        raw = report_path.read_bytes()
+    except OSError:
+        raise ValueError("Invalid assessment report path") from None
+    if resolved_path != report_path.absolute():
+        raise ValueError("Invalid assessment report path")
+    if len(raw) > ASSESSMENT_REPORT_MAX_BYTES:
+        raise ValueError("Assessment report exceeds size limit")
+    try:
+        report = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("Invalid assessment report snapshot") from None
+    if type(report) is not dict:
+        raise ValueError("Invalid assessment report snapshot")
+    return report
 
 
 def list_session_integrity(

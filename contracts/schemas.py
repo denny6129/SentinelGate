@@ -1174,6 +1174,8 @@ class EvidenceRecord:
     truncated: Optional[bool] = None
     content_sha256: Optional[str] = None
     evidence_provenance: str = "UNKNOWN_LEGACY"
+    auth_role: Optional[str] = None
+    retained_content_sha256: Optional[str] = None
 
     def __post_init__(self):
         original_length = self.original_response_length
@@ -1203,8 +1205,18 @@ class EvidenceRecord:
             or re.fullmatch(r"[0-9a-f]{64}", self.content_sha256) is None
         ):
             raise ValueError("Invalid response content digest")
+        if self.retained_content_sha256 is not None and (
+            type(self.retained_content_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", self.retained_content_sha256) is None
+        ):
+            raise ValueError("Invalid retained content digest")
         if type(self.evidence_provenance) is not str or not self.evidence_provenance:
             raise ValueError("Invalid evidence provenance")
+        if self.auth_role is not None and (
+            type(self.auth_role) is not str or not self.auth_role.strip()
+            or len(self.auth_role) > 128
+        ):
+            raise ValueError("Invalid evidence role")
         object.__setattr__(self, "original_response_length", original_length)
         object.__setattr__(self, "retained_content_length", retained_length)
         object.__setattr__(self, "displayed_excerpt_length", excerpt_length)

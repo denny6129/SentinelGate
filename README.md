@@ -68,6 +68,18 @@ v4.2/CWE mappings. Session state, observation counts and saved reports are
 available from the report history after a service restart; interrupted sessions
 are not resumed automatically.
 
+WSTG v4.2 coverage is a persistent per-session evaluation ledger, not an
+inference from response codes or model statements. Evaluations retain evidence
+and deterministic-decision references; `VERIFIED` additionally requires an
+independently recorded finding and reviewer identity. `NOT_OBSERVED` requires
+evidence of an evaluated test, while missing evidence remains
+`NOT_ASSESSED`. Operators can also register route manifests, OpenAPI/API
+inventories, redacted HTTP captures, QA records, frontend routes and approved
+configuration exports as known, evaluated, unevaluated, incomplete-evidence
+or unsupported contexts. Report HTML and JSON use the same saved report
+snapshot; content hashes check retained bytes but do not establish capture
+authenticity.
+
 `python main.py` is the single dashboard entry point, even if a demo-mode variable
 was inherited from a previous terminal command. `--native` remains a
 backwards-compatible alias. Direct `uvicorn main:app` and the explicit

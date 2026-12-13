@@ -2913,6 +2913,14 @@ class TestBrowserSupervisorIntegration:
         assert data["findings"][0]["wstg_category"] == "WSTG-INPV-05"
         assert data["findings"][0]["severity"] == "HIGH"
         assert data["findings"][0]["evidence_ids"] == [evidence_id]
+        verified_coverage = next(
+            row for row in data["coverage_ledger"]
+            if row["control_id"] == "WSTG-INPV-05"
+        )
+        assert verified_coverage["status"] == "VERIFIED"
+        assert verified_coverage["evaluations"][0]["reviewer_id"] == (
+            "authenticated-supervisor-operator"
+        )
         assert data["findings"][0]["remediation"] == (
             "Use parameterized database queries."
         )
