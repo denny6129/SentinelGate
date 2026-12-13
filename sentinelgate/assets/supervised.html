@@ -341,7 +341,7 @@
         <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps to at most 64. Network observations remain limited to the authorized scope.</p>
         <label for="operator-focus-setup" data-i18n="operatorFocusLabel">Operator Focus / Assessment Instructions</label>
         <textarea id="operator-focus-setup" maxlength="2000" rows="3" data-i18n-placeholder="operatorFocusPlaceholder" placeholder="Prioritize specific in-scope endpoints or continue reconnaissance."></textarea>
-        <p class="small muted" data-i18n="operatorFocusNote">Guidance is treated as untrusted priority context and cannot change the authorized target, CIDRs, HTTP methods, or five-stage gate.</p>
+        <p class="small muted" data-i18n="operatorFocusNote">Focus is limited to 2,000 input characters, sanitized and bounded to 1,200 characters, and its changes are recorded. It cannot change target scope, methods, or the five filters: SyntacticSanityFilter, NetworkScopeBoundaryFilter, DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter, VulnerabilityStrategyFilter.</p>
         <details class="compact-details">
           <summary data-i18n="rolesToolsHeading">Roles &amp; Tools (optional)</summary>
           <p class="small muted"><span data-i18n="rolesToolsNote">Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.</span>
@@ -449,8 +449,20 @@
           <span class="help-wrap"><button class="help-button" type="button" data-help="activityHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="activityHelp"></span></span>
         </div>
         <div class="summary">
-          <span class="metric"><span data-i18n="pagesObserved">Pages observed:</span> <strong id="observed-count">0</strong></span>
-          <span class="metric"><span data-i18n="verifiedFindings">Verified findings:</span> <strong id="verified-count">0</strong></span>
+          <span class="metric"><span data-i18n="responseObservations">Response observations:</span> <strong id="observed-count" data-counter="persisted_observations">0</strong></span>
+          <span class="metric"><span data-i18n="modelAttempts">Model attempts:</span> <strong data-counter="model_attempts">0</strong></span>
+          <span class="metric"><span data-i18n="validProposals">Valid proposals:</span> <strong data-counter="valid_proposals">0</strong></span>
+          <span class="metric"><span data-i18n="invalidOutputs">Invalid outputs:</span> <strong data-counter="invalid_outputs">0</strong></span>
+          <span class="metric"><span data-i18n="policyApprovals">Policy approvals:</span> <strong data-counter="policy_approvals">0</strong></span>
+          <span class="metric"><span data-i18n="policyRejections">Policy rejections:</span> <strong data-counter="policy_rejections">0</strong></span>
+          <span class="metric"><span data-i18n="humanApprovalRequests">Human approval requests:</span> <strong data-counter="human_approval_requests">0</strong></span>
+          <span class="metric"><span data-i18n="humanApprovals">Human approvals:</span> <strong data-counter="human_approvals">0</strong></span>
+          <span class="metric"><span data-i18n="editedApprovals">Edited approvals:</span> <strong data-counter="edited_approvals">0</strong></span>
+          <span class="metric"><span data-i18n="humanRejections">Human rejections:</span> <strong data-counter="human_rejections">0</strong></span>
+          <span class="metric"><span data-i18n="distinctAssets">Distinct assets:</span> <strong data-counter="distinct_assets">0</strong></span>
+          <span class="metric"><span data-i18n="evaluatedControls">Evaluated controls:</span> <strong data-counter="evaluated_controls">0</strong></span>
+          <span class="metric"><span data-i18n="verifiedFindings">Verified findings:</span> <strong id="verified-count" data-counter="verified_findings">0</strong></span>
+          <span class="metric"><span data-i18n="operationalErrors">Operational errors:</span> <strong data-counter="operational_errors">0</strong></span>
           <span class="metric"><span data-i18n="scope">Scope:</span> <strong data-i18n="scopeValue">exact origin · policy-gated methods</strong></span>
         </div>
         <p id="tools-summary" class="small muted"></p>
@@ -591,7 +603,7 @@ const I18N={
     maxStepsNote:'The initial limit is 64. Completed sessions can be extended in eight-step increments up to 256 total steps. Network observations remain limited to the authorized scope.',
     operatorFocusLabel:'Operator Focus / Assessment Instructions',
     operatorFocusPlaceholder:'Prioritize specific in-scope endpoints or continue reconnaissance.',
-    operatorFocusNote:'Guidance is treated as untrusted priority context and cannot change the authorized target, CIDRs, HTTP methods, or five-stage gate.',
+    operatorFocusNote:'Focus is limited to 2,000 input characters, sanitized and bounded to 1,200 characters, and its changes are recorded. It cannot change target scope, methods, or the five filters: SyntacticSanityFilter, NetworkScopeBoundaryFilter, DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter, VulnerabilityStrategyFilter.',
     saveOperatorFocus:'Apply Focus',continueAssessment:'Continue (+8 Steps)',
     rolesToolsHeading:'Roles & Tools (optional)',rolesToolsNote:'Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.',
     rolesToolsHelp:'Provide role names mapped to headers, cookies, or tokens as JSON. Secrets are not written to disk; tool manifests are catalogued but do not grant execution permission.',
@@ -644,7 +656,13 @@ const I18N={
     emptyQueue:'No step is waiting for your review. Ask the AI for a suggestion when ready.',
     step5:'Step 5 · Final Reports & Session History',activityHeading:'Activity and findings',
     activityHelp:'See a record of what happened during this session. Reports can be downloaded after the session is stopped.',
-    pagesObserved:'HTTP observations:',verifiedFindings:'Verified findings:',scope:'Scope:',scopeValue:'exact origin · policy-gated methods',
+    responseObservations:'Response observations:',verifiedFindings:'Verified findings:',scope:'Scope:',scopeValue:'exact origin · policy-gated methods',
+    modelAttempts:'Model attempts:',validProposals:'Valid proposals:',invalidOutputs:'Invalid outputs:',
+    policyApprovals:'Policy approvals:',policyRejections:'Policy rejections:',
+    humanApprovalRequests:'Human approval requests:',humanApprovals:'Human approvals:',
+    editedApprovals:'Edited approvals:',humanRejections:'Human rejections:',
+    distinctAssets:'Distinct assets:',evaluatedControls:'Evaluated controls:',
+    operationalErrors:'Operational errors:',
     historicalReportsHeading:'Previous session reports',historicalReportsLoading:'Loading saved session records…',
     historicalReportsEmpty:'No saved session reports were found.',historicalReportsFailed:'Saved session reports are unavailable.',
     historicalReportRun:'Run',historicalReportStatus:'Status',historicalReportTurns:'steps',historicalReportObservations:'HTTP observations',
@@ -661,6 +679,8 @@ const I18N={
     safetyPrefix:'Safety Mode · ',statePrefix:'Session state: ',stateRunning:'RUNNING',
     stateAwaiting:'AWAITING APPROVAL',statePaused:'PAUSED',stateStopped:'STOPPED',
     stateInterrupted:'INTERRUPTED',stateFailed:'FAILED',stateCompleted:'COMPLETED',
+    stateBudgetExhausted:'BUDGET EXHAUSTED · assessment incomplete',
+    stateCreated:'CREATED',stateReady:'READY',
     stateTerminated:'TERMINATED',stateNotStarted:'NOT STARTED',
     policyBalanced:'Balanced Auto-Pilot',
     policyDoubleCheck:'Double-Check Every Step',policyReadOnly:'Read-Only Observer',
@@ -773,7 +793,7 @@ const I18N={
     maxStepsNote:'Il limite iniziale è 64. Le sessioni completate possono essere estese di otto passaggi alla volta, fino a un massimo di 256. Le osservazioni di rete restano nell’ambito autorizzato.',
     operatorFocusLabel:'Priorità operatore / Istruzioni di valutazione',
     operatorFocusPlaceholder:'Dai priorità a endpoint nell’ambito autorizzato o continua la ricognizione.',
-    operatorFocusNote:'Le indicazioni sono priorità non attendibili e non possono modificare obiettivo, CIDR, metodi HTTP o gate a cinque fasi.',
+    operatorFocusNote:'Le indicazioni sono limitate a 2.000 caratteri, sanificate e ridotte a 1.200; le modifiche sono registrate. Non possono ampliare l’ambito, i metodi o i cinque filtri: SyntacticSanityFilter, NetworkScopeBoundaryFilter, DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter, VulnerabilityStrategyFilter.',
     saveOperatorFocus:'Applica priorità',continueAssessment:'Continua (+8 passaggi)',
     rolesToolsHeading:'Ruoli e strumenti (facoltativo)',rolesToolsNote:'Le credenziali dei ruoli restano in memoria per questa sessione. I manifest degli strumenti vengono caricati dalla cartella tools del workspace.',
     rolesToolsHelp:'Inserisci in JSON i nomi dei ruoli associati a intestazioni, cookie o token. I segreti non vengono salvati su disco; i manifest sono catalogati ma non autorizzano l’esecuzione.',
@@ -831,7 +851,13 @@ const I18N={
     emptyQueue:'Nessun passaggio in attesa di revisione. Quando vuoi, chiedi un suggerimento all’AI.',
     step5:'Passaggio 5 · Report finali e cronologia sessioni',activityHeading:'Attività e risultati',
     activityHelp:'Consulta il registro della sessione. Puoi scaricare i report dopo aver interrotto la sessione.',
-    pagesObserved:'Pagine osservate:',verifiedFindings:'Risultati verificati:',scope:'Ambito:',
+    responseObservations:'Osservazioni di risposta:',verifiedFindings:'Risultati verificati:',scope:'Ambito:',
+    modelAttempts:'Tentativi del modello:',validProposals:'Proposte valide:',invalidOutputs:'Output non validi:',
+    policyApprovals:'Approvazioni della policy:',policyRejections:'Rifiuti della policy:',
+    humanApprovalRequests:'Richieste di approvazione umana:',humanApprovals:'Approvazioni umane:',
+    editedApprovals:'Approvazioni con modifica:',humanRejections:'Rifiuti umani:',
+    distinctAssets:'Asset distinti:',evaluatedControls:'Controlli valutati:',
+    operationalErrors:'Errori operativi:',
     scopeValue:'origine esatta · metodi controllati dalla politica',noActivity:'Nessuna attività per ora.',
     historicalReportsHeading:'Report delle sessioni precedenti',historicalReportsLoading:'Caricamento dei dati salvati…',
     historicalReportsEmpty:'Nessun report di sessione salvato.',historicalReportsFailed:'I report salvati non sono disponibili.',
@@ -849,6 +875,8 @@ const I18N={
     safetyPrefix:'Modalità di sicurezza · ',statePrefix:'Stato sessione: ',stateRunning:'IN ESECUZIONE',
     stateAwaiting:'IN ATTESA DI APPROVAZIONE',statePaused:'IN PAUSA',stateStopped:'FERMATA',
     stateInterrupted:'INTERROTTA',stateFailed:'FALLITA',stateCompleted:'COMPLETATA',
+    stateBudgetExhausted:'BUDGET ESAURITO · valutazione incompleta',
+    stateCreated:'CREATA',stateReady:'PRONTA',
     stateTerminated:'TERMINATA',stateNotStarted:'NON AVVIATA',
     policyBalanced:'Pilota automatico bilanciato',
     policyDoubleCheck:'Conferma ogni passaggio',policyReadOnly:'Osservatore in sola lettura',
@@ -881,7 +909,7 @@ const I18N={
 };
 let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
 let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
-let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama';
+let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama',continuationRequestId=null;
 let sessionStartInProgress=false,newAssessmentActionActive=false;
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
@@ -1247,7 +1275,7 @@ async function loadHistoricalReports(){
     const result=await api('/api/v1/supervisor/reports');
     if(!Array.isArray(result.reports)||result.reports.length>100||
       !result.reports.every(report=>report&&/^[0-9a-f]{32}$/.test(report.run_id)&&
-        ['RUNNING','INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(report.status)&&
+        ['RUNNING','INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(report.status)&&
         Number.isSafeInteger(report.turn_count)&&report.turn_count>=0&&
         Number.isSafeInteger(report.observation_count)&&report.observation_count>=0&&
         typeof report.report_available==='boolean'))
@@ -1268,7 +1296,9 @@ function renderQueue(){
   const stateKey={
     RUNNING:'stateRunning',AWAITING_APPROVAL:'stateAwaiting',PAUSED:'statePaused',
     STOPPED:'stateStopped',INTERRUPTED:'stateInterrupted',FAILED:'stateFailed',
-    COMPLETED:'stateCompleted',TERMINATED:'stateTerminated',NOT_STARTED:'stateNotStarted'
+    COMPLETED:'stateCompleted',BUDGET_EXHAUSTED:'stateBudgetExhausted',
+    TERMINATED:'stateTerminated',NOT_STARTED:'stateNotStarted',
+    CREATED:'stateCreated',READY:'stateReady'
   }[displayState]||'stateNotStarted';
   $('run-state').dataset.state=displayState;
   $('run-state').textContent=t('statePrefix')+t(stateKey);
@@ -1288,7 +1318,10 @@ function renderQueue(){
   $('tools-summary').textContent=t('loadedTools')+
     (tools.length?tools.map(tool=>tool.name).join(', '):t('noLoadedTools'));
   const verifiedIds=new Set(queueState.verified_evidence_ids||[]);
-  $('verified-count').textContent=String(verifiedIds.size);
+  $('verified-count').textContent=String(
+    Number.isSafeInteger(runState?.accounting?.verified_findings)
+      ?runState.accounting.verified_findings:verifiedIds.size
+  );
   const item=queueState.pending;
   $('live').classList.toggle('is-active',queueState.state==='RUNNING');
   const sessionActivity=$('session-activity-feed');
@@ -1349,7 +1382,7 @@ function renderQueue(){
       $('reason').value='';
     }
   }
-  const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(runState?.session_state);
+  const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
   const canContinue=terminal&&
     ['max_turns','provider_complete','completed'].includes(runState?.status)&&
     Number.isSafeInteger(runState?.max_turns)&&runState.max_turns<=248;
@@ -1381,6 +1414,11 @@ function renderQueue(){
       turn=>turn.outcome?.observed_http_response===true
     ).length;
   $('observed-count').textContent=String(observed);
+  for(const node of document.querySelectorAll('[data-counter]')){
+    const metric=node.dataset.counter;
+    const value=runState?.accounting?.[metric];
+    if(Number.isSafeInteger(value))node.textContent=String(value);
+  }
   const lifecycleTitles={
     SESSION_CREATED:'Session created',SESSION_CONTINUED:'Session continued',
     APPROVED:'Step approved',EDIT_APPROVED:'Step approved (edited)',
@@ -1457,7 +1495,7 @@ async function refresh(){
   const snapshot=await api('/api/v1/supervisor');
   runState=snapshot.runner;
   const terminal=['max_turns','provider_complete','killed','failed','terminated'].includes(runState?.status)||
-    ['INTERRUPTED','FAILED','COMPLETED','TERMINATED'].includes(runState?.session_state);
+    ['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
   queueState={
     ...snapshot,
     pending:(snapshot.pending||[])[0]||null,
@@ -1538,9 +1576,16 @@ async function continueAssessment(){
   if(busy)return;
   setBusy(true);
   try{
+    if(!continuationRequestId){
+      continuationRequestId=crypto.randomUUID
+        ?crypto.randomUUID()
+        :Array.from(crypto.getRandomValues(new Uint8Array(16)),value=>value.toString(16).padStart(2,'0')).join('');
+    }
     await api('/api/v1/supervisor/continue',{
-      operator_focus:$('operator-focus-live').value
+      operator_focus:$('operator-focus-live').value,
+      continuation_id:continuationRequestId
     });
+    continuationRequestId=null;
     await refresh();
     setStatus(t('updated'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}

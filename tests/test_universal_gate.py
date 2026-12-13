@@ -219,11 +219,21 @@ def _phase5_e2e_profile(loopback_server):
 
 
 
+def _authorize_runner_session(supervisor, repository, profile):
+    supervisor.attach_evidence_repository(repository)
+    supervisor.record_event(
+        "AUTHORIZATION_CONFIRMED",
+        target_id=profile.target_id,
+        authorization_method="test_operator_confirmation",
+    )
+
+
 def _runner(tmp_path, loopback_server, proposals, *, max_turns=2):
     profile = _phase5_e2e_profile(loopback_server)
     provider = DeterministicMockLLMProvider(proposals, profile=profile)
     supervisor = SupervisorSession()
     repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+    _authorize_runner_session(supervisor, repository, profile)
     mediator = PipelineMediator(
         HTTPClient(profile=profile, target_base_url=profile.base_url),
         repository,
@@ -1209,6 +1219,7 @@ class TestSupervisedEndToEnd:
         provider = DeterministicMockLLMProvider(proposals, profile=profile)
         supervisor = SupervisorSession()
         repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        _authorize_runner_session(supervisor, repository, profile)
         mediator = PipelineMediator(
             HTTPClient(profile=profile, target_base_url=profile.base_url),
             repository,
@@ -1257,6 +1268,7 @@ class TestSupervisedEndToEnd:
         provider = _CapturingMockProvider(proposals, profile=profile)
         supervisor = SupervisorSession()
         repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        _authorize_runner_session(supervisor, repository, profile)
         mediator = PipelineMediator(
             HTTPClient(profile=profile, target_base_url=profile.base_url),
             repository,
@@ -1283,7 +1295,20 @@ class TestSupervisedEndToEnd:
         initial_revision = supervisor.snapshot()["revision"]
         future = pool.submit(runner.run)
         try:
-            second_turn = supervisor.wait_for_change(initial_revision, timeout=3)
+            seed_turn = supervisor.wait_for_change(initial_revision, timeout=3)
+            assert seed_turn["state"] == "AWAITING_APPROVAL"
+            assert seed_turn["pending"][0]["proposal"]["proposal_id"] == (
+                "initial-target-observation"
+            )
+            seed_approved = supervisor.decide(
+                seed_turn["pending"][0]["action_id"],
+                "approve",
+                seed_turn["revision"],
+                reason="Authorize the fixed initial observation.",
+            )
+            second_turn = supervisor.wait_for_change(
+                seed_approved["revision"], timeout=3
+            )
             assert second_turn["state"] == "AWAITING_APPROVAL"
             assert second_turn["pending"][0]["action_id"] == "human-rejects"
             assert runner.turns[0]["outcome"]["result"] == "rejected"
@@ -1291,6 +1316,7 @@ class TestSupervisedEndToEnd:
             approval_events = [
                 event for event in second_turn["history"]
                 if event.get("event") == "AWAITING_APPROVAL"
+                and event.get("action_id") == "human-rejects"
             ]
             assert len(approval_events) == 1
             assert approval_events[0]["action_id"] == "human-rejects"
@@ -1392,6 +1418,7 @@ class TestSupervisedEndToEnd:
         provider = DeterministicMockLLMProvider(proposals, profile=profile)
         supervisor = SupervisorSession()
         repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        _authorize_runner_session(supervisor, repository, profile)
         mediator = PipelineMediator(
             HTTPClient(profile=profile, target_base_url=profile.base_url),
             repository,
@@ -1442,7 +1469,10 @@ class TestSupervisedEndToEnd:
         report = json.loads(report_path.read_text(encoding="utf-8"))
         assert report["wstg_version"] == "4.2"
         assert isinstance(report["findings"], list)
-        assert result["turns"][0]["outcome"]["result"] == "awaiting_approval"
+        assert result["turns"][0]["outcome"]["result"] == "success"
+        assert result["turns"][0]["supervisor"]["feedback"]["decision"] == (
+            "EDIT_APPROVED"
+        )
     def test_loopback_reject_feeds_operator_guidance(self, tmp_path, loopback_server):
         profile = _phase5_e2e_profile(loopback_server)
         proposals = [
@@ -1463,6 +1493,7 @@ class TestSupervisedEndToEnd:
         provider = DeterministicMockLLMProvider(proposals, profile=profile)
         supervisor = SupervisorSession()
         repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        _authorize_runner_session(supervisor, repository, profile)
         mediator = PipelineMediator(
             HTTPClient(profile=profile, target_base_url=profile.base_url),
             repository,
@@ -1612,6 +1643,7 @@ class TestRunnerAndProviders:
         supervisor = SupervisorSession()
         session = _RecordingSession()
         repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+        _authorize_runner_session(supervisor, repository, profile)
         mediator = PipelineMediator(
             HTTPClient(profile=profile, target_base_url=profile.base_url, session=session),
             repository,
@@ -2563,6 +2595,27 @@ class TestBrowserSupervisorIntegration:
             )
             assert duplicate.status_code == 409
 
+            if policy_mode == "double_check_all":
+                seed_snapshot = None
+                for _ in range(200):
+                    seed_snapshot = client.get("/api/v1/supervisor").json()
+                    if seed_snapshot["pending"]:
+                        break
+                    threading.Event().wait(0.01)
+                seed = seed_snapshot["pending"][0]
+                assert seed["proposal"]["proposal_id"] == "initial-target-observation"
+                assert loopback_server.requests == []
+                approved_seed = client.post(
+                    "/api/v1/supervisor/decision",
+                    json={
+                        "action_id": seed["action_id"],
+                        "decision": "approve",
+                        "revision": seed_snapshot["revision"],
+                        "reason": "Authorize the fixed initial observation.",
+                    },
+                )
+                assert approved_seed.status_code == 200
+
             snapshot = None
             for _ in range(200):
                 snapshot = client.get("/api/v1/supervisor").json()
@@ -2737,6 +2790,31 @@ class TestBrowserSupervisorIntegration:
                 if pending_snapshot["pending"]:
                     break
                 threading.Event().wait(0.01)
+            if (
+                pending_snapshot["pending"][0]["proposal"].get("proposal_id")
+                == "initial-target-observation"
+            ):
+                seed = pending_snapshot["pending"][0]
+                seed_approval = client.post(
+                    "/api/v1/supervisor/decision",
+                    json={
+                        "action_id": seed["action_id"],
+                        "decision": "approve",
+                        "revision": pending_snapshot["revision"],
+                        "reason": "Authorize the fixed initial observation.",
+                    },
+                )
+                assert seed_approval.status_code == 200
+                for _ in range(200):
+                    pending_snapshot = client.get("/api/v1/supervisor").json()
+                    if (
+                        pending_snapshot["pending"]
+                        and pending_snapshot["pending"][0]["proposal"].get(
+                            "proposal_id"
+                        ) != "initial-target-observation"
+                    ):
+                        break
+                    threading.Event().wait(0.01)
             assert pending_snapshot["resolved_ip"] == ["127.0.0.1"]
             assert pending_snapshot["allowed_cidr"] == ["127.0.0.1/32"]
             assert [tool["name"] for tool in pending_snapshot["tools"]] == [
@@ -2801,6 +2879,27 @@ class TestBrowserSupervisorIntegration:
             )
             assert second_started.status_code == 200
             second_snapshot = None
+            for _ in range(200):
+                second_snapshot = client.get("/api/v1/supervisor").json()
+                if second_snapshot["pending"]:
+                    break
+                threading.Event().wait(0.01)
+            if (
+                second_snapshot["pending"]
+                and second_snapshot["pending"][0]["proposal"].get("proposal_id")
+                == "initial-target-observation"
+            ):
+                seed = second_snapshot["pending"][0]
+                approved = client.post(
+                    "/api/v1/supervisor/decision",
+                    json={
+                        "action_id": seed["action_id"],
+                        "decision": "approve",
+                        "revision": second_snapshot["revision"],
+                        "reason": "Authorize the fixed initial observation.",
+                    },
+                )
+                assert approved.status_code == 200
             for _ in range(200):
                 second_snapshot = client.get("/api/v1/supervisor").json()
                 if second_snapshot["runner"]["status"] != "running":
@@ -2871,6 +2970,23 @@ class TestBrowserSupervisorIntegration:
             assert rejected.status_code == 400
             assert rejected.json()["detail"]["code"] == "INVALID_MAX_STEPS"
 
+            seed_snapshot = None
+            for _ in range(200):
+                seed_snapshot = client.get("/api/v1/supervisor").json()
+                if seed_snapshot["pending"]:
+                    break
+                threading.Event().wait(0.01)
+            seed = seed_snapshot["pending"][0]
+            assert seed["proposal"]["proposal_id"] == "initial-target-observation"
+            assert client.post(
+                "/api/v1/supervisor/decision",
+                json={
+                    "action_id": seed["action_id"],
+                    "decision": "approve",
+                    "revision": seed_snapshot["revision"],
+                    "reason": "Authorize the fixed initial observation.",
+                },
+            ).status_code == 200
             snapshot = None
             for _ in range(200):
                 snapshot = client.get("/api/v1/supervisor").json()

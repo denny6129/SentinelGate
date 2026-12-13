@@ -269,6 +269,66 @@ def test_supervised_runner_records_live_activity_and_gate_rejections(
     assert "Last gate rejection:" in completion["message"]
 
 
+def test_strict_runner_waits_for_seed_authorization_and_persists_accounting(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from evidence_store.repository import EvidenceRepository
+    import time
+
+    profile, session, repository, supervisor, provider, runner = (
+        _make_supervised_runner(
+            tmp_path,
+            monkeypatch,
+            [None, None],
+            policy_mode="double_check_all",
+            finish_reasons=[
+                "Only the authorized origin has been observed.",
+                "No further useful passive endpoint is available.",
+            ],
+        )
+    )
+    runner.report_out = tmp_path / "strict-report.json"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner.run)
+        pending = None
+        for _ in range(200):
+            snapshot = supervisor.snapshot()
+            if snapshot["pending"]:
+                pending = snapshot["pending"][0]
+                break
+            time.sleep(0.01)
+        assert pending is not None
+        assert pending["proposal"]["proposal_id"] == "initial-target-observation"
+        assert session.calls == []
+        assert provider.calls == []
+        supervisor.decide(
+            pending["action_id"],
+            "approve",
+            supervisor.snapshot()["revision"],
+            reason="Authorize the fixed initial observation.",
+        )
+        result = future.result(timeout=3)
+
+    assert result["status"] == "provider_complete"
+    assert result["initial_observation"]["evidence_id"] == "ev-001"
+    assert session.calls == [("GET", profile.base_url)]
+    accounting = repository.get_session_accounting()
+    assert accounting["model_attempts"] == 2
+    assert accounting["human_approval_requests"] == 1
+    assert accounting["human_approvals"] == 1
+    assert accounting["persisted_observations"] == 1
+    assert accounting["distinct_assets"] == 1
+    assert result["report"]["session_accounting"] == accounting
+
+    state_path = Path(repository.storage_dir) / "session-state.json"
+    event_path = Path(repository.storage_dir) / "session-events.jsonl"
+    assert state_path.is_file() and event_path.is_file()
+    restarted = EvidenceRepository(storage_dir=str(Path(repository.storage_dir)))
+    assert restarted.get_session_accounting() == accounting
+
+
 def test_supervised_runner_retries_turn_one_finish_with_seed_context(
     tmp_path, monkeypatch
 ):
@@ -394,10 +454,20 @@ def test_supervised_runner_records_queued_proposal_activity(tmp_path, monkeypatc
         if pending is None:
             future.result(timeout=3)
             pytest.fail("The in-scope proposal did not reach human approval.")
-        activity = [
-            event for event in pending["history"]
-            if event.get("event") == "SESSION_ACTIVITY"
-        ]
+        activity = []
+        for _ in range(200):
+            snapshot = supervisor.snapshot()
+            activity = [
+                event for event in snapshot["history"]
+                if event.get("event") == "SESSION_ACTIVITY"
+            ]
+            if any(
+                event.get("phase") == "proposal_queued"
+                for event in activity
+            ):
+                pending = snapshot
+                break
+            time.sleep(0.01)
         assert any(
             event.get("phase") == "proposal_queued"
             and event.get("message") == "Queued proposal for human approval."
@@ -544,7 +614,7 @@ def test_max_turns_session_continues_with_existing_observations(
     )
     runner.report_out = tmp_path / "wstg-report.json"
 
-    def approve_next(pool):
+    def approve_next(pool, *, edit=False):
         future = pool.submit(runner.run)
         pending = None
         for _ in range(200):
@@ -557,16 +627,27 @@ def test_max_turns_session_continues_with_existing_observations(
                 break
             time.sleep(0.01)
         assert pending is not None, "The next proposal did not reach approval."
+        decision = "EDIT_APPROVE" if edit else "APPROVE"
+        edited_proposal = None
+        if edit:
+            edited_proposal = dict(pending["proposal"])
+            edited_proposal["target_url"] = (
+                "http://127.0.0.1:8765/robots-edited.txt"
+            )
         supervisor.decide(
             pending["action_id"],
-            "APPROVE",
+            decision,
             supervisor.snapshot()["revision"],
+            edited_proposal=edited_proposal,
         )
         return future.result(timeout=3)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        first_result = approve_next(pool)
+        first_result = approve_next(pool, edit=True)
         assert first_result["status"] == "max_turns"
+        assert first_result["turns"][0]["outcome"]["result"] == "success"
+        assert repository.get_session_accounting()["edited_approvals"] == 1
+        assert repository.get_session_accounting()["persisted_observations"] == 2
         first_ledger = first_result["report"]["coverage_ledger"]
         first_ids = {
             record.evidence_id
@@ -662,7 +743,7 @@ def test_supervisor_report_catalog_survives_workspace_remount(tmp_path):
     run_states = {
         "1" * 32: ("running", 2, 1, False, "INTERRUPTED"),
         "2" * 32: ("failed", 3, 1, True, "FAILED"),
-        "3" * 32: ("max_turns", 4, 2, True, "COMPLETED"),
+        "3" * 32: ("max_turns", 4, 2, True, "BUDGET_EXHAUSTED"),
     }
     for run_id, (status, turns, observations, report_available, _) in run_states.items():
         run_dir = broker.root / ("sg-" + run_id)
@@ -731,7 +812,8 @@ def _runtime_test_app(tmp_path):
 
 
 def _make_supervised_runner(
-    tmp_path, monkeypatch, proposals, *, max_turns=1, finish_reasons=None
+    tmp_path, monkeypatch, proposals, *, max_turns=1, finish_reasons=None,
+    policy_mode="balanced",
 ):
     from dataclasses import replace
     from types import SimpleNamespace
@@ -781,6 +863,7 @@ def _make_supervised_runner(
     )
     repository = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
     supervisor = SupervisorSession()
+    supervisor.attach_evidence_repository(repository)
 
     class ScriptedProvider(DeterministicMockLLMProvider):
         def __init__(self):
@@ -829,14 +912,17 @@ def _make_supervised_runner(
         repository,
         AuditObserver(),
         gate_pipeline=VerificationGatePipeline(
-            GatePolicyConfig.from_profile(
-                profile, policy_mode="double_check_all"
-            )
+            GatePolicyConfig.from_profile(profile, policy_mode=policy_mode)
         ),
         llm_provider=provider,
         profile=profile,
         managed_execution=True,
         supervisor=supervisor,
+    )
+    supervisor.record_event(
+        "AUTHORIZATION_CONFIRMED",
+        target_id=profile.target_id,
+        authorization_method="test_operator_confirmation",
     )
     runner = SupervisedAssessmentRunner(
         provider,

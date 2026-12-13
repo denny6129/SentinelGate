@@ -226,7 +226,17 @@ class PipelineMediator:
         proposal: ActionProposal,
         verdict: Optional[GateVerdict] = None,
     ) -> Dict[str, Any]:
+        proposal = self._normalize_proposal_target(proposal)
         return self._process_proposal(proposal, verdict=verdict)
+
+    def _normalize_proposal_target(self, proposal: ActionProposal) -> ActionProposal:
+        if not isinstance(proposal, ActionProposal):
+            return proposal
+        if proposal.target_id not in {None, "", "provider-transport"}:
+            return proposal
+        normalized = proposal.to_dict()
+        normalized["target_id"] = self.profile.target_id
+        return ActionProposal.from_external_dict(normalized)
 
     def _process_proposal(
         self,
@@ -283,7 +293,10 @@ class PipelineMediator:
             and getattr(proposal, "execution_kind", "http") == "http"
             and self.supervisor is not None
             and verdict.decision == GateDecision.AUTO_APPROVE
-            and not passive_seed
+            and (
+                not passive_seed
+                or self.gate_pipeline.config.policy_mode == "double_check_all"
+            )
         ):
             verdict = replace(
                 verdict,
@@ -298,6 +311,7 @@ class PipelineMediator:
             passive_seed
             and verdict.approved
             and verdict.decision == GateDecision.REQUIRE_APPROVAL
+            and self.gate_pipeline.config.policy_mode != "double_check_all"
         ):
             verdict = replace(
                 verdict,
@@ -323,7 +337,19 @@ class PipelineMediator:
                 ),
             },
         )
-        if verdict.decision == GateDecision.REQUIRE_APPROVAL and not passive_seed:
+        if self.supervisor is not None:
+            self.supervisor.record_event(
+                "POLICY_APPROVED" if verdict.approved else "POLICY_REJECTED",
+                target_id=self.profile.target_id,
+                proposal_id=proposal.proposal_id,
+                control_id=proposal.proposal_id,
+                reason=verdict.reason or "",
+                failed_stage=verdict.failed_stage,
+            )
+        if verdict.decision == GateDecision.REQUIRE_APPROVAL and (
+            not passive_seed
+            or self.gate_pipeline.config.policy_mode == "double_check_all"
+        ):
             pending_entry = {
                 **audit_binding,
                 "action_id": proposal.action_id,
@@ -348,6 +374,7 @@ class PipelineMediator:
                     raise
             return {
                 "result": "awaiting_approval",
+                "action_id": proposal.action_id,
                 "gate_decision": GateDecision.REQUIRE_APPROVAL.value,
                 "reason": verdict.reason,
                 "verdict": _to_serializable(verdict),
@@ -661,7 +688,21 @@ class PipelineMediator:
             http_method="GET",
             reasoning_note="Fixed passive initial target observation.",
         )
-        return self._process_proposal(proposal, passive_seed=True)
+        if (
+            self.supervisor is not None
+            and not any(
+                event.get("event") == "AUTHORIZATION_CONFIRMED"
+                and event.get("target_id") == self.profile.target_id
+                for event in self.supervisor.snapshot()["history"]
+            )
+        ):
+            raise ExecutionAuthorizationError(
+                "Operator authorization is required before the initial target observation"
+            )
+        return self._process_proposal(
+            proposal,
+            passive_seed=self.gate_pipeline.config.policy_mode != "double_check_all",
+        )
 
     def execute_supervisor_decision(
         self,
@@ -684,8 +725,16 @@ class PipelineMediator:
         if action_id in self._consumed_supervisor_actions:
             raise ValueError("Supervisor approval already consumed")
 
-        proposal = ActionProposal.from_dict(dict(approved_proposal))
+        proposal = self._normalize_proposal_target(
+            ActionProposal.from_dict(dict(approved_proposal))
+        )
         original = self._supervisor_pending_proposals.get(action_id)
+        if (
+            isinstance(original, ActionProposal)
+            and original.proposal_id == "initial-target-observation"
+            and decision == "edit_approve"
+        ):
+            raise ValueError("The initial target observation cannot be edited")
         fingerprints = (
             getattr(self.gate_pipeline, "_executed_fingerprints", set())
         )
@@ -1005,6 +1054,8 @@ class PipelineMediator:
                 failure,
             )
             raise
+        proposal = self._normalize_proposal_target(proposal)
         outcome = self.evaluate_and_execute(proposal)
-        outcome["proposal"] = _proposal_to_dict(proposal)
+        if isinstance(proposal, ActionProposal):
+            outcome["proposal"] = _proposal_to_dict(proposal)
         return outcome

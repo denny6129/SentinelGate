@@ -1,14 +1,17 @@
 """Persist compact evidence records and audit events for each test session."""
 
+from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import json
 import os
 import re
+import threading
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 from html.parser import HTMLParser
+from uuid import uuid4
 
 from contracts.schemas import (
     EvidenceRecord,
@@ -188,6 +191,12 @@ class EvidenceRepository:
         self.storage_dir = self._base_dir
         self._records: Dict[str, EvidenceRecord] = {}
         self._counter: int = 0
+        self._ledger_lock = threading.RLock()
+        self._ledger_directory: Optional[str] = None
+        self._ledger_events: List[Dict[str, Any]] = []
+        self._ledger_revision = 0
+        self._ledger_session_id: Optional[str] = None
+        self._session_ledger_enabled = False
         self.set_secret_provider(secret_provider)
 
         if self._explicit_custom_dir:
@@ -353,77 +362,59 @@ class EvidenceRepository:
 
     # Only executed responses become evidence records; other audit events stay on disk.
     def _load_existing_records(self) -> None:
-        """Reload only structurally validated HTTP evidence.
-
-        Missing, malformed and duplicate audit entries stay on disk
-        for inspection, but they are not Gate-citable records.
-        """
+        """Rehydrate records from an active ledger or legacy JSON audit files."""
         if not os.path.isdir(self.storage_dir):
             return
+        log_path = os.path.join(self.storage_dir, "session-events.jsonl")
+        if os.path.isfile(log_path):
+            self._load_session_ledger(self.storage_dir)
+            source = (event["data"] for event in self._ledger_events)
+        else:
+            self._ledger_directory = None
+            self._ledger_events = []
+            self._ledger_revision = 0
+            self._ledger_session_id = None
+            source = self._iter_legacy_evidence(self.storage_dir)
 
         candidates = {}
         duplicate_ids = set()
-
-        for filename in sorted(os.listdir(self.storage_dir)):
-            if not filename.endswith(".json"):
-                continue
-
-            filepath = os.path.join(
-                self.storage_dir, filename
-            )
-
-            if (
-                os.path.islink(filepath)
-                or not os.path.isfile(filepath)
-            ):
-                continue
-
-            try:
-                with open(
-                    filepath,
-                    "r",
-                    encoding="utf-8",
-                ) as handle:
-                    data = json.load(handle)
-
-            except (
-                OSError,
-                UnicodeError,
-                json.JSONDecodeError,
-            ):
-                continue
-
+        for data in source:
             record = self._dict_to_evidence_record(data)
-
             if record is None:
                 continue
-
             evidence_id = record.evidence_id
-
             if evidence_id in candidates:
                 duplicate_ids.add(evidence_id)
             else:
                 candidates[evidence_id] = record
-
             number = re.fullmatch(
                 r"ev-(\d+)", evidence_id
             )
-
             if number:
                 self._counter = max(
                     self._counter,
                     int(number.group(1)),
                 )
-
         for evidence_id in duplicate_ids:
             candidates.pop(evidence_id, None)
-
         self._records.update(candidates)
+        self._counter = max(self._counter, len(self._records))
 
-        self._counter = max(
-            self._counter,
-            len(self._records),
-        )
+    @staticmethod
+    def _iter_legacy_evidence(directory: str):
+        for filename in sorted(os.listdir(directory)):
+            if not filename.endswith(".json") or filename == "session-state.json":
+                continue
+            filepath = os.path.join(directory, filename)
+            if os.path.islink(filepath) or not os.path.isfile(filepath):
+                continue
+            try:
+                with open(filepath, "r", encoding="utf-8") as stream:
+                    data = json.load(stream)
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if type(data) is dict:
+                yield data
 
 
     @staticmethod
@@ -821,12 +812,11 @@ class EvidenceRepository:
             except FileNotFoundError:
                 pass
 
-        # Only persisted evidence can enter the Gate store.
+        if self._session_ledger_enabled:
+            self.append_session_event(serialized)
+        # A record becomes Gate-citable only after its ledger event is durable.
         if candidate is not None:
-            self._records[
-                candidate.evidence_id
-            ] = candidate
-
+            self._records[candidate.evidence_id] = candidate
         return filepath
 
 
@@ -842,6 +832,7 @@ class EvidenceRepository:
     def save_supervisor_event(self, event: Dict[str, Any]) -> str:
         if type(event) is not dict:
             raise ValueError("Invalid supervisor event")
+        self.enable_session_ledger()
         serialized = dict(event)
         serialized["supervisor_event"] = True
         if "timestamp" not in serialized:
@@ -850,12 +841,256 @@ class EvidenceRepository:
             serialized["status"] = str(serialized.get("event") or "SUPERVISOR")
         return self.save_evidence(serialized)
 
+    def enable_session_ledger(self) -> None:
+        """Activate the revisioned ledger for a supervised assessment session."""
+        with self._ledger_lock:
+            self._session_ledger_enabled = True
+            directory = self._ensure_session_dir(create=True)
+            self._load_session_ledger(directory)
+
+    def _load_session_ledger(self, directory: str) -> None:
+        log_path = os.path.join(directory, "session-events.jsonl")
+        events: List[Dict[str, Any]] = []
+        revision = 0
+        session_id = "session-" + uuid4().hex
+        if os.path.lexists(log_path) and os.path.islink(log_path):
+            raise OSError("Unsafe session event log")
+        if os.path.isfile(log_path):
+            with open(log_path, "r", encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeError):
+                        raise ValueError("Invalid session event log") from None
+                    if (
+                        type(event) is not dict
+                        or type(event.get("revision")) is not int
+                        or event["revision"] != revision + 1
+                        or type(event.get("event")) is not str
+                        or type(event.get("data")) is not dict
+                    ):
+                        raise ValueError("Invalid session event log revision")
+                    if event.get("session_id") != session_id and revision:
+                        raise ValueError("Session event log changes session identity")
+                    session_id = event.get("session_id")
+                    if type(session_id) is not str or not session_id:
+                        raise ValueError("Invalid session event identity")
+                    revision = event["revision"]
+                    events.append(event)
+        else:
+            for filename in sorted(os.listdir(directory)):
+                if (
+                    not filename.endswith(".json")
+                    or filename == "session-state.json"
+                ):
+                    continue
+                filepath = os.path.join(directory, filename)
+                if os.path.islink(filepath) or not os.path.isfile(filepath):
+                    continue
+                try:
+                    with open(filepath, "r", encoding="utf-8") as stream:
+                        data = json.load(stream)
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    continue
+                if type(data) is not dict:
+                    continue
+                revision += 1
+                events.append({
+                    "session_id": session_id,
+                    "revision": revision,
+                    "event_id": uuid4().hex,
+                    "timestamp": data.get("timestamp")
+                    or datetime.now(timezone.utc).isoformat(),
+                    "event": str(data.get("event") or data.get("status") or "SESSION_EVENT"),
+                    "data": data,
+                })
+            if events:
+                temporary = os.path.join(directory, ".session-events.jsonl.tmp")
+                if os.path.islink(temporary):
+                    raise OSError("Unsafe session event log staging path")
+                with open(temporary, "w", encoding="utf-8") as stream:
+                    for event in events:
+                        stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, log_path)
+
+        self._ledger_directory = directory
+        self._ledger_events = events
+        self._ledger_revision = revision
+        self._ledger_session_id = session_id
+        if events:
+            self._write_session_state()
+
+    @staticmethod
+    def _session_accounting(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+        counters = {
+            "model_attempts": 0,
+            "valid_proposals": 0,
+            "invalid_outputs": 0,
+            "policy_approvals": 0,
+            "policy_rejections": 0,
+            "human_approval_requests": 0,
+            "human_approvals": 0,
+            "edited_approvals": 0,
+            "human_rejections": 0,
+            "persisted_observations": 0,
+            "distinct_assets": 0,
+            "evaluated_controls": 0,
+            "verified_findings": 0,
+            "operational_errors": 0,
+        }
+        assets = set()
+        controls = set()
+        observations = set()
+        findings = set()
+        for event in events:
+            data = event["data"]
+            name = event["event"]
+            if name == "MODEL_ATTEMPT":
+                counters["model_attempts"] += 1
+            elif name == "MODEL_OUTPUT_VALID":
+                counters["valid_proposals"] += 1
+            elif name == "MODEL_OUTPUT_INVALID":
+                counters["invalid_outputs"] += 1
+            elif name == "POLICY_APPROVED":
+                counters["policy_approvals"] += 1
+            elif name == "POLICY_REJECTED":
+                counters["policy_rejections"] += 1
+            elif data.get("supervisor_event") is True:
+                if name == "AWAITING_APPROVAL":
+                    counters["human_approval_requests"] += 1
+                elif name == "APPROVED":
+                    counters["human_approvals"] += 1
+                elif name == "EDIT_APPROVED":
+                    counters["edited_approvals"] += 1
+                elif name == "REJECTED":
+                    counters["human_rejections"] += 1
+
+            if (
+                data.get("status") == "EXECUTED"
+                and data.get("evidence_provenance") in {
+                    "HTTP_RESPONSE", "TOOL_OUTPUT", "PROXY_RESPONSE", "SCRIPT_OUTPUT"
+                }
+                and isinstance(data.get("evidence_id"), str)
+            ):
+                observations.add(data["evidence_id"])
+                if isinstance(data.get("endpoint"), str):
+                    assets.add((data.get("target_id"), data["endpoint"]))
+            if name in {"POLICY_APPROVED", "POLICY_REJECTED"}:
+                control = data.get("control_id") or data.get("proposal_id")
+                if isinstance(control, str) and control:
+                    controls.add(control)
+            if (
+                data.get("finding_verified") is True
+                or data.get("verification_status") == "VERIFIED"
+            ):
+                finding_id = data.get("finding_id") or data.get("evidence_id")
+                if isinstance(finding_id, str) and finding_id:
+                    findings.add(finding_id)
+            if name in {
+                "ERROR", "SESSION_ERROR", "OPERATIONAL_ERROR",
+                "REASONING_FAILED", "EXECUTION_FAILED"
+            } or data.get("status") in {
+                "ERROR", "REASONING_FAILED", "EXECUTION_FAILED"
+            }:
+                counters["operational_errors"] += 1
+
+        counters["persisted_observations"] = len(observations)
+        counters["distinct_assets"] = len(assets)
+        counters["evaluated_controls"] = len(controls)
+        counters["verified_findings"] = len(findings)
+        return counters
+
+    def _write_session_state(self) -> None:
+        directory = self._ledger_directory
+        if directory is None:
+            return
+        state = {
+            "version": 1,
+            "session_id": self._ledger_session_id,
+            "revision": self._ledger_revision,
+            "last_event": (
+                self._ledger_events[-1]["event"] if self._ledger_events else None
+            ),
+            "counters": self._session_accounting(self._ledger_events),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        destination = os.path.join(directory, "session-state.json")
+        temporary = os.path.join(directory, ".session-state.json.tmp")
+        if os.path.islink(destination) or os.path.islink(temporary):
+            raise OSError("Unsafe session state path")
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+
+    def append_session_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """Append one durable, revisioned event and publish its accounting state."""
+        if type(event) is not dict:
+            raise ValueError("Invalid session event")
+        with self._ledger_lock:
+            self._session_ledger_enabled = True
+            directory = self._ensure_session_dir(create=True)
+            if directory != self._ledger_directory:
+                self._load_session_ledger(directory)
+            data = self._sanitize_persisted_evidence(
+                _to_serializable(dict(event))
+            )
+            name = str(data.get("event") or data.get("status") or "SESSION_EVENT")
+            record = {
+                "session_id": self._ledger_session_id,
+                "revision": self._ledger_revision + 1,
+                "event_id": uuid4().hex,
+                "timestamp": data.get("timestamp")
+                or datetime.now(timezone.utc).isoformat(),
+                "event": name,
+                "data": data,
+            }
+            log_path = os.path.join(directory, "session-events.jsonl")
+            if os.path.islink(log_path):
+                raise OSError("Unsafe session event log")
+            with open(log_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._ledger_events.append(record)
+            self._ledger_revision = record["revision"]
+            self._write_session_state()
+            return deepcopy(record)
+
+    def load_session_events(self) -> List[Dict[str, Any]]:
+        with self._ledger_lock:
+            directory = self._ensure_session_dir()
+            log_path = os.path.join(directory, "session-events.jsonl")
+            if not self._session_ledger_enabled and not os.path.isfile(log_path):
+                return []
+            if directory != self._ledger_directory:
+                self._load_session_ledger(directory)
+            return deepcopy(self._ledger_events)
+
+    def get_session_accounting(self) -> Dict[str, Any]:
+        events = self.load_session_events()
+        return {
+            "revision": self._ledger_revision,
+            **self._session_accounting(events),
+        }
+
     def load_supervisor_events(self) -> List[Dict[str, Any]]:
-        events = []
-        for event in self.get_all_evidences():
-            if event.get("supervisor_event") is True:
-                events.append(event)
-        return events
+        events = [
+            deepcopy(event["data"])
+            for event in self.load_session_events()
+            if event["data"].get("supervisor_event") is True
+        ]
+        if events:
+            return events
+        # Read legacy per-event JSON records when upgrading an existing session.
+        return [
+            event for event in self.get_all_evidences()
+            if event.get("supervisor_event") is True
+        ]
 
     def restore_supervisor_state(self) -> Dict[str, Any]:
         from sentinelgate.supervisor import SupervisorSession
@@ -1028,13 +1263,10 @@ class EvidenceRepository:
         if not os.path.exists(target_dir):
             return evidences
 
+        log_path = os.path.join(target_dir, "session-events.jsonl")
+        if self._session_ledger_enabled or os.path.isfile(log_path):
+            events = self.load_session_events()
+            return [deepcopy(event["data"]) for event in events]
+
         # The control console needs the audit trail as well, including proposals the gate rejected.
-        for filename in sorted(os.listdir(target_dir)):
-            if filename.endswith(".json"):
-                filepath = os.path.join(target_dir, filename)
-                try:
-                    with open(filepath, "r", encoding="utf-8") as f:
-                        evidences.append(json.load(f))
-                except (OSError, json.JSONDecodeError):
-                    continue
-        return evidences
+        return list(self._iter_legacy_evidence(target_dir))

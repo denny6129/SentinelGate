@@ -2559,8 +2559,10 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
    select **Double-Check Every Step**, choose **Local AI (Ollama)**, enter an
    installed model name, and keep the provider URL at `http://127.0.0.1:11434/v1`.
    Test the AI connection, then start the supervised review.
-   The runner first makes one fixed, passive GET to the registered target origin
-   and stores the response as `ev-001` for model context. Block 4's
+   The runner queues its fixed initial GET for operator approval before dispatch;
+   after approval the response is stored once as `ev-001` for Turn 1's model
+   context. Balanced mode still requires the explicit exact-origin authorization
+   confirmation before its seed observation. Block 4's
    **Session Activity & AI Reasoning** feed reports this observation, planner
    decisions, gate rejections, and proposals waiting for approval.
 5. Inspect each proposal before acting. Approve only requests you intend to make to
@@ -2569,6 +2571,19 @@ the host and manages the deliberately vulnerable Juice Shop target in Docker:
    stop the run at any time, and download the report when it finishes.
 6. Stop the dashboard with Ctrl+C, then use **Stop Juice Shop** in the dashboard
    or run `python main.py --stop` to stop Compose services.
+
+   Every supervised run stores a revisioned event log and accounting state beside
+   its evidence. Dashboard counters, saved-session summaries, and generated
+   reports are derived from that record. `BUDGET_EXHAUSTED` means the recommendation
+   limit was reached; it is not a completed compliance assessment. Zero approvals
+   means no action was approved or executed and does not establish that the target
+   has no vulnerabilities. Continue adds eight bounded steps without resetting
+   session history or execution authorization.
+
+   The default verification chain has five handlers, in order:
+   `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
+   `DuplicateActionSuppressionFilter`, `EvidenceCitationIntegrityFilter`, and
+   `VulnerabilityStrategyFilter`.
 
 The native runner pins the target origin and resolved address for the run, limits
 recommendation steps, and records the operator decisions and observations. The

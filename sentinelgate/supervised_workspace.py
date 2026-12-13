@@ -111,30 +111,57 @@ def _redacted_failure_reason(exc):
     return f"Assessment stopped because of {error_name}."
 
 
-def _supervisor_session_state(status, *, running=False, report_available=False):
+def _supervisor_session_state(
+    status, *, running=False, report_available=False, awaiting_approval=False,
+    paused=False,
+):
+    if status in {
+        "CREATED", "READY", "RUNNING", "AWAITING_APPROVAL", "PAUSED",
+        "BUDGET_EXHAUSTED", "COMPLETED", "FAILED", "INTERRUPTED", "STOPPED",
+    }:
+        return status
     if status == "failed":
         return "FAILED"
-    if status == "terminated":
-        return "TERMINATED"
-    if status in {"killed", "interrupted"}:
+    if status in {"terminated", "killed", "stopped"}:
+        return "STOPPED"
+    if status == "interrupted":
         return "INTERRUPTED"
-    if status in {"max_turns", "provider_complete", "completed"} or report_available:
+    if status == "max_turns":
+        return "BUDGET_EXHAUSTED"
+    if status in {"provider_complete", "completed"}:
         return "COMPLETED"
+    if paused or status == "paused":
+        return "PAUSED"
+    if awaiting_approval:
+        return "AWAITING_APPROVAL"
     if running:
         return "RUNNING"
-    if status == "idle":
-        return "NOT_STARTED"
+    if status in {"idle", "created"}:
+        return "CREATED"
+    if status in {"starting", "ready"}:
+        return "READY"
     return "INTERRUPTED"
 
 
 def _supervised_observation_count(initial_observation, turns):
-    return int(
-        isinstance(initial_observation, dict)
-        and initial_observation.get("observed_http_response") is True
-    ) + sum(
-        1 for turn in turns
-        if (turn.get("outcome") or {}).get("observed_http_response") is True
-    )
+    evidence_ids = set()
+    anonymous_count = 0
+    executions = [initial_observation]
+    for turn in turns:
+        executions.append(turn.get("outcome"))
+        feedback = (turn.get("supervisor") or {}).get("feedback") or {}
+        executions.append(feedback.get("execution_result"))
+    for execution in executions:
+        if not isinstance(execution, dict) or execution.get(
+            "observed_http_response"
+        ) is not True:
+            continue
+        evidence_id = execution.get("evidence_id")
+        if isinstance(evidence_id, str) and evidence_id:
+            evidence_ids.add(evidence_id)
+        else:
+            anonymous_count += 1
+    return len(evidence_ids) + anonymous_count
 
 
 def _run_docker_command(*arguments, timeout):
@@ -1169,23 +1196,32 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if type(turn_count) is not int or turn_count < 0:
                 turn_count = 0
             evidence_dir = run_dir / "evidence"
+            accounting = {}
             if evidence_dir.is_dir() and not evidence_dir.is_symlink():
                 from evidence_store.repository import EvidenceRepository
 
                 repository = EvidenceRepository(storage_dir=str(evidence_dir))
-                observation_count = max(
-                    observation_count,
-                    len(repository.get_evidence_records(
+                accounting = repository.get_session_accounting()
+                if accounting["revision"]:
+                    observation_count = accounting["persisted_observations"]
+                else:
+                    observation_count = len(repository.get_evidence_records(
                         target_id=target_id if isinstance(target_id, str) else None
-                    )),
-                )
-            status = metadata.get("status", "")
+                    ))
+            status = metadata.get("session_state") or metadata.get("status", "")
             is_current_run = supervisor_run_dir == run_dir
             current_thread = is_current_run and supervisor_thread is not None
             session_state = _supervisor_session_state(
                 status,
                 running=bool(current_thread and supervisor_thread.is_alive()),
                 report_available=report_available,
+                awaiting_approval=bool(
+                    is_current_run
+                    and supervisor.snapshot()["state"] == "AWAITING_APPROVAL"
+                ),
+                paused=bool(
+                    is_current_run and supervisor.snapshot()["state"] == "PAUSED"
+                ),
             )
             reports.append({
                 "run_id": run_id,
@@ -1193,6 +1229,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "status": session_state,
                 "turn_count": turn_count,
                 "observation_count": observation_count,
+                "accounting": accounting,
                 "report_available": report_available,
                 "created_at": metadata.get("created_at"),
             })
@@ -1227,20 +1264,40 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             ):
                 runtime["status"] = "running"
             runtime["turn_count"] = len(runtime["turns"])
-            runtime["observation_count"] = _supervised_observation_count(
-                runtime["initial_observation"], runtime["turns"]
+            accounting = (
+                supervisor_repository.get_session_accounting()
+                if supervisor_repository is not None else {}
+            )
+            runtime["accounting"] = accounting
+            runtime["observation_count"] = accounting.get(
+                "persisted_observations",
+                _supervised_observation_count(
+                    runtime["initial_observation"], runtime["turns"]
+                ),
             )
             if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
+                supervisor_state = supervisor.snapshot()["state"]
+                session_state = _supervisor_session_state(
+                    runtime["status"],
+                    running=bool(supervisor_thread and supervisor_thread.is_alive()),
+                    awaiting_approval=supervisor_state == "AWAITING_APPROVAL",
+                    paused=supervisor_state == "PAUSED",
+                )
                 if (
                     supervisor_archive_metadata.get("turn_count") != runtime["turn_count"]
                     or supervisor_archive_metadata.get("observation_count")
                     != runtime["observation_count"]
+                    or supervisor_archive_metadata.get("accounting") != accounting
                     or supervisor_archive_metadata.get("status") != runtime["status"]
+                    or supervisor_archive_metadata.get("session_state")
+                    != session_state
                 ):
                     supervisor_archive_metadata.update({
                         "status": runtime["status"],
+                        "session_state": session_state,
                         "turn_count": runtime["turn_count"],
                         "observation_count": runtime["observation_count"],
+                        "accounting": accounting,
                         "updated_at": datetime.now(timezone.utc).isoformat(),
                     })
                     persist_supervisor_archive(
@@ -1257,6 +1314,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 runtime["status"],
                 running=bool(supervisor_thread and supervisor_thread.is_alive()),
                 report_available=runtime["report_available"],
+                awaiting_approval=supervisor.snapshot()["state"]
+                == "AWAITING_APPROVAL",
+                paused=supervisor.snapshot()["state"] == "PAUSED",
             )
             activity = []
             for turn in runtime["turns"]:
@@ -1327,7 +1387,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             findings,
             repository.get_evidence_records(target_id=profile.target_id),
             target_id=profile.target_id,
-        )
+        ) | {
+            "session_accounting": repository.get_session_accounting(),
+        }
 
     mount_supervisor_api(
         app, lambda: supervisor, guard, snapshot_extra=supervisor_snapshot_extra
@@ -2185,6 +2247,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "target_id": profile.target_id,
                 "policy_mode": policy_mode,
                 "status": "starting",
+                "session_state": "READY",
                 "turn_count": 0,
                 "observation_count": 0,
                 "created_at": now,
@@ -2260,8 +2323,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 max_turns=max_turns,
                 report_out=run_dir / "sentinelgate-wstg-report.json",
             )
-            if body.get("operator_focus"):
-                runner.set_operator_focus(body["operator_focus"])
             supervisor.attach_evidence_repository(repository)
             supervisor.record_event(
                 "SESSION_CREATED",
@@ -2269,6 +2330,21 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 policy_mode=policy_mode,
                 target_url=target_url,
             )
+            supervisor.record_event(
+                "AUTHORIZATION_CONFIRMED",
+                target_id=profile.target_id,
+                authorization_method="explicit_operator_scope_confirmation",
+                scope=sorted(profile.allowed_origins),
+            )
+            supervisor.record_event(
+                "POLICY_CONFIGURED",
+                target_id=profile.target_id,
+                policy_mode=policy_mode,
+                allowed_methods=sorted(profile.allowed_methods),
+                allowed_ip_cidrs=sorted(profile.allowed_ip_cidrs),
+            )
+            if body.get("operator_focus"):
+                runner.set_operator_focus(body["operator_focus"])
 
             with supervisor_lock:
                 supervisor_runner = runner
@@ -2285,6 +2361,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_runtime["run_id"] = run_dir.name[3:]
                 supervisor_archive_metadata.update({
                     "status": "running",
+                    "session_state": "RUNNING",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 })
                 persist_supervisor_archive(run_dir, supervisor_archive_metadata)
@@ -2309,6 +2386,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         )
                         supervisor_archive_metadata.update({
                             "status": result["status"],
+                            "session_state": _supervisor_session_state(
+                                result["status"]
+                            ),
                             "turn_count": len(result["turns"]),
                             "observation_count": supervisor_runtime[
                                 "observation_count"
@@ -2318,14 +2398,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         persist_supervisor_archive(
                             run_dir, supervisor_archive_metadata
                         )
-                    supervisor.record_event(
-                        "EXECUTION_OUTCOME",
-                        status=result["status"],
-                        target_id=profile.target_id,
-                    )
                 except Exception as exc:
                     _LOGGER.exception("Supervised loopback assessment failed")
                     runner.status = "failed"
+                    supervisor.record_event(
+                        "OPERATIONAL_ERROR",
+                        stage="SUPERVISED_RUNNER",
+                        error_type=type(exc).__name__,
+                        target_id=profile.target_id,
+                    )
                     approved_steps = sum(
                         1
                         for turn in runner.turns
@@ -2340,6 +2421,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         supervisor_runtime["failure_reason"] = failure_reason
                         supervisor_archive_metadata.update({
                             "status": "failed",
+                            "session_state": "FAILED",
                             "turn_count": len(runner.turns),
                             "failure_reason": failure_reason,
                             "observation_count": _supervised_observation_count(
@@ -2376,7 +2458,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         and runner.status
                         in {"max_turns", "provider_complete", "completed"}
                     )
-                    if not can_continue:
+                    if not can_continue and not any(
+                        event.get("event") == "TERMINATED"
+                        for event in supervisor.snapshot()["history"]
+                    ):
                         supervisor.record_event(
                             "TERMINATED",
                             status="TERMINATED",
@@ -2408,6 +2493,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     _redacted_failure_reason(exc)
                 )
                 if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
+                    supervisor.record_event(
+                        "OPERATIONAL_ERROR",
+                        stage="SUPERVISOR_START",
+                        error_type=type(exc).__name__,
+                        target_id=profile.target_id,
+                    )
                     supervisor_archive_metadata.update({
                         "status": "failed",
                         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -2458,7 +2549,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         if (
             type(body) is not dict
-            or set(body) - {"operator_focus"}
+            or set(body) - {"operator_focus", "continuation_id"}
             or (
                 "operator_focus" in body
                 and (
@@ -2466,10 +2557,28 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     or len(body["operator_focus"]) > 2000
                 )
             )
+            or (
+                "continuation_id" in body
+                and (
+                    type(body["continuation_id"]) is not str
+                    or not body["continuation_id"].strip()
+                    or len(body["continuation_id"]) > 128
+                )
+            )
         ):
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_CONTINUE"})
         with supervisor_lock:
             runner = supervisor_runner
+            continuation_id = body.get("continuation_id")
+            if (
+                runner is not None
+                and continuation_id is not None
+                and runner.has_continuation(continuation_id)
+            ):
+                return JSONResponse(
+                    supervisor_snapshot_extra(),
+                    headers={"Cache-Control": "no-store"},
+                )
             if (
                 runner is None
                 or supervisor_thread is None
@@ -2482,7 +2591,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if "operator_focus" in body:
                 runner.set_operator_focus(body["operator_focus"])
             try:
-                runner.extend_step_budget()
+                runner.extend_step_budget(
+                    continuation_id=continuation_id
+                )
             except ValueError:
                 raise HTTPException(
                     409, detail={"code": "SUPERVISOR_STEP_BUDGET_EXHAUSTED"}
@@ -2582,6 +2693,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if supervisor_run_dir is not None:
                 from reporting.assessment_report import persist_verified_findings_report
 
+                supervisor.record_event(
+                    "REPORT_GENERATED",
+                    target_id=profile.target_id,
+                    assessment_state=_supervisor_session_state(
+                        supervisor_runner.status if supervisor_runner else "running",
+                        running=bool(supervisor_thread and supervisor_thread.is_alive()),
+                        awaiting_approval=supervisor.snapshot()["state"]
+                        == "AWAITING_APPROVAL",
+                    ),
+                    reason="Verified finding report refreshed.",
+                )
                 persist_verified_findings_report(
                     build_supervisor_report_data(repository, profile),
                     supervisor_run_dir / "sentinelgate-wstg-report.json",
@@ -2682,6 +2804,16 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
         from reporting.assessment_report import render_assessment_html
 
+        supervisor.record_event(
+            "REPORT_GENERATED",
+            target_id=profile.target_id,
+            assessment_state=_supervisor_session_state(
+                supervisor_runner.status if supervisor_runner else "running",
+                running=False,
+                awaiting_approval=supervisor.snapshot()["state"]
+                == "AWAITING_APPROVAL",
+            ),
+        )
         report_data = build_supervisor_report_data(repository, profile)
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
         if format == "json":

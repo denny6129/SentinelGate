@@ -44,10 +44,14 @@ The dashboard opens on loopback and prints a private session token. First
 declare authorization for the exact target origin. Then select **Double-Check
 Every Step** to require a separate explicit human approval for each proposed
 action before dispatch. Model output and a gate decision are never substitutes
-for either authorization stage. The recommendation limit is 64 steps per
-session; it does not broaden the registered target scope. A restart does not
-resume an interrupted run, but saved observation counts and historical reports
-remain available in the dashboard.
+for either authorization stage. In this strict mode the initial target GET is
+also queued for explicit approval; once approved, its response is registered
+once as `ev-001` for Turn 1. The recommendation limit is 64 steps per session;
+reaching it is `BUDGET_EXHAUSTED`, not a completed compliance assessment.
+Continue adds eight steps without clearing the revisioned per-session event
+ledger or accounting. A restart does not resume an interrupted run, but
+authoritative observation counts and historical reports remain available in
+the dashboard.
 
 For a local OpenAI-compatible `llama.cpp` server, run it separately and bind it
 to loopback:

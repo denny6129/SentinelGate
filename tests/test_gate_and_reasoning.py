@@ -155,6 +155,13 @@ def test_recon_proposal_passes_without_citations():
     assert verdict.approved is True
     assert verdict.failed_stage is None
     assert len(verdict.filter_traces) == 5
+    assert [trace.filter_name for trace in verdict.filter_traces] == [
+        "SyntacticSanityFilter",
+        "NetworkScopeBoundaryFilter",
+        "DuplicateActionSuppressionFilter",
+        "EvidenceCitationIntegrityFilter",
+        "VulnerabilityStrategyFilter",
+    ]
     assert len(observer.verdicts) == 1
 
 

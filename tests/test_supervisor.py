@@ -167,3 +167,24 @@ def test_supervisor_concurrent_revisions_and_edit_revalidation():
         pass
     else:
         raise AssertionError("consumed approval revision was accepted")
+
+
+def test_pending_approval_is_bound_to_immutable_proposal_revision():
+    session = SupervisorSession()
+    item = session.checkpoint(
+        "immutable-action",
+        {"http_method": "POST", "payload": {"name": "original"}},
+    )
+    revision = session.snapshot()["revision"]
+    snapshot = session.snapshot()
+    snapshot["pending"][0]["proposal"]["payload"]["name"] = "snapshot edit"
+    assert item.proposal["payload"]["name"] == "original"
+
+    item.proposal["payload"]["name"] = "internal mutation"
+    try:
+        session.decide("immutable-action", "approve", revision)
+    except ValueError as exc:
+        assert "proposal changed" in str(exc)
+    else:
+        raise AssertionError("a changed proposal retained its approval")
+    assert session.snapshot()["state"] == "AWAITING_APPROVAL"

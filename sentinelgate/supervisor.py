@@ -5,7 +5,10 @@ and validates operator decisions; proposals still have to pass the gate again
 before execution.
 """
 
+import hashlib
+import json
 import secrets
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from threading import Condition, RLock
@@ -24,10 +27,22 @@ class PendingAction:
     action_id: str
     proposal: Dict[str, Any]
     gate_reason: str
+    proposal_revision: str = ""
     status: str = "AWAITING_APPROVAL"
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
+
+
+def _proposal_revision(proposal: Dict[str, Any]) -> str:
+    try:
+        serialized = json.dumps(
+            proposal, ensure_ascii=False, sort_keys=True, allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        raise ValueError("Invalid proposal revision") from None
+    return hashlib.sha256(serialized).hexdigest()
 
 
 class SupervisorSession:
@@ -51,6 +66,9 @@ class SupervisorSession:
         if not callable(getattr(repository, "save_supervisor_event", None)):
             raise ValueError("Invalid evidence repository")
         self.persistence_callback = repository.save_supervisor_event
+        enable_ledger = getattr(repository, "enable_session_ledger", None)
+        if callable(enable_ledger):
+            enable_ledger()
 
     def record_event(self, event: str, **fields: Any) -> Dict[str, Any]:
         with self.lock:
@@ -125,8 +143,15 @@ class SupervisorSession:
                 raise ValueError("Supervisor session is closed")
             if action_id in self.pending:
                 raise ValueError("Duplicate pending action")
-            item = PendingAction(action_id=action_id, proposal=dict(proposal),
-                                 gate_reason=gate_reason)
+            proposal_copy = json.loads(json.dumps(
+                proposal, ensure_ascii=False, allow_nan=False
+            ))
+            item = PendingAction(
+                action_id=action_id,
+                proposal=proposal_copy,
+                gate_reason=gate_reason,
+                proposal_revision=_proposal_revision(proposal_copy),
+            )
             self.pending[action_id] = item
             self.state = "AWAITING_APPROVAL"
             self.revision = secrets.token_urlsafe(32)
@@ -143,15 +168,16 @@ class SupervisorSession:
                 "pending": [
                     {
                         "action_id": item.action_id,
-                        "proposal": dict(item.proposal),
+                        "proposal": deepcopy(item.proposal),
+                        "proposal_revision": item.proposal_revision,
                         "gate_reason": item.gate_reason,
                         "status": item.status,
                         "created_at": item.created_at,
                     }
                     for item in self.pending.values()
                 ],
-                "history": list(self.history),
-                "feedback": dict(self.feedback) if self.feedback is not None else None,
+                "history": deepcopy(self.history),
+                "feedback": deepcopy(self.feedback),
             }
 
     def decide(
@@ -213,8 +239,10 @@ class SupervisorSession:
                 raise ValueError("Unknown pending action")
 
             item = self.pending[action_id]
+            if _proposal_revision(item.proposal) != item.proposal_revision:
+                raise ValueError("Pending proposal changed after approval request")
             if decision == "approve":
-                result = dict(item.proposal)
+                result = deepcopy(item.proposal)
                 execution_result = None
                 if callable(self.decision_callback):
                     execution_result = self.decision_callback(
@@ -227,11 +255,14 @@ class SupervisorSession:
                                  "execution_result": execution_result}
                 self.revision = secrets.token_urlsafe(32)
                 self._record("APPROVED", action_id=action_id,
-                             proposal=result, reason=reason)
+                             proposal=result, reason=reason,
+                             execution_result=execution_result,
+                             proposal_revision=item.proposal_revision,
+                             approved_proposal_revision=_proposal_revision(result))
             elif decision == "edit_approve":
                 if type(edited_proposal) is not dict:
                     raise ValueError("Edited proposal required")
-                result = dict(edited_proposal)
+                result = deepcopy(edited_proposal)
                 execution_result = None
                 if callable(self.decision_callback):
                     execution_result = self.decision_callback(
@@ -244,7 +275,10 @@ class SupervisorSession:
                                  "execution_result": execution_result}
                 self.revision = secrets.token_urlsafe(32)
                 self._record("EDIT_APPROVED", action_id=action_id,
-                             proposal=result, reason=reason)
+                             proposal=result, reason=reason,
+                             execution_result=execution_result,
+                             proposal_revision=item.proposal_revision,
+                             approved_proposal_revision=_proposal_revision(result))
             else:
                 result = None
                 item.status = "REJECTED"
@@ -297,7 +331,7 @@ class SupervisorSession:
         record = {
             "event": event,
             "time": datetime.now(timezone.utc).isoformat(),
-            **fields,
+            **deepcopy(fields),
         }
         self.history.append(record)
         if callable(self.persistence_callback):

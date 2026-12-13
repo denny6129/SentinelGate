@@ -1,14 +1,15 @@
 """Human-supervised multi-turn assessment orchestration."""
 
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from contracts.schemas import ActionProposal, EvidenceRecord, VulnClass
+from contracts.schemas import ActionProposal, EvidenceRecord
 from evidence_store.repository import EvidenceRepository, sanitize_external_observation
 from mediator.pipeline_mediator import PipelineMediator
-from reasoning.llm_adapter import ContextBudget, ILLMProvider
+from reasoning.llm_adapter import ContextBudget, ILLMProvider, ProviderOutputError
 from reporting.assessment_report import (
     build_verified_findings_report,
     persist_verified_findings_report,
@@ -66,6 +67,10 @@ class SupervisedAssessmentRunner:
         self.evidence_repository = evidence_repository or mediator.evidence_repo
         if self.evidence_repository is not mediator.evidence_repo:
             raise ValueError("Runner and mediator must share the same EvidenceRepository")
+        if self.supervisor.persistence_callback is None:
+            self.supervisor.attach_evidence_repository(
+                self.evidence_repository
+            )
         self.tool_registry = tool_registry
         self.max_turns = max_turns
         self.report_out = Path(report_out) if report_out is not None else None
@@ -75,27 +80,82 @@ class SupervisedAssessmentRunner:
         self.initial_observation: Optional[Dict[str, Any]] = None
         self.steps_completed = 0
         self.operator_focus = ""
+        self._continuation_lock = threading.RLock()
+        self._continuation_ids: set[str] = set()
 
     def set_operator_focus(self, value: str) -> None:
         if type(value) is not str or len(value) > 2000:
             raise ValueError("Operator focus must be a string of at most 2000 characters")
         opening = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"
         closing = "\n<<<END UNTRUSTED EXTERNAL DATA>>>"
+        submitted = value.strip()
         bounded = sanitize_external_observation(
-            value.strip(),
+            submitted,
             max_chars=1200,
             secrets=self.evidence_repository._secret_values(),
         )
         self.operator_focus = bounded[len(opening):-len(closing)]
+        self.supervisor.record_event(
+            "OPERATOR_FOCUS_UPDATED",
+            input_length=len(value),
+            stored_length=len(self.operator_focus),
+            sanitized=submitted != self.operator_focus,
+            truncated="[TRUNCATED]" in self.operator_focus,
+        )
 
-    def extend_step_budget(self, additional_steps: int = 8) -> None:
-        if type(additional_steps) is not int or additional_steps != 8:
-            raise ValueError("Continuation must add exactly eight steps")
-        if self.status not in {"max_turns", "provider_complete", "completed"}:
-            raise ValueError("Only a completed assessment can be continued")
-        if self.max_turns + additional_steps > 256:
-            raise ValueError("Assessment step budget cannot exceed 256")
-        self.max_turns += additional_steps
+    @property
+    def lifecycle_state(self) -> str:
+        state = self.supervisor.snapshot().get("state")
+        if state == "PAUSED":
+            return "PAUSED"
+        if state == "AWAITING_APPROVAL":
+            return "AWAITING_APPROVAL"
+        return {
+            "ready": "READY",
+            "running": "RUNNING",
+            "max_turns": "BUDGET_EXHAUSTED",
+            "provider_complete": "COMPLETED",
+            "completed": "COMPLETED",
+            "failed": "FAILED",
+            "interrupted": "INTERRUPTED",
+            "killed": "STOPPED",
+            "stopped": "STOPPED",
+        }.get(self.status, "CREATED")
+
+    def extend_step_budget(
+        self, additional_steps: int = 8, *, continuation_id: Optional[str] = None
+    ) -> bool:
+        with self._continuation_lock:
+            if type(additional_steps) is not int or additional_steps != 8:
+                raise ValueError("Continuation must add exactly eight steps")
+            if continuation_id is not None and (
+                type(continuation_id) is not str
+                or not continuation_id.strip()
+                or len(continuation_id) > 128
+            ):
+                raise ValueError("Invalid continuation ID")
+            if continuation_id is not None and continuation_id in self._continuation_ids:
+                return False
+            if self.status not in {"max_turns", "provider_complete", "completed"}:
+                raise ValueError("Only a completed assessment can be continued")
+            if self.max_turns + additional_steps > 256:
+                raise ValueError("Assessment step budget cannot exceed 256")
+            previous = self.max_turns
+            self.max_turns += additional_steps
+            if continuation_id is not None:
+                self._continuation_ids.add(continuation_id)
+            self.supervisor.record_event(
+                "BUDGET_AMENDED",
+                previous_max_steps=previous,
+                max_steps=self.max_turns,
+                additional_steps=additional_steps,
+                continuation_id=continuation_id,
+            )
+            return True
+
+    def has_continuation(self, continuation_id: str) -> bool:
+        with self._continuation_lock:
+            return continuation_id in self._continuation_ids
 
     def _record_activity(self, message: str, **fields: Any) -> None:
         opening = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"
@@ -165,6 +225,22 @@ class SupervisedAssessmentRunner:
     def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
         while True:
             snapshot = self.supervisor.snapshot()
+            for event in reversed(snapshot["history"]):
+                if (
+                    event.get("action_id") == action_id
+                    and event.get("event")
+                    in {"APPROVED", "EDIT_APPROVED", "REJECTED"}
+                ):
+                    decision = event["event"]
+                    return {
+                        "state": snapshot["state"],
+                        "feedback": {
+                            "decision": decision,
+                            "reason": event.get("reason", ""),
+                            "action_id": action_id,
+                            "execution_result": event.get("execution_result"),
+                        },
+                    }
             if snapshot["state"] == "KILLED":
                 return {"state": "KILLED", "feedback": snapshot.get("feedback")}
             if snapshot["state"] == "PAUSED" or any(
@@ -187,6 +263,11 @@ class SupervisedAssessmentRunner:
         if self.report_out is None:
             return None
 
+        self.supervisor.record_event(
+            "REPORT_GENERATED",
+            target_id=self.mediator.profile.target_id,
+            assessment_state=self.lifecycle_state,
+        )
         findings = []
         target_id = self.mediator.profile.target_id
         for event in self.evidence_repository.get_all_evidences():
@@ -216,6 +297,10 @@ class SupervisedAssessmentRunner:
             ),
             target_id=target_id,
         )
+        report["assessment_state"] = self.lifecycle_state
+        report["session_accounting"] = (
+            self.evidence_repository.get_session_accounting()
+        )
         persist_verified_findings_report(report, self.report_out)
         return report
 
@@ -232,6 +317,37 @@ class SupervisedAssessmentRunner:
                 phase="initial_observation",
             )
             seed_outcome = self.mediator.observe_initial_target()
+            if seed_outcome.get("result") == "awaiting_approval":
+                self._record_activity(
+                    "Initial target observation queued for explicit operator approval.",
+                    phase="initial_observation_queued",
+                    proposal_id="initial-target-observation",
+                )
+                resolved = self._wait_until_resolved(
+                    seed_outcome["action_id"]
+                )
+                feedback = resolved.get("feedback") or {}
+                if feedback.get("decision") in {"APPROVED", "EDIT_APPROVED"}:
+                    seed_outcome = feedback.get("execution_result") or {
+                        "result": "execution_failed",
+                        "reason": "Approved initial observation returned no result.",
+                    }
+                elif feedback.get("decision") == "REJECTED":
+                    seed_outcome = {
+                        "result": "authorization_rejected",
+                        "reason": feedback.get("reason") or "Operator rejected initial observation.",
+                    }
+                elif resolved.get("state") in {"KILLED", "INTERRUPTED"}:
+                    status = "killed"
+                    seed_outcome = {
+                        "result": "authorization_interrupted",
+                        "reason": "Session stopped before initial observation authorization.",
+                    }
+                else:
+                    seed_outcome = {
+                        "result": "authorization_failed",
+                        "reason": "Initial observation was not explicitly authorized.",
+                    }
             self.initial_observation = {
                 "result": seed_outcome.get("result"),
                 "observed_http_response": (
@@ -253,13 +369,22 @@ class SupervisedAssessmentRunner:
                           seed_outcome.get("result") or "unknown result"),
                     phase="initial_observation",
                 )
+                if status != "killed":
+                    status = (
+                        "stopped"
+                        if seed_outcome.get("result") == "authorization_rejected"
+                        else "failed"
+                    )
         else:
             if self.initial_observation is None:
                 status = "killed"
 
         last_decision = ""
         last_gate_rejection = ""
-        for turn_number in range(self.steps_completed + 1, self.max_turns + 1):
+        for turn_number in (
+            range(self.steps_completed + 1, self.max_turns + 1)
+            if status == "max_turns" else ()
+        ):
             if not self._wait_if_paused():
                 status = "killed"
                 break
@@ -296,16 +421,65 @@ class SupervisedAssessmentRunner:
             available_roles = getattr(auth_vault, "available_roles", ())
 
             def generate(guidance):
-                return self.llm_provider.generate_supervised_decision(
-                    context_evidence=records,
-                    rejection_history=rejection_history,
-                    tool_catalog=catalog,
-                    operator_guidance=guidance[-4:],
-                    context_memory=memory,
-                    available_roles=(
-                        list(available_roles) if len(available_roles) > 1 else None
-                    ),
+                self.supervisor.record_event(
+                    "MODEL_ATTEMPT",
+                    turn=turn_number,
+                    target_id=self.mediator.profile.target_id,
                 )
+                try:
+                    result = self.llm_provider.generate_supervised_decision(
+                        context_evidence=records,
+                        rejection_history=rejection_history,
+                        tool_catalog=catalog,
+                        operator_guidance=guidance[-4:],
+                        context_memory=memory,
+                        available_roles=(
+                            list(available_roles) if len(available_roles) > 1 else None
+                        ),
+                    )
+                except Exception as exc:
+                    self.supervisor.record_event(
+                        "MODEL_OUTPUT_INVALID"
+                        if isinstance(exc, ProviderOutputError)
+                        else "OPERATIONAL_ERROR",
+                        turn=turn_number,
+                        stage="MODEL_ATTEMPT",
+                        error_type=type(exc).__name__,
+                    )
+                    raise
+                if type(result) is not tuple or len(result) != 2:
+                    self.supervisor.record_event(
+                        "MODEL_OUTPUT_INVALID",
+                        turn=turn_number,
+                        output_type=type(result).__name__,
+                    )
+                    raise TypeError(
+                        "Provider must return a proposal and completion reason"
+                    )
+                proposal_result = result[0]
+                if proposal_result is None:
+                    self.supervisor.record_event(
+                        "MODEL_OUTPUT_EMPTY",
+                        turn=turn_number,
+                        completion_reason_length=(
+                            len(result[1]) if isinstance(result, tuple)
+                            and len(result) > 1 and isinstance(result[1], str)
+                            else 0
+                        ),
+                    )
+                elif isinstance(proposal_result, ActionProposal):
+                    self.supervisor.record_event(
+                        "MODEL_OUTPUT_VALID",
+                        turn=turn_number,
+                        proposal_id=proposal_result.proposal_id,
+                    )
+                else:
+                    self.supervisor.record_event(
+                        "MODEL_OUTPUT_INVALID",
+                        turn=turn_number,
+                        output_type=type(proposal_result).__name__,
+                    )
+                return result
 
             proposal, completion_reason = generate(operator_guidance)
             if proposal is None:
@@ -415,8 +589,7 @@ class SupervisedAssessmentRunner:
                     break
                 feedback = resolved.get("feedback") or {}
                 if (
-                    feedback.get("decision") == "APPROVED"
-                    and proposal.vuln_class == VulnClass.NONE
+                    feedback.get("decision") in {"APPROVED", "EDIT_APPROVED"}
                     and isinstance(feedback.get("execution_result"), dict)
                 ):
                     turn["outcome"] = feedback["execution_result"]
@@ -485,7 +658,6 @@ class SupervisedAssessmentRunner:
                 if guidance:
                     operator_guidance.append(guidance)
 
-        report = self._export_report()
         self.status = status
         approved_steps = sum(
             1
@@ -500,10 +672,25 @@ class SupervisedAssessmentRunner:
         )
         completion = f"Assessment ended with {approved_summary} (status: {status})."
         if approved_steps == 0:
+            completion += (
+                " No actions were approved or executed; this does not establish "
+                "that the target has no vulnerabilities."
+            )
             if last_gate_rejection:
                 completion += " Last gate rejection: " + last_gate_rejection + "."
             completion += " Last AI decision: " + (
                 last_decision or "No proposal reached human approval."
+            )
+        self.supervisor.record_event(
+            "EXECUTION_OUTCOME",
+            status=status,
+            target_id=self.mediator.profile.target_id,
+        )
+        if status in {"killed", "stopped"}:
+            self.supervisor.record_event(
+                "TERMINATED",
+                status="TERMINATED",
+                target_id=self.mediator.profile.target_id,
             )
         self._record_activity(
             completion,
@@ -512,6 +699,7 @@ class SupervisedAssessmentRunner:
             approved_steps=approved_steps,
             last_decision=last_decision,
         )
+        report = self._export_report()
         result = {
             "status": status,
             "turns": turns,
