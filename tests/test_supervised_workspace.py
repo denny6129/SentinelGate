@@ -426,6 +426,8 @@ def test_local_provider_preserves_finish_reason(monkeypatch):
 
     from reporting.assessment_report import provider_details
     identity = provider_details(adapter, llm_adapter.ContextBudget.for_profile("compact_local"))
+    assert identity["transport_attempts"] == 1
+    assert identity["context_reservation"]["reserved_output"] == adapter.max_output_tokens
     assert identity["reported_model"] == "qwen3:4b"
     assert identity["reported_model_source"] == "PROVIDER_RESPONSE"
     assert identity["independently_verified"] is False

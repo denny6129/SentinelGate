@@ -93,8 +93,15 @@ def seal_audit_directory(
 ) -> Dict[str, Any]:
     """Seal once. Never automatically replace a baseline."""
 
-    secret = _secret(key)
-    directory = Path(session_dir)
+    from reporting.publication import archive_lock, PENDING
+    directory = Path(session_dir).absolute()
+    with archive_lock(directory):
+        if os.path.lexists(directory / PENDING):
+            raise ValueError("Incomplete report publication")
+        return _seal(directory, _secret(key))
+
+
+def _seal(directory, secret):
     manifest_path = directory / MANIFEST_NAME
 
     if manifest_path.exists() or manifest_path.is_symlink():
@@ -118,16 +125,11 @@ def seal_audit_directory(
         ensure_ascii=False,
     ).encode("utf-8") + b"\n"
 
-    descriptor = os.open(
-        manifest_path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-        0o600,
-    )
+    from reporting.assessment_report import _publish
+    from reporting.publication import sync_directory
 
-    with os.fdopen(descriptor, "wb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
+    _publish(manifest_path, content.decode("utf-8"), immutable=True)
+    sync_directory(directory)
 
     return {
         "state": "SEALED",
@@ -169,6 +171,11 @@ def verify_audit_directory(
 
     if not directory.is_dir():
         result["state"] = "NO_SESSION"
+        return result
+
+    from reporting.publication import PENDING
+    if os.path.lexists(directory / PENDING):
+        result["state"] = "INCOMPLETE"
         return result
 
     if path.is_symlink():
@@ -317,6 +324,7 @@ def verify_audit_directory(
         return result
 
     result["signature_valid"] = True
+    result["covered_files"] = names
 
     try:
         result["coverage"] = ("LEGACY_TOP_LEVEL_JSON" if signed["schema_version"] == 1

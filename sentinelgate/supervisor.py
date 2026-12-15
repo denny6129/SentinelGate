@@ -12,7 +12,7 @@ import secrets
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from threading import Condition, RLock
+from threading import Condition, get_ident
 from typing import Any, Dict, Optional
 
 
@@ -103,14 +103,17 @@ def session_outcome(events, lifecycle=None):
 
 class SupervisorSession:
     def __init__(self, decision_callback=None, persistence_callback=None, evidence_repository=None) -> None:
-        self.lock = RLock()
-        self._changed = Condition(self.lock)
+        from sentinelgate.locking import OrderedLock, SUPERVISOR
+        self.lock = OrderedLock(SUPERVISOR)
+        self._changed = Condition(self.lock.mutex)
         self.state = "RUNNING"
         self.revision = secrets.token_urlsafe(32)
         self.pending: Dict[str, PendingAction] = {}
         self.history: list[dict[str, Any]] = []
         self.feedback: Optional[dict[str, Any]] = None
         self._authorization = None
+        self._decision_owner = None
+        self._binding_read = False
         self.decision_callback = decision_callback
         self.persistence_callback = persistence_callback
         if evidence_repository is not None:
@@ -124,6 +127,8 @@ class SupervisorSession:
             raise ValueError("Invalid evidence repository")
         self.persistence_callback = repository.save_supervisor_event
         self._redact = getattr(repository, "redact", None)
+        self._review_projection = getattr(repository, "review_projection", None)
+        self._accounting = getattr(repository, "get_session_accounting", None)
         enable_ledger = getattr(repository, "enable_session_ledger", None)
         if callable(enable_ledger):
             enable_ledger()
@@ -152,6 +157,8 @@ class SupervisorSession:
         if type(events) is not list:
             raise ValueError("Invalid supervisor event history")
         with self.lock:
+            if self._decision_owner is not None:
+                raise ValueError("Decision already in progress")
             self._authorization = None
             if not events:
                 self.pending = {}
@@ -238,10 +245,28 @@ class SupervisorSession:
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
+            outcome = session_outcome(self.history, self.state)
+            if getattr(self, "_review_projection", None):
+                outcome.update(self._review_projection())
+                if outcome["review_state"] == "OPEN" and outcome["termination_reason"] == "COMPLETED_REVIEW":
+                    outcome.update(termination_reason="INCOMPLETE_REVIEW",
+                                   termination_explanation=TERMINATION_REASONS["INCOMPLETE_REVIEW"],
+                                   assessment_completeness="INCOMPLETE")
+                if outcome["assessment_completeness"] == "COMPLETE" and self._accounting:
+                    counts = self._accounting()
+                    if counts["evaluated_controls"] < counts["wstg_total"]:
+                        outcome["assessment_completeness"] = "INCOMPLETE"
+            reconciled = {row.get("approval_id") for row in self.history
+                          if row["event"] == "OUTCOME_RECONCILED"}
             return {
                 "state": self.state,
-                **session_outcome(self.history, self.state),
+                **outcome,
                 "revision": self.revision,
+                "decision_in_progress": self._decision_owner is not None,
+                "outcome_uncertain": self.state == "INTERRUPTED" and any(
+                    row["event"] in {"APPROVED", "EDIT_APPROVED"}
+                    and row.get("approval_id") not in reconciled for row in self.history
+                ),
                 "pending": [
                     {
                         "action_id": item.action_id,
@@ -294,7 +319,7 @@ class SupervisorSession:
                 raise ValueError("Stale supervisor revision")
             if self.state not in ("RUNNING", "PAUSED", "AWAITING_APPROVAL"):
                 raise ValueError("Supervisor session is closed")
-            if self._authorization is not None:
+            if self._authorization is not None or self._decision_owner is not None:
                 raise ValueError("Decision already in progress")
             if self.state == "PAUSED" and decision not in {"reject", "kill"}:
                 raise ValueError("Explicit resume required")
@@ -350,9 +375,19 @@ class SupervisorSession:
                     self._authorization = binding
                     outcome = None
                     if callable(self.decision_callback):
-                        outcome = self.decision_callback(
-                            action_id, deepcopy(result), decision, reason=reason
-                        )
+                        # Reserve this revision while allowing status readers through.
+                        self._decision_owner = get_ident()
+                        self._binding_read = False
+                        self.lock.release()
+                        try:
+                            from sentinelgate.locking import require_unlocked
+                            require_unlocked()
+                            outcome = self.decision_callback(
+                                action_id, deepcopy(result), decision, reason=reason
+                            )
+                        finally:
+                            self.lock.acquire()
+                            self._decision_owner = None
                     feedback["execution_result"] = outcome
                     self._record("OUTCOME_RECONCILED", decision=name, reason=reason,
                                  operation_status=(outcome or {}).get("result")
@@ -375,7 +410,7 @@ class SupervisorSession:
             item.status = name
             self.pending.pop(action_id)
             self.revision = secrets.token_urlsafe(32)
-            if self.state != "PAUSED":
+            if self.state in {"RUNNING", "AWAITING_APPROVAL"}:
                 self.state = "RUNNING" if not self.pending else "AWAITING_APPROVAL"
             self._changed.notify_all()
             return {
@@ -408,7 +443,7 @@ class SupervisorSession:
             type(timeout) not in (int, float) or isinstance(timeout, bool) or timeout < 0
         ):
             raise ValueError("Invalid supervisor wait timeout")
-        with self._changed:
+        with self.lock:
             self._changed.wait_for(
                 lambda: self.revision != revision or self.state == "KILLED",
                 timeout=timeout,
@@ -426,12 +461,18 @@ class SupervisorSession:
     def authorization_binding(self, action_id, proposal):
         with self.lock:
             binding = self._authorization
-            if (not binding or binding["action_id"] != action_id
+            if (self._decision_owner != get_ident() or self._binding_read
+                    or not binding or binding["action_id"] != action_id
                     or binding["approved_proposal_revision"] != _proposal_revision(proposal)):
                 raise ValueError("Missing or stale authorization")
+            self._binding_read = True
             return dict(binding)
 
     def _record(self, event: str, **fields: Any) -> None:
+        if event == "REVIEW_COMPLETED" and getattr(self, "_review_projection", None):
+            projection = self._review_projection()
+            fields.update(review_digest=projection["review_digest"],
+                          content_revision=projection["content_revision"])
         record = {
             "event": event,
             "time": datetime.now(timezone.utc).isoformat(),

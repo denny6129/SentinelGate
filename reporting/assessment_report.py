@@ -82,7 +82,7 @@ WSTG_CWE_MAP = {
                                "Normalize request framing consistently across proxies and application servers."),
     "INFORMATION_DISCLOSURE": ("WSTG-INFO-05", "CWE-200", "MEDIUM",
                                "Return generic client errors and keep sensitive diagnostics in protected logs."),
-    "SECURITY_MISCONFIGURATION": ("WSTG-CONF-01", "CWE-16", "MEDIUM",
+    "SECURITY_MISCONFIGURATION": ("WSTG-CONF-01", "CWE-1188", "MEDIUM",
                                   "Apply a reviewed secure baseline and remove unnecessary services and defaults."),
     "WEAK_CRYPTOGRAPHY": ("WSTG-CRYP-04", "CWE-327", "HIGH",
                           "Use current, vetted cryptographic algorithms and managed key rotation."),
@@ -90,7 +90,7 @@ WSTG_CWE_MAP = {
                            "Require authenticated TLS and protect sensitive data in transit."),
     "RACE_CONDITION": ("WSTG-BUSL-04", "CWE-362", "HIGH",
                        "Make state transitions atomic and enforce concurrency-safe invariants."),
-    "BUSINESS_LOGIC_FLAW": ("WSTG-BUSL-01", "CWE-840", "MEDIUM",
+    "BUSINESS_LOGIC_FLAW": ("WSTG-BUSL-01", "CWE-841", "MEDIUM",
                             "Validate business invariants server-side across all workflow transitions."),
     "UNCONTROLLED_RESOURCE_CONSUMPTION": (
         "WSTG-BUSL-05", "CWE-400", "HIGH",
@@ -225,6 +225,10 @@ def build_verified_findings_report(
         if mapped is None:
             raise ValueError("Finding class has no WSTG/CWE mapping")
         wstg_category, cwe_id, severity, remediation = mapped
+        # A previously recorded grouping cannot establish a more specific cause.
+        legacy = {"CWE-1188": "CWE-16", "CWE-841": "CWE-840"}
+        if cwe_id in legacy and item.get("cwe_id") == legacy[cwe_id]:
+            cwe_id = legacy[cwe_id]
         if (
             item.get("wstg_category", wstg_category) != wstg_category
             or item.get("cwe_id", cwe_id) != cwe_id
@@ -276,6 +280,7 @@ def build_verified_findings_report(
             "wstg_version": WSTG_VERSION,
             "wstg_category": wstg_category,
             "cwe_id": cwe_id,
+            "cwe_mapping_status": "GROUP_ONLY" if cwe_id in legacy.values() else "REVIEW_REQUIRED",
             "severity": severity,
             "evidence_ids": list(evidence_ids),
             "remediation": remediation,
@@ -670,6 +675,9 @@ def provider_details(provider, budget, diagnostic=None):
         "effective_context_limits": budget.to_dict(),
         "context_unit": "characters",
         "provider_token_limit": "UNKNOWN",
+        "transport_attempts": getattr(adapter, "transport_attempts", None),
+        "timeout_failures": getattr(adapter, "transport_timeouts", None),
+        "context_reservation": getattr(adapter, "last_capacity", None),
         "adapter_type": type(adapter).__name__,
         "diagnostic_classification": diagnostic or "NO_RECORDED_FAILURE",
         "compatibility": "NOT_INDEPENDENTLY_VERIFIED",
@@ -752,7 +760,26 @@ def build_session_report(repository, profile, config, provider_metadata, lifecyc
              **{key: row["data"].get(key) for key in ("subject_id", "reviewer_id", "resolution", "reason")}}
             for row in events if row["event"] == "REMEDIATION_REVIEWED"]
         report["role_matrix"] = role_matrix(details["evidence_inventory"], evaluations)
-        report["review_state"] = outcome["review_state"]
+        report.update(repository.review_projection())
+        if report["review_state"] != "SIGNED_OFF":
+            if report["termination_reason"] == "COMPLETED_REVIEW":
+                from sentinelgate.supervisor import TERMINATION_REASONS
+                report.update(termination_reason="INCOMPLETE_REVIEW",
+                              termination_explanation=TERMINATION_REASONS["INCOMPLETE_REVIEW"])
+            for phase in report["engagement"]:
+                if phase["phase_id"] in {"operator_review", "sign_off"}:
+                    phase.update(status="OUTSTANDING", completed_at=None, event_id=None,
+                                 outstanding=[phase["requirement"]])
+        if report["review_state"] != "SIGNED_OFF" or any(
+                report["coverage_counts"][key] for key in
+                ("NOT_ASSESSED", "BLOCKED_BY_POLICY", "REVIEW_REQUIRED", "INCONCLUSIVE")):
+            report["assessment_completeness"] = "INCOMPLETE"
+        report["source_revision"] = report["progress_accounting"]["revision"]
+        report["executive_summary"].update(
+            assessment_completeness=report["assessment_completeness"],
+            review_state=report["review_state"], source_revision=report["source_revision"],
+            review_digest=report["review_digest"], reviewed_revision=report["reviewed_revision"],
+        )
         report["assessment_state"] = outcome["lifecycle"]
         report["session_accounting"] = report["progress_accounting"]
         history = report["report_revision_history"]
@@ -806,20 +833,6 @@ def _publish(path, text, *, immutable=False):
         Path(temporary).unlink(missing_ok=True)
 
 
-def _publish_report_pair(destination, json_text, html_text, revision):
-    history_dir = destination.parent / (destination.stem + "_history")
-    check_report_path(history_dir)
-    history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    archive_name = f"{destination.stem}-{revision}"
-    archived_json = history_dir / f"{archive_name}.json"
-    archived_html = history_dir / f"{archive_name}.html"
-    _publish(archived_html, html_text, immutable=True)
-    _publish(archived_json, json_text, immutable=True)
-    _publish(destination.with_suffix(".html"), html_text)
-    _publish(destination, json_text)
-    return history_dir
-
-
 def _report_diagnostics(snapshot):
     categories = {
         "operational_and_model_errors": {
@@ -844,7 +857,12 @@ def mirror_supervisor_session(run_dir):
     if source.is_file():
         destination = audit_report_dir(run_dir) / source.name
         if destination != source.absolute():
-            _publish(destination, source.read_bytes().decode("utf-8"))
+            from reporting.publication import archive_lock, PENDING, _check_unsealed
+            with archive_lock(run_dir, destination.parent):
+                _check_unsealed([run_dir, destination.parent])
+                if any(os.path.lexists(root / PENDING) for root in (run_dir, destination.parent)):
+                    raise ValueError("Incomplete report publication")
+                _publish(destination, source.read_bytes().decode("utf-8"))
 
 
 def persist_verified_findings_report(report, path):
@@ -855,7 +873,7 @@ def persist_verified_findings_report(report, path):
     html_text = render_assessment_html(snapshot)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     revision = f"{timestamp}-{uuid4().hex[:8]}"
-    from reporting.publication import publication
+    from reporting.publication import publish
     from reporting.session_catalog import ASSESSMENT_REPORT_MAX_BYTES
     if len(json_text.encode("utf-8")) > ASSESSMENT_REPORT_MAX_BYTES:
         raise ValueError("Assessment report exceeds size limit")
@@ -863,14 +881,10 @@ def persist_verified_findings_report(report, path):
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     mirror = audit_report_dir(destination.parent)
     mirrored_report = mirror / "sentinelgate-wstg-report.json"
-    with publication(destination, mirrored_report, revision):
-        history_dir = _publish_report_pair(destination, json_text, html_text, revision)
-        if mirrored_report != destination.absolute():
-            _publish_report_pair(mirrored_report, json_text, html_text, revision)
-        mirror_supervisor_session(destination.parent)
-        diagnostics = json.dumps(_report_diagnostics(snapshot), ensure_ascii=False, indent=2)
-        _publish(mirror / "errors-and-blocks.json", diagnostics + "\n")
-    return history_dir
+    diagnostics = json.dumps(_report_diagnostics(snapshot), ensure_ascii=False, indent=2)
+    publish(destination, mirrored_report, revision, snapshot.get("session_id"),
+            json_text, html_text, diagnostics + "\n", snapshot.get("source_revision"))
+    return destination.parent / (destination.stem + "_history")
 
 
 def load_verified_findings_history(path):

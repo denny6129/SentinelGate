@@ -163,3 +163,306 @@ def test_incomplete_publication_and_malformed_revisions(tmp_path):
     (tmp_path / PENDING).write_text("one", encoding="utf-8")
     with pytest.raises(ValueError, match="Incomplete report publication"):
         load_assessment_report_snapshot(path)
+
+
+def test_distinct_policy_streak():
+    m = ProgressMonitor()
+    before = dict(model_attempts=0, policy_rejections=0, persisted_observations=0,
+                  wstg_control_evaluations=0, verified_findings=0)
+    for turn in range(6):
+        result = m.observe(before, dict(before, policy_rejections=int(turn == 5)))
+    assert result["classification"] == "NO_NEW_EVIDENCE"
+    assert result["consecutive_policy_rejections"] == 1
+
+
+@pytest.mark.parametrize("event", ["CONTROL_EVALUATION", "FINDING_WITHDRAWN", "REMEDIATION_REVIEWED"])
+def test_review_digest_replay(tmp_path, event):
+    from evidence_store.repository import EvidenceRepository
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    session = SupervisorSession(evidence_repository=repo)
+    session.record_event("SESSION_CREATED", policy_revision="a")
+    session.record_event("REVIEW_COMPLETED")
+    session.record_event("REPORT_GENERATED")
+    assert session.snapshot()["review_state"] == "SIGNED_OFF"
+    assert repo.load_session_events()[1]["data"]["review_digest"] == repo.review_projection()["review_digest"]
+    repo.append_session_event({"event": event, "subject_id": "sample"})
+    assert session.snapshot()["review_state"] == "OPEN"
+    (tmp_path / "session-state.json").write_text("{}", encoding="utf-8")
+    restarted = EvidenceRepository(storage_dir=str(tmp_path))
+    assert restarted.review_projection() == repo.review_projection()
+    state = json.loads((tmp_path / "session-state.json").read_bytes())
+    assert state["review_state"] == "OPEN" and state["projection_revision"] == 4
+
+
+def test_sarif_schema_and_rules():
+    from pathlib import Path
+    validator = pytest.importorskip("jsonschema")
+    schema = json.loads((Path(__file__).parent / "schemas/sarif-schema-2.1.0.json").read_bytes())
+    report = reports.build_verified_findings_report([], [])
+    validator.validate(render_sarif(report), schema)
+    row = dict(finding_id="b", severity="HIGH", cwe_id="CWE-269",
+               wstg_category="WSTG-ATHZ-03", evidence_ids=["ev-001"])
+    report.update(verified_findings=[row, dict(row, finding_id="a")], finding_count=2,
+                  evidence_inventory={"observations": [{"evidence_id": "ev-001"}]})
+    log = render_sarif(report)
+    validator.validate(log, schema)
+    assert len(log["runs"][0]["tool"]["driver"]["rules"]) == 1
+    report["verified_findings"].reverse()
+    assert render_sarif(report) == log
+    row["wstg_category"] = "WSTG-ABCD-99"
+    with pytest.raises(ValueError):
+        render_sarif(report)
+
+
+def test_sealing_pending_or_interrupted(tmp_path, monkeypatch):
+    from reporting.publication import PENDING
+    from reporting.integrity_manifest import MANIFEST_NAME
+    marker = tmp_path / PENDING
+    marker.write_text("invalid")
+    with pytest.raises(ValueError):
+        seal_audit_directory(tmp_path, b"x"*32)
+    assert verify_audit_directory(tmp_path)["state"] == "INCOMPLETE"
+    marker.unlink()
+    def fail(*args, **kwargs):
+        raise OSError("interrupted")
+    monkeypatch.setattr(reports, "_publish", fail)
+    with pytest.raises(OSError):
+        seal_audit_directory(tmp_path, b"x"*32)
+    assert not (tmp_path / MANIFEST_NAME).exists()
+
+
+def test_delayed_decision_is_reserved():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    entered, finish = Event(), Event()
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert finish.wait(5)
+        return {}
+
+    session = SupervisorSession(decision_callback=delayed)
+    session.checkpoint("one", {})
+    revision = session.revision
+    with ThreadPoolExecutor(2) as pool:
+        future = pool.submit(session.decide, "one", "approve", revision)
+        try:
+            assert entered.wait(2)
+            assert pool.submit(session.snapshot).result(timeout=2)["decision_in_progress"]
+            with pytest.raises(ValueError):
+                session.decide("one", "approve", revision)
+        finally:
+            finish.set()
+        future.result()
+    assert not session.pending
+
+
+def test_sarif_tools_readback(tmp_path):
+    loader = pytest.importorskip("sarif.loader")
+    report = reports.build_verified_findings_report([], [])
+    row = dict(finding_id="b", severity="HIGH", cwe_id="CWE-269",
+               wstg_category="WSTG-ATHZ-03", evidence_ids=["ev-001"])
+    report.update(verified_findings=[row], finding_count=1,
+                  evidence_inventory={"observations": [{"evidence_id": "ev-001"}]})
+    path = tmp_path / "report.sarif"
+    path.write_text(json.dumps(render_sarif(report)), encoding="utf-8")
+    assert loader.load_sarif_file(str(path)).get_result_count() == 1
+
+
+def test_canary_in_review_and_publication(tmp_path, monkeypatch):
+    from evidence_store.repository import EvidenceRepository
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    canary = "synthetic-private-note-8102"
+    repo = EvidenceRepository(storage_dir=str(tmp_path / "run"), secret_provider=lambda: (canary,))
+    session = SupervisorSession(evidence_repository=repo)
+    session.record_event("REVIEW_COMPLETED", reason=canary)
+    report = repo.redact(dict(reports.build_verified_findings_report([], []),
+                             target_id=canary, source_revision=1))
+    reports.persist_verified_findings_report(report, tmp_path / "run" / "report.json")
+    assert canary not in json.dumps(render_sarif(report))
+    assert canary not in json.dumps(repo.redact(session.snapshot()))
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert canary.encode() not in path.read_bytes()
+    receipt = json.loads((tmp_path / "run" / "publication-events.jsonl").read_bytes())
+    assert receipt["event"] == "REPORT_PUBLICATION_COMPLETED"
+
+
+def test_dashboard_refresh_and_neutral_focus():
+    from pathlib import Path
+    html = (Path(__file__).parents[1] / "sentinelgate/assets/supervised.html").read_text(encoding="utf-8")
+    assert "$('approve').focus" not in html and "$('proposal-heading').focus" in html
+    assert "refreshFlight.epoch===refreshEpoch" in html
+    assert "runState?.journal_revision>snapshot.runner?.journal_revision" in html
+    for label in ("staleReport", "publishedReport", "republish", "reviewRevisions"):
+        assert html.count(label + ":'") == 2
+
+
+def test_legacy_manifest_coverage(tmp_path):
+    import hmac
+    from reporting import integrity_manifest as integrity
+    key = b"x" * 32
+    (tmp_path / "report.json").write_bytes(b"{}")
+    (tmp_path / "report.html").write_bytes(b"old")
+    payload = integrity._snapshot_payload(integrity._files(tmp_path, 1))
+    payload["schema_version"] = 1
+    signature = hmac.new(key, integrity._DOMAIN + integrity._encode(payload), "sha256").hexdigest()
+    (tmp_path / integrity.MANIFEST_NAME).write_text(json.dumps(dict(payload, signature=signature)))
+    result = verify_audit_directory(tmp_path, key)
+    assert result["state"] == "VERIFIED"
+    assert result["covered_files"] == ["report.json"]
+    assert result["coverage"] == "LEGACY_TOP_LEVEL_JSON"
+
+
+def test_translation_keys_match():
+    from pathlib import Path
+    import re
+    html = (Path(__file__).parents[1] / "sentinelgate/assets/supervised.html").read_text(encoding="utf-8")
+    translations = html.split("const I18N={")[1].split("\n};")[0]
+    english, italian = translations.split("  en:{")[1].split("  it:{")
+    keys = r"(?:^|,|\n)\s*(\w+):"
+    assert set(re.findall(keys, english)) == set(re.findall(keys, italian))
+
+
+def test_failed_publication_is_separate_from_saved_review(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from sentinelgate import autonomous_runner as runner
+    from evidence_store.repository import EvidenceRepository
+    repo = EvidenceRepository(storage_dir=str(tmp_path / "evidence"))
+    session = SupervisorSession(evidence_repository=repo)
+    session.record_event("SESSION_CREATED")
+    session.record_event("REVIEW_COMPLETED")
+    before = repo.load_session_events()
+    def fail(*args):
+        raise OSError("synthetic-private-diagnostic")
+    subject = SimpleNamespace(report_out=tmp_path / "report.json", evidence_repository=repo,
+                              _report_snapshot=lambda: {"source_revision": 2})
+    monkeypatch.setattr(runner, "persist_verified_findings_report", fail)
+    with pytest.raises(OSError):
+        runner.SupervisedAssessmentRunner._export_report(subject)
+    assert repo.load_session_events() == before
+    assert session.snapshot()["review_state"] == "SIGNED_OFF"
+    assert json.loads((tmp_path / "publication-events.jsonl").read_bytes()) == {
+        "event": "REPORT_PUBLICATION_FAILED", "source_revision": 2, "error": "STORAGE_ERROR"}
+
+
+def test_lock_order_and_callback_boundary():
+    from sentinelgate.locking import OrderedLock, WORKSPACE, RUNNER, SUPERVISOR, LEDGER, ARCHIVE, require_unlocked
+    locks = [OrderedLock(rank) for rank in (WORKSPACE, RUNNER, SUPERVISOR, LEDGER, ARCHIVE)]
+    for lower, upper in zip(locks, locks[1:]):
+        with lower, upper:
+            with pytest.raises(RuntimeError, match="Callback"):
+                require_unlocked()
+        with upper, pytest.raises(RuntimeError, match="order"):
+            with lower:
+                pytest.fail("inversion admitted")
+    require_unlocked()
+
+
+def test_monitor_transition_counters():
+    monitor = ProgressMonitor(limit=2)
+    base = dict(model_attempts=1, policy_rejections=0, persisted_observations=0,
+                wstg_control_evaluations=0, verified_findings=0)
+    failed = dict(base, provider_failures=1, invalid_outputs=1, human_rejections=1)
+    assert monitor.observe(base, failed) is None
+    blocked = dict(failed, policy_rejections=1)
+    assert monitor.observe(failed, blocked)["classification"] == "NO_NEW_EVIDENCE"
+    repeat = dict(blocked, policy_rejections=2)
+    assert monitor.observe(blocked, repeat)["classification"] == "REPEATED_POLICY_REJECTION"
+    assert monitor.observe(repeat, dict(repeat, persisted_observations=1)) is None
+    assert monitor.last_progress and monitor.policy_streak == monitor.unsuccessful == 0
+    assert (monitor.provider_failures, monitor.invalid_outputs, monitor.interventions) == (1, 1, 1)
+
+
+def test_capacity_includes_fixed_messages_and_output():
+    from reasoning.llm_adapter import validate_context_capacity, ProviderConfigurationError
+    from types import SimpleNamespace
+    messages = [{"role": "system", "content": "synthetic-private-rule"},
+                {"role": "user", "content": "mandatory"}]
+    tokenizer = SimpleNamespace(encode=lambda text: list(text))
+    counts = validate_context_capacity(messages, 1000, 100, tokenizer)
+    capacity = counts["input_units"] + 100
+    assert validate_context_capacity(messages, capacity, 100, tokenizer) == dict(counts, capacity=capacity)
+    with pytest.raises(ProviderConfigurationError) as error:
+        validate_context_capacity(messages, capacity - 1, 100, tokenizer)
+    assert "synthetic-private-rule" not in repr(error.value)
+
+
+def test_origin_and_historical_redaction(tmp_path, monkeypatch, caplog):
+    import threading
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sentinelgate import supervised_workspace as workspace
+    from reporting.publication import REPORT
+    canary = "synthetic-private-archive-token"
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    run_id = "a" * 32
+    dest = tmp_path / ("sg-" + run_id) / REPORT
+    report = reports.build_verified_findings_report([], [], target_id=canary)
+    reports.persist_verified_findings_report(report, dest)
+    original = dest.read_bytes()
+    broker = SimpleNamespace(root=tmp_path, port=8000, token=canary, lock=threading.RLock())
+    app = FastAPI()
+    workspace.mount_supervised_workspace(app, broker, lambda request: None)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        for headers in ([("origin", "https://foreign.invalid")],
+                        [("origin", "http://127.0.0.1:8000")] * 2,
+                        [("sec-fetch-site", "cross-site")]):
+            assert client.post("/api/v1/supervisor/checkpoint", headers=headers, json={}).status_code == 403
+        url = "/api/v1/supervisor/reports/" + run_id
+        for fmt in ("json", "html", "sarif"):
+            response = client.get(url + "?format=" + fmt)
+            assert response.status_code == 200 and canary not in response.text
+        def broken(*args):
+            raise OSError(canary)
+        monkeypatch.setattr(workspace, "load_assessment_report_snapshot", broken)
+        response = client.get(url)
+        assert response.status_code == 503
+        assert canary not in response.text + caplog.text
+        assert dest.read_bytes() == original
+
+
+def test_catalog_hierarchy_and_mapping_constraints():
+    ledger = reports.build_verified_findings_report([], [])["coverage_ledger"]
+    assert {row["control_id"] for row in ledger} == set(TITLES)
+    assert sum(row["parent"] is None for row in ledger) == 97
+    assert sum(len(row["children"]) for row in ledger) == 10
+    for row in ledger:
+        assert row["category_name"] and row["title"] == TITLES[row["control_id"]]
+        assert row["mapping_status"] == ("REVIEW_REQUIRED" if row["associations"] else "UNMAPPED")
+        assert all(item["cwe"] not in {"CWE-16", "CWE-840"} for item in row["associations"])
+
+
+def test_http_attempts_and_preflight_refusal(monkeypatch):
+    from pathlib import Path
+    from dataclasses import replace
+    import httpx
+    from reasoning import llm_adapter as adapter
+    from contracts.schemas import load_target_profile
+    profile = replace(load_target_profile(Path(__file__).parents[1] / "docs/examples/supervised/profile.json"),
+                      base_url="http://fixture.test:8765", allowed_hosts=frozenset({"fixture.test"}),
+                      allowed_origins=frozenset({"http://fixture.test:8765"}),
+                      allowed_ip_cidrs=frozenset({"192.0.2.0/24"}))
+    calls = []
+
+    def respond(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            return httpx.Response(400, json={"error": {"message": "synthetic-private-diagnostic"}})
+        return httpx.Response(200, json={"model": "fixture",
+            "choices": [{"message": {"role": "assistant", "content": '{"outcome":"COMPLETE"}'},
+                         "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(adapter, "_build_provider_http_client",
+                        lambda *_: httpx.Client(transport=httpx.MockTransport(respond)))
+    client = adapter.OllamaLLMAdapter(profile=profile)
+    try:
+        assert client.generate_supervised_decision([])[0] is None
+        assert client.transport_attempts == len(calls) == 2
+        client.context_capacity = client.max_output_tokens
+        with pytest.raises(adapter.ProviderConfigurationError):
+            client.generate_supervised_decision([])
+        assert len(calls) == 2
+    finally:
+        client.client.close()

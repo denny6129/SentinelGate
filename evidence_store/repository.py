@@ -9,8 +9,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
-import threading
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 from html.parser import HTMLParser
@@ -165,13 +163,37 @@ def sanitize_external_observation(
     return f"{_UNTRUSTED_OPEN}\n{clipped}\n{_UNTRUSTED_CLOSE}"
 
 
+def redact_values(value, secrets=()):
+    secrets = sorted((v for v in secrets if v), key=len, reverse=True)
+
+    def clean(item):
+        if isinstance(item, BaseException):
+            return type(item).__name__
+        if isinstance(item, str):
+            for secret in secrets:
+                item = item.replace(secret, "[REDACTED]")
+        elif isinstance(item, dict):
+            private = {"password", "api_key", "authorization", "cookie", "set-cookie",
+                       "access_token", "refresh_token", "client_secret", "x-api-key"}
+            return {clean(k): "[REDACTED]" if str(k).lower() in private else clean(v)
+                    for k, v in item.items()}
+        elif isinstance(item, list):
+            return [clean(v) for v in item]
+        return item
+
+    return clean(value)
+
+
 class EvidenceRepository:
     def __init__(
         self,
         storage_dir: Optional[str] = None,
         session_label: Optional[str] = None,
         secret_provider: Optional[Callable[[], tuple[str, ...]]] = None,
+        *, rebuild_projection: bool = True,
     ) -> None:
+        self._rebuild_projection = rebuild_projection
+        self._review = None
         # The storage directory is configurable, but a writable local path is the default in development.
         resolved_dir = storage_dir or os.getenv("AUDIT_LOG_DIR", "audit_logs")
         if resolved_dir == "/app/audit_logs" and os.name == "nt" and not os.path.exists("/app"):
@@ -194,7 +216,8 @@ class EvidenceRepository:
         self.storage_dir = self._base_dir
         self._records: Dict[str, EvidenceRecord] = {}
         self._counter: int = 0
-        self._ledger_lock = threading.RLock()
+        from sentinelgate.locking import OrderedLock, LEDGER
+        self._ledger_lock = OrderedLock(LEDGER)
         self._ledger_directory: Optional[str] = None
         self._ledger_events: List[Dict[str, Any]] = []
         self._ledger_revision = 0
@@ -218,19 +241,7 @@ class EvidenceRepository:
             yield
 
     def redact(self, value):
-        secrets = sorted(self._secret_values(), key=len, reverse=True)
-
-        def clean(item):
-            if isinstance(item, str):
-                for secret in secrets:
-                    item = item.replace(secret, "[REDACTED]")
-            elif isinstance(item, dict):
-                return {clean(k): clean(v) for k, v in item.items()}
-            elif isinstance(item, list):
-                return [clean(v) for v in item]
-            return item
-
-        return clean(value)
+        return redact_values(value, self._secret_values())
 
     def set_secret_provider(
         self, secret_provider: Optional[Callable[[], tuple[str, ...]]]
@@ -430,6 +441,19 @@ class EvidenceRepository:
             self._integrity_issues.append("DUPLICATE_EVIDENCE_ID")
         self._records.update(candidates)
         self._counter = max(self._counter, len(self._records))
+        if self._rebuild_projection and self._ledger_events and not self._sealed():
+            projection = os.path.join(self.storage_dir, "session-state.json")
+            if os.path.islink(projection):
+                raise OSError("Unsafe session projection")
+            try:
+                with open(projection, "rb") as stream:
+                    saved = json.loads(stream.read(1024 * 1024))
+            except (OSError, ValueError, RecursionError):
+                saved = None
+            if (not isinstance(saved, dict) or saved.get("session_id") != self._ledger_session_id
+                    or saved.get("projection_revision") != self._ledger_revision
+                    or saved.get("revision") != self._ledger_revision):
+                self._write_session_state()
 
     def _iter_legacy_evidence(self, directory: str):
         for filename in sorted(os.listdir(directory)):
@@ -1016,6 +1040,7 @@ class EvidenceRepository:
 
         self._ledger_directory = directory
         self._ledger_events = events
+        self._review = None
         self._ledger_revision = revision
         self._ledger_session_id = session_id
         self._ledger_stamp = self._log_stamp(log_path)
@@ -1700,6 +1725,8 @@ class EvidenceRepository:
             "valid_proposals": counts["MODEL_OUTPUT_VALID"],
             "valid_model_outputs": counts["MODEL_OUTPUT_VALID"] + counts["MODEL_OUTPUT_EMPTY"],
             "invalid_outputs": counts["MODEL_OUTPUT_INVALID"],
+            "provider_failures": sum(1 for row in events if row["event"] == "OPERATIONAL_ERROR"
+                                     and row["data"].get("stage") == "MODEL_ATTEMPT"),
             "policy_decisions": counts["POLICY_APPROVED"] + counts["POLICY_REJECTED"],
             "policy_approvals": counts["POLICY_APPROVED"],
             "policy_rejections": counts["POLICY_REJECTED"],
@@ -1719,6 +1746,30 @@ class EvidenceRepository:
             )),
         }
 
+    @property
+    def session_id(self):
+        with self._ledger_lock:
+            return self._ledger_session_id
+
+    def _sealed(self):
+        directory = self._ledger_directory or self.storage_dir
+        paths = [directory]
+        if os.path.basename(directory) == "evidence":
+            paths.append(os.path.dirname(directory))
+        return any(os.path.lexists(os.path.join(root, ".sentinelgate-integrity.manifest"))
+                   for root in paths)
+
+    def review_projection(self):
+        from sentinelgate.governance import ReviewProjection
+        from reporting.control_catalog import REVISION
+        with self._ledger_lock:
+            if self._review is None or self._review.catalog != REVISION:
+                self._review = ReviewProjection()
+            result = self._review.project(self._ledger_events)
+            if self._integrity_issues:
+                result.update(review_state="OPEN", reviewed_revision=None)
+            return result
+
     def _write_session_state(self) -> None:
         directory = self._ledger_directory
         if directory is None:
@@ -1727,8 +1778,14 @@ class EvidenceRepository:
 
         outcome = session_outcome([event["data"] for event in self._ledger_events
                                    if event["data"].get("supervisor_event")], "RUNNING")
+        projection = self.review_projection()
+        if projection["review_state"] == "OPEN" and outcome["termination_reason"] == "COMPLETED_REVIEW":
+            from sentinelgate.supervisor import TERMINATION_REASONS
+            outcome.update(termination_reason="INCOMPLETE_REVIEW",
+                           termination_explanation=TERMINATION_REASONS["INCOMPLETE_REVIEW"])
         state = {
-            **outcome,
+            **outcome, **projection,
+            "projection_revision": self._ledger_revision,
             "version": 1,
             "session_id": self._ledger_session_id,
             "revision": self._ledger_revision,
@@ -1738,6 +1795,8 @@ class EvidenceRepository:
             "counters": self._session_accounting(self._ledger_events),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        if state["counters"]["evaluated_controls"] < state["counters"]["wstg_total"]:
+            state["assessment_completeness"] = "INCOMPLETE"
         destination = os.path.join(directory, "session-state.json")
         temporary = os.path.join(directory, ".session-state.json.tmp")
         if os.path.islink(destination) or os.path.islink(temporary):
@@ -1779,6 +1838,12 @@ class EvidenceRepository:
             directory = self._ensure_session_dir(create=True)
             if directory != self._ledger_directory:
                 self._load_session_ledger(directory)
+            if self._sealed():
+                raise ValueError("Sealed session is read-only")
+            if event.get("event") == "REVIEW_COMPLETED":
+                projection = self.review_projection()
+                event = dict(event, review_digest=projection["review_digest"],
+                             content_revision=projection["content_revision"])
             record = self._new_event(event)
             data = record["data"]
             log_path = os.path.join(directory, "session-events.jsonl")
@@ -1810,24 +1875,16 @@ class EvidenceRepository:
             records.append(record)
             for offset, item in enumerate(records, 1):
                 item["revision"] = self._ledger_revision + offset
-            combined = [*self._ledger_events, *records]
-            descriptor, staged_path = tempfile.mkstemp(
-                prefix=".sentinelgate-events-",
-                suffix=".tmp",
-                dir=directory,
-            )
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                    for item in combined:
-                        stream.write(json.dumps(item, ensure_ascii=False) + "\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(staged_path, log_path)
-            finally:
-                try:
-                    os.unlink(staged_path)
-                except FileNotFoundError:
-                    pass
+            payload = b"".join((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+                               for item in records)
+            with open(log_path, "a+b") as stream:
+                if stream.tell():
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        payload = b"\n" + payload
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
             self._ledger_stamp = self._log_stamp(log_path)
             if candidate is not None:
                 self._records[candidate.evidence_id] = candidate

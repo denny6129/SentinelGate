@@ -91,6 +91,15 @@ SentinelGate/
 └── requirements.txt          # Development and test dependencies
 ```
 
+## Review and publication
+
+The workspace supports one trusted local operator. Review sign-off covers a specific journal digest.
+Signing a partial review leaves the assessment incomplete. A stale report means current decisions
+may be missing from the export. Use **Regenerate report** after resolving a publication failure.
+
+See [Session recovery and archive integrity](docs/SESSION-RECOVERY.md) for publication states,
+manual recovery, coverage limits, and Windows verification.
+
 ## Running Tests
 
 From the repository root with the virtual environment active, run the full suite or just the governance and reporting tests.
@@ -100,7 +109,7 @@ python -m pytest -q
 python -m pytest -q tests/test_release_governance.py
 ```
 
-Two optional integrations are disabled by default. Set the corresponding environment variable before running pytest.
+Optional integrations are disabled by default. Examples follow. Set the corresponding environment variable before running pytest.
 
 - `SG_DOCKER_TESTS=1` enables Docker checks and requires a running Docker engine.
 - `SG_GROQ_TEST=1` enables live Groq tests. These require provider credentials and may incur API charges.

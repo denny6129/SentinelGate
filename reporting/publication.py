@@ -1,61 +1,278 @@
-"""Serialize local publication and preserve previous files until both copies succeed."""
+"""Recoverable publication of local report pairs under ordered archive locks."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from hashlib import sha256
+import json
 import os
-from threading import RLock
+from pathlib import Path
+import re
+from uuid import uuid4
 
-PUBLICATION_LOCK = RLock()
+from sentinelgate.locking import OrderedLock, ARCHIVE
+PUBLICATION_LOCK = OrderedLock(ARCHIVE)
 PENDING = ".sentinelgate-publication-pending"
+REPORT = "sentinelgate-wstg-report.json"
+
+
+def sync_directory(path):
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 @contextmanager
-def publication(destination, mirror, revision):
-    from reporting.assessment_report import check_report_path, _publish
-    from reporting.integrity_manifest import MANIFEST_NAME
+def archive_lock(*directories):
+    from reporting.assessment_report import check_report_path
 
-    with PUBLICATION_LOCK:
-        targets = {destination.absolute(), mirror.absolute()}
-        current = {mirror.parent / "errors-and-blocks.json"}
-        if (destination.parent / "supervisor-session.json").is_file() and mirror.parent != destination.parent.absolute():
-            current.add(mirror.parent / "supervisor-session.json")
-        immutable = set()
-        for path in targets:
+    with PUBLICATION_LOCK, ExitStack() as stack:
+        for directory in sorted(set(directories)):
+            path = directory / ".sentinelgate-writer.lock"
             check_report_path(path)
-            path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            if (path.parent / MANIFEST_NAME).exists():
-                raise ValueError("Cannot publish to a sealed archive")
-            current.update((path, path.with_suffix(".html")))
+            handle = stack.enter_context(path.open("a+b"))
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _digest(path):
+    from reporting.assessment_report import check_report_path
+    check_report_path(path)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("Invalid publication artifact")
+    digest = sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(65536):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _layout(destination, mirror, revision, metadata):
+    for path in dict.fromkeys((destination, mirror)):
+        for ext in (".html", ".json"):
             history = path.parent / (path.stem + "_history")
-            for ext in (".html", ".json"):
-                immutable.add(history / (path.stem + "-" + revision + ext))
-        for path in current | immutable:
-            check_report_path(path)
-        if any(path.exists() for path in immutable):
-            raise FileExistsError("Revision already exists")
-        marker = destination.parent / PENDING
-        backups = {}
-        created = set()
-        _publish(marker, revision, immutable=True)
-        try:
-            for path in current:
-                if path.exists():
-                    backup = path.with_name("." + path.name + "." + revision + ".bak")
-                    os.link(path, backup)
-                    backups[path] = backup
+            yield history / (path.stem + "-" + revision + ext), True
+            yield path.with_suffix(ext), False
+    yield mirror.parent / "errors-and-blocks.json", False
+    if metadata:
+        yield mirror.parent / "supervisor-session.json", False
+
+
+def _read(marker):
+    from reporting.assessment_report import check_report_path
+    check_report_path(marker)
+    with marker.open("rb") as stream:
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("Oversized publication transaction")
+    record = json.loads(raw)
+    if not isinstance(record, dict):
+        raise ValueError("Invalid publication transaction")
+    return record
+
+
+def _check_unsealed(roots):
+    from reporting.integrity_manifest import MANIFEST_NAME
+    if any(os.path.lexists(root / MANIFEST_NAME) for root in roots):
+        raise ValueError("Cannot publish to a sealed archive")
+
+
+def publication_event(directory, event, revision, classification=None):
+    """Keep publication receipts independent of the decisions they describe."""
+    from reporting.assessment_report import check_report_path
+    if type(revision) is not int:
+        return
+    _check_unsealed([directory])
+    path = directory / "publication-events.jsonl"
+    check_report_path(path)
+    line = json.dumps(dict(event=event, source_revision=revision, error=classification)).encode() + b"\n"
+    with path.open("a+b") as stream:
+        size = stream.tell()
+        stream.seek(max(0, size - 512))
+        tail = stream.read()
+        if tail.endswith(line):
+            return
+        stream.write((b"\n" if tail and not tail.endswith(b"\n") else b"") + line)
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(directory)
+
+
+def _transaction_text(record):
+    payload = json.dumps(record, sort_keys=True)
+    return json.dumps(dict(record, checksum=sha256(payload.encode()).hexdigest()))
+
+
+def _load_transaction(path):
+    record = _read(path)
+    checksum = record.pop("checksum", None)
+    if checksum != sha256(json.dumps(record, sort_keys=True).encode()).hexdigest():
+        raise ValueError("Invalid publication transaction checksum")
+    return record
+
+
+def _finish(destination, mirror, tx, *, recovering=True):
+    roots = list(dict.fromkeys((destination.parent, mirror.parent)))
+    _check_unsealed(roots)
+    revision = tx.get("proposed")
+    token = tx.get("id")
+    if (tx.get("version") != 1 or tx.get("state") not in ("PREPARING", "READY")
+            or type(token) is not str or not re.fullmatch(r"[a-f0-9]{32}", token)
+            or not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{8}", str(revision))
+            or tx.get("destination") != destination.name or tx.get("mirror") != str(mirror)
+            or not isinstance(tx.get("session_id"), str)
+            or type(tx.get("metadata")) is not bool
+            or not isinstance(tx.get("artifacts"), list)):
+        raise ValueError("Invalid publication transaction")
+    for root in roots[1:]:
+        marker = root / PENDING
+        if os.path.lexists(marker) and _read(marker) != {"version": 1, "id": token}:
+            raise ValueError("Conflicting publication markers")
+    layout = list(_layout(destination, mirror, revision, tx["metadata"]))
+    if len(layout) != len(tx["artifacts"]):
+        raise ValueError("Incomplete publication inventory")
+    ready = tx["state"] == "READY"
+    entries = []
+    pairs = {}
+    for (path, immutable), item in zip(layout, tx["artifacts"]):
+        if not isinstance(item, dict) or item.get("path") != str(path):
+            raise ValueError("Unexpected publication path")
+        old, new = item.get("old"), item.get("new")
+        if (not re.fullmatch("[a-f0-9]{64}", str(new)) or "old" not in item
+                or (old is not None and not re.fullmatch("[a-f0-9]{64}", str(old)))
+                or (path == destination and tx.get("previous") != old)
+                or (immutable and old is not None)):
+            raise ValueError("Invalid publication digest")
+        if immutable or path in (destination, mirror, destination.with_suffix(".html"),
+                                 mirror.with_suffix(".html")):
+            if pairs.setdefault(path.suffix, new) != new:
+                raise ValueError("Divergent report copies")
+        stage = path.with_name("." + path.name + "." + token + ".stage")
+        current, staged = _digest(path), _digest(stage)
+        if (current not in (old, new) or staged not in (None, new)
+                or (not ready and current != old)):
+            raise ValueError("Ambiguous report generation requires manual recovery")
+        entries.append((path, stage, immutable, current, new if ready else old))
+    if ready:
+        # A missing stage can be reconstructed from a verified duplicate, even
+        # across volumes. Validate all sources before installing any targets.
+        from reporting.assessment_report import _publish
+        sources = {}
+        for path, stage, _, current, expected in entries:
+            if current == expected:
+                sources[expected] = path
+            elif stage.exists():
+                sources[expected] = stage
+        if any(expected not in sources for *_, expected in entries):
+            raise ValueError("Missing staged artifact requires manual recovery")
+        for path, stage, _, current, expected in entries:
+            if current != expected and not stage.exists():
+                source = sources[expected]
+                if source.stat().st_size > 64 * 1024 * 1024:
+                    raise ValueError("Oversized recovery artifact")
+                _publish(stage, source.read_bytes().decode("utf-8"), immutable=True)
+                sync_directory(stage.parent)
+        for path, stage, immutable, current, expected in entries:
+            if current != expected:
+                if immutable:
+                    os.link(stage, path)
                 else:
-                    created.add(path)
-            yield
+                    os.replace(stage, path)
+                sync_directory(path.parent)
+    for path, _, _, _, expected in entries:
+        if _digest(path) != expected:
+            raise ValueError("Publication verification failed")
+    if ready:
+        publication_event(destination.parent,
+                          "REPORT_PUBLICATION_RECOVERED" if recovering else "REPORT_PUBLICATION_COMPLETED",
+                          tx.get("source_revision"))
+    elif recovering:
+        publication_event(destination.parent, "REPORT_PUBLICATION_FAILED", tx.get("source_revision"),
+                          "INTERRUPTED_PREPARATION")
+    for _, stage, *_ in entries:
+        stage.unlink(missing_ok=True)
+    for root in reversed(roots):
+        (root / PENDING).unlink(missing_ok=True)
+        sync_directory(root)
+    return "RECOVERED" if ready else "ROLLED_BACK"
+
+
+def recover_publication(destination):
+    from reporting.assessment_report import audit_report_dir
+
+    destination = Path(destination).absolute()
+    marker = destination.parent / PENDING
+    if not os.path.lexists(marker):
+        return None
+    mirror = audit_report_dir(destination.parent) / REPORT
+    with archive_lock(destination.parent, mirror.parent):
+        if not os.path.lexists(marker):
+            return None
+        return _finish(destination, mirror, _load_transaction(marker))
+
+
+def publish(destination, mirror, revision, session_id, json_text, html_text, diagnostics, source_revision=None):
+    from reporting.assessment_report import _publish, check_report_path
+
+    destination, mirror = destination.absolute(), mirror.absolute()
+    roots = list(dict.fromkeys((destination.parent, mirror.parent)))
+    for root in roots:
+        check_report_path(root)
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with archive_lock(*roots):
+        _check_unsealed(roots)
+        marker = roots[0] / PENDING
+        if os.path.lexists(marker):
+            _finish(destination, mirror, _load_transaction(marker))
+        if os.path.lexists(roots[-1] / PENDING):
+            raise ValueError("Incomplete mirror publication")
+        source = roots[0] / "supervisor-session.json"
+        check_report_path(source)
+        metadata = len(roots) > 1 and source.is_file()
+        token = uuid4().hex
+        tx = dict(version=1, id=token, session_id=session_id or roots[0].name,
+                  previous=_digest(destination), proposed=revision, source_revision=source_revision, state="PREPARING",
+                  destination=destination.name, mirror=str(mirror), metadata=metadata, artifacts=[])
+        stages = []
+        for path, immutable in _layout(destination, mirror, revision, metadata):
+            old = _digest(path)
+            if immutable and old is not None:
+                raise FileExistsError("Revision already exists")
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            content = html_text if path.suffix == ".html" else json_text
+            if path == mirror.parent / "errors-and-blocks.json":
+                content = diagnostics
+            elif path == mirror.parent / source.name:
+                if source.stat().st_size > 16 * 1024 * 1024:
+                    raise ValueError("Oversized session metadata")
+                content = source.read_bytes().decode("utf-8")
+            tx["artifacts"].append(dict(path=str(path), old=old,
+                                        new=sha256(content.encode()).hexdigest()))
+            stages.append((path.with_name("." + path.name + "." + token + ".stage"), content))
+        _publish(marker, _transaction_text(tx), immutable=True)
+        sync_directory(roots[0])
+        try:
+            for root in roots[1:]:
+                _publish(root / PENDING, json.dumps(dict(version=1, id=token)), immutable=True)
+                sync_directory(root)
+            for (stage, content), item in zip(stages, tx["artifacts"]):
+                _publish(stage, content, immutable=True)
+                sync_directory(stage.parent)
+                if _digest(stage) != item["new"]:
+                    raise ValueError("Invalid staged report")
+            tx["state"] = "READY"
+            _publish(marker, _transaction_text(tx))
+            sync_directory(roots[0])
         except BaseException:
-            for path in created | immutable:
-                path.unlink(missing_ok=True)
-            for path, backup in backups.items():
-                if not path.exists() or not os.path.samefile(path, backup):
-                    os.replace(backup, path)
-            marker.unlink()
+            _finish(destination, mirror, _load_transaction(marker), recovering=False)
             raise
-        else:
-            marker.unlink()
-        finally:
-            if not marker.exists():
-                for backup in backups.values():
-                    backup.unlink(missing_ok=True)
+        _finish(destination, mirror, tx, recovering=False)

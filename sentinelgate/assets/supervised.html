@@ -103,7 +103,7 @@
     .danger-outline{background:transparent!important;color:var(--danger)!important;border-color:var(--danger)!important}
     button.chip{background:var(--surface-raised);color:var(--text);border-color:var(--line);font-size:.9rem}
     button:disabled{opacity:.5;cursor:not-allowed}
-    summary:focus-visible,.timeline:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+    #proposal-heading:focus,summary:focus-visible,.timeline:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
     .mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.75rem}
     .mode-card{display:block;border:1px solid var(--line);border-radius:.8rem;padding:1rem;cursor:pointer;background:var(--surface-raised)}
     .mode-card:has(input:checked){border:2px solid var(--brand)}
@@ -488,6 +488,8 @@
           <span class="help-wrap"><button class="help-button" type="button" data-help="stopHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="stopHelp"></span></span>
         </span>
       </div>
+      <p id="publication-state" role="status" aria-atomic="true"></p>
+      <button id="republish" data-i18n="republish" class="secondary" hidden>Regenerate report</button>
       <p id="run-state" class="status" role="status"></p>
       <p id="session-context" class="status" role="status"></p>
       <p id="session-decision" role="status"></p>
@@ -508,7 +510,7 @@
         </div>
       </section>
       <article id="pending-card" class="card pending" hidden>
-        <div class="heading-row"><h3 data-i18n="proposalHeading">What the AI wants to do</h3>
+        <div class="heading-row"><h3 id="proposal-heading" tabindex="-1" data-i18n="proposalHeading">What the AI wants to do</h3>
           <span class="help-wrap"><button class="help-button" type="button" data-help="proposalHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="proposalHelp"></span></span>
         </div>
         <span class="pill" id="proposal-revision"></span>
@@ -716,11 +718,11 @@
         </div>
       </section>
   </main>
-<dialog id="confirm-review" class="verify-dialog" aria-labelledby="confirm-title">
+<dialog id="confirm-review" class="verify-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
   <form method="dialog">
-    <h2 id="confirm-title">Confirm decision</h2>
+    <h2 id="confirm-title" data-i18n="reviewConfirm">Confirm decision</h2>
     <p id="confirm-message"></p>
-    <div class="actions"><button value="cancel" class="secondary" autofocus>Cancel</button><button value="confirm">Confirm</button></div>
+    <div class="actions"><button value="cancel" class="secondary" data-i18n="cancelConfirm" autofocus>Cancel</button><button value="confirm" data-i18n="acceptConfirm">Confirm</button></div>
   </form>
 </dialog>
 <dialog id="verify-dialog" class="verify-dialog" aria-label="Verify finding">
@@ -956,6 +958,9 @@ const I18N={
     connected:'Connected. Confirm your target authorization before starting a review.',
     reviewStarted:'Supervised run started. Review each pending proposal before approving it.',
     providerOk:'AI provider is reachable.',providerNotOk:'AI provider did not connect.',
+    reviewRevisions:'Review revisions',republish:'Regenerate report',staleReport:'Saved report is out of date or unavailable. Review changes are retained.',
+    publishedReport:'Report synchronized with journal revision',loadReport:'Loading report...',
+    reviewConfirm:'Confirm decision',acceptConfirm:'Confirm',cancelConfirm:'Cancel',
     requestFailed:'Request failed',couldNotRefresh:'Could not refresh the live session. Check the connection.',
     reportNotReady:'The report will be available when the session is stopped.',
     reportFailed:'The report could not be downloaded. Try again after stopping the session.',
@@ -1177,6 +1182,9 @@ const I18N={
     connected:'Connesso. Conferma di essere autorizzato per l’obiettivo prima di avviare la revisione.',
     reviewStarted:'Sessione supervisionata avviata. Esamina ogni proposta in attesa prima di approvarla.',
     providerOk:'Il provider AI è raggiungibile.',providerNotOk:'Connessione al provider AI non riuscita.',
+    reviewRevisions:'Rivedi revisioni',republish:'Rigenera rapporto',staleReport:'Rapporto non aggiornato o non disponibile. Le modifiche sono salvate.',
+    publishedReport:'Rapporto sincronizzato con la revisione del registro',loadReport:'Caricamento rapporto...',
+    reviewConfirm:'Conferma decisione',acceptConfirm:'Conferma',cancelConfirm:'Annulla',
     requestFailed:'Richiesta non riuscita',couldNotRefresh:'Impossibile aggiornare la sessione live. Controlla la connessione.',
     reportNotReady:'Il report sarà disponibile dopo l’interruzione della sessione.',
     reportFailed:'Impossibile scaricare il report. Riprova dopo aver interrotto la sessione.',
@@ -1224,7 +1232,7 @@ for(const button of document.querySelectorAll('[data-progress-step]')){
   button.onclick=()=>{
     revealedSteps.add(id);
     $(id).hidden=false;
-    $(id).scrollIntoView({behavior:'smooth',block:'start'});
+    $(id).scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
   };
 }
 function updateTitle(){
@@ -1238,8 +1246,8 @@ function clearApprovalNotice(){
   updateTitle();
 }
 $('review-approval').onclick=()=>{
-  $('pending-card').scrollIntoView({behavior:'smooth',block:'center'});
-  $('approve').focus({preventScroll:true});
+  $('pending-card').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'center'});
+  $('proposal-heading').focus({preventScroll:true});
 };
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
 function updateStartTargetLabel(){
@@ -1537,6 +1545,7 @@ async function api(path,body,method=body?'POST':'GET'){
   return data;
 }
 function setBusy(value){
+  if(value)refreshEpoch++;
   busy=value;
   $('workspace').setAttribute('aria-busy',String(value));
   for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
@@ -1583,7 +1592,7 @@ function confirmReview(message){
   });
 }
 function canReview(){
-  return !!reviewDocument?.session_id&&runState?.report_available&&reviewRun?.run_id===runState.run_id&&
+  return !!reviewDocument?.session_id&&runState?.report_available&&!runState.report_stale&&reviewRun?.run_id===runState.run_id&&
     reviewDocument.report_revision_id===runState.report_revision_id;
 }
 function reviewStatus(message,error=false){
@@ -1740,7 +1749,7 @@ async function loadRevision(){
   $('review-content').hidden=true;
   $('download-sarif').disabled=$('download-html').disabled=$('download-json').disabled=true;
   $('audit-events').replaceChildren();
-  reviewStatus('Loading revision…');
+  reviewStatus(t('loadReport'));
   try{
     const doc=await api(reviewPath());
     if(sequence!==reviewSequence)return;
@@ -1749,7 +1758,9 @@ async function loadRevision(){
     const matrix=doc.wstg_coverage_matrix||{};
     const identity=doc.provider_model_metadata||{};
     $('revision-heading').textContent='Session '+reviewRun.run_id+' · Revision '+$('revision-select').value;
-    $('revision-summary').textContent=[doc.lifecycle,doc.review_state,doc.assessment_completeness,reviewRun.archive_integrity,doc.termination_explanation,
+    $('revision-summary').textContent=[doc.lifecycle,doc.review_state,doc.assessment_completeness,reviewRun.archive_integrity,
+      reviewRun.archive_integrity==='LEGACY_VERIFIED'&&'LEGACY_TOP_LEVEL_JSON',
+      reviewRun.archive_coverage,doc.termination_explanation,
       (counts.persisted_observations||0)+' observations',(counts.wstg_control_evaluations||0)+' evaluations',
       (doc.finding_count||0)+' verified findings'].filter(Boolean).join(' · ');
     $('provider-attribution').textContent=[identity.provider,'Requested '+(identity.requested_model||'unknown'),
@@ -1801,7 +1812,7 @@ async function loadRevision(){
 async function openReview(report,navigate=true){
   if(navigate){
     $('review-panel').querySelector('.report-drawer').open=true;
-    $('review-panel').scrollIntoView({behavior:'smooth',block:'start'});
+    $('review-panel').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
   }
   reviewRun=report;
   const numbers=Array.from({length:report.revision_count||1},(_,i)=>i+1).reverse();
@@ -1913,12 +1924,14 @@ function renderHistoricalReports(){
     summary.textContent=t('historicalReportRun')+' '+report.run_id+' · '+(incompleteWarning(report.status)||report.status)+
       ' · '+report.turn_count+' '+t('historicalReportTurns')+
       ' · '+report.observation_count+' '+t('historicalReportObservations');
+    if(report.archive_integrity)summary.textContent+=' / '+report.archive_integrity;
+    if(report.report_stale)summary.textContent+=' / '+t('staleReport');
     item.append(summary);
     const actions=document.createElement('span');
     actions.className='historical-report-actions';
     if(report.report_available){
       const inspect=document.createElement('button');
-      inspect.textContent='Review revisions ('+(report.revision_count||1)+')';
+      inspect.textContent=t('reviewRevisions')+' ('+(report.revision_count||1)+')';
       inspect.type='button';
       inspect.onclick=()=>openReview(report);
       actions.append(inspect);
@@ -1945,9 +1958,10 @@ function renderHistoricalReports(){
     list.append(item);
   }
 }
-async function loadHistoricalReports(){
+async function loadHistoricalReports(epoch=refreshEpoch){
   try{
     const result=await api('/api/v1/supervisor/reports');
+    if(epoch!==refreshEpoch)return;
     if(!Array.isArray(result.reports)||result.reports.length>100||
       !result.reports.every(report=>report&&/^[0-9a-f]{32}$/.test(report.run_id)&&
         ['CREATED','READY','RUNNING','AWAITING_APPROVAL','PAUSED','INTERRUPTED',
@@ -1959,6 +1973,7 @@ async function loadHistoricalReports(){
     historicalReports=result.reports;
     renderHistoricalReports();
   }catch(error){
+    if(epoch!==refreshEpoch)return;
     historicalReports=null;
     $('saved-badge').textContent=t('savedCount')+' –';
     $('historical-reports-status').textContent=t('historicalReportsFailed')+
@@ -2122,7 +2137,7 @@ function renderQueue(){
       lastNotifiedActionId=item.action_id;
       $('approval-toast').hidden=false;
       updateTitle();
-      $('pending-card').scrollIntoView({behavior:'smooth',block:'center'});
+      $('pending-card').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'center'});
     }
   }
   const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
@@ -2240,9 +2255,33 @@ function renderQueue(){
   history.scrollTop=historyWasAtBottom?history.scrollHeight:historyScrollTop;
   renderHistoricalReports();
 }
+let refreshFlight=null,refreshEpoch=0,catalogRevision=null;
 async function refresh(){
+  if(refreshFlight){
+    if(refreshFlight.epoch===refreshEpoch)return refreshFlight.promise;
+    await refreshFlight.promise.catch(()=>{});
+    return refresh();
+  }
+  const epoch=refreshEpoch;
+  const promise=refreshSnapshot(epoch).finally(()=>{refreshFlight=null;});
+  refreshFlight={epoch,promise};
+  return promise;
+}
+function renderPublication(runner){
+  $('republish').hidden=!runner?.report_stale||!runner?.session_id;
+  const publication=$('publication-state');
+  publication.dataset.tone=runner?.report_stale?'warning':'info';
+  publication.textContent=runner?.report_stale?t('staleReport'):
+    runner?.publication_status==='PUBLISHED'?t('publishedReport')+' '+runner.published_revision:'';
+}
+async function refreshSnapshot(epoch){
+  const credential=token;
   const snapshot=await api('/api/v1/supervisor');
+  if(epoch!==refreshEpoch||credential!==token)return;
+  if(runState?.run_id===snapshot.runner?.run_id&&
+    runState?.journal_revision>snapshot.runner?.journal_revision)return;
   runState=snapshot.runner;
+  renderPublication(runState);
   const terminal=['max_turns','provider_complete','killed','failed','terminated'].includes(runState?.status)||
     ['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
   queueState={
@@ -2260,7 +2299,12 @@ async function refresh(){
   $('start').disabled=busy||(started&&!returningToSetup);
   updateProgress(started&&!returningToSetup?(terminal?5:4):1);
   renderQueue();
-  if(historicalReports===null||terminal)await loadHistoricalReports();
+  const revision=[runState?.run_id,runState?.report_revision_id,runState?.publication_status,terminal].join('/');
+  if(historicalReports===null||catalogRevision!==revision){
+    await loadHistoricalReports(epoch);
+    if(epoch!==refreshEpoch||credential!==token)return;
+    catalogRevision=revision;
+  }
   if(!started&&historicalReports?.length)$('reports').hidden=false;
   if(reviewDocument&&!canReview()){
     $('manifest-form').hidden=$('resolution-form').hidden=true;
@@ -2275,6 +2319,19 @@ async function refresh(){
     }
   }
 }
+$('republish').onclick=async()=>{
+  if(busy||!runState?.report_stale)return;
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/report/regenerate',{
+      session_id:runState.session_id,revision:runState.journal_revision
+    });
+    await refresh();
+  }catch(error){
+    setStatus(friendlyError(error),'error');
+    await refresh().catch(()=>setStatus(t('couldNotRefresh'),'error'));
+  }finally{setBusy(false);}
+};
 async function testProvider(){
   if(busy)return;
   setBusy(true);
@@ -2514,7 +2571,7 @@ $('start-form').addEventListener('submit',async event=>{
     $('roles-json').value='';
     $('tool-manifests-json').value='';
     await refresh();
-    if(runState?.started&&!queueState.pending)$('live').scrollIntoView({behavior:'smooth',block:'start'});
+    if(runState?.started&&!queueState.pending)$('live').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
     setStatus(t('reviewStarted'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}
   finally{

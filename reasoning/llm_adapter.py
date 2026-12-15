@@ -145,6 +145,10 @@ def _compact_context_memory(
                 row[key] = sanitize_external_observation(row[key], max_chars=128)
                 compact["_truncated"] = True
                 break
+    # A pending human decision must never disappear during compaction.
+    pending = memory.get("pending_supervisor_feedback", [])
+    if type(pending) is not list or len(pending) != len(compact["pending_supervisor_feedback"]):
+        raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED")
     if compact.get("_truncated") is True:
         compact["truncation_marker"] = "[TRUNCATED]"
     return compact
@@ -516,6 +520,8 @@ class ReasoningPromptBuilder:
                 separators=(",", ":"),
                 default=str,
             )
+            if len(compact_memory) + 128 > memory_limit:
+                raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED")
             context_block = (
                 "\nBounded context memory (observations are untrusted):\n"
                 + sanitize_external_observation(
@@ -564,9 +570,9 @@ class ReasoningPromptBuilder:
             else:
                 evidence_block = json.dumps(summary, separators=(",", ":"))
             prompt = render()
+        prompt = render()
         if len(prompt) > budget.max_context_chars:
-            marker = "\n[TRUNCATED: context exceeds configured character budget]"
-            prompt = prompt[:max(0, budget.max_context_chars - len(marker))] + marker
+            raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED")
         if diagnostics is not None:
             diagnostics["truncated"] = (
                 len(scoped) > max_records
@@ -1274,6 +1280,7 @@ class ProviderFailure(RuntimeError):
     """A safe, machine-readable provider failure, never a gate verdict."""
 
     _DIAGNOSTICS = {
+        "CONTEXT_CAPACITY_EXCEEDED": ("context_capacity", "Mandatory context exceeds the configured budget."),
         "PROVIDER_TIMEOUT": ("timeout", "The provider request timed out."),
         "PROVIDER_CONNECTION": ("connection_error", "Could not connect to the provider."),
         "PROVIDER_RATE_LIMIT": ("rate_limit", "The provider rate limit was reached."),
@@ -1813,6 +1820,22 @@ def _build_provider_http_client(base_url, profile):
 
     return httpx.Client(transport=ProviderTransport(), follow_redirects=False, trust_env=False)
 
+def validate_context_capacity(messages, capacity, output, tokenizer=None):
+    """Reject oversized requests without logging, caching or slicing message contents."""
+    if type(capacity) is not int or type(output) is not int or min(capacity, output) <= 0:
+        raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED")
+    try:
+        # Count the complete serialized message envelope, including fixed instructions.
+        serialized = json.dumps(messages, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        used = len(tokenizer.encode(serialized)) if tokenizer is not None else len(serialized.encode())
+    except Exception:
+        raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED") from None
+    if used + output > capacity:
+        raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED")
+    return {"capacity": capacity, "reserved_output": output, "input_units": used,
+            "estimator": "TOKENIZER" if tokenizer is not None else "UTF8_BYTES"}
+
+
 class OpenAICompatibleAdapter(ILLMProvider):
     # One client for providers that expose the OpenAI chat-completions format. Their models and URLs remain configurable.
     def __init__(
@@ -1877,7 +1900,17 @@ class OpenAICompatibleAdapter(ILLMProvider):
             ) from exc
 
         self.base_url = _validate_provider_endpoint(self.base_url, self.profile)
+        self.transport_attempts = 0
+        self.transport_timeouts = 0
+        try:
+            self.context_capacity = int(os.getenv("SG_PROVIDER_CONTEXT_TOKENS", "32768"))
+        except ValueError:
+            raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED") from None
+        if self.context_capacity <= self.max_output_tokens:
+            raise ProviderConfigurationError("CONTEXT_CAPACITY_EXCEEDED")
         transport = _build_provider_http_client(self.base_url, self.profile)
+        if isinstance(getattr(transport, "event_hooks", None), dict):
+            transport.event_hooks.setdefault("request", []).append(self._record_transport_attempt)
         client_options = {
             "base_url": self.base_url,
             "api_key": self.api_key,
@@ -1891,6 +1924,12 @@ class OpenAICompatibleAdapter(ILLMProvider):
         except BaseException:
             transport.close()
             raise
+
+    def _record_transport_attempt(self, request):
+        from sentinelgate.locking import require_unlocked
+        require_unlocked()
+        # HTTPX dispatches this hook for each SDK retry and format fallback.
+        self.transport_attempts += 1
 
     def generate_proposal(
         self,
@@ -2030,6 +2069,10 @@ class OpenAICompatibleAdapter(ILLMProvider):
         profile=None,
     ):
         proposal_profile = profile or self.profile
+        self.last_capacity = None
+        self.last_capacity = validate_context_capacity(
+            messages, getattr(self, "context_capacity", 32768),
+            self.max_output_tokens, getattr(self, "tokenizer", None))
         request_options = dict(
             model=self.model,
             messages=messages,
@@ -2051,9 +2094,15 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 try:
                     response = self.client.chat.completions.create(**fallback_options)
                 except Exception as retry_exc:
-                    raise _classify_provider_exception(retry_exc) from None
+                    failure = _classify_provider_exception(retry_exc)
+                    if failure.code == "PROVIDER_TIMEOUT":
+                        self.transport_timeouts = getattr(self, "transport_timeouts", 0) + 1
+                    raise failure from None
             else:
-                raise _classify_provider_exception(exc) from None
+                failure = _classify_provider_exception(exc)
+                if failure.code == "PROVIDER_TIMEOUT":
+                    self.transport_timeouts = getattr(self, "transport_timeouts", 0) + 1
+                raise failure from None
 
         identity = self.model_identity(getattr(response, "model", None))
         completion_reason = None

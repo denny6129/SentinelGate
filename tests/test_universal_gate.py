@@ -2735,7 +2735,9 @@ class TestBrowserSupervisorIntegration:
                 signoff = {"session_id": updated["session_id"], "revision": counts["revision"]}
                 assert client.post(base + "review/complete", json=signoff).status_code == 200
                 final = client.get(base + "report").json()
-                assert final["assessment_completeness"] == "COMPLETE"
+                # Signing one reviewed control cannot complete the remaining catalog.
+                assert final["coverage_counts"]["NOT_ASSESSED"] > 0
+                assert final["assessment_completeness"] == "INCOMPLETE"
                 assert final["termination_reason"] == "COMPLETED_REVIEW"
                 assert final["progress_accounting"]["evaluated_controls"] == 1
                 assert client.get(path + "?revision=2").json() == updated

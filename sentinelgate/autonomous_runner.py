@@ -2,7 +2,6 @@
 
 import os
 import re
-import threading
 from uuid import uuid4
 from dataclasses import replace
 from pathlib import Path
@@ -86,7 +85,8 @@ class SupervisedAssessmentRunner:
         self.initial_observation: Optional[Dict[str, Any]] = None
         self.steps_completed = 0
         self.operator_focus = ""
-        self._continuation_lock = threading.RLock()
+        from sentinelgate.locking import OrderedLock, RUNNER
+        self._continuation_lock = OrderedLock(RUNNER)
         self._continuation_ids: set[str] = set()
 
     def set_operator_focus(self, value: str) -> None:
@@ -290,30 +290,60 @@ class SupervisedAssessmentRunner:
         if self.report_out is None:
             return None
 
+        from reporting.publication import archive_lock, publication_event
+        self.publication_error = None
+        try:
+            report = self._report_snapshot()
+            persist_verified_findings_report(report, self.report_out)
+            return report
+        except (OSError, ValueError) as exc:
+            self.publication_error = "STORAGE_ERROR" if isinstance(exc, OSError) else "INVALID_REPORT"
+            try:
+                revision = self.evidence_repository.get_session_accounting()["revision"]
+                with archive_lock(self.report_out.parent):
+                    publication_event(self.report_out.parent, "REPORT_PUBLICATION_FAILED",
+                                      revision, self.publication_error)
+            except (OSError, ValueError):
+                self.publication_error = "RECEIPT_UNAVAILABLE"
+            raise
+
+    def _record_attempt_duration(self, started):
+        from time import monotonic
+        elapsed = (monotonic() - started) * 1000
+        self.provider_latency_ms = round(elapsed, 2)
+        self.cumulative_attempt_ms = getattr(self, "cumulative_attempt_ms", 0.0) + elapsed
+
+    def _report_snapshot(self):
+        # Review exports reuse the attribution captured when the worker finished.
+        if getattr(self, "_report_attribution", None) is None:
+            self._report_attribution = provider_details(
+                self.llm_provider, self.context_budget, getattr(self, "provider_diagnostic", None))
+        attribution = self._report_attribution
         with self.supervisor.lock, self.evidence_repository.snapshot_lock():
+            self.supervisor.record_event("REPORT_GENERATION_REQUESTED",
+                                         target_id=self.mediator.profile.target_id)
             self.supervisor.record_event(
                 "REPORT_GENERATED", target_id=self.mediator.profile.target_id,
                 assessment_state=self.lifecycle_state,
             )
-            report = build_session_report(
+            return build_session_report(
                 self.evidence_repository, self.mediator.profile,
                 self.mediator.gate_pipeline.config,
-                {**provider_details(self.llm_provider, self.context_budget,
-                                    getattr(self, "provider_diagnostic", None)),
+                {**attribution,
                  "context_diagnostics": getattr(self, "context_diagnostics", None),
                  "input_truncated": getattr(self.llm_provider, "last_prompt_truncated", None),
                  "latency_ms": getattr(self, "provider_latency_ms", None),
+                 "cumulative_attempt_ms": round(getattr(self, "cumulative_attempt_ms", 0.0), 2),
                  "output_contract": getattr(self, "output_contract", "UNKNOWN")},
                 self.lifecycle_state,
                 {"steps_completed": self.steps_completed, "max_steps": self.max_turns},
             )
-            persist_verified_findings_report(report, self.report_out)
-            return report
 
     def run(self) -> Dict[str, Any]:
         from reasoning.llm_adapter import ProviderFailure
 
         self.provider_diagnostic = None
+        self._report_attribution = None
         try:
             return self._run()
         except Exception as exc:
@@ -466,6 +496,8 @@ class SupervisedAssessmentRunner:
                     from time import monotonic
                     started = monotonic()
                     self.output_contract = "UNKNOWN"
+                    from sentinelgate.locking import require_unlocked
+                    require_unlocked()
                     result = self.llm_provider.generate_supervised_decision(
                         context_evidence=records,
                         rejection_history=rejection_history,
@@ -478,7 +510,7 @@ class SupervisedAssessmentRunner:
                     )
                 except ProviderOutputError as exc:
                     self.output_contract = "INVALID"
-                    self.provider_latency_ms = round((monotonic() - started) * 1000, 2)
+                    self._record_attempt_duration(started)
                     err_code = getattr(exc, "code", "INVALID_MODEL_OUTPUT")
                     self.supervisor.record_event(
                         "MODEL_OUTPUT_INVALID",
@@ -501,6 +533,7 @@ class SupervisedAssessmentRunner:
                         return generate(list(guidance) + [schema_hint], allow_schema_retry=False)
                     raise
                 except Exception as exc:
+                    self._record_attempt_duration(started)
                     self.supervisor.record_event(
                         "OPERATIONAL_ERROR",
                         turn=turn_number,
@@ -508,7 +541,7 @@ class SupervisedAssessmentRunner:
                         error_type=type(exc).__name__,
                     )
                     raise
-                self.provider_latency_ms = round((monotonic() - started) * 1000, 2)
+                self._record_attempt_duration(started)
                 self.output_contract = "INVALID"
                 if type(result) is not tuple or len(result) != 2:
                     self.supervisor.record_event(
@@ -725,7 +758,7 @@ class SupervisedAssessmentRunner:
                     operator_guidance.append(guidance)
 
             suspension = self.monitor.observe(before, self.evidence_repository.get_session_accounting())
-            if suspension:
+            if suspension and self.steps_completed < self.max_turns:
                 with self.supervisor.lock:
                     if self.supervisor.state == "RUNNING":
                         self.supervisor.record_event("PROGRESS_SUSPENDED", **suspension)
@@ -734,7 +767,7 @@ class SupervisedAssessmentRunner:
                 if not self._wait_if_paused():
                     status = "killed"
                     break
-                self.monitor.unsuccessful = 0
+                self.monitor.unsuccessful = self.monitor.policy_streak = 0
 
         if self.supervisor.snapshot()["state"] == "INTERRUPTED":
             status = "interrupted"
@@ -780,7 +813,12 @@ class SupervisedAssessmentRunner:
             approved_steps=approved_steps,
             last_decision=last_decision,
         )
-        report = self._export_report()
+        try:
+            report = self._export_report()
+        except (OSError, ValueError):
+            if not getattr(self, "publication_error", None):
+                raise
+            report = None
         result = {
             "status": status,
             "turns": turns,

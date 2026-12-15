@@ -8,6 +8,25 @@ from starlette.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 
 
+def valid_workspace_origin(headers, origin, *, required=False):
+    """Allow originless native clients only on routes that support them."""
+    sites = headers.getlist("sec-fetch-site")
+    origins = headers.getlist("origin")
+    return (sites in ([], ["same-origin"], ["none"])
+            and (origins == [origin] or (not required and not origins)))
+
+
+def workspace_guard(guard, origin, *, required=False):
+    from fastapi import HTTPException
+
+    def authorize(request):
+        guard(request)
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not valid_workspace_origin(
+                request.headers, origin, required=required or "sec-fetch-site" in request.headers):
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+    return authorize
+
+
 def runtime_cleanup_token(payload):
     """Use the same strict body format for beacons and authenticated POSTs."""
     if (
@@ -46,8 +65,9 @@ class WorkspaceAuthentication:
                 allowed = (len(values) == 1 and values[0].isascii()
                            and hmac.compare_digest(values[0], self.token)
                            and headers.getlist("host") == [self.host]
-                           and headers.get("origin", self.origin) == self.origin
-                           and headers.get("sec-fetch-site", "same-origin") in ("same-origin", "none"))
+                           and valid_workspace_origin(headers, self.origin, required=(
+                               scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+                               and "sec-fetch-site" in headers)))
                 downstream_receive = receive
                 cleanup_request = (
                     path == "/api/v1/runtime/cleanup"
@@ -76,9 +96,7 @@ class WorkspaceAuthentication:
                         and body_token.isascii()
                         and hmac.compare_digest(body_token, self.token)
                         and headers.getlist("host") == [self.host]
-                        and headers.getlist("origin") == [self.origin]
-                        and headers.get("sec-fetch-site", "same-origin")
-                        in ("same-origin", "none")
+                        and valid_workspace_origin(headers, self.origin, required=True)
                         and more_body is False
                         and len(request_body) <= 4096
                     )

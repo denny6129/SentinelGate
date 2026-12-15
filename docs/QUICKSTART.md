@@ -6,6 +6,13 @@ penetration-testing model, a transparent interception proxy, or a proof that a
 website is vulnerable. A compatible application must explicitly use the gate;
 prevent direct model/tool access to the target outside the trusted boundary.
 
+## Reviewing saved work
+
+Check the journal revision and report status before sharing an export. If publication fails,
+retain the run folder and its audit mirror. Use **Regenerate report** for a stopped current session.
+Restarting the workspace checks pending report transactions before serving the supervised dashboard.
+See [Session recovery](SESSION-RECOVERY.md) for manual intervention and verification instructions.
+
 ## Credential lifetime
 
 The supervised page keeps the operator token in memory. It removes the old

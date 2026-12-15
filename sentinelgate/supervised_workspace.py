@@ -36,6 +36,7 @@ from reasoning.llm_adapter import (
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api, session_outcome
+from sentinelgate.archive_service import _supervisor_session_state, supervisor_archive_reports
 from reporting.assessment_report import (
     audit_report_dir, check_report_path, is_report_link, mirror_supervisor_session,
 )
@@ -239,38 +240,6 @@ def _dashboard_context(runner, provider):
             or getattr(provider, "last_prompt_truncated", False) is True
         )
     return {**budget.to_dict(), "truncated": truncated}
-
-
-def _supervisor_session_state(
-    status, *, running=False, report_available=False, awaiting_approval=False,
-    paused=False,
-):
-    if status in {
-        "CREATED", "READY", "RUNNING", "AWAITING_APPROVAL", "PAUSED",
-        "BUDGET_EXHAUSTED", "COMPLETED", "FAILED", "INTERRUPTED", "STOPPED",
-    }:
-        return status
-    if status == "failed":
-        return "FAILED"
-    if status in {"terminated", "killed", "stopped"}:
-        return "STOPPED"
-    if status == "interrupted":
-        return "INTERRUPTED"
-    if status == "max_turns":
-        return "BUDGET_EXHAUSTED"
-    if status in {"provider_complete", "completed"}:
-        return "COMPLETED"
-    if paused or status == "paused":
-        return "PAUSED"
-    if awaiting_approval:
-        return "AWAITING_APPROVAL"
-    if running:
-        return "RUNNING"
-    if status in {"idle", "created"}:
-        return "CREATED"
-    if status in {"starting", "ready"}:
-        return "READY"
-    return "INTERRUPTED"
 
 
 def _supervised_observation_count(initial_observation, turns):
@@ -1015,7 +984,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     lock = broker.lock
     run = None
     provider = None
-    supervisor_lock = threading.RLock()
+    from sentinelgate.locking import OrderedLock, WORKSPACE
+    supervisor_lock = OrderedLock(WORKSPACE)
     idle_runtime = {
         "started": False,
         "status": "idle",
@@ -1041,10 +1011,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     supervisor_tool_registry = None
     supervisor_thread = None
     supervisor_run_dir = None
+    from sentinelgate.archive_service import persist_supervisor_archive, recover_workspace
+    recovery_errors = recover_workspace(getattr(broker, "root", None))
     supervisor_archive_metadata = None
     supervisor_worker = None
     invalid_archive_metadata_logged = set()
     origin = f"http://127.0.0.1:{broker.port}"
+
+    from sentinelgate.workspace_auth import valid_workspace_origin, workspace_guard
+    guard_change = workspace_guard(guard, origin, required=True)
+    guard = workspace_guard(guard, origin)
+
     llm_lock = threading.RLock()
     managed_llm_process = None
     managed_docker_container_id = None
@@ -1071,101 +1048,101 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         with llm_lock:
             process = managed_llm_process
             result = dict(managed_llm_info)
-            if process is None:
-                for port in (1235, 11434):
-                    for path in ("/v1/models", "/api/tags", "/health"):
-                        connection = http.client.HTTPConnection(
-                            "127.0.0.1", port, timeout=0.2
-                        )
-                        try:
-                            connection.request("GET", path)
-                            response = connection.getresponse()
-                            if response.status != 200:
-                                continue
-                            body = response.read(65536)
-                            data = json.loads(body) if path != "/health" else {}
-                            models = (
-                                data.get("data", [])
-                                if type(data) is dict and path == "/v1/models"
-                                else data.get("models", [])
-                                if type(data) is dict and path == "/api/tags"
-                                else []
-                            )
-                            served_model_id = next(
-                                (
-                                    item["id"]
-                                    for item in models
-                                    if path == "/v1/models"
-                                    and type(item) is dict
-                                    and type(item.get("id")) is str
-                                    and item["id"]
-                                ),
-                                None,
-                            )
-                            model = next(
-                                (
-                                    item.get("id", item.get("name"))
-                                    for item in models
-                                    if type(item) is dict
-                                    and type(item.get("id", item.get("name"))) is str
-                                    and item.get("id", item.get("name"))
-                                ),
-                                "local-model",
-                            )
-                            return {
-                                "status": "ready",
-                                "pid": None,
-                                "port": port,
-                                "model_path": None,
-                                "model": model,
-                                "served_model_id": served_model_id,
-                                "endpoint_url": f"http://127.0.0.1:{port}/v1",
-                                "error": None,
-                            }
-                        except (
-                            http.client.HTTPException,
-                            OSError,
-                            ValueError,
-                            TypeError,
-                        ):
-                            continue
-                        finally:
-                            connection.close()
-                return result
-            if process is not None:
-                exit_code = process.poll()
-                if exit_code is not None:
-                    result["status"] = "error"
-                    result["error"] = f"llama-server exited with code {exit_code}."
-                else:
+        if process is None:
+            for port in (1235, 11434):
+                for path in ("/v1/models", "/api/tags", "/health"):
                     connection = http.client.HTTPConnection(
-                        "127.0.0.1", result["port"], timeout=0.2
+                        "127.0.0.1", port, timeout=0.2
                     )
                     try:
-                        connection.request("GET", "/v1/models")
+                        connection.request("GET", path)
                         response = connection.getresponse()
-                        data = json.loads(response.read(65536)) if response.status == 200 else {}
-                        models = data.get("data", []) if type(data) is dict else []
+                        if response.status != 200:
+                            continue
+                        body = response.read(65536)
+                        data = json.loads(body) if path != "/health" else {}
+                        models = (
+                            data.get("data", [])
+                            if type(data) is dict and path == "/v1/models"
+                            else data.get("models", [])
+                            if type(data) is dict and path == "/api/tags"
+                            else []
+                        )
                         served_model_id = next(
                             (
                                 item["id"]
                                 for item in models
-                                if type(item) is dict
+                                if path == "/v1/models"
+                                and type(item) is dict
                                 and type(item.get("id")) is str
                                 and item["id"]
                             ),
                             None,
                         )
-                        result["served_model_id"] = served_model_id
-                        if served_model_id == result["model"]:
-                            result["status"] = "ready"
-                        else:
-                            result["status"] = "starting"
-                    except (http.client.HTTPException, OSError, ValueError, TypeError):
-                        result["status"] = "starting"
+                        model = next(
+                            (
+                                item.get("id", item.get("name"))
+                                for item in models
+                                if type(item) is dict
+                                and type(item.get("id", item.get("name"))) is str
+                                and item.get("id", item.get("name"))
+                            ),
+                            "local-model",
+                        )
+                        return {
+                            "status": "ready",
+                            "pid": None,
+                            "port": port,
+                            "model_path": None,
+                            "model": model,
+                            "served_model_id": served_model_id,
+                            "endpoint_url": f"http://127.0.0.1:{port}/v1",
+                            "error": None,
+                        }
+                    except (
+                        http.client.HTTPException,
+                        OSError,
+                        ValueError,
+                        TypeError,
+                    ):
+                        continue
                     finally:
                         connection.close()
             return result
+        if process is not None:
+            exit_code = process.poll()
+            if exit_code is not None:
+                result["status"] = "error"
+                result["error"] = f"llama-server exited with code {exit_code}."
+            else:
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", result["port"], timeout=0.2
+                )
+                try:
+                    connection.request("GET", "/v1/models")
+                    response = connection.getresponse()
+                    data = json.loads(response.read(65536)) if response.status == 200 else {}
+                    models = data.get("data", []) if type(data) is dict else []
+                    served_model_id = next(
+                        (
+                            item["id"]
+                            for item in models
+                            if type(item) is dict
+                            and type(item.get("id")) is str
+                            and item["id"]
+                        ),
+                        None,
+                    )
+                    result["served_model_id"] = served_model_id
+                    if served_model_id == result["model"]:
+                        result["status"] = "ready"
+                    else:
+                        result["status"] = "starting"
+                except (http.client.HTTPException, OSError, ValueError, TypeError):
+                    result["status"] = "starting"
+                finally:
+                    connection.close()
+        return result
 
     def runtime_snapshot():
         docker_result = _runtime_docker_status()
@@ -1199,9 +1176,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             not supplied.isascii()
             or not hmac.compare_digest(supplied, broker.token)
             or request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
-            or request.headers.get("origin", origin) != origin
-            or request.headers.get("sec-fetch-site", "same-origin")
-            not in ("same-origin", "none")
+            or not valid_workspace_origin(request.headers, origin)
         ):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
 
@@ -1250,10 +1225,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if "no such container" in diagnostic.casefold() or "no such object" in diagnostic.casefold():
                 managed_docker_container_id = None
                 return
-            raise RuntimeError(
-                "Could not stop the managed Docker target: "
-                + (diagnostic[:1000] or "Docker returned an error.")
-            )
+            raise RuntimeError("Could not stop the managed Docker target")
         managed_docker_container_id = None
 
     def stop_managed_docker_at_exit():
@@ -1261,7 +1233,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             stop_managed_docker_target()
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             _LOGGER.warning(
-                "Could not stop managed Docker target during shutdown: %s", exc
+                "Could not stop managed Docker target during shutdown: %s", type(exc).__name__
             )
 
     def close_supervisor_resources():
@@ -1302,159 +1274,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         supervisor_runtime.clear()
         supervisor_runtime.update(copy.deepcopy(idle_runtime))
 
-    def persist_supervisor_archive(run_dir, metadata):
-        destination = run_dir / "supervisor-session.json"
-        temporary = run_dir / ".supervisor-session.json.tmp"
-        if destination.is_symlink() or temporary.is_symlink():
-            raise OSError("Unsafe supervisor archive metadata path")
-        temporary.write_text(
-            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(destination)
-        if (run_dir / "sentinelgate-wstg-report.json").is_file():
-            try:
-                mirror_supervisor_session(run_dir)
-            except (OSError, ValueError):
-                _LOGGER.warning("Unable to update mirrored supervisor metadata for %s", run_dir.name)
-
-    def supervisor_archive_reports():
-        root = Path(broker.root)
-        if root.is_symlink() or not root.is_dir() or root.resolve() != root:
-            raise OSError("Unsafe supervisor archive directory")
-        reports = []
-        for run_dir in root.iterdir():
-            match = re.fullmatch(r"sg-([0-9a-f]{32})", run_dir.name)
-            if not match or run_dir.is_symlink() or not run_dir.is_dir():
-                continue
-            run_id = match.group(1)
-            metadata_path = run_dir / "supervisor-session.json"
-            report_path = run_dir / "sentinelgate-wstg-report.json"
-            if metadata_path.is_symlink() or report_path.is_symlink():
-                _LOGGER.error("Unsafe supervisor archive file for run %s", run_id)
-                reports.append({
-                    "run_id": run_id,
-                    "status": "FAILED",
-                    "turn_count": 0,
-                    "observation_count": 0,
-                    "report_available": False,
-                })
-                continue
-            report_available = report_path.is_file()
-            metadata = {}
-            if metadata_path.is_file():
-                try:
-                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    if run_id not in invalid_archive_metadata_logged:
-                        invalid_archive_metadata_logged.add(run_id)
-                        _LOGGER.warning(
-                            "Skipping unreadable supervisor archive metadata for run %s",
-                            run_id,
-                        )
-                    continue
-                if (
-                    type(metadata) is not dict
-                    or metadata.get("version") != 1
-                    or metadata.get("run_id") != run_id
-                ):
-                    if run_id not in invalid_archive_metadata_logged:
-                        invalid_archive_metadata_logged.add(run_id)
-                        _LOGGER.warning(
-                            "Skipping invalid supervisor archive metadata for run %s",
-                            run_id,
-                        )
-                    continue
-            if not metadata and not report_available:
-                continue
-            target_id = metadata.get("target_id")
-            observation_count = metadata.get("observation_count", 0)
-            turn_count = metadata.get("turn_count", 0)
-            if type(observation_count) is not int or observation_count < 0:
-                observation_count = 0
-            if type(turn_count) is not int or turn_count < 0:
-                turn_count = 0
-            evidence_dir = run_dir / "evidence"
-            accounting = {}
-            saved = {}
-            revision_count = 0
-            if report_available:
-                try:
-                    saved = load_assessment_report_snapshot(report_path)
-                    revision_count = len(assessment_revisions(report_path))
-                except (OSError, ValueError):
-                    report_available = False
-            if evidence_dir.is_dir() and not evidence_dir.is_symlink():
-                from evidence_store.repository import EvidenceRepository
-
-                repository = EvidenceRepository(storage_dir=str(evidence_dir))
-                accounting = repository.get_session_accounting()
-                if accounting["revision"]:
-                    observation_count = accounting["persisted_observations"]
-                else:
-                    observation_count = len(repository.get_evidence_records(
-                        target_id=target_id if isinstance(target_id, str) else None
-                    ))
-            status = metadata.get("session_state") or metadata.get("status", "")
-            is_current_run = supervisor_run_dir == run_dir
-            current_thread = is_current_run and supervisor_thread is not None
-            session_state = _supervisor_session_state(
-                status,
-                running=bool(current_thread and supervisor_thread.is_alive()),
-                report_available=report_available,
-                awaiting_approval=bool(
-                    is_current_run
-                    and supervisor.snapshot()["state"] == "AWAITING_APPROVAL"
-                ),
-                paused=bool(
-                    is_current_run and supervisor.snapshot()["state"] == "PAUSED"
-                ),
-            )
-            if not (current_thread and supervisor_thread.is_alive()):
-                current_snapshot = saved.get("progress_accounting")
-                if (saved.get("report_revision_id") and isinstance(current_snapshot, dict)
-                        and type(current_snapshot.get("persisted_observations")) is int
-                        and current_snapshot.get("revision") == accounting.get("revision")
-                        and saved.get("lifecycle") in {"BUDGET_EXHAUSTED", "FAILED", "STOPPED",
-                                                       "INTERRUPTED", "COMPLETED"}):
-                    accounting = current_snapshot
-                    observation_count = accounting["persisted_observations"]
-                    session_state = saved["lifecycle"]
-                elif status in {"RUNNING", "PAUSED", "AWAITING_APPROVAL", "running", "starting"}:
-                    session_state = "INTERRUPTED"
-            archive = None
-            if report_available:
-                try:
-                    mirror = audit_report_dir(run_dir)
-                    if mirror.is_dir():
-                        archive = str(mirror)
-                except (OSError, ValueError):
-                    pass
-            from reporting.integrity_manifest import verify_audit_directory
-            reports.append({
-                "run_id": run_id,
-                "review_state": saved.get("review_state", "UNKNOWN"),
-                "archive_integrity": verify_audit_directory(run_dir)["state"],
-                "audit_report_dir": archive,
-                "revision_count": revision_count,
-                "termination_reason": saved.get("termination_reason") if session_state == saved.get("lifecycle")
-                                      else session_outcome([], session_state)["termination_reason"],
-                "assessment_completeness": (saved.get("assessment_completeness") or "INCOMPLETE")
-                                           if session_state == "COMPLETED" else "INCOMPLETE",
-                "target_id": target_id if isinstance(target_id, str) else None,
-                "status": session_state,
-                "turn_count": turn_count,
-                "observation_count": observation_count,
-                "accounting": accounting,
-                "report_available": report_available,
-                "created_at": metadata.get("created_at"),
-            })
-        return sorted(
-            reports,
-            key=lambda item: item.get("created_at") or "",
-            reverse=True,
-        )[:100]
-
     def supervisor_snapshot_extra():
         with supervisor_lock:
             runtime = copy.deepcopy(supervisor_runtime)
@@ -1488,6 +1307,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 if supervisor_repository is not None else {}
             )
             runtime["accounting"] = accounting
+            runtime["journal_revision"] = accounting.get("revision")
+            runtime["publication_error"] = getattr(supervisor_runner, "publication_error", None)
+            runtime["publication_status"] = "FAILED" if runtime["publication_error"] else "UNPUBLISHED"
+            runtime["report_stale"] = bool(runtime["publication_error"])
+            if supervisor_repository is not None:
+                runtime.update(supervisor_repository.review_projection())
+                runtime["session_id"] = supervisor_repository.session_id
             if supervisor.state == "PAUSED":
                 runtime["suspension"] = next((row for row in reversed(supervisor.snapshot()["history"])
                                               if row["event"] == "PAUSE"), None)
@@ -1548,14 +1374,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         supervisor_run_dir / "sentinelgate-wstg-report.json"
                     )
                     if saved.get("report_revision_id"):
-                        for field in ("review_state", "assessment_completeness", "termination_reason",
-                                      "termination_explanation", "report_revision_id", "provider_model_metadata"):
-                            runtime[field] = saved.get(field)
-                        runtime["accounting"] = saved["progress_accounting"]
-                        runtime["observation_count"] = runtime["accounting"]["persisted_observations"]
-                        runtime["session_state"] = saved["lifecycle"]
-                except ValueError:
-                    runtime["report_available"] = False
+                        source = saved.get("source_revision", saved["progress_accounting"]["revision"])
+                        runtime["published_revision"] = source
+                        runtime["report_stale"] |= source != accounting.get("revision")
+                        if not runtime["report_stale"]:
+                            runtime["publication_status"] = "PUBLISHED"
+                            for field in ("assessment_completeness", "termination_reason",
+                                          "termination_explanation", "report_revision_id", "provider_model_metadata"):
+                                runtime[field] = saved.get(field)
+                            runtime["session_state"] = saved["lifecycle"]
+                        elif not runtime["publication_error"]:
+                            runtime["publication_status"] = "STALE"
+                except (OSError, ValueError):
+                    runtime.update(report_available=False, report_stale=True,
+                                   publication_status="UNAVAILABLE")
             if runtime["report_available"]:
                 try:
                     runtime["audit_report_dir"] = str(audit_report_dir(supervisor_run_dir))
@@ -1623,9 +1455,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     @app.post("/api/v1/supervisor/auth/login")
     def workspace_login(request: Request, body: object = Body(...)):
         if (request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
-                or request.headers.getlist("origin") not in ([], [origin])
-                or request.headers.get("sec-fetch-site", "same-origin")
-                not in ("same-origin", "none")):
+                or not valid_workspace_origin(request.headers, origin, required="sec-fetch-site" in request.headers)):
             raise HTTPException(403, detail="Workspace login must come from this local browser.")
         submitted = body.get("token") if type(body) is dict else None
         active_token = getattr(broker, "token", None)
@@ -1672,9 +1502,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             or type(active_token) is not str
             or not hmac.compare_digest(supplied, active_token)
             or request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
-            or request.headers.getlist("origin") != [origin]
-            or request.headers.get("sec-fetch-site", "same-origin")
-            not in ("same-origin", "none")
+            or not valid_workspace_origin(request.headers, origin, required=True)
         ):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         with supervisor_lock:
@@ -1687,12 +1515,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         try:
             stop_managed_llm()
         except (OSError, subprocess.TimeoutExpired) as exc:
-            _LOGGER.warning("Could not stop managed llama-server: %s", exc)
+            _LOGGER.warning("Could not stop managed llama-server: %s", type(exc).__name__)
             errors.append("llm_server")
         try:
             stop_managed_docker_target()
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            _LOGGER.warning("Could not stop managed Docker target: %s", exc)
+            _LOGGER.warning("Could not stop managed Docker target: %s", type(exc).__name__)
             errors.append("docker_target")
         if errors:
             return JSONResponse(
@@ -1715,7 +1543,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def runtime_docker(request: Request, body: object = Body(...)):
         nonlocal managed_docker_container_id, docker_atexit_registered
         runtime_guard(request)
-        if request.headers.getlist("origin") != [origin]:
+        if not valid_workspace_origin(request.headers, origin, required=True):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         if type(body) is not dict or set(body) != {"action"}:
             raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
@@ -1835,7 +1663,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             result["docker"].update({
                 "ok": False,
                 "error": "The Docker operation timed out.",
-                "diagnostic": str(exc)[:1000],
+                "diagnostic": type(exc).__name__,
             })
             return JSONResponse(result, status_code=504, headers={"Cache-Control": "no-store"})
         except OSError as exc:
@@ -1843,12 +1671,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             result["docker"].update({
                 "ok": False,
                 "error": "Docker Desktop could not run the requested operation.",
-                "diagnostic": str(exc)[:1000],
+                "diagnostic": type(exc).__name__,
             })
             return JSONResponse(result, status_code=503, headers={"Cache-Control": "no-store"})
 
         result = runtime_snapshot()
-        diagnostic = (process.stderr or process.stdout or "").strip()[:1000]
+        diagnostic = "Cannot connect to the Docker engine." if not result["docker"]["available"] else ""
         if process.returncode != 0:
             docker_unavailable = not result["docker"]["available"]
             result["docker"].update({
@@ -1872,7 +1700,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def runtime_llm_start(request: Request, body: object = Body(...)):
         nonlocal managed_llm_process, llm_atexit_registered
         runtime_guard(request)
-        if request.headers.getlist("origin") != [origin]:
+        if not valid_workspace_origin(request.headers, origin, required=True):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         if type(body) is not dict or set(body) - {
             "executable_path", "model_path", "port", "context_size", "gpu_layers"
@@ -1951,7 +1779,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "model": alias,
                     "served_model_id": None,
                     "endpoint_url": f"http://127.0.0.1:{port}/v1",
-                    "error": str(exc)[:1000],
+                    "error": type(exc).__name__,
                 })
                 return JSONResponse(
                     {"llm_server": dict(managed_llm_info)},
@@ -1983,7 +1811,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     @app.post("/api/v1/runtime/llm/stop")
     def runtime_llm_stop(request: Request):
         runtime_guard(request)
-        if request.headers.getlist("origin") != [origin]:
+        if not valid_workspace_origin(request.headers, origin, required=True):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         try:
             stop_managed_llm()
@@ -1993,7 +1821,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "llm_server": {
                         **managed_llm_snapshot(),
                         "status": "error",
-                        "error": str(exc)[:1000],
+                        "error": type(exc).__name__,
                     }
                 },
                 status_code=503,
@@ -2008,6 +1836,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         return JSONResponse({"run": run.state() if run else None,
                              "folder": str(run.folder) if run else None},
                             headers={"Cache-Control": "no-store"})
+
+    # Legacy connected operations share the broker with profile management.
+    # Reserve one mutation, releasing its state mutex for callbacks and DNS.
+    header_busy = False
+    header_idle = threading.Condition(lock)
+
+    def check_headers_idle():
+        if header_busy:
+            raise HTTPException(409, detail={"code": "ASSESSMENT_BUSY"})
 
     @app.get("/api/v1/connected/headers/setup")
     def setup(request: Request):
@@ -2036,6 +1873,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def queue(request: Request):
         guard(request)
         with lock:
+            check_headers_idle()
             if run is None:
                 return JSONResponse({"pending": None, "state": None},
                                     headers={"Cache-Control": "no-store"})
@@ -2078,6 +1916,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if format not in {"json", "html"}:
             raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
         with lock:
+            check_headers_idle()
             if run is None or not run.closed:
                 raise HTTPException(409, detail={"code": "REPORT_NOT_READY"})
             report_path = run.folder / "report.json"
@@ -2110,9 +1949,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/check-target")
     def check_target(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         if (type(body) is not dict or set(body) != {"target_url", "authorized_scope"}
                 or body.get("authorized_scope") is not True):
             raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
@@ -2153,9 +1990,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/test-provider")
     def test_provider(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         try:
             if type(body) is not dict:
                 raise ValueError("Invalid provider check")
@@ -2220,9 +2055,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/lab/docker")
     def control_lab_docker(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         if type(body) is not dict or set(body) != {"action"}:
             raise HTTPException(400, detail={"code": "INVALID_DOCKER_ACTION"})
         action = body.get("action")
@@ -2310,9 +2143,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         nonlocal supervisor_auth_vault, supervisor_tool_registry
         nonlocal supervisor_run_dir, supervisor_archive_metadata
         nonlocal supervisor_worker
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         required = {
             "target_url", "authorized_scope", "policy_mode", "provider", "max_steps"
         }
@@ -2741,9 +2572,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/operator-focus")
     def update_supervisor_operator_focus(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         if (
             type(body) is not dict
             or set(body) != {"operator_focus"}
@@ -2769,9 +2598,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     @app.post("/api/v1/supervisor/continue")
     def continue_supervisor(request: Request, body: object = Body(...)):
         nonlocal supervisor_thread
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         if (
             type(body) is not dict
             or set(body) - {"operator_focus", "continuation_id"}
@@ -2885,11 +2712,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                    and row["data"].get("target_id") == supervisor_profile.target_id for row in events):
             raise HTTPException(403, detail={"code": "AUTHORIZATION_REQUIRED"})
 
+    @app.post("/api/v1/supervisor/report/regenerate")
+    def regenerate_report(request: Request, body: object = Body(...)):
+        guard_change(request)
+        with supervisor_lock:
+            require_review_revision(body)
+            if set(body) != {"session_id", "revision"}:
+                raise HTTPException(400, detail={"code": "INVALID_REPORT_REQUEST"})
+            export_review()
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/v1/supervisor/inventory")
     def inventory(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         with supervisor_lock:
             require_review_revision(body)
             routes = body.get("routes")
@@ -2931,9 +2766,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     @app.post("/api/v1/supervisor/review/complete")
     @app.post("/api/v1/supervisor/review/reopen")
     def complete_review(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         with supervisor_lock:
             require_review_revision(body)
             reopening = request.url.path.endswith("/reopen")
@@ -2956,9 +2789,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/evaluations")
     def review_control(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         required = {"session_id", "revision", "control_id", "status", "reason",
                     "asset_identity", "evidence_ids", "decision_ids"}
         if (type(body) is not dict or not required <= set(body)
@@ -2989,15 +2820,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 )
             except ValueError as exc:
                 raise HTTPException(400, detail={"code": "INVALID_CONTROL_REVIEW",
-                                                "message": str(exc)}) from None
+                                                "message": "Invalid control evaluation"}) from None
             publish_review()
             return JSONResponse(entry, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/findings/remediation")
     def review_remediation(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         with supervisor_lock:
             require_review_revision(body)
             if (set(body) != {"session_id", "revision", "finding_id", "resolution", "reason"}
@@ -3019,9 +2848,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/findings/verify")
     def verify_supervisor_finding(request: Request, body: object = Body(...)):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         required_fields = {
             "evidence_id", "vuln_class", "severity", "remediation_note"
         }
@@ -3147,9 +2974,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         guard(request)
         try:
             with supervisor_lock:
-                reports = supervisor_archive_reports()
-        except OSError:
-            _LOGGER.exception("Could not list supervised assessment reports")
+                current_dir = supervisor_run_dir
+                running = bool(supervisor_thread and supervisor_thread.is_alive())
+                current_state = supervisor.snapshot()["state"]
+            reports = supervisor_archive_reports(broker.root, current_dir, running, current_state,
+                                                 recovery_errors, invalid_archive_metadata_logged)
+            from evidence_store.repository import redact_values
+            reports = redact_values(reports, (getattr(broker, "token", None),))
+        except (OSError, ValueError, RecursionError):
+            _LOGGER.error("Could not list supervised assessment reports")
             raise HTTPException(
                 503, detail={"code": "SUPERVISOR_REPORT_CATALOG_UNAVAILABLE"}
             ) from None
@@ -3160,9 +2993,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.delete("/api/v1/supervisor/reports/{run_id}")
     def delete_supervisor_report(request: Request, run_id: str):
-        guard(request)
-        if request.headers.getlist("origin") != [origin]:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        guard_change(request)
         if _SUPERVISOR_ARCHIVE_ID.fullmatch(run_id) is None:
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
 
@@ -3195,12 +3026,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             except ValueError:
                 raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"}) from None
             except OSError:
-                _LOGGER.exception("Could not delete supervised report %s", run_id)
+                _LOGGER.error("Could not delete supervised report %s", run_id)
                 raise HTTPException(503, detail={"code": "REPORT_DELETE_FAILED"}) from None
             if current:
                 reset_supervisor_session()
             invalid_archive_metadata_logged.discard(run_id)
         return JSONResponse({"ok": True, "run_id": run_id}, headers={"Cache-Control": "no-store"})
+
+    def read_export(path):
+        from evidence_store.repository import redact_values
+        snapshot = load_assessment_report_snapshot(path)
+        if supervisor_repository is not None:
+            snapshot = supervisor_repository.redact(snapshot)
+        return redact_values(snapshot, (getattr(broker, "token", None),))
 
     @app.get("/api/v1/supervisor/reports/{run_id}")
     def historical_supervisor_report(
@@ -3216,6 +3054,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if root.is_symlink() or not root.is_dir() or root.resolve() != root:
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
         run_dir = root / ("sg-" + run_id)
+        if run_dir.name in recovery_errors:
+            raise HTTPException(503, detail={"code": "REPORT_RECOVERY_REQUIRED"})
         report_path = run_dir / "sentinelgate-wstg-report.json"
         if (
             run_dir.is_symlink()
@@ -3229,15 +3069,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if any(index is not None and not 1 <= index <= len(revisions)
                    for index in (revision, compare_to)):
                 raise HTTPException(404, detail={"code": "REVISION_NOT_FOUND"})
-            report_data = load_assessment_report_snapshot(
-                revisions[revision - 1] if revision else report_path
-            )
+            selected = revisions[revision - 1] if revision else report_path
+            report_data = read_export(selected)
+            from reporting.integrity_manifest import verify_audit_directory
+            integrity = verify_audit_directory(run_dir)
+            coverage = integrity.get("coverage", "UNAVAILABLE")
+            covered = (integrity["state"] == "VERIFIED"
+                       and selected.relative_to(run_dir).as_posix() in integrity["covered_files"])
             if compare_to:
                 return JSONResponse(compare_assessment_reports(
-                    load_assessment_report_snapshot(revisions[compare_to - 1]), report_data
+                    read_export(revisions[compare_to - 1]), report_data
                 ), headers={"Cache-Control": "no-store"})
         except (OSError, ValueError):
-            _LOGGER.exception(
+            _LOGGER.error(
                 "Could not read historical supervisor report %s", run_id
             )
             raise HTTPException(
@@ -3246,6 +3090,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if type(report_data) is not dict:
             raise HTTPException(503, detail={"code": "REPORT_UNAVAILABLE"})
         headers = {
+            "X-Archive-Coverage": coverage,
+            "X-Source-Verified": str(covered).lower(),
+            "X-Artifact-Mode": "rendered" if format != "json" else "stored-json-projection",
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": (
@@ -3290,9 +3137,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         from reporting.session_catalog import load_assessment_report_snapshot
 
         try:
-            report_data = load_assessment_report_snapshot(report_path)
-        except ValueError:
-            _LOGGER.exception("Could not read current supervisor report")
+            report_data = read_export(report_path)
+        except (OSError, ValueError, RecursionError):
+            _LOGGER.error("Could not read current supervisor report")
             raise HTTPException(
                 503, detail={"code": "REPORT_UNAVAILABLE"}
             ) from None
@@ -3325,171 +3172,183 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def current(request: Request):
         guard(request)
         with lock:
+            check_headers_idle()
             return snapshot()
 
     @app.post("/api/v1/connected/headers")
     def change(request: Request, body: dict = Body(...)):
-        nonlocal run, provider
-        guard(request)
-        if request.headers.get("origin") != origin:
-            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        nonlocal header_busy
+        guard_change(request)
         with lock:
-            if body.get("command") == "start":
-                if run and not run.closed:
-                    raise HTTPException(409, detail={"code": "ASSESSMENT_ALREADY_OPEN"})
-                legacy_start = (
-                    {"command", "context_id", "provider_id", "urls"}
-                    <= set(body)
-                    and not set(body) - {
-                        "command", "context_id", "provider_id", "urls",
-                        "objective", "policy_mode",
-                    }
-                )
-                browser_start = (
-                    {"command", "provider", "target_url", "policy_mode"}
-                    <= set(body)
-                    and not set(body) - {
-                        "command", "context_id", "provider", "target_url",
-                        "objective", "policy_mode", "authorized_scope", "max_steps",
-                    }
-                )
-                if not legacy_start and not browser_start:
-                    raise HTTPException(400, detail={"code": "INVALID_START"})
-                options = {}
-                if "objective" in body:
-                    objective = body["objective"]
-                    if (not isinstance(objective, str) or not objective.strip() or len(objective) > 500
-                            or broker.token in objective or not all(c.isprintable() or c in "\r\n" for c in objective)):
-                        raise HTTPException(400, detail={"code": "INVALID_ASSESSMENT_OBJECTIVE"})
-                    options["objective"] = objective
-                policy_mode = body.get("policy_mode", "balanced")
-                if policy_mode not in {"balanced", "double_check_all", "read_only"}:
-                    raise HTTPException(400, detail={"code": "INVALID_POLICY_MODE"})
-                credential = None
-                if browser_start:
-                    url = body["target_url"]
-                    if type(url) is not str or broker.token in url:
-                        raise HTTPException(400, detail={"code": "INVALID_TARGET_URL"})
-                    try:
-                        config = _browser_provider_config(body["provider"])
-                        if config.get("credential_env") or config.get("api_key_env"):
-                            credential_config = dict(config)
-                            credential_config["credential_env"] = config.get(
-                                "credential_env", config.get("api_key_env")
-                            )
-                            credential = _provider_key(credential_config, broker.env_file)
-                    except (ValueError, TypeError, OSError):
-                        raise HTTPException(400, detail={"code": "INVALID_PROVIDER_CONFIGURATION"}) from None
-                    persisted_values = [
-                        url,
-                        options.get("objective", ""),
-                        config.get("model", ""),
-                        config.get("base_url", ""),
-                    ]
-                    if any(
-                        secret and any(secret in value for value in persisted_values)
-                        for secret in (broker.token, credential)
-                    ):
-                        raise HTTPException(400, detail={"code": "SENSITIVE_PROVIDER_INPUT"})
-                    profile = broker.profiles().get(str(body.get("context_id", "")))
-                    if body.get("authorized_scope") is True or not profile or not profile.authorized or not profile.is_url_allowed(url):
-                        if body.get("authorized_scope") is not True:
-                            raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
-                        try:
-                            requested_profile, url = _browser_target_profile(url)
-                            profile = broker.profiles().get(requested_profile.target_id)
-                            if profile is None:
-                                registration = getattr(broker, "register_profile", None)
-                                if registration is None:
-                                    raise ValueError("Target profile registration is disabled")
-                                registered = registration({
-                                    "version": 1,
-                                    "target_id": requested_profile.target_id,
-                                    "base_url": requested_profile.base_url,
-                                    "authorized": True,
-                                    "allowed_origins": sorted(requested_profile.allowed_origins),
-                                    "allowed_methods": ["GET", "HEAD"],
-                                    "max_payload_length": 1,
-                                    "allowed_ip_cidrs": sorted(requested_profile.allowed_ip_cidrs),
-                                    "scope_description": requested_profile.scope_description,
-                                })
-                                profile = broker.profiles()[registered["profile"]["target_id"]]
-                            elif (
-                                profile.base_url != requested_profile.base_url
-                                or profile.allowed_hosts != requested_profile.allowed_hosts
-                                or profile.allowed_schemes != requested_profile.allowed_schemes
-                                or profile.allowed_ports != requested_profile.allowed_ports
-                                or profile.authorized is not True
-                                or profile.allowed_origins != requested_profile.allowed_origins
-                                or profile.allowed_ip_cidrs != requested_profile.allowed_ip_cidrs
-                                or profile.allowed_methods != frozenset({"GET", "HEAD"})
-                            ):
-                                raise ValueError("Registered browser profile has changed")
-                        except HTTPException:
-                            raise
-                        except (ValueError, OSError, RuntimeError, TypeError):
-                            raise HTTPException(400, detail={"code": "TARGET_SCOPE_REGISTRATION_FAILED"}) from None
-                    urls = [url]
-                else:
-                    profile = broker.profiles().get(str(body["context_id"]))
-                    if not profile or not profile.authorized:
-                        raise HTTPException(400, detail={"code": "SELECT_AUTHORIZED_TARGET_AND_PROVIDER"})
-                    urls = body["urls"]
-                    config = broker.providers.get(str(body["provider_id"]))
-                if type(urls) is not list or not 1 <= len(urls) <= 16 or any(
-                        type(url) is not str or broker.token in url for url in urls):
-                    raise HTTPException(400, detail={"code": "INVALID_URL_LIST"})
+            check_headers_idle()
+            header_busy = True
+        try:
+            return apply_change(body)
+        finally:
+            with header_idle:
+                header_busy = False
+                header_idle.notify_all()
+
+    def apply_change(body):
+        nonlocal run, provider
+        if body.get("command") == "start":
+            if run and not run.closed:
+                raise HTTPException(409, detail={"code": "ASSESSMENT_ALREADY_OPEN"})
+            legacy_start = (
+                {"command", "context_id", "provider_id", "urls"}
+                <= set(body)
+                and not set(body) - {
+                    "command", "context_id", "provider_id", "urls",
+                    "objective", "policy_mode",
+                }
+            )
+            browser_start = (
+                {"command", "provider", "target_url", "policy_mode"}
+                <= set(body)
+                and not set(body) - {
+                    "command", "context_id", "provider", "target_url",
+                    "objective", "policy_mode", "authorized_scope", "max_steps",
+                }
+            )
+            if not legacy_start and not browser_start:
+                raise HTTPException(400, detail={"code": "INVALID_START"})
+            options = {}
+            if "objective" in body:
+                objective = body["objective"]
+                if (not isinstance(objective, str) or not objective.strip() or len(objective) > 500
+                        or broker.token in objective or not all(c.isprintable() or c in "\r\n" for c in objective)):
+                    raise HTTPException(400, detail={"code": "INVALID_ASSESSMENT_OBJECTIVE"})
+                options["objective"] = objective
+            policy_mode = body.get("policy_mode", "balanced")
+            if policy_mode not in {"balanced", "double_check_all", "read_only"}:
+                raise HTTPException(400, detail={"code": "INVALID_POLICY_MODE"})
+            credential = None
+            if browser_start:
+                url = body["target_url"]
+                if type(url) is not str or broker.token in url:
+                    raise HTTPException(400, detail={"code": "INVALID_TARGET_URL"})
                 try:
-                    if credential is None and (config.get("credential_env") or config.get("api_key_env")):
+                    config = _browser_provider_config(body["provider"])
+                    if config.get("credential_env") or config.get("api_key_env"):
                         credential_config = dict(config)
                         credential_config["credential_env"] = config.get(
                             "credential_env", config.get("api_key_env")
                         )
                         credential = _provider_key(credential_config, broker.env_file)
-                    elif config.get("kind") == "openai-compatible":
-                        raise ValueError("Provider credential reference is required")
-                    provider_profile = _browser_provider_scope(profile, config)
-                    client = build_configured_provider(
-                        config, profile=provider_profile, credential=credential
-                    )
-                    client.max_output_tokens = 2048
-                except (ValueError, OSError, RuntimeError, TypeError):
-                    raise HTTPException(400, detail={"code": "CHECK_PROVIDER_CONFIG_AND_CREDENTIAL"}) from None
-                try:
-                    max_steps = body.get("max_steps", 2 * len(urls) + 2)
-                    if type(max_steps) is not int or not 1 <= max_steps <= 16:
-                        raise HTTPException(400, detail={"code": "INVALID_MAX_STEPS"})
-                    run = Assessment(profile, {f"check-{i}": u for i, u in enumerate(urls, 1)},
-                                     broker.root / ("headers-" + secrets.token_hex(16)),
-                                     lambda messages: _model_text(client, messages)[0],
-                                     {"provider": config["kind"], "model": config["model"]},
-                                     policy_mode=policy_mode, max_steps=max_steps, **options)
-                except Exception as exc:
-                    client.client.close()
-                    if isinstance(exc, ValueError):
-                        raise HTTPException(400, detail={"code": "CHECK_CANONICAL_HEAD_URLS_AND_SCOPE"}) from None
-                    raise
-                provider = client
-                broker.supervised_target = profile.target_id
+                except (ValueError, TypeError, OSError):
+                    raise HTTPException(400, detail={"code": "INVALID_PROVIDER_CONFIGURATION"}) from None
+                persisted_values = [
+                    url,
+                    options.get("objective", ""),
+                    config.get("model", ""),
+                    config.get("base_url", ""),
+                ]
+                if any(
+                    secret and any(secret in value for value in persisted_values)
+                    for secret in (broker.token, credential)
+                ):
+                    raise HTTPException(400, detail={"code": "SENSITIVE_PROVIDER_INPUT"})
+                profile = broker.profiles().get(str(body.get("context_id", "")))
+                if body.get("authorized_scope") is True or not profile or not profile.authorized or not profile.is_url_allowed(url):
+                    if body.get("authorized_scope") is not True:
+                        raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
+                    try:
+                        requested_profile, url = _browser_target_profile(url)
+                        profile = broker.profiles().get(requested_profile.target_id)
+                        if profile is None:
+                            registration = getattr(broker, "register_profile", None)
+                            if registration is None:
+                                raise ValueError("Target profile registration is disabled")
+                            registered = registration({
+                                "version": 1,
+                                "target_id": requested_profile.target_id,
+                                "base_url": requested_profile.base_url,
+                                "authorized": True,
+                                "allowed_origins": sorted(requested_profile.allowed_origins),
+                                "allowed_methods": ["GET", "HEAD"],
+                                "max_payload_length": 1,
+                                "allowed_ip_cidrs": sorted(requested_profile.allowed_ip_cidrs),
+                                "scope_description": requested_profile.scope_description,
+                            })
+                            profile = broker.profiles()[registered["profile"]["target_id"]]
+                        elif (
+                            profile.base_url != requested_profile.base_url
+                            or profile.allowed_hosts != requested_profile.allowed_hosts
+                            or profile.allowed_schemes != requested_profile.allowed_schemes
+                            or profile.allowed_ports != requested_profile.allowed_ports
+                            or profile.authorized is not True
+                            or profile.allowed_origins != requested_profile.allowed_origins
+                            or profile.allowed_ip_cidrs != requested_profile.allowed_ip_cidrs
+                            or profile.allowed_methods != frozenset({"GET", "HEAD"})
+                        ):
+                            raise ValueError("Registered browser profile has changed")
+                    except HTTPException:
+                        raise
+                    except (ValueError, OSError, RuntimeError, TypeError):
+                        raise HTTPException(400, detail={"code": "TARGET_SCOPE_REGISTRATION_FAILED"}) from None
+                urls = [url]
             else:
-                if (not run
-                        or not {"command", "revision", "key"} <= set(body)
-                        or set(body) - {"command", "revision", "key", "reason"}):
-                    raise HTTPException(400, detail={"code": "INVALID_OPERATOR_ACTION"})
-                try:
-                    run.act(
-                        body["command"], body["revision"], body["key"],
-                        reason=body.get("reason", ""),
+                profile = broker.profiles().get(str(body["context_id"]))
+                if not profile or not profile.authorized:
+                    raise HTTPException(400, detail={"code": "SELECT_AUTHORIZED_TARGET_AND_PROVIDER"})
+                urls = body["urls"]
+                config = broker.providers.get(str(body["provider_id"]))
+            if type(urls) is not list or not 1 <= len(urls) <= 16 or any(
+                    type(url) is not str or broker.token in url for url in urls):
+                raise HTTPException(400, detail={"code": "INVALID_URL_LIST"})
+            try:
+                if credential is None and (config.get("credential_env") or config.get("api_key_env")):
+                    credential_config = dict(config)
+                    credential_config["credential_env"] = config.get(
+                        "credential_env", config.get("api_key_env")
                     )
-                except (ValueError, TypeError):
-                    raise HTTPException(409, detail={"code": "INVALID_OR_STALE_ACTION"}) from None
-                finally:
-                    if run.closed:
+                    credential = _provider_key(credential_config, broker.env_file)
+                elif config.get("kind") == "openai-compatible":
+                    raise ValueError("Provider credential reference is required")
+                provider_profile = _browser_provider_scope(profile, config)
+                client = build_configured_provider(
+                    config, profile=provider_profile, credential=credential
+                )
+                client.max_output_tokens = 2048
+            except (ValueError, OSError, RuntimeError, TypeError):
+                raise HTTPException(400, detail={"code": "CHECK_PROVIDER_CONFIG_AND_CREDENTIAL"}) from None
+            try:
+                max_steps = body.get("max_steps", 2 * len(urls) + 2)
+                if type(max_steps) is not int or not 1 <= max_steps <= 16:
+                    raise HTTPException(400, detail={"code": "INVALID_MAX_STEPS"})
+                run = Assessment(profile, {f"check-{i}": u for i, u in enumerate(urls, 1)},
+                                 broker.root / ("headers-" + secrets.token_hex(16)),
+                                 lambda messages: _model_text(client, messages)[0],
+                                 {"provider": config["kind"], "model": config["model"]},
+                                 policy_mode=policy_mode, max_steps=max_steps, **options)
+            except Exception as exc:
+                client.client.close()
+                if isinstance(exc, ValueError):
+                    raise HTTPException(400, detail={"code": "CHECK_CANONICAL_HEAD_URLS_AND_SCOPE"}) from None
+                raise
+            provider = client
+            with lock:
+                broker.supervised_target = profile.target_id
+        else:
+            if (not run
+                    or not {"command", "revision", "key"} <= set(body)
+                    or set(body) - {"command", "revision", "key", "reason"}):
+                raise HTTPException(400, detail={"code": "INVALID_OPERATOR_ACTION"})
+            try:
+                run.act(
+                    body["command"], body["revision"], body["key"],
+                    reason=body.get("reason", ""),
+                )
+            except (ValueError, TypeError):
+                raise HTTPException(409, detail={"code": "INVALID_OR_STALE_ACTION"}) from None
+            finally:
+                if run.closed:
+                    with lock:
                         broker.supervised_target = None
-                    if run.closed and provider:
-                        provider.client.close()
-                        provider = None
-            return snapshot()
+                if run.closed and provider:
+                    provider.client.close()
+                    provider = None
+        return snapshot()
 
     def shutdown():
         try:
@@ -3498,7 +3357,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             try:
                 stop_managed_docker_target()
             finally:
-                with lock:
+                with header_idle:
+                    header_idle.wait_for(lambda: not header_busy)
                     try:
                         if run and not run.closed:
                             run.finish("SERVICE_STOPPED")
