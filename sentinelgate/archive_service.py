@@ -20,7 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 def publication_status(saved, accounting, invalid=False, receipt=None):
     revision = accounting.get("revision")
     source = saved.get("source_revision", (saved.get("progress_accounting") or {}).get("revision"))
-    stale = invalid or bool(revision and source != revision)
+    stale = invalid or bool(revision and source != accounting.get("archived_source_revision", revision))
     status = ("UNAVAILABLE" if invalid else "STALE" if stale else
               "PUBLISHED" if saved else "UNPUBLISHED")
     error = None
@@ -311,7 +311,7 @@ def supervisor_archive_reports(root, current_dir, running, state, recovery_error
             current_snapshot = saved.get("progress_accounting")
             if (saved.get("report_revision_id") and isinstance(current_snapshot, dict)
                     and type(current_snapshot.get("persisted_observations")) is int
-                    and current_snapshot.get("revision") == accounting.get("revision")
+                    and current_snapshot.get("revision") == accounting.get("archived_source_revision", accounting.get("revision"))
                     and saved.get("lifecycle") in {"BUDGET_EXHAUSTED", "FAILED", "STOPPED",
                                                    "INTERRUPTED", "COMPLETED"}):
                 observation_count = accounting["persisted_observations"]
@@ -339,6 +339,7 @@ def supervisor_archive_reports(root, current_dir, running, state, recovery_error
         publication = publication_status(saved, accounting, invalid, receipt)
         reports.append({
             "run_id": run_id,
+            "current_stage": review.get("current_stage"),
             "review_state": review.get("review_state", saved.get("review_state", "UNKNOWN")),
             "archive_integrity": ("LEGACY_VERIFIED" if integrity["state"] == "VERIFIED"
                                   and integrity.get("coverage") == "LEGACY_TOP_LEVEL_JSON"

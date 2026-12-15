@@ -29,7 +29,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 from sentinelgate.branding import LOGO_SVG
-from contracts.schemas import TargetProfile
+from contracts.schemas import AssessmentStage, TargetProfile
+from sentinelgate.governance import ReviewProjection
 from reasoning.llm_adapter import (
     ContextBudget, ILLMProvider, build_configured_provider, provider_compatibility_metadata,
 )
@@ -1314,6 +1315,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if supervisor_repository is not None:
                 runtime.update(supervisor_repository.review_projection())
                 runtime["session_id"] = supervisor_repository.session_id
+            else:
+                runtime.update(ReviewProjection().project([]))
             if supervisor.state == "PAUSED":
                 runtime["suspension"] = next((row for row in reversed(supervisor.snapshot()["history"])
                                               if row["event"] == "PAUSE"), None)
@@ -1331,7 +1334,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     awaiting_approval=supervisor_state == "AWAITING_APPROVAL",
                     paused=supervisor_state == "PAUSED",
                 )
-                if (
+                if runtime["current_stage"] != AssessmentStage.SIGNED_OFF_AND_ARCHIVED and (
                     supervisor_archive_metadata.get("turn_count") != runtime["turn_count"]
                     or supervisor_archive_metadata.get("observation_count")
                     != runtime["observation_count"]
@@ -1368,6 +1371,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 == "AWAITING_APPROVAL",
                 paused=supervisor.snapshot()["state"] == "PAUSED",
             )
+            saved = {}
             if runtime["report_available"]:
                 try:
                     saved = load_assessment_report_snapshot(
@@ -1376,7 +1380,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     if saved.get("report_revision_id"):
                         source = saved.get("source_revision", saved["progress_accounting"]["revision"])
                         runtime["published_revision"] = source
-                        runtime["report_stale"] |= source != accounting.get("revision")
+                        runtime["report_stale"] |= source != accounting.get("archived_source_revision", accounting.get("revision"))
                         if not runtime["report_stale"]:
                             runtime["publication_status"] = "PUBLISHED"
                             for field in ("assessment_completeness", "termination_reason",
@@ -1393,6 +1397,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     runtime["audit_report_dir"] = str(audit_report_dir(supervisor_run_dir))
                 except (OSError, ValueError):
                     _LOGGER.warning("Unsafe or inaccessible supervisor report mirror")
+            runtime["stage_readiness"]["can_archive"] = (
+                runtime["stage_readiness"]["can_archive"]
+                and runtime["publication_status"] == "PUBLISHED"
+                and saved.get("session_id") == runtime["session_id"]
+                and saved.get("review_state") == "SIGNED_OFF"
+                and saved.get("review_digest") == runtime["review_digest"]
+            )
             activity = []
             for turn in runtime["turns"]:
                 outcome = turn.get("outcome") or {}
@@ -1417,6 +1428,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         verified_evidence_ids.update(finding["evidence_ids"])
             return {
                 "provider_compatibility": provider_compatibility_metadata(),
+                **{key: runtime[key] for key in ("current_stage", "allowed_action_types",
+                                                  "stage_history", "stage_readiness")},
                 "runner": runtime,
                 "runner_status": runtime["status"],
                 "turn_count": runtime["turn_count"],
@@ -2570,6 +2583,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         result.update(supervisor_snapshot_extra())
         return JSONResponse(repository.redact(result), headers={"Cache-Control": "no-store"})
 
+    def require_mutable_session():
+        if supervisor_repository and supervisor_repository.is_archived():
+            raise HTTPException(409, detail={"code": "SESSION_ARCHIVED"})
+
     @app.post("/api/v1/supervisor/operator-focus")
     def update_supervisor_operator_focus(request: Request, body: object = Body(...)):
         guard_change(request)
@@ -2581,6 +2598,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         ):
             raise HTTPException(400, detail={"code": "INVALID_OPERATOR_FOCUS"})
         with supervisor_lock:
+            require_mutable_session()
             runner = supervisor_runner
             if runner is None:
                 raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
@@ -2620,6 +2638,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         ):
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_CONTINUE"})
         with supervisor_lock:
+            require_mutable_session()
             runner = supervisor_runner
             continuation_id = body.get("continuation_id")
             if (
@@ -2700,6 +2719,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         export_review()
 
     def require_review_revision(body):
+        require_mutable_session()
         if (type(body) is not dict or type(body.get("revision")) is not int
                 or not supervisor_repository or not supervisor_thread or supervisor_thread.is_alive()
                 or not supervisor_profile or not supervisor_profile.authorized):
@@ -2711,6 +2731,27 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if not any(row["event"] == "AUTHORIZATION_CONFIRMED"
                    and row["data"].get("target_id") == supervisor_profile.target_id for row in events):
             raise HTTPException(403, detail={"code": "AUTHORIZATION_REQUIRED"})
+
+    @app.post("/api/v1/supervisor/stage")
+    def archive_review(request: Request, body: object = Body(...)):
+        guard_change(request)
+        with supervisor_lock:
+            require_review_revision(body)
+            if (set(body) != {"session_id", "revision", "stage", "confirm"}
+                    or body["stage"] != AssessmentStage.SIGNED_OFF_AND_ARCHIVED
+                    or body["confirm"] is not True):
+                raise HTTPException(400, detail={"code": "INVALID_STAGE_TRANSITION"})
+            runtime = supervisor_snapshot_extra()["runner"]
+            if not runtime["stage_readiness"]["can_archive"]:
+                raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
+            supervisor.record_event(
+                "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
+                from_stage=runtime["current_stage"], to_stage=body["stage"],
+                source_revision=body["revision"], content_revision=runtime["content_revision"],
+                review_digest=runtime["review_digest"], report_revision_id=runtime["report_revision_id"],
+                reviewer_id="authenticated-supervisor-operator",
+            )
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/report/regenerate")
     def regenerate_report(request: Request, body: object = Body(...)):
@@ -2801,6 +2842,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 or not re.fullmatch(r"/(?!/)[^?#\s]{0,511}", body["asset_identity"]["route"])):
             raise HTTPException(400, detail={"code": "INVALID_CONTROL_REVIEW"})
         with supervisor_lock:
+            require_mutable_session()
             repo = supervisor_repository
             profile = supervisor_profile
             if (not repo or not profile or not profile.authorized or not supervisor_thread
@@ -2885,6 +2927,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         from reporting.assessment_report import map_verified_finding
 
         with supervisor_lock:
+            require_mutable_session()
             repository = supervisor_repository
             profile = supervisor_profile
             auth_vault = supervisor_auth_vault
@@ -3019,6 +3062,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     if any(is_report_link(child) for child in folder.rglob("*")):
                         raise ValueError("Unsafe archive entry")
                     folders.append(folder)
+                if (run_dir / "evidence" / "session-events.jsonl").is_file():
+                    from evidence_store.repository import EvidenceRepository
+                    stored = EvidenceRepository(storage_dir=str(run_dir / "evidence"), rebuild_projection=False)
+                    stored.load_session_events()
+                    if stored.is_archived():
+                        raise HTTPException(409, detail={"code": "SESSION_ARCHIVED"})
                 if not folders:
                     raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
                 for folder in folders:

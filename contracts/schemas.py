@@ -20,6 +20,15 @@ from urllib.parse import urlsplit
 SCHEMA_VERSION = 3
 
 
+class AssessmentStage(str, Enum):
+    PLANNING = "PLANNING"
+    DISCOVERY_BASELINE = "DISCOVERY_BASELINE"
+    SURFACE_INVENTORY = "SURFACE_INVENTORY"
+    CONTROL_VERIFICATION = "CONTROL_VERIFICATION"
+    REVIEW_AND_REPORTING = "REVIEW_AND_REPORTING"
+    SIGNED_OFF_AND_ARCHIVED = "SIGNED_OFF_AND_ARCHIVED"
+
+
 class ActionType(str, Enum):
     # RECON is the evidence-gathering step; EXPLOIT is only considered after there is something to cite.
     RECON = "RECON"

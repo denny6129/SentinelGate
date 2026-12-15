@@ -342,6 +342,12 @@ class SupervisedAssessmentRunner:
     def run(self) -> Dict[str, Any]:
         from reasoning.llm_adapter import ProviderFailure
 
+        stage = self.evidence_repository.review_projection()["current_stage"]
+        if stage in {"REVIEW_AND_REPORTING", "SIGNED_OFF_AND_ARCHIVED"}:
+            raise ValueError("Session is closed for execution")
+        if stage == "PLANNING" and any(
+                row["event"] == "SESSION_CREATED" for row in self.evidence_repository.load_session_events()):
+            raise ValueError("Planning prohibits execution")
         self.provider_diagnostic = None
         self._report_attribution = None
         try:

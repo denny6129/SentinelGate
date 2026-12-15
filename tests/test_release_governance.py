@@ -322,6 +322,11 @@ def test_translation_keys_match():
     english, italian = translations.split("  en:{")[1].split("  it:{")
     keys = r"(?:^|,|\n)\s*(\w+):"
     assert set(re.findall(keys, english)) == set(re.findall(keys, italian))
+    from contracts.schemas import AssessmentStage
+    assert {stage.value for stage in AssessmentStage} | {
+        "stageLabel", "stageHistory", "stageRevision", "archiveReview", "confirmArchive"
+    } <= set(re.findall(keys, english))
+    assert "$('stage-status').focus()" in html
 
 
 def test_failed_publication_is_separate_from_saved_review(tmp_path, monkeypatch):
@@ -466,3 +471,54 @@ def test_http_attempts_and_preflight_refusal(monkeypatch):
         assert len(calls) == 2
     finally:
         client.client.close()
+
+
+def test_archive_replays_from_journal_and_blocks_changes(tmp_path):
+    from evidence_store.repository import EvidenceRepository
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    session = SupervisorSession(evidence_repository=repo)
+    session.record_event("SESSION_CREATED")
+    assert session.snapshot()["current_stage"] == "PLANNING"
+    session.record_event("AUTHORIZATION_CONFIRMED", target_id="sample")
+    session.record_event("EXECUTION_OUTCOME", lifecycle="STOPPED")
+    assert not session.snapshot()["stage_readiness"]["can_archive"]
+    session.record_event("REVIEW_COMPLETED", reviewer_id="authenticated-supervisor-operator")
+    state = repo.review_projection()
+    assert state["current_stage"] == "REVIEW_AND_REPORTING"
+    transition = dict(event="STAGE_TRANSITIONED", from_stage=state["current_stage"],
+                      to_stage="SIGNED_OFF_AND_ARCHIVED", target_id="sample", source_revision=4,
+                      reviewer_id="authenticated-supervisor-operator", review_digest=state["review_digest"],
+                      content_revision=state["content_revision"], report_revision_id="sample")
+    for invalid in (dict(reviewer_id=""), dict(source_revision=3), dict(review_digest="stale"),
+                    dict(target_id="different"), dict(to_stage="PLANNING")):
+        with pytest.raises(ValueError):
+            repo.append_session_event({**transition, **invalid})
+    repo.append_session_event(transition)
+    journal = (tmp_path / "session-events.jsonl").read_bytes()
+    restored = EvidenceRepository(storage_dir=str(tmp_path))
+    assert restored.review_projection() == repo.review_projection()
+    archived = restored.review_projection()
+    assert archived["current_stage"] == transition["to_stage"]
+    assert archived["review_state"] == "SIGNED_OFF"
+    assert archived["allowed_action_types"] == []
+    assert [entry["revision"] for entry in archived["stage_history"]] == [2, 3, 5]
+    for event in ("REVIEW_REOPENED", "SESSION_CONTINUED", "SESSION_ACTIVITY"):
+        with pytest.raises(ValueError, match="read-only"):
+            restored.append_session_event({"event": event})
+    assert journal == (tmp_path / "session-events.jsonl").read_bytes()
+
+
+def test_runner_rejects_offline_sessions_before_start(tmp_path):
+    from types import SimpleNamespace
+    from evidence_store.repository import EvidenceRepository
+    from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
+
+    repo = EvidenceRepository(storage_dir=str(tmp_path))
+    subject = SimpleNamespace(evidence_repository=repo)
+    repo.append_session_event({"event": "SESSION_CREATED"})
+    with pytest.raises(ValueError, match="Planning prohibits execution"):
+        SupervisedAssessmentRunner.run(subject)
+    repo.append_session_event({"event": "EXECUTION_OUTCOME", "lifecycle": "FAILED"})
+    with pytest.raises(ValueError, match="closed for execution"):
+        SupervisedAssessmentRunner.run(subject)
+    assert len(repo.load_session_events()) == 2

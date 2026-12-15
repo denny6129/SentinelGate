@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from contracts.schemas import (
     ActionProposal,
     ActionType,
+    AssessmentStage,
     GateDecision,
     EvidenceRecord,
     FilterStepTrace,
@@ -84,6 +85,7 @@ class ValidationEnvelope:
     halted: bool = False
     failed_stage: Optional[str] = None
     failure_reason: str = ""
+    active_stage: AssessmentStage = AssessmentStage.CONTROL_VERIFICATION
 
     # Keeping successful steps is useful when someone needs to explain why a probe was permitted, not only why others failed.
     def record_pass(self, filter_name: str, detail: str, duration_ms: float) -> FilterStepTrace:
@@ -188,6 +190,8 @@ class SyntacticSanityFilter(GateFilterHandler):
         self.config = config or GatePolicyConfig()
 
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
+        if envelope.active_stage != AssessmentStage.CONTROL_VERIFICATION:
+            return False, "STAGE_EXECUTION_PROHIBITED"
         prop = envelope.proposal
         method = prop.http_method.upper().strip()
 
@@ -601,7 +605,8 @@ class VerificationGatePipeline:
             self._observers.append(observer)
 
     def evaluate_proposal(
-        self, proposal: ActionProposal, store_records: List[EvidenceRecord]
+        self, proposal: ActionProposal, store_records: List[EvidenceRecord], *,
+        active_stage: AssessmentStage = AssessmentStage.CONTROL_VERIFICATION,
     ) -> GateVerdict:
         # Only approved proposals are added to the session fingerprint cache.
         # Defensive boundary for callers outside the LLM adapter, such as direct API submissions.
@@ -615,6 +620,7 @@ class VerificationGatePipeline:
             proposal=proposal,
             store_records=store_records,
             active_target_id=self.config.target_id,
+            active_stage=active_stage,
             executed_fingerprints=self._executed_fingerprints,
         )
         verdict = self._head_filter.handle(envelope, self._observers)

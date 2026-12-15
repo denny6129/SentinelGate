@@ -1,6 +1,8 @@
 """Read-only governance projections over durable session facts."""
 
 import json
+from copy import deepcopy
+from contracts.schemas import AssessmentStage, ActionType
 from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -69,6 +71,9 @@ def engagement(events):
             data = event["data"]
             if name == "REVIEW_COMPLETED" and event["event"] in {"REVIEW_REOPENED", "SESSION_CONTINUED"}:
                 matched = None
+            if (phase == "archival" and event["event"] == "STAGE_TRANSITIONED"
+                    and data.get("to_stage") == AssessmentStage.SIGNED_OFF_AND_ARCHIVED):
+                matched = event
             if event["event"] != name:
                 continue
             if phase == "inventory_review" and data["inventory"]["context_status"] not in {"evaluated", "excluded"}:
@@ -99,11 +104,66 @@ class ReviewProjection:
         self.digest = sha256(("review-v1:" + REVISION).encode())
         self.revision = self.position = 0
         self.signed = None
+        self.stage = AssessmentStage.PLANNING
+        self.history = []
+        self.authorized_target = None
+        self.archive_revision = None
+
+    def can_archive(self):
+        return bool(self.stage == AssessmentStage.REVIEW_AND_REPORTING
+                    and self.authorized_target and self.signed
+                    and self.signed.get("reviewer_id") == "authenticated-supervisor-operator"
+                    and self.signed.get("content_revision") == self.revision
+                    and self.signed.get("review_digest") == self.digest.hexdigest())
+
+    def accepts_archive(self, row):
+        data = row["data"]
+        return (self.can_archive() and data.get("from_stage") == self.stage
+                and data.get("to_stage") == AssessmentStage.SIGNED_OFF_AND_ARCHIVED
+                and data.get("source_revision") == row["revision"] - 1
+                and data.get("target_id") == self.authorized_target
+                and data.get("reviewer_id") == self.signed["reviewer_id"]
+                and data.get("review_digest") == self.signed["review_digest"]
+                and data.get("content_revision") == self.revision
+                and isinstance(data.get("report_revision_id"), str)
+                and bool(data["report_revision_id"].strip()))
+
+    def _observe_stage(self, row):
+        name, data = row["event"], row["data"]
+        if self.stage == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
+            # Unexpected content after closure must never reopen the session.
+            self.signed = None
+            return
+        if name == "AUTHORIZATION_CONFIRMED":
+            self.authorized_target = data.get("target_id")
+        if name in {"AUTHORIZATION_CONFIRMED", "SESSION_CONTINUED"}:
+            stage = AssessmentStage.CONTROL_VERIFICATION
+        elif name == "EXECUTION_OUTCOME" and not data.get("action_id") and data.get(
+                "lifecycle") in {"STOPPED", "FAILED", "INTERRUPTED", "COMPLETED", "BUDGET_EXHAUSTED"}:
+            stage = AssessmentStage.REVIEW_AND_REPORTING
+        elif name == "STAGE_TRANSITIONED":
+            stage = AssessmentStage.SIGNED_OFF_AND_ARCHIVED
+            if not self.accepts_archive(row):
+                self.signed = None
+            else:
+                self.archive_revision = data["source_revision"]
+        else:
+            return
+        if stage != self.stage:
+            self.history.append(dict(from_stage=self.stage.value, to_stage=stage.value,
+                                     revision=row["revision"], event_id=row["event_id"],
+                                     timestamp=row["timestamp"], event=name,
+                                     reviewer_id=data.get("reviewer_id")))
+            self.stage = stage
 
     def project(self, events):
         for index in range(self.position, len(events)):
             row = events[index]
             name = row["event"]
+            self._observe_stage(row)
+            if self.stage == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
+                self.position += 1
+                continue
             if name == "REVIEW_COMPLETED":
                 self.signed = row["data"]
             elif name == "REVIEW_REOPENED":
@@ -117,5 +177,10 @@ class ReviewProjection:
             self.position += 1
         fields = {"review_digest": self.digest.hexdigest(), "content_revision": self.revision}
         valid = self.signed and all(self.signed.get(k) == v for k, v in fields.items())
-        return {**fields, "review_state": "SIGNED_OFF" if valid else "OPEN",
+        active = self.stage == AssessmentStage.CONTROL_VERIFICATION
+        return {**fields, "current_stage": self.stage.value,
+                "stage_history": deepcopy(self.history),
+                "stage_readiness": {"can_archive": self.can_archive()},
+                "allowed_action_types": [item.value for item in ActionType] if active else [],
+                "review_state": "SIGNED_OFF" if valid else "OPEN",
                 "reviewed_revision": self.revision if valid else None}

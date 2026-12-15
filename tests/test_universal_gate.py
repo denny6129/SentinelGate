@@ -2694,6 +2694,21 @@ class TestBrowserSupervisorIntegration:
                 assert closed["assessment_completeness"] == "INCOMPLETE"
                 assert closed["termination_reason"] == "BUDGET_EXHAUSTED"
                 assert closed["coverage_counts"] == doc["coverage_counts"]
+                current = client.get("/api/v1/supervisor").json()
+                assert current["current_stage"] == "REVIEW_AND_REPORTING"
+                assert current["stage_readiness"]["can_archive"]
+                archive = dict(session_id=doc["session_id"], revision=current["runner"]["journal_revision"],
+                               stage="SIGNED_OFF_AND_ARCHIVED", confirm=True)
+                assert client.post(base + "stage", json=dict(archive, confirm=False)).status_code == 400
+                assert client.post(base + "stage", json=dict(archive, revision=0)).status_code == 409
+                assert client.post(base + "stage", json=archive, headers={"Origin": "https://other.invalid"}).status_code == 403
+                assert client.post(base + "stage", json=archive).status_code == 200
+                archived = client.get("/api/v1/supervisor").json()
+                assert archived["current_stage"] == archive["stage"]
+                assert archived["review_state"] == "SIGNED_OFF"
+                assert archived["runner"]["publication_status"] == "PUBLISHED"
+                assert client.post(base + "review/reopen", json=body).status_code == 409
+                assert client.post(base + "continue", json={}).status_code == 409
             if decision == "approve":
                 initial = report_json.json()
                 assert initial["progress_accounting"] == final_snapshot["runner"]["accounting"]

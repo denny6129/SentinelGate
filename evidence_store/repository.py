@@ -15,6 +15,7 @@ from html.parser import HTMLParser
 from uuid import uuid4
 
 from contracts.schemas import (
+    AssessmentStage,
     EvidenceRecord,
     FindingTag,
     DEFAULT_TARGET_ID,
@@ -441,7 +442,7 @@ class EvidenceRepository:
             self._integrity_issues.append("DUPLICATE_EVIDENCE_ID")
         self._records.update(candidates)
         self._counter = max(self._counter, len(self._records))
-        if self._rebuild_projection and self._ledger_events and not self._sealed():
+        if self._rebuild_projection and self._ledger_events and not self._sealed() and not self.is_archived():
             projection = os.path.join(self.storage_dir, "session-state.json")
             if os.path.islink(projection):
                 raise OSError("Unsafe session projection")
@@ -1751,6 +1752,10 @@ class EvidenceRepository:
         with self._ledger_lock:
             return self._ledger_session_id
 
+    def is_archived(self):
+        with self._ledger_lock:
+            return self.review_projection()["current_stage"] == AssessmentStage.SIGNED_OFF_AND_ARCHIVED
+
     def _sealed(self):
         directory = self._ledger_directory or self.storage_dir
         paths = [directory]
@@ -1767,7 +1772,7 @@ class EvidenceRepository:
                 self._review = ReviewProjection()
             result = self._review.project(self._ledger_events)
             if self._integrity_issues:
-                result.update(review_state="OPEN", reviewed_revision=None)
+                result.update(review_state="OPEN", reviewed_revision=None, stage_readiness={"can_archive": False})
             return result
 
     def _write_session_state(self) -> None:
@@ -1838,7 +1843,7 @@ class EvidenceRepository:
             directory = self._ensure_session_dir(create=True)
             if directory != self._ledger_directory:
                 self._load_session_ledger(directory)
-            if self._sealed():
+            if self._sealed() or self.is_archived():
                 raise ValueError("Sealed session is read-only")
             if event.get("event") == "REVIEW_COMPLETED":
                 projection = self.review_projection()
@@ -1846,6 +1851,9 @@ class EvidenceRepository:
                              content_revision=projection["content_revision"])
             record = self._new_event(event)
             data = record["data"]
+            if record["event"] == "STAGE_TRANSITIONED" and (
+                    _preceding or self._integrity_issues or not self._review.accepts_archive(record)):
+                raise ValueError("Invalid archive transition")
             log_path = os.path.join(directory, "session-events.jsonl")
             if os.path.islink(log_path):
                 raise OSError("Unsafe session event log")
@@ -1911,8 +1919,11 @@ class EvidenceRepository:
             if target_id is not None:
                 events = [event for event in events
                           if event["data"].get("target_id") in (None, target_id)]
-            return {"revision": self._ledger_revision,
-                    **self._session_accounting(events, target_id)}
+            result = {"revision": self._ledger_revision, **self._session_accounting(events, target_id)}
+            if (self.is_archived() and self._review.archive_revision == self._ledger_revision - 1
+                    and self.review_projection()["review_state"] == "SIGNED_OFF"):
+                result["archived_source_revision"] = self._review.archive_revision
+            return result
 
     def load_supervisor_events(self) -> List[Dict[str, Any]]:
         events = [

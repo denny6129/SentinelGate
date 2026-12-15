@@ -57,6 +57,24 @@ does not invalidate the digest. A new reviewable event invalidates sign-off even
 interrupted. Old unsigned review markers cannot establish a current digest. Historical snapshots
 retain the recorded state. Partial coverage remains incomplete after sign-off.
 
+## Closing a signed review
+
+The workspace projects the current stage and stage history from the journal. Existing sessions
+use their authorization, continuation and terminal outcome records. A terminal outcome opens
+review and reporting. It never signs the review. Discovery and inventory are reserved stage names
+and have no execution transitions.
+
+After sign-off, check the published revision and any incomplete coverage. Select **Archive signed
+review** only when further review, continuation and deletion are no longer needed. Cancel is the
+default. The authenticated workspace checks the request origin, session ID, current revision and
+explicit confirmation. It requires a published report matching the signed review digest.
+
+The final `STAGE_TRANSITIONED` entry records the operator, report identity and signed source
+revision. The journal advances by one entry while the published report keeps its original revision.
+The workspace blocks further journal changes and deletion. This application-level lock does not
+protect against direct filesystem changes. Use the separate integrity procedure below when a
+cryptographic seal is required.
+
 ## Publication
 
 REPORT_GENERATION_REQUESTED and REPORT_GENERATED record the request and snapshot boundary in the

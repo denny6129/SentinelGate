@@ -9151,3 +9151,11 @@ def test_offline_provider_compatibility_metadata(monkeypatch):
     }
     metadata["context_profiles"].clear()
     assert len(adapters.provider_compatibility_metadata()["context_profiles"]) == 2
+
+
+@pytest.mark.parametrize("stage", ["PLANNING", "REVIEW_AND_REPORTING", "SIGNED_OFF_AND_ARCHIVED", "UNKNOWN"])
+def test_offline_stage_denies_proposals(profile, stage):
+    gate = VerificationGatePipeline(config=GatePolicyConfig.from_profile(profile))
+    verdict = gate.evaluate_proposal(make_proposal(), [], active_stage=stage)
+    assert not verdict.approved
+    assert "STAGE_EXECUTION_PROHIBITED" in verdict.reason

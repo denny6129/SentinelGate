@@ -425,6 +425,7 @@
         </details>
     </section>
     <section id="governance" class="workflow-block" aria-labelledby="governance-heading">
+      <p><strong data-i18n="stageLabel">Current stage</strong> <span data-i18n="PLANNING">Planning</span></p>
         <p class="step" data-i18n="step3">Step 3 · Governance &amp; Session Config</p>
         <div class="heading-row"><h2 id="governance-heading" data-i18n="governanceHeading">Set the review safety policy</h2>
           <span id="mode-status" class="pill">Safety Mode · Double-Check Every Step</span>
@@ -488,6 +489,14 @@
           <span class="help-wrap"><button class="help-button" type="button" data-help="stopHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="stopHelp"></span></span>
         </span>
       </div>
+      <p role="status" aria-atomic="true" id="stage-status" tabindex="-1">
+        <strong data-i18n="stageLabel">Current stage</strong> <span id="current-stage"></span>
+      </p>
+      <details id="stage-log" hidden>
+        <summary data-i18n="stageHistory">Stage history</summary>
+        <ol id="stage-entries"></ol>
+      </details>
+      <button type="button" class="secondary" id="archive-review" data-i18n="archiveReview" hidden>Archive signed review</button>
       <p id="publication-state" role="status" aria-atomic="true"></p>
       <button id="republish" data-i18n="republish" class="secondary" hidden>Regenerate report</button>
       <p id="run-state" class="status" role="status"></p>
@@ -770,6 +779,11 @@ for(const name of VULN_CLASSES){
 }
 const I18N={
   en:{
+    stageHistory:'Stage history',stageRevision:'Revision',stageLabel:'Current stage',PLANNING:'Planning',DISCOVERY_BASELINE:'Baseline observation',
+    SURFACE_INVENTORY:'Surface inventory',CONTROL_VERIFICATION:'Control verification',
+    REVIEW_AND_REPORTING:'Review and reporting',SIGNED_OFF_AND_ARCHIVED:'Signed off and archived',
+    archiveReview:'Archive signed review',
+    confirmArchive:'Permanently archive this signed review? You will no longer be able to edit, continue or delete the session.',
     themeLight:'Light theme',themeDark:'Dark theme',    languageHelp:'Switch the dashboard language between English and Italian. Your choice is saved on this device.',
     changeLanguage:'Change language',sessionStatus:'Session status',providerType:'AI provider type',
     themeHelp:'Switch between a bright and a dim color scheme. Your choice is saved on this device.',logout:'Lock / Log Out',logoutHelp:'Lock the dashboard now. This clears credentials from the page and returns to sign-in.',
@@ -982,6 +996,11 @@ const I18N={
     keepReadOnlyNote:'Keep it read-only',browserError:'The request could not be completed.'
   },
   it:{
+    stageHistory:'Cronologia delle fasi',stageRevision:'Revisione',stageLabel:'Fase attuale',PLANNING:'Pianificazione',DISCOVERY_BASELINE:'Osservazione iniziale',
+    SURFACE_INVENTORY:'Inventario della superficie',CONTROL_VERIFICATION:'Verifica dei controlli',
+    REVIEW_AND_REPORTING:'Revisione e rapporto',SIGNED_OFF_AND_ARCHIVED:'Revisione approvata e archiviata',
+    archiveReview:'Archivia la revisione approvata',
+    confirmArchive:'Archiviare definitivamente la revisione approvata? Non potrai più modificare, continuare o eliminare la sessione.',
     themeLight:'Tema chiaro',themeDark:'Tema scuro',languageHelp:'Cambia la lingua della dashboard tra inglese e italiano. La scelta viene salvata su questo dispositivo.',
     themeHelp:'Passa tra una combinazione di colori chiara e una scura. La scelta viene salvata su questo dispositivo.',logout:'Blocca / Esci',
     changeLanguage:'Cambia lingua',sessionStatus:'Stato della sessione',providerType:'Tipo di provider AI',
@@ -1592,7 +1611,7 @@ function confirmReview(message){
   });
 }
 function canReview(){
-  return !!reviewDocument?.session_id&&runState?.report_available&&!runState.report_stale&&reviewRun?.run_id===runState.run_id&&
+  return runState?.current_stage!=='SIGNED_OFF_AND_ARCHIVED'&&!!reviewDocument?.session_id&&runState?.report_available&&!runState.report_stale&&reviewRun?.run_id===runState.run_id&&
     reviewDocument.report_revision_id===runState.report_revision_id;
 }
 function reviewStatus(message,error=false){
@@ -1953,7 +1972,7 @@ function renderHistoricalReports(){
     remove.setAttribute('aria-label',t('deleteReport')+' '+report.run_id);
     remove.disabled=report.run_id===runState?.run_id&&['starting','running'].includes(runState.status);
     remove.onclick=()=>deleteHistoricalReport(report);
-    actions.append(remove);
+    if(report.current_stage!=='SIGNED_OFF_AND_ARCHIVED')actions.append(remove);
     item.append(actions);
     list.append(item);
   }
@@ -2141,7 +2160,23 @@ function renderQueue(){
     }
   }
   const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
-  const canContinue=terminal&&
+  const stage=runState?.current_stage||'PLANNING';
+  if($('current-stage').textContent!==t(stage))$('current-stage').textContent=t(stage);
+  const stageRows=runState?.stage_history||[];
+  const entries=$('stage-entries');
+  const historyKey=[language,runState?.session_id,stageRows.at(-1)?.event_id].join('/');
+  if(entries.dataset.key!==historyKey){
+    entries.dataset.key=historyKey;
+    $('stage-log').hidden=!stageRows.length;
+    entries.replaceChildren(...stageRows.map(row=>{
+      const item=document.createElement('li');
+      item.textContent=t('stageRevision')+' '+row.revision+' - '+t(row.from_stage)+' → '+t(row.to_stage);
+      return item;
+    }));
+  }
+  $('archive-review').hidden=!runState?.stage_readiness?.can_archive;
+  $('archive-review').disabled=busy;
+  const canContinue=terminal&&stage!=='SIGNED_OFF_AND_ARCHIVED'&&
     ['max_turns','provider_complete','completed'].includes(runState?.status)&&
     Number.isSafeInteger(runState?.max_turns)&&runState.max_turns<=248;
   const focusControls=$('operator-focus-controls');
@@ -2268,7 +2303,7 @@ async function refresh(){
   return promise;
 }
 function renderPublication(runner){
-  $('republish').hidden=!runner?.report_stale||!runner?.session_id;
+  $('republish').hidden=runner?.current_stage==='SIGNED_OFF_AND_ARCHIVED'||!runner?.report_stale||!runner?.session_id;
   const publication=$('publication-state');
   publication.dataset.tone=runner?.report_stale?'warning':'info';
   publication.textContent=runner?.report_stale?t('staleReport'):
@@ -2299,7 +2334,7 @@ async function refreshSnapshot(epoch){
   $('start').disabled=busy||(started&&!returningToSetup);
   updateProgress(started&&!returningToSetup?(terminal?5:4):1);
   renderQueue();
-  const revision=[runState?.run_id,runState?.report_revision_id,runState?.publication_status,terminal].join('/');
+  const revision=[runState?.run_id,runState?.report_revision_id,runState?.publication_status,runState?.current_stage,terminal].join('/');
   if(historicalReports===null||catalogRevision!==revision){
     await loadHistoricalReports(epoch);
     if(epoch!==refreshEpoch||credential!==token)return;
@@ -2319,6 +2354,20 @@ async function refreshSnapshot(epoch){
     }
   }
 }
+$('archive-review').onclick=async()=>{
+  if(busy||!runState?.stage_readiness?.can_archive)return;
+  const request={session_id:runState.session_id,revision:runState.journal_revision,
+    stage:'SIGNED_OFF_AND_ARCHIVED',confirm:true};
+  if(!await confirmReview(t('confirmArchive')))return;
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/stage',request);
+    await refresh();
+    $('stage-status').focus();
+  }catch(error){
+    setStatus(friendlyError(error),'error');
+  }finally{setBusy(false);renderQueue();}
+};
 $('republish').onclick=async()=>{
   if(busy||!runState?.report_stale)return;
   setBusy(true);
