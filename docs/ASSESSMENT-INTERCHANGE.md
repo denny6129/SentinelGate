@@ -79,3 +79,88 @@ Use the full regression suite and the installed workbench. Validate genuine prov
 ### Include passive checks in the unified report
 
 Use Tools and evidence → Verify supplied observations to import a captures document and optionally the original model response strings as a JSON array. The run-scoped /passive-review route checks the current profile against the pinned context and recomputes passive outcomes from the supplied data. Reports persist the redacted evidence digest, checks and claim comparisons. This verifies consistency with the supplied capture. Authenticity of the capture and actual vulnerability impact remain separate questions.
+
+## Supervised review architecture
+
+Start the local dashboard with `python main.py`. Use the authenticated
+workspace for supervised sessions. The connected mounting path checks the
+operator token and loopback host. Review writes also require the exact browser
+origin. The standalone `create_app(supervisor=..., guard=...)` serves the
+supervisor queue. Without a guard it permits in-memory simulations only and
+denies access to a session with persistence or decision callbacks. The
+decision-only workbench has separate routes and report formats.
+
+```text
+Authenticated operator  ->  Supervisor  ->  durable session journal
+                                  |                  |
+                         approval + gate      review projections
+                                  |                  |
+                            observation       JSON + HTML revisions
+                                                     |
+                                              SARIF on demand
+```
+
+Planning, authorization, inventory review, applicability, evidence evaluation,
+operator review, reporting, sign-off and archival are milestone projections
+over the journal. RECORDED means a matching event exists. An outstanding
+milestone is visible even if a later milestone has been recorded. A report
+event records a revision request and cannot prove publication succeeded.
+There is no automatic archival attestation. The design draws on planning
+and reporting concepts from NIST SP 800-115 (2008), the OWASP WSTG v4.2
+ledger and PTES v1 pre-engagement and reporting concepts. This is a local
+interpretation without certification.
+
+### Review and export
+
+For the current ended session, the inventory endpoint previews an operator's
+redacted routes, role, inventory status, justification and source ID.
+Resubmit the same manifest, session ID,
+revision and preview digest to register it. The journal stores each registration.
+Registration has no effect on authorized scope. Historical snapshots expose
+inventory provenance, lengths and digest. Application roles and operator
+identities are separate. The single-operator workspace uses the shared reviewer
+label `authenticated-supervisor-operator`. A review refers to one route and
+role. Multiple findings may cite the same evidence for different classifications.
+A repeated classification and identical evidence set is a duplicate.
+
+Revision comparisons include observation metadata, reviewer decisions,
+integrity summaries, accounting differences and changed controls. A changed
+record under the same evidence ID requires investigation. It cannot verify
+a finding. Remediation updates retain the finding ID, operator, reason,
+timestamp and journal revision. Marking remediation resolved leaves the
+original verified observation in the historical record. WITHDRAWN removes a
+finding from current results while retaining the original decision and its
+evidence in finding history. A review supported solely by withdrawn decisions
+projects as REVIEW_REQUIRED. Earlier report files stay unchanged.
+
+Use `format=sarif` on a supervised report URL for a location-free SARIF 2.1.0
+projection. The rule ID is the WSTG identifier. The result GUID derives from
+the finding ID. INFO and LOW map to note, MEDIUM to warning, HIGH and CRITICAL
+to error. JSON and HTML retain review limitations and coverage. The offline
+tests check projection behavior without the official SARIF JSON schema.
+
+### Publication and recovery
+
+Keep one writer per session. Current and historical JSON and HTML are written
+in both the run directory and the audit mirror. Replacement uses temporary
+files and local hard links. An ordinary write failure rolls back the report
+files. The authoritative journal can be ahead of the published snapshot.
+The mirror includes metadata and diagnostics and is not a journal backup.
+
+A surviving `.sentinelgate-publication-pending` file blocks primary report
+loading. Stop the writer, preserve both directories and the journal, and
+inspect the revision named by the marker. Compare prior JSON and HTML pairs,
+the journal revision and any matching `.bak` files in a separate recovery
+copy. Restore a known good complete backup before returning to service.
+There is no automatic repair after process loss or cross-volume commit
+guarantee. Never reseal an unexplained mismatch.
+
+Seal a finalized, quiescent run explicitly with
+`reporting.integrity_manifest.seal_audit_directory`. Keep the HMAC key
+outside the archive. Version 2 covers JSON, JSONL, HTML and SARIF files
+recursively. Version 1 verification retains top-level JSON coverage and is
+labeled LEGACY_TOP_LEVEL_JSON. Without a baseline the archive is UNSEALED.
+An unavailable key prevents verification. Retain the trusted baseline
+separately so loss of the manifest is detectable. Hashes cannot establish
+capture authenticity. The snapshot reader accepts native version 1 WSTG
+4.2 reports up to 16 MiB. Earlier snapshots retain their original labels.

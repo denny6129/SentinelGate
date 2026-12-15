@@ -19,24 +19,90 @@ ASSESSMENT_REPORT_MAX_BYTES = 16 * 1024 * 1024
 
 def load_assessment_report_snapshot(path):
     """Load one bounded persisted JSON snapshot for either renderer."""
+    from reporting.publication import PUBLICATION_LOCK, PENDING
+
     report_path = Path(path)
+    with PUBLICATION_LOCK:
+        root = report_path.parent
+        if root.name.endswith("_history"):
+            root = root.parent
+        if (root / PENDING).exists():
+            raise ValueError("Incomplete report publication requires recovery")
+        return _read_snapshot(report_path)
+
+
+def _read_snapshot(report_path):
     if report_path.is_symlink() or not report_path.is_file():
         raise ValueError("Invalid assessment report path")
     try:
         resolved_path = report_path.resolve(strict=True)
-        raw = report_path.read_bytes()
+        from reporting.assessment_report import check_report_path
+        check_report_path(report_path)
+        if resolved_path != report_path.absolute():
+            raise ValueError("Invalid assessment report path")
+        if report_path.stat().st_size > ASSESSMENT_REPORT_MAX_BYTES:
+            raise ValueError("Assessment report exceeds size limit")
+        with report_path.open("rb") as stream:
+            raw = stream.read(ASSESSMENT_REPORT_MAX_BYTES + 1)
     except OSError:
         raise ValueError("Invalid assessment report path") from None
-    if resolved_path != report_path.absolute():
-        raise ValueError("Invalid assessment report path")
     if len(raw) > ASSESSMENT_REPORT_MAX_BYTES:
         raise ValueError("Assessment report exceeds size limit")
     try:
         report = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError):
+    except (UnicodeError, ValueError, RecursionError):
         raise ValueError("Invalid assessment report snapshot") from None
     if type(report) is not dict:
         raise ValueError("Invalid assessment report snapshot")
+    if type(report.get("version")) is not int or report["version"] != 1 or report.get("wstg_version") != "4.2":
+        raise ValueError("Unsupported assessment report version")
+    findings = report.get("findings")
+    if (type(findings) is not list or type(report.get("finding_count")) is not int
+            or len(findings) != report["finding_count"]
+            or not isinstance(report.get("coverage_ledger"), list)
+            or any(not isinstance(row, dict) for row in findings + report["coverage_ledger"])
+            or report.get("verified_findings", findings) != findings
+            or report.get("execution_authorized") is not False):
+        raise ValueError("Malformed assessment report")
+    from reporting.assessment_report import WSTG_CONTROLS, WSTG_COVERAGE_STATUSES
+
+    controls = report["coverage_ledger"]
+    if (any(type(row.get("control_id")) is not str or row["control_id"] not in WSTG_CONTROLS
+            or type(row.get("status")) is not str or row["status"] not in WSTG_COVERAGE_STATUSES
+            or type(row.get("evaluations", [])) is not list for row in controls)
+            or len({row["control_id"] for row in controls}) != len(controls)
+            or any(report.get(key) is not None and type(report[key]) is not dict for key in
+                   ("progress_accounting", "session_accounting", "evidence_inventory", "wstg_coverage_matrix"))):
+        raise ValueError("Malformed assessment control ledger")
+    revision = report.get("report_revision_id")
+    history = report.get("report_revision_history")
+    if revision or history:
+        if (not isinstance(revision, str) or not revision or not isinstance(history, list)
+                or not history or not isinstance(report.get("session_id"), str)
+                or any(not isinstance(row, dict) or not isinstance(row.get("event_id"), str)
+                       or row.get("report_revision_id") != row["event_id"] for row in history)
+                or history[-1]["event_id"] != revision
+                or len({row["event_id"] for row in history}) != len(history)):
+            raise ValueError("Inconsistent report revision")
+        accounting = report.get("progress_accounting") or {}
+        sequence = [row.get("session_revision") for row in history]
+        if (any(type(value) is not int or value < 1 for value in sequence)
+                or sequence != sorted(set(sequence)) or sequence[-1] != accounting.get("revision")):
+            raise ValueError("Inconsistent report revision sequence")
+        observations = (report.get("evidence_inventory") or {}).get("observations")
+        if type(observations) is not list or any(type(row) is not dict or
+                type(row.get("evidence_id")) is not str for row in observations):
+            raise ValueError("Invalid evidence inventory")
+        ids = {row["evidence_id"] for row in observations}
+        if len(ids) != len(observations):
+            raise ValueError("Duplicate evidence identity")
+        for row in findings + controls:
+            refs = row.get("evidence_ids", [])
+            if type(refs) is not list or any(type(key) is not str or key not in ids for key in refs):
+                raise ValueError("Missing evidence reference")
+        if any(not finding.get("evidence_ids") or not isinstance(finding.get("finding_id"), str)
+               for finding in findings):
+            raise ValueError("Malformed verified finding")
     return report
 
 
@@ -52,10 +118,33 @@ def assessment_revisions(path):
     return paths or [path]
 
 
+def compare_evidence(previous, current):
+    def index(doc):
+        rows = (doc.get("evidence_inventory") or {}).get("observations", [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or
+                not isinstance(row.get("evidence_id"), str) for row in rows):
+            raise ValueError("Malformed evidence inventory")
+        result = {row["evidence_id"]: row for row in rows}
+        if len(result) != len(rows):
+            raise ValueError("Duplicate evidence identity")
+        return result
+
+    left, right = index(previous), index(current)
+    return [{"evidence_id": key, "before": left.get(key), "after": right.get(key),
+             "status": "ADDED" if key not in left else "REMOVED" if key not in right else
+                       "INCOMPLETE" if not left[key].get("content_sha256") else
+                       "UNCHANGED" if left[key] == right[key] else "IDENTITY_CONFLICT"}
+            for key in sorted(left.keys() | right.keys())]
+
+
 def compare_assessment_reports(previous, current):
     if (previous.get("session_id") != current.get("session_id")
             or previous.get("target_id") != current.get("target_id")):
         raise ValueError("Unrelated assessments")
+    left, right = (doc.get("report_revision_history") or [] for doc in (previous, current))
+    shared = min(len(left), len(right))
+    if left[:shared] != right[:shared]:
+        raise ValueError("Unrelated revision histories")
     before = previous.get("progress_accounting") or previous.get("session_accounting") or {}
     after = current.get("progress_accounting") or current.get("session_accounting") or {}
     changes = {key: round(value - before[key], 2) for key, value in after.items()
@@ -71,6 +160,10 @@ def compare_assessment_reports(previous, current):
             if old.get(row["control_id"]) != row["status"]
         ],
         "lifecycle": [previous.get("lifecycle"), current.get("lifecycle")],
+        "evidence": compare_evidence(previous, current),
+        "integrity": [previous.get("evidence_integrity"), current.get("evidence_integrity")],
+        "reviews": [[review for row in doc.get("coverage_ledger", [])
+                     for review in row.get("evaluations", [])] for doc in (previous, current)],
     }
 
 

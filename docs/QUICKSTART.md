@@ -136,7 +136,36 @@ are `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
 5. When the planner has finished and at least one family has supporting
    evidence, the operator can sign off on the reviewed evidence if integrity
    checks are clear. Open controls remain open. Further evaluation or a
-   continuation reopens review. A budget stop never grants sign-off.
+   continuation reopens review. Budget exhaustion permits explicit partial
+   sign-off with justification. The termination reason stays BUDGET_EXHAUSTED
+   and assessment completeness stays INCOMPLETE. Select **Reopen review**
+   to record a new reason and withdraw the current sign-off.
+6. In **Engagement, inventory and roles**, enter a short source ID and up to
+   256 unique redacted paths, one per line. Omit query strings and credentials.
+   Set the application role and inventory status. Provide a reason when
+   excluding or reviewing routes or flagging incomplete or unsupported records.
+   Preview and confirm registration. The most recent manifest per source and
+   role determines the routes in the matrix. Registration grants no access
+   and adds no control coverage.
+7. For verified findings, supply the evidence IDs, verification and severity
+   reasons, and remediation note. Record remediation updates in the same panel.
+   Download JSON or HTML for the full review or SARIF for verified results.
+   See [archive recovery](ASSESSMENT-INTERCHANGE.md#publication-and-recovery)
+   for limitations and the recovery procedure.
+
+A pause survives rejection. Resume explicitly to permit further processing.
+Six consecutive completed proposal turns without new observations, evaluations
+or findings trigger a pause. Check the latest policy decisions, scope and
+provider configuration. Resume adds no steps. Continuation adds eight steps
+up to a ceiling of 256 and retains previous events. Model attempts may exceed
+steps because of validation retries.
+
+The supervised runner explicitly uses compact_local character limits. Model
+token limits remain unknown. Context omissions, snippet clipping, input
+truncation, last response latency and contract status are diagnostic metadata.
+A provider-reported model name is self-reported. Mock fixtures exercise the
+contract offline. Local and hosted compatible adapters need independent
+validation with the configured model and runtime.
 
 Approval persistence precedes the callback. A failed persistence step blocks
 dispatch. If a session is interrupted, inspect the timeline for authorization,

@@ -1,4 +1,4 @@
-"""Signed, explicit snapshots of one audit session's JSON files.
+"""Signed, explicit snapshots of one audit session's covered files.
 
 This detects differences relative to a previously trusted snapshot. A key
 kept outside the audit directory protects the manifest from silent rewriting.
@@ -44,36 +44,41 @@ def _secret(key: Optional[Union[str, bytes]]) -> bytes:
     return key
 
 
-def _files(directory: Path):
-    if not directory.is_dir():
-        raise OSError("Audit session folder does not exist")
+def _files(directory: Path, version=2):
+    from reporting.assessment_report import is_report_link
 
     entries = []
 
-    for entry in sorted(
-        directory.iterdir(),
-        key=lambda path: path.name,
-    ):
-        if not entry.name.endswith(".json"):
-            continue
+    def collect(folder):
+        if is_report_link(folder):
+            raise OSError("Unsafe archive directory")
+        for entry in folder.iterdir():
+            if is_report_link(entry):
+                raise OSError("Unsafe archive link")
+            if version == 2 and entry.is_dir():
+                collect(entry)
+                continue
+            if not entry.name.endswith((".json",) if version == 1 else
+                                       (".json", ".jsonl", ".html", ".sarif")):
+                continue
+            if not entry.is_file():
+                raise OSError("Unsafe archive entry")
+            digest = sha256()
+            length = 0
+            with entry.open("rb") as stream:
+                while block := stream.read(65536):
+                    digest.update(block)
+                    length += len(block)
+            entries.append({"name": entry.relative_to(directory).as_posix(),
+                            "sha256": digest.hexdigest(), "size_bytes": length})
 
-        if entry.is_symlink() or not entry.is_file():
-            raise OSError("Unsafe JSON entry in audit session")
-
-        blob = entry.read_bytes()
-
-        entries.append({
-            "name": entry.name,
-            "sha256": sha256(blob).hexdigest(),
-            "size_bytes": len(blob),
-        })
-
-    return entries
+    collect(directory)
+    return sorted(entries, key=lambda row: row["name"])
 
 
 def _snapshot_payload(entries):
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "algorithm": "HMAC-SHA256",
         "files": entries,
         "files_sha256": sha256(
@@ -153,7 +158,7 @@ def verify_audit_directory(
         "modified_files": [],
         "unexpected_files": [],
         "interpretation": (
-            "VERIFIED means current JSON files match a "
+            "VERIFIED means current covered files match a "
             "key-authenticated snapshot. It does not prove "
             "event authenticity or prevent an attacker with "
             "the key from forging a new snapshot."
@@ -174,9 +179,11 @@ def verify_audit_directory(
         return result
 
     try:
-        signed = json.loads(
-            path.read_text(encoding="utf-8")
-        )
+        with path.open("rb") as stream:
+            raw = stream.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("Oversized integrity manifest")
+        signed = json.loads(raw.decode("utf-8"))
 
         if (
             not isinstance(signed, dict)
@@ -192,7 +199,7 @@ def verify_audit_directory(
 
         if (
             type(signed["schema_version"]) is not int
-            or signed["schema_version"] != 1
+            or signed["schema_version"] not in (1, 2)
         ):
             raise ValueError("Invalid schema version")
 
@@ -223,9 +230,11 @@ def verify_audit_directory(
 
             if (
                 not isinstance(name, str)
-                or not name.endswith(".json")
+                or not name.endswith((".json", ".jsonl", ".html", ".sarif"))
+                or any(part in {"", ".", ".."} for part in name.split("/"))
+                or ":" in name
                 or not name
-                or "/" in name
+                or (signed["schema_version"] == 1 and "/" in name)
                 or "\\" in name
                 or name in (".", "..")
             ):
@@ -272,6 +281,7 @@ def verify_audit_directory(
     except (
         OSError,
         UnicodeError,
+        RecursionError,
         ValueError,
         TypeError,
     ):
@@ -309,7 +319,9 @@ def verify_audit_directory(
     result["signature_valid"] = True
 
     try:
-        current_entries = _files(directory)
+        result["coverage"] = ("LEGACY_TOP_LEVEL_JSON" if signed["schema_version"] == 1
+                              else "RECURSIVE_JSON_JSONL_HTML_SARIF")
+        current_entries = _files(directory, signed["schema_version"])
 
     except OSError:
         result["state"] = "READ_ERROR"

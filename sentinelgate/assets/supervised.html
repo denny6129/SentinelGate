@@ -34,16 +34,18 @@
       --input:#fff;--shadow:#153d4c12
     }
     *{box-sizing:border-box}
-    body{max-width:78rem;margin:0 auto;padding:1.1rem;background:var(--page);color:var(--text)}
+    html{container-type:inline-size;scroll-padding-top:var(--header-offset,6rem)}
+    body{max-width:78rem;margin:0 auto;padding:0 1.1rem 1.1rem;background:var(--page);color:var(--text)}
     h1,h2,h3{line-height:1.2}h1{margin:.25rem 0}h2{font-size:1.3rem}h3{margin:.25rem 0}
     p{margin:.5rem 0}.muted{color:var(--muted)}.shell{max-width:100%}
-    header{position:sticky;top:0;z-index:2;background:color-mix(in srgb,var(--page) 94%,transparent);backdrop-filter:blur(8px);padding:.5rem 0 1rem}
+    header{position:sticky;top:0;z-index:2;background:color-mix(in srgb,var(--page) 94%,transparent);backdrop-filter:blur(8px);margin-inline:calc(50% - 50cqw);padding:.75rem max(1.25rem,50cqw - 45rem);border-bottom:1px solid var(--line);box-shadow:0 4px 18px var(--shadow)}
     .topbar,.statusbar,.actions,.chips,.heading-row,.brand,.header-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem}
     .topbar{justify-content:space-between}.brand{gap:.65rem}.brand-name{font-size:1.35rem;font-weight:800}
     .sg-brand-mark{color:var(--brand);flex:none}.header-actions{position:relative;justify-content:flex-end}
     .progress-nav{flex:1;min-width:min(100%,32rem);margin:0 1rem}
     .progress-list{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.3rem;list-style:none;padding:0;margin:0}
-    .progress-item{display:flex;align-items:center;gap:.35rem;color:var(--muted);font-size:.76rem;font-weight:750}
+    .progress-item{width:100%;padding:.3rem 0;background:transparent;display:flex;align-items:center;gap:.35rem;color:var(--muted);font-size:.76rem;font-weight:750}
+    .progress-item:hover{background:var(--surface-raised);color:var(--brand)}
     .progress-number{display:grid;place-items:center;width:1.7rem;height:1.7rem;flex:none;border:1px solid var(--line);border-radius:50%;background:var(--surface);font-size:.8rem}
     .progress-item[aria-current=step]{color:var(--brand)}
     .progress-item[aria-current=step] .progress-number{border-color:var(--brand);background:var(--brand);color:var(--brand-ink)}
@@ -186,7 +188,17 @@
     .report-block .metric strong{font-variant-numeric:tabular-nums}
     .report-block .timeline:not(#history){max-height:23rem;overflow:auto}
     .report-block summary{cursor:pointer;font-weight:650}
-    .report-block details{padding-block:.8rem;border-top:1px solid var(--line)}
+    .report-block details:not(.report-drawer){padding-block:.8rem;border-top:1px solid var(--line)}
+    .clean-drawer{margin:1rem 0;border-top:1px solid var(--line);padding-top:1rem}
+    .clean-drawer>summary,.report-drawer>summary{cursor:pointer;font-weight:750;color:var(--export)}
+    .report-drawer>summary .pill{margin-inline-start:.6rem;font-size:.8rem;color:var(--text)}
+    .report-drawer[open]>summary{margin-bottom:1rem}
+    #approval-toast{position:fixed;z-index:3;bottom:1rem;right:1rem;display:flex;align-items:center;gap:1rem;width:min(32rem,100% - 2rem);padding:1rem;border:2px solid #ffcf52;border-radius:.9rem;background:#122538;color:white;box-shadow:0 6px 24px #0004}
+    #approval-toast>div{flex:1;min-width:0}
+    #approval-target{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.9rem}
+    #review-approval{background:#ffcf52;color:#122538;max-width:50%}
+    #review-approval:focus-visible{outline-color:white}
+    #workspace:has(#approval-toast:not([hidden])){padding-bottom:8rem}
     .report-path{display:flex;gap:.75rem;align-items:baseline;flex-wrap:wrap;background:var(--surface-raised);padding:.75rem;border-radius:.6rem}
     #audit-report-path{user-select:all;min-width:0}
     .diagnostics-grid>div{min-width:0}
@@ -206,11 +218,11 @@
       <div class="brand">__SG_LOGO__<span class="brand-name">SentinelGate</span></div>
       <nav class="progress-nav" aria-label="Assessment steps">
         <ol class="progress-list">
-          <li class="progress-item" data-progress-step="1" aria-current="step"><span class="progress-number">1</span><span class="progress-label" data-i18n="progress1">Target</span></li>
-          <li class="progress-item" data-progress-step="2"><span class="progress-number">2</span><span class="progress-label" data-i18n="progress2">AI setup</span></li>
-          <li class="progress-item" data-progress-step="3"><span class="progress-number">3</span><span class="progress-label" data-i18n="progress3">Policy</span></li>
-          <li class="progress-item" data-progress-step="4"><span class="progress-number">4</span><span class="progress-label" data-i18n="progress4">Approval</span></li>
-          <li class="progress-item" data-progress-step="5"><span class="progress-number">5</span><span class="progress-label" data-i18n="progress5">Reports</span></li>
+          <li><button type="button" class="progress-item" data-progress-step="1" aria-current="step"><span class="progress-number">1</span><span class="progress-label" data-i18n="progress1">Target</span></button></li>
+          <li><button type="button" class="progress-item" data-progress-step="2"><span class="progress-number">2</span><span class="progress-label" data-i18n="progress2">AI setup</span></button></li>
+          <li><button type="button" class="progress-item" data-progress-step="3"><span class="progress-number">3</span><span class="progress-label" data-i18n="progress3">Policy</span></button></li>
+          <li><button type="button" class="progress-item" data-progress-step="4"><span class="progress-number">4</span><span class="progress-label" data-i18n="progress4">Approval</span></button></li>
+          <li><button type="button" class="progress-item" data-progress-step="5"><span class="progress-number">5</span><span class="progress-label" data-i18n="progress5">Reports</span></button></li>
         </ol>
       </nav>
       <div class="header-actions">
@@ -271,6 +283,10 @@
   </section>
 
   <main id="workspace" hidden>
+    <div id="approval-toast" role="alert" hidden>
+      <div><strong data-i18n="approvalPending">Approval pending</strong><span id="approval-target"></span></div>
+      <button type="button" id="review-approval" data-i18n="reviewApproval">Review Approval</button>
+    </div>
     <p id="workspace-status" class="status" role="status" aria-live="polite" data-i18n="dashboardReady">Workspace unlocked.</p>
     <div id="registered-target-actions" class="target-note" hidden>
       <p data-i18n="registeredTargetHint">Website registered. Open it in a separate tab to view it while keeping SentinelGate open.</p>
@@ -477,12 +493,12 @@
       <p id="session-decision" role="status"></p>
       <p id="run-failure-reason" class="failure-reason" role="status" hidden></p>
       <p id="pinned-target" class="pill" hidden></p>
-      <section aria-labelledby="session-activity-heading">
-        <h3 id="session-activity-heading" data-i18n="sessionActivityHeading">Session Activity &amp; Decision Summaries</h3>
+      <details class="clean-drawer">
+        <summary id="session-activity-heading" data-i18n="sessionActivityHeading">Session Activity &amp; Decision Summaries</summary>
         <ol id="session-activity-feed" class="timeline" tabindex="0" aria-labelledby="session-activity-heading">
           <li data-i18n="activityFeedEmpty">No session activity yet.</li>
         </ol>
-      </section>
+      </details>
       <section id="operator-focus-controls" hidden aria-labelledby="operator-focus-live-heading">
         <h3 id="operator-focus-live-heading" data-i18n="operatorFocusLabel">Operator Focus / Assessment Instructions</h3>
         <textarea id="operator-focus-live" aria-labelledby="operator-focus-live-heading" maxlength="2000" rows="3" data-i18n-placeholder="operatorFocusPlaceholder" placeholder="Prioritize specific in-scope endpoints or continue reconnaissance."></textarea>
@@ -554,6 +570,7 @@
             <span class="action-help"><button id="download-html" class="secondary" type="button" data-i18n="downloadHtml">Download Report (HTML)</button>
               <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
             </span>
+            <button type="button" class="secondary" id="download-sarif" disabled>SARIF 2.1.0</button>
             <span class="action-help"><button id="download-json" class="secondary" type="button" data-i18n="downloadJson">Download Report (JSON)</button>
               <span class="help-wrap"><button class="help-button" type="button" data-help="downloadHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="downloadHelp"></span></span>
             </span>
@@ -580,91 +597,118 @@
         </article>
 
         <article class="card report-block" aria-labelledby="diagnostics-heading">
-          <div class="heading-row">
-            <h3 id="diagnostics-heading" data-i18n="diagnosticsHeading">5B · Diagnostics</h3>
-            <span class="pill" id="diagnostics-badge" role="status"></span>
-          </div>
-          <div class="summary">
-            <span class="metric"><span data-i18n="operationalErrors">Operational errors:</span> <strong data-counter="operational_errors">0</strong></span>
-            <span class="metric"><span data-i18n="invalidOutputs">Invalid outputs:</span> <strong data-counter="invalid_outputs">0</strong></span>
-            <span class="metric"><span data-i18n="policyRejections">Policy rejections:</span> <strong data-counter="policy_rejections">0</strong></span>
-            <span class="metric"><span data-i18n="humanRejections">Human rejections:</span> <strong data-counter="human_rejections">0</strong></span>
-          </div>
-          <div class="review-grid diagnostics-grid">
-            <div>
-              <h4 id="errors-heading" data-i18n="errorsHeading">Operational &amp; Model Format Errors</h4>
-              <ol id="operational-error-list" class="timeline" tabindex="0" aria-labelledby="errors-heading"></ol>
+          <details class="report-drawer">
+            <summary><span id="diagnostics-heading" data-i18n="diagnosticsHeading">5B · Diagnostics</span> <span class="pill" id="diagnostics-badge" role="status"></span></summary>
+            <div class="summary">
+              <span class="metric"><span data-i18n="operationalErrors">Operational errors:</span> <strong data-counter="operational_errors">0</strong></span>
+              <span class="metric"><span data-i18n="invalidOutputs">Invalid outputs:</span> <strong data-counter="invalid_outputs">0</strong></span>
+              <span class="metric"><span data-i18n="policyRejections">Policy rejections:</span> <strong data-counter="policy_rejections">0</strong></span>
+              <span class="metric"><span data-i18n="humanRejections">Human rejections:</span> <strong data-counter="human_rejections">0</strong></span>
             </div>
-            <div>
-              <h4 id="blocks-heading" data-i18n="blocksHeading">Deterministic Policy Gate Blocks (Grouped)</h4>
-              <ol id="policy-block-list" class="timeline" tabindex="0" aria-labelledby="blocks-heading"></ol>
+            <div class="review-grid diagnostics-grid">
+              <div>
+                <h4 id="errors-heading" data-i18n="errorsHeading">Operational &amp; Model Format Errors</h4>
+                <ol id="operational-error-list" class="timeline" tabindex="0" aria-labelledby="errors-heading"></ol>
+              </div>
+              <div>
+                <h4 id="blocks-heading" data-i18n="blocksHeading">Deterministic Policy Gate Blocks (Grouped)</h4>
+                <ol id="policy-block-list" class="timeline" tabindex="0" aria-labelledby="blocks-heading"></ol>
+              </div>
             </div>
-          </div>
+          </details>
         </article>
 
         <article class="card report-block" id="review-panel" aria-labelledby="review-heading">
-          <h3 id="review-heading" data-i18n="reviewHeading">5C · Review &amp; Control Matrix</h3>
-          <p id="review-status" role="status" aria-live="polite"></p>
-          <p id="review-empty" class="muted" data-i18n="reviewEmpty">Select a saved run to review its revisions.</p>
-          <div id="review-content" hidden>
-            <h3 id="revision-heading">Review saved evidence</h3>
-            <div class="review-grid">
-              <label>Report revision<select id="revision-select"></select></label>
-              <label>Compare with<select id="revision-base"></select></label>
-            </div>
-            <p id="revision-delta" role="status"></p>
-            <p id="revision-summary"></p>
-            <p id="provider-attribution" class="muted"></p>
-            <h3>Evidence and control review</h3>
-            <label for="review-evidence">Persisted observation</label><select id="review-evidence"></select>
-            <pre id="evidence-detail" aria-live="polite"></pre>
-            <form id="review-form" hidden>
-              <p class="muted">Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.</p>
+          <details class="report-drawer">
+            <summary><span id="review-heading" data-i18n="reviewHeading">5C · Evidence Review &amp; WSTG Coverage</span> <span class="pill" id="coverage-badge"></span></summary>
+            <p id="review-status" role="status" aria-live="polite"></p>
+            <p id="review-empty" class="muted" data-i18n="reviewEmpty">Select a saved run to review its revisions.</p>
+            <div id="review-content" hidden>
+              <h3 id="revision-heading">Review saved evidence</h3>
               <div class="review-grid">
-                <label>Asset path<input id="review-route" required maxlength="512" placeholder="/"></label>
-                <label>Role<input id="review-role" maxlength="64" placeholder="Unspecified"></label>
-                <label>Control<select id="review-control" required></select></label>
-                <label>Status<select id="review-outcome"></select></label>
-                <label>Related decision<select id="review-decision"></select></label>
+                <label>Report revision<select id="revision-select"></select></label>
+                <label>Compare with<select id="revision-base"></select></label>
               </div>
-              <label for="review-reason">Review reason or applicability justification</label>
-              <textarea required id="review-reason" maxlength="2000" rows="3"></textarea>
-              <button type="submit">Record evaluation</button>
-            </form>
-            <button type="button" class="secondary" id="complete-review" hidden>Sign off on reviewed evidence</button>
-            <h3>WSTG v4.2 coverage</h3>
-            <p id="coverage-description"></p>
-            <progress id="coverage-progress" max="100" value="0" aria-label="Evidence-backed review coverage"></progress>
-            <div class="review-grid">
-              <label>Filter controls, roles or assets<input type="search" id="coverage-search"></label>
-              <label>Status<select id="coverage-filter"></select></label>
+              <p id="revision-delta" role="status"></p>
+              <p id="revision-summary"></p>
+              <p id="provider-attribution" class="muted"></p>
+              <h3>Evidence and control review</h3>
+              <label for="review-evidence">Persisted observation</label><select id="review-evidence"></select>
+              <pre id="evidence-detail" aria-live="polite"></pre>
+              <form id="review-form" hidden>
+                <p class="muted">Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.</p>
+                <div class="review-grid">
+                  <label>Asset path<input id="review-route" required maxlength="512" placeholder="/"></label>
+                  <label>Role<input id="review-role" maxlength="64" placeholder="Unspecified"></label>
+                  <label>Control<select id="review-control" required></select></label>
+                  <label>Status<select id="review-outcome"></select></label>
+                  <label>Related decision<select id="review-decision"></select></label>
+                </div>
+                <label for="review-reason">Review reason or applicability justification</label>
+                <textarea required id="review-reason" maxlength="2000" rows="3"></textarea>
+                <button type="submit">Record evaluation</button>
+              </form>
+              <button type="button" class="secondary" id="complete-review" hidden>Sign off on reviewed evidence</button>
+              <details><summary data-i18n="reviewDetails">Engagement, inventory and roles</summary>
+                <pre id="governance-details" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+                <form id="manifest-form" hidden>
+                  <label><span data-i18n="manifestSource">Source ID</span><input id="manifest-source" required maxlength="80"></label>
+                  <label><span data-i18n="manifestRoutes">Redacted paths only, one per line</span>
+                    <textarea id="manifest-routes" required maxlength="65792" rows="4"></textarea></label>
+                  <label><span data-i18n="authRoleLabel">Application role</span><input id="manifest-role" required maxlength="64" value="anonymous"></label>
+                  <label>Status<select id="manifest-status">
+                    <option>unevaluated</option><option>known</option><option>evaluated</option>
+                    <option>incomplete_evidence</option><option>unsupported_context</option><option>excluded</option>
+                  </select></label>
+                  <label><span data-i18n="justification">Justification</span><textarea id="manifest-reason" maxlength="1000"></textarea></label>
+                  <button type="submit" data-i18n="previewRoutes">Preview inventory</button>
+                </form>
+                <form id="resolution-form" hidden>
+                  <label>Finding<select id="resolution-finding" required></select></label>
+                  <label>Status<select id="resolution-state">
+                    <option>REMEDIATION_PENDING</option><option>REVIEW_REQUIRED</option>
+                    <option>ACCEPTED_RISK</option><option>RESOLVED</option><option>WITHDRAWN</option>
+                  </select></label>
+                  <label><span data-i18n="justification">Justification</span><textarea required maxlength="1000" id="resolution-reason"></textarea></label>
+                  <button type="submit" data-i18n="saveResolution">Record remediation</button>
+                </form>
+              </details>
+              <h3>WSTG v4.2 coverage</h3>
+              <p id="coverage-description"></p>
+              <progress id="coverage-progress" max="100" value="0" aria-label="Evidence-backed review coverage"></progress>
+              <div class="review-grid">
+                <label>Filter controls, roles or assets<input type="search" id="coverage-search"></label>
+                <label>Status<select id="coverage-filter"></select></label>
+              </div>
+              <ol id="coverage-rows" class="timeline" tabindex="0" aria-label="WSTG coverage matrix"></ol>
             </div>
-            <ol id="coverage-rows" class="timeline" tabindex="0" aria-label="WSTG coverage matrix"></ol>
-          </div>
+          </details>
         </article>
 
         <article class="card report-block" aria-labelledby="trail-heading">
-          <h3 id="trail-heading" data-i18n="trailHeading">5D · Audit Trail &amp; Saved Runs</h3>
-          <section id="historical-reports" class="inner-section" aria-labelledby="historical-reports-heading">
-            <h4 id="historical-reports-heading" data-i18n="historicalReportsHeading">Previous session reports</h4>
-            <p id="historical-reports-status" class="status" role="status" data-i18n="historicalReportsLoading">Loading saved session records…</p>
-            <p id="delete-error" class="status" role="alert" data-tone="error" hidden></p>
-            <ol id="historical-report-list" class="timeline"></ol>
-          </section>
-          <details>
-            <summary>Chronological audit trail</summary>
-            <div class="review-grid">
-              <label>Search events, IDs and reasons<input id="audit-search" type="search"></label>
-              <label>Filter decisions<select id="audit-filter">
-                <option value="">All events</option><option value="POLICY_">Policy decisions</option>
-                <option value="POLICY_REJECTED">Policy rejections</option><option value="HUMAN">Human decisions</option>
-              </select></label>
-            </div>
-            <ol id="audit-events" class="timeline" tabindex="0" aria-label="Filtered chronological audit events"></ol>
-          </details>
-          <details>
-            <summary data-i18n="sessionHistory">Current session timeline</summary>
-            <ol id="history" class="timeline" tabindex="0" aria-label="Event timeline" data-i18n-aria="timelineLabel"><li data-i18n="noActivity">No activity yet.</li></ol>
+          <details class="report-drawer">
+            <summary><span id="trail-heading" data-i18n="trailHeading">5D · Audit Trail &amp; Saved Runs</span> <span class="pill" id="saved-badge"></span></summary>
+            <section id="historical-reports" class="inner-section" aria-labelledby="historical-reports-heading">
+              <h4 id="historical-reports-heading" data-i18n="historicalReportsHeading">Previous session reports</h4>
+              <p id="historical-reports-status" class="status" role="status" data-i18n="historicalReportsLoading">Loading saved session records…</p>
+              <p id="delete-error" class="status" role="alert" data-tone="error" hidden></p>
+              <ol id="historical-report-list" class="timeline"></ol>
+            </section>
+            <details>
+              <summary>Chronological audit trail</summary>
+              <div class="review-grid">
+                <label>Search events, IDs and reasons<input id="audit-search" type="search"></label>
+                <label>Filter decisions<select id="audit-filter">
+                  <option value="">All events</option><option value="POLICY_">Policy decisions</option>
+                  <option value="POLICY_REJECTED">Policy rejections</option><option value="HUMAN">Human decisions</option>
+                </select></label>
+              </div>
+              <ol id="audit-events" class="timeline" tabindex="0" aria-label="Filtered chronological audit events"></ol>
+            </details>
+            <details>
+              <summary data-i18n="sessionHistory">Current session timeline</summary>
+              <ol id="history" class="timeline" tabindex="0" aria-label="Event timeline" data-i18n-aria="timelineLabel"><li data-i18n="noActivity">No activity yet.</li></ol>
+            </details>
           </details>
         </article>
         <div class="actions recovery-actions">
@@ -693,6 +737,9 @@
       <option value="CRITICAL">CRITICAL</option><option value="HIGH">HIGH</option>
       <option value="MEDIUM">MEDIUM</option><option value="LOW">LOW</option><option value="INFO">INFO</option>
     </select>
+    <label><span data-i18n="extraEvidence">Additional evidence IDs</span><input id="verify-extra" placeholder="ev-002, ev-003"></label>
+    <label><span data-i18n="whyVerified">Verification justification</span><textarea id="verify-why" maxlength="1000" required></textarea></label>
+    <label><span data-i18n="whySeverity">Severity justification</span><textarea id="verify-severity-why" maxlength="1000" required></textarea></label>
     <label for="verify-remediation" data-i18n="remediationLabel">Remediation note</label>
     <textarea id="verify-remediation" maxlength="2000" required></textarea>
     <div class="actions">
@@ -793,6 +840,12 @@ const I18N={
     clipped:'Context truncated',unclipped:'No truncation detected',decisionLabel:'Latest decision',
     noDecision:'No decision yet.',hiddenReason:'Private reasoning omitted. Review the action details.',
     step1:'Step 1 · Target & Authorization',targetHeading:'Register and authorize a target',
+    withdrawFinding:'Withdraw this verified finding from current results?',
+    extraEvidence:'Additional evidence IDs',whyVerified:'Verification justification',whySeverity:'Severity justification',
+    reviewDetails:'Engagement, inventory and roles',manifestSource:'Source ID',
+    manifestRoutes:'Redacted paths only, one per line. This does not authorize access.',
+    previewRoutes:'Preview inventory',saveResolution:'Record remediation',justification:'Justification',
+    signOff:'Sign off on reviewed evidence',reopen:'Reopen review',register:'Register inventory?',
     targetSectionHelp:'Set the one page this review may observe and choose how much approval the AI needs.',
     targetIntro:'The web runner supports explicitly authorized lab, staging, LAN, and public targets. Every proposal passes the gate; active requests wait for operator approval.',
     targetOptionLocalHeading:'Option A — Local Docker Sandbox',
@@ -877,7 +930,8 @@ const I18N={
     diagnosticsHeading:'5B · Diagnostics',errorsHeading:'Operational & Model Format Errors',
     blocksHeading:'Deterministic Policy Gate Blocks (Grouped)',noErrors:'No errors recorded',noBlocks:'No policy blocks recorded',
     errorsFound:'Errors recorded',blocksOnly:'Policy blocks without errors',noReason:'No reason recorded',
-    reviewHeading:'5C · Review & Control Matrix',reviewEmpty:'Select a saved run to review its revisions.',
+    approvalPending:'Approval pending',reviewApproval:'Review Approval',errorCount:'Errors',blockCount:'Blocks',savedCount:'Saved runs',controlCount:'Controls',
+    reviewHeading:'5C · Evidence Review & WSTG Coverage',reviewEmpty:'Select a saved run to review its revisions.',
     trailHeading:'5D · Audit Trail & Saved Runs',sessionHistory:'Current session timeline',
     deleteReport:'Delete',deleteConfirm:'Permanently delete run {id}, including all evidence, revisions and the audit copy?',
     pinnedPrefix:'Pinned target: ',allowedCidrLabel:'Allowed CIDR: ',loadedTools:'Loaded tools: ',noLoadedTools:'none',
@@ -1001,6 +1055,12 @@ const I18N={
     clipped:'Contesto troncato',unclipped:'Nessun troncamento rilevato',decisionLabel:'Ultima decisione',
     noDecision:'Nessuna decisione.',hiddenReason:'Ragionamento privato omesso. Controlla i dettagli.',
     step1:'Passaggio 1 · Registrazione e autorizzazione obiettivo',targetHeading:'Registra e autorizza un obiettivo',
+    withdrawFinding:'Ritirare questo risultato verificato dai risultati correnti?',
+    extraEvidence:'Altri ID delle evidenze',whyVerified:'Motivazione della verifica',whySeverity:'Motivazione della gravita',
+    reviewDetails:'Incarico, inventario e ruoli',manifestSource:'ID origine',
+    manifestRoutes:'Solo percorsi oscurati, uno per riga. Non autorizza accessi.',
+    previewRoutes:'Anteprima inventario',saveResolution:'Registra intervento',justification:'Motivazione',
+    signOff:'Conferma revisione',reopen:'Riapri revisione',register:'Registrare inventario?',
     targetSectionHelp:'Imposta l’unica pagina che questa revisione può osservare e scegli quante approvazioni richiede l’AI.',
     targetIntro:'Il runner web supporta obiettivi lab, staging, LAN e pubblici esplicitamente autorizzati. Ogni proposta passa dal gate; le richieste attive attendono l’approvazione dell’operatore.',
     targetOptionLocalHeading:'Opzione A — Sandbox Docker locale',
@@ -1091,7 +1151,8 @@ const I18N={
     diagnosticsHeading:'5B · Diagnostica',errorsHeading:'Errori operativi e di formato del modello',
     blocksHeading:'Blocchi della politica raggruppati per motivo',noErrors:'Nessun errore registrato',noBlocks:'Nessun blocco registrato',
     errorsFound:'Errori registrati',blocksOnly:'Blocchi senza errori',noReason:'Motivo non registrato',
-    reviewHeading:'5C · Revisione e matrice dei controlli',reviewEmpty:'Seleziona una sessione salvata per esaminare le revisioni.',
+    approvalPending:'Approvazione in attesa',reviewApproval:'Esamina richiesta',errorCount:'Errori',blockCount:'Blocchi',savedCount:'Sessioni salvate',controlCount:'Controlli',
+    reviewHeading:'5C · Revisione delle evidenze e copertura WSTG',reviewEmpty:'Seleziona una sessione salvata per esaminare le revisioni.',
     trailHeading:'5D · Registro di audit e sessioni salvate',sessionHistory:'Cronologia della sessione corrente',
     deleteReport:'Elimina',deleteConfirm:'Eliminare definitivamente la sessione {id}, incluse evidenze, revisioni e copia di audit?',
     pinnedPrefix:'Obiettivo bloccato: ',allowedCidrLabel:'CIDR consentito: ',loadedTools:'Strumenti caricati: ',noLoadedTools:'nessuno',
@@ -1147,6 +1208,39 @@ let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',b
 let configuredLlmEndpoint='';
 let runtimeTargetAutofilled='';
 let returningToSetup=false;
+let lastNotifiedActionId=null;
+// Keep the approval controls first in the live view and its keyboard navigation.
+$('run-state').before($('pending-card'),$('empty'));
+const revealedSteps=new Set();
+const stepIds=['setup','ai-setup','governance','live','reports'];
+const header=document.querySelector('header');
+new ResizeObserver(()=>{
+  const height=getComputedStyle(header).position==='sticky'?header.offsetHeight:0;
+  document.documentElement.style.setProperty('--header-offset',(height+12)+'px');
+}).observe(header);
+for(const button of document.querySelectorAll('[data-progress-step]')){
+  const id=stepIds[Number(button.dataset.progressStep)-1];
+  button.setAttribute('aria-controls',id);
+  button.onclick=()=>{
+    revealedSteps.add(id);
+    $(id).hidden=false;
+    $(id).scrollIntoView({behavior:'smooth',block:'start'});
+  };
+}
+function updateTitle(){
+  document.title=lastNotifiedActionId!==null?'[Approval Pending] SentinelGate':
+    language==='it'?'SentinelGate · Sblocca workspace':'SentinelGate · Unlock Workspace';
+}
+function clearApprovalNotice(){
+  lastNotifiedActionId=null;
+  $('approval-toast').hidden=true;
+  $('approval-target').textContent='';
+  updateTitle();
+}
+$('review-approval').onclick=()=>{
+  $('pending-card').scrollIntoView({behavior:'smooth',block:'center'});
+  $('approve').focus({preventScroll:true});
+};
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
 function updateStartTargetLabel(){
   let origin='';
@@ -1173,7 +1267,7 @@ function findingTagLabel(tag){
 }
 function applyTranslations(){
   document.documentElement.lang=language;
-  document.title=language==='it'?'SentinelGate · Sblocca workspace':'SentinelGate · Unlock Workspace';
+  updateTitle();
   document.querySelectorAll('[data-i18n]').forEach(node=>{node.textContent=t(node.dataset.i18n);});
   document.querySelectorAll('[data-i18n-placeholder]').forEach(node=>{node.placeholder=t(node.dataset.i18nPlaceholder);});
   document.querySelectorAll('[data-i18n-aria]').forEach(node=>{node.setAttribute('aria-label',t(node.dataset.i18nAria));});
@@ -1210,6 +1304,8 @@ function updateProgress(activeStep){
 function returnToSetup(){
   if(busy)return;
   returningToSetup=true;
+  $('start').disabled=false;
+  revealedSteps.clear();
   for(const id of ['setup','ai-setup','governance'])$(id).hidden=false;
   $('live').hidden=true;
   $('reports').hidden=true;
@@ -1445,6 +1541,7 @@ function setBusy(value){
   $('workspace').setAttribute('aria-busy',String(value));
   for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
     if($(id))$(id).disabled=value;
+  $('start').disabled=value||(!!runState?.started&&!returningToSetup);
   $('test-provider').disabled=value||!token;
   $('browse-llm-binary').disabled=value||!token;
   $('browse-llm-model').disabled=value||!token;
@@ -1515,7 +1612,7 @@ function renderReportSummary(){
     (current&&runState?.audit_report_dir)||t('noArchive');
   $('tools-summary').hidden=!current;
   const loading=reviewRun&&!reviewDocument;
-  $('download-html').disabled=$('download-json').disabled=!!loading||(!selected&&!queueState?.report_available);
+  $('download-sarif').disabled=$('download-html').disabled=$('download-json').disabled=!!loading||(!selected&&!queueState?.report_available);
 
   const events=selected?reviewDocument.event_timeline||[]:queueState?.history||[];
   const errors=[],blocks=new Map();
@@ -1529,7 +1626,7 @@ function renderReportSummary(){
     }else if(['OPERATIONAL_ERROR','MODEL_OUTPUT_INVALID','PROVIDER_ERROR','SESSION_FAILED'].includes(event.event)){
       totals[event.event==='MODEL_OUTPUT_INVALID'?'invalid_outputs':'operational_errors']++;
       errors.push([event.timestamp,event.event,event.stage,event.error_type,reason].filter(Boolean).join(' · '));
-    }else if(['HUMAN_REJECTED','APPROVAL_REJECTED'].includes(event.event)){
+    }else if(event.human_rejection!==false&&['REJECTED','HUMAN_REJECTED','APPROVAL_REJECTED'].includes(event.event)){
       totals.human_rejections++;
     }
   }
@@ -1539,7 +1636,7 @@ function renderReportSummary(){
   const hasErrors=errors.length||counts.operational_errors||counts.invalid_outputs;
   const hasBlocks=blocks.size||counts.policy_rejections;
   badge.dataset.tone=hasErrors?'error':hasBlocks?'warning':'success';
-  badge.textContent=t(hasErrors?'errorsFound':hasBlocks?'blocksOnly':'noErrors');
+  badge.title=t(hasErrors?'errorsFound':hasBlocks?'blocksOnly':'noErrors');
 
   const observed=Number.isSafeInteger(runState?.observation_count)
     ?runState.observation_count:(runState?.turns||[]).filter(
@@ -1550,8 +1647,12 @@ function renderReportSummary(){
     const metric=node.dataset.counter;
     const value=counts[metric];
     const fallback=metric==='persisted_observations'&&!selected?observed:0;
-    node.textContent=String(Math.max(totals[metric]||0,Number.isSafeInteger(value)?value:fallback));
+    const total=Math.max(totals[metric]||0,Number.isSafeInteger(value)?value:fallback);
+    node.textContent=String(total);
+    if(Object.hasOwn(totals,metric))totals[metric]=total;
   }
+  badge.textContent=t('errorCount')+' '+(totals.operational_errors+totals.invalid_outputs)+' · '+t('blockCount')+' '+totals.policy_rejections;
+  $('coverage-badge').textContent=t('controlCount')+' '+(reviewDocument?.coverage_ledger?.length||0);
 }
 function clearReview(){
   reviewSequence++;
@@ -1583,7 +1684,7 @@ function filterCoverage(){
       'r'+entry.revision,entry.asset_identity?.route||entry.asset_identity,
       entry.asset_identity?.auth_role||'Unspecified role',entry.status,entry.reason,entry.reviewer_id,
       entry.timestamp,entry.evaluation_id].join(' · '));
-    return [row.control_id,row.status,row.aggregate?'Direct '+row.direct_status:'',
+    return [row.control_id,row.title,row.status,row.aggregate?'Direct '+row.direct_status:'',
       row.partial?'Partial':'',row.conflicting_results?'Mixed results':'',
       (row.evidence_ids||[]).join(', '),...reviews].filter(Boolean).join(' · ');
   }));
@@ -1602,7 +1703,9 @@ async function compareRevisions(){
     const changes=Object.entries(diff.changes).filter(([,n])=>n)
       .map(([key,n])=>key.replaceAll('_',' ')+' '+(n>0?'+':'')+n);
     const controls=diff.controls.map(row=>row.control_id+' '+row.from+' → '+row.to);
-    $('revision-delta').textContent=[diff.lifecycle.join(' → '),...changes,...controls,
+    const evidence=(diff.evidence||[]).filter(row=>row.status!=='UNCHANGED')
+      .map(row=>row.evidence_id+' '+row.status+' '+JSON.stringify([row.before,row.after]));
+    $('revision-delta').textContent=[...evidence,diff.lifecycle.join(' → '),...changes,...controls,
       !diff.changes.persisted_observations?'No change in evidence count.':'',
       !diff.changes.wstg_control_evaluations?'No change in evaluation count.':''].filter(Boolean).join(' · ');
   }catch(error){reviewStatus(friendlyError(error),true);}
@@ -1635,7 +1738,7 @@ async function loadRevision(){
   $('complete-review').hidden=true;
   $('review-empty').hidden=true;
   $('review-content').hidden=true;
-  $('download-html').disabled=$('download-json').disabled=true;
+  $('download-sarif').disabled=$('download-html').disabled=$('download-json').disabled=true;
   $('audit-events').replaceChildren();
   reviewStatus('Loading revision…');
   try{
@@ -1646,7 +1749,7 @@ async function loadRevision(){
     const matrix=doc.wstg_coverage_matrix||{};
     const identity=doc.provider_model_metadata||{};
     $('revision-heading').textContent='Session '+reviewRun.run_id+' · Revision '+$('revision-select').value;
-    $('revision-summary').textContent=[doc.lifecycle,doc.assessment_completeness,doc.termination_explanation,
+    $('revision-summary').textContent=[doc.lifecycle,doc.review_state,doc.assessment_completeness,reviewRun.archive_integrity,doc.termination_explanation,
       (counts.persisted_observations||0)+' observations',(counts.wstg_control_evaluations||0)+' evaluations',
       (doc.finding_count||0)+' verified findings'].filter(Boolean).join(' · ');
     $('provider-attribution').textContent=[identity.provider,'Requested '+(identity.requested_model||'unknown'),
@@ -1659,7 +1762,7 @@ async function loadRevision(){
     $('coverage-filter').replaceChildren(new Option('All statuses',''),...statuses.map(v=>new Option(v,v)));
     $('review-outcome').replaceChildren(new Option('Select status',''),...statuses.map(v=>new Option(v,v)));
     $('review-outcome').required=true;
-    $('review-control').replaceChildren(new Option('Select control',''),...(doc.coverage_ledger||[]).map(row=>new Option(row.control_id,row.control_id)));
+    $('review-control').replaceChildren(new Option('Select control',''),...(doc.coverage_ledger||[]).map(row=>new Option([row.control_id,row.title].filter(Boolean).join(' '),row.control_id)));
     $('review-evidence').replaceChildren(new Option('No observation',''),...(doc.evidence_inventory?.observations||[])
       .map(row=>new Option([row.evidence_id,row.asset_identity,row.auth_role].filter(Boolean).join(' · '),row.evidence_id)));
     const decisions=(doc.deterministic_decision_history||[]).map(row=>new Option(
@@ -1668,8 +1771,18 @@ async function loadRevision(){
       new Option(row.wstg_category+' · '+row.finding_id,row.finding_id)));
     $('review-reason').value='';
     $('review-form').hidden=!canReview();
-    $('complete-review').hidden=!canReview()||runState.status!=='provider_complete'||
-      !counts.evaluated_wstg_controls||doc.assessment_completeness==='COMPLETE'||!!doc.evidence_integrity?.integrity_issues?.length;
+    const signed=doc.review_state==='SIGNED_OFF';
+    $('complete-review').textContent=t(signed?'reopen':'signOff');
+    $('complete-review').hidden=!canReview()||(!signed&&(
+      !['provider_complete','max_turns'].includes(runState.status)||
+      (runState.status==='provider_complete'&&!counts.evaluated_wstg_controls)||!!doc.evidence_integrity?.integrity_issues?.length));
+    $('manifest-form').hidden=!canReview();
+    $('resolution-form').hidden=!canReview()||!doc.findings?.length;
+    $('resolution-finding').replaceChildren(...(doc.findings||[]).map(row=>new Option(row.finding_id,row.finding_id)));
+    $('governance-details').textContent=JSON.stringify({
+      inventory:doc.evidence_inventory?.operator_supplied_inventory,roles:doc.role_matrix,
+      engagement:doc.engagement,findings:doc.finding_history,remediation:doc.remediation_history,context:identity.context_diagnostics
+    },null,2);
     $('review-content').hidden=false;
     renderReportSummary();
     filterAudit();filterCoverage();showEvidence();
@@ -1685,7 +1798,11 @@ async function loadRevision(){
     reviewStatus(friendlyError(error),true);
   }
 }
-async function openReview(report){
+async function openReview(report,navigate=true){
+  if(navigate){
+    $('review-panel').querySelector('.report-drawer').open=true;
+    $('review-panel').scrollIntoView({behavior:'smooth',block:'start'});
+  }
   reviewRun=report;
   const numbers=Array.from({length:report.revision_count||1},(_,i)=>i+1).reverse();
   $('revision-select').replaceChildren(...numbers.map(i=>new Option('Revision '+i,i)));
@@ -1700,14 +1817,46 @@ $('coverage-search').oninput=$('coverage-filter').onchange=filterCoverage;
 $('review-evidence').onchange=showEvidence;
 $('complete-review').onclick=async()=>{
   const doc=reviewDocument;
-  if(!canReview()||busy||!await confirmReview('Finish this review of the stored evidence? Unevaluated controls remain open.'))return;
+  if(!canReview()||busy)return;
+  const action=doc.review_state==='SIGNED_OFF'?'reopen':'complete';
+  const reason=window.prompt(t(action==='reopen'?'reopen':'signOff')+' - '+t('justification'));
+  if(!reason?.trim()||doc!==reviewDocument)return;
   setBusy(true);
   try{
-    await api('/api/v1/supervisor/review/complete',{session_id:doc.session_id,revision:doc.progress_accounting.revision});
+    await api('/api/v1/supervisor/review/'+action,{session_id:doc.session_id,revision:doc.progress_accounting.revision,reason});
     await refresh();
   }catch(error){reviewStatus(friendlyError(error),true);}
   finally{setBusy(false);renderQueue();}
 };
+async function submitReviewUpdate(event){
+  event.preventDefault();
+  if(!canReview()||busy)return;
+  const doc=reviewDocument,form=event.currentTarget;
+  const body={session_id:doc.session_id,revision:doc.progress_accounting.revision};
+  setBusy(true);
+  try{
+    if(form.id==='manifest-form'){
+      body.source=$('manifest-source').value;
+      body.auth_role=$('manifest-role').value;
+      body.context_status=$('manifest-status').value;
+      body.reason=$('manifest-reason').value;
+      body.routes=$('manifest-routes').value.trim().split(/\r?\n/);
+      const path='/api/v1/supervisor/inventory';
+      const preview=await api(path,body);
+      if(!await confirmReview(t('register')+' '+JSON.stringify(preview,null,2))||doc!==reviewDocument)return;
+      await api(path,{...body,digest:preview.digest});
+    }else{
+      if($('resolution-state').value==='WITHDRAWN'&&
+         (!await confirmReview(t('withdrawFinding'))||doc!==reviewDocument))return;
+      await api('/api/v1/supervisor/findings/remediation',{...body,finding_id:$('resolution-finding').value,
+        resolution:$('resolution-state').value,reason:$('resolution-reason').value});
+    }
+    form.reset();
+    await refresh();
+  }catch(error){reviewStatus(friendlyError(error),true);}
+  finally{setBusy(false);renderQueue();}
+}
+$('manifest-form').onsubmit=$('resolution-form').onsubmit=submitReviewUpdate;
 $('review-form').onsubmit=async event=>{
   event.preventDefault();
   if(!canReview()||busy)return;
@@ -1747,6 +1896,7 @@ async function deleteHistoricalReport(report){
   }
 }
 function renderHistoricalReports(){
+  $('saved-badge').textContent=t('savedCount')+' '+(historicalReports?.length??'–');
   const list=$('historical-report-list');
   if(list.contains(document.activeElement))return;
   list.replaceChildren();
@@ -1810,6 +1960,7 @@ async function loadHistoricalReports(){
     renderHistoricalReports();
   }catch(error){
     historicalReports=null;
+    $('saved-badge').textContent=t('savedCount')+' –';
     $('historical-reports-status').textContent=t('historicalReportsFailed')+
       ' '+friendlyError(error);
     $('historical-report-list').replaceChildren();
@@ -1870,7 +2021,7 @@ function renderQueue(){
   }[displayState]||'stateNotStarted';
   $('persistent-state').hidden=!runState?.started;
   $('persistent-state').textContent=t(stateKey)+' · Review '+(runState?.assessment_completeness||'INCOMPLETE')+
-    ' · Budget '+(runState?.steps_completed||0)+' / '+(runState?.max_turns||0);
+    ' · Budget '+(runState?.steps_completed||0)+' / '+(runState?.max_turns||0)+(runState?.suspension?.reason?' - '+runState.suspension.reason:'');
   $('run-state').dataset.state=displayState;
   $('run-state').dataset.tone=displayState==='FAILED'?'error':incompleteWarning(displayState)?'warning':'info';
   const warning=incompleteWarning(displayState);
@@ -1962,6 +2113,18 @@ function renderQueue(){
       $('reason').value='';
     }
   }
+  if(!item){
+    if(lastNotifiedActionId!==null)clearApprovalNotice();
+  }else if(!$('workspace').hidden){
+    const target=$('approval-target');
+    if(target.textContent!==$('what').textContent)target.textContent=$('what').textContent;
+    if(lastNotifiedActionId!==item.action_id){
+      lastNotifiedActionId=item.action_id;
+      $('approval-toast').hidden=false;
+      updateTitle();
+      $('pending-card').scrollIntoView({behavior:'smooth',block:'center'});
+    }
+  }
   const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
   const canContinue=terminal&&
     ['max_turns','provider_complete','completed'].includes(runState?.status)&&
@@ -1981,7 +2144,8 @@ function renderQueue(){
   $('continue-assessment').disabled=busy;
   $('pause').disabled=busy||terminal||!['RUNNING','AWAITING_APPROVAL'].includes(queueState.state);
   $('resume').disabled=busy||queueState.state!=='PAUSED';
-  $('stop').disabled=busy||terminal||queueState.state==='STOPPED';
+  $('approve').disabled=$('edit-approve').disabled=busy||!item||queueState.state==='PAUSED';
+  $('stop').disabled=busy||!runState?.started||terminal||queueState.state==='STOPPED';
   const history=$('history');
   const historyWasAtBottom=
     history.scrollHeight-history.clientHeight-history.scrollTop<24;
@@ -2046,7 +2210,7 @@ function renderQueue(){
       tags.append(badge);
     }
     if(tags.childElementCount)row.append(tags);
-    if(!verifiedIds.has(evidenceId)){
+    {
       const action=document.createElement('button');
       action.type='button';action.className='secondary verify-button promote-finding';
       action.dataset.verifyEvidenceId=evidenceId;
@@ -2063,7 +2227,8 @@ function renderQueue(){
       tooltip.textContent=t('promoteHelp');
       help.append(helpButton,tooltip);
       row.append(action,help);
-    }else{
+    }
+    if(verifiedIds.has(evidenceId)){
       const detail=document.createElement('span');
       detail.textContent=t('findingPromoted');
       row.append(detail);
@@ -2091,11 +2256,14 @@ async function refresh(){
     $(id).hidden=started&&!returningToSetup;
   $('live').hidden=!started||returningToSetup;
   $('reports').hidden=(!started&&!historicalReports?.length)||returningToSetup;
-  updateProgress(started?(terminal?5:4):1);
+  for(const id of revealedSteps)$(id).hidden=false;
+  $('start').disabled=busy||(started&&!returningToSetup);
+  updateProgress(started&&!returningToSetup?(terminal?5:4):1);
   renderQueue();
   if(historicalReports===null||terminal)await loadHistoricalReports();
   if(!started&&historicalReports?.length)$('reports').hidden=false;
   if(reviewDocument&&!canReview()){
+    $('manifest-form').hidden=$('resolution-form').hidden=true;
     $('review-form').hidden=true;
     $('complete-review').hidden=true;
   }
@@ -2103,7 +2271,7 @@ async function refresh(){
     const current=historicalReports?.find(entry=>entry.run_id===runState.run_id);
     if(current?.report_available){
       lastPublished=runState.report_revision_id;
-      await openReview(current);
+      await openReview(current,false);
     }
   }
 }
@@ -2283,6 +2451,9 @@ $('logout').onclick=()=>{
   token='';setupData=null;queueState=null;runState=null;
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
+  revealedSteps.clear();
+  clearApprovalNotice();
+  for(const drawer of document.querySelectorAll('.clean-drawer,.report-drawer'))drawer.open=false;
   clearReview();
   $('delete-error').hidden=true;
   lastPublished=null;
@@ -2301,7 +2472,7 @@ $('logout').onclick=()=>{
 };
 $('start-form').addEventListener('submit',async event=>{
   event.preventDefault();
-  if(busy)return;
+  if($('start').disabled)return;
   sessionStartInProgress=true;
   setBusy(true);
   try{
@@ -2336,12 +2507,14 @@ $('start-form').addEventListener('submit',async event=>{
     clearReview();
     lastPublished=null;
     returningToSetup=false;
+    revealedSteps.clear();
     $('registered-target-link').href=body.target_url;
     $('registered-target-actions').hidden=false;
     $('api-key').value='';
     $('roles-json').value='';
     $('tool-manifests-json').value='';
     await refresh();
+    if(runState?.started&&!queueState.pending)$('live').scrollIntoView({behavior:'smooth',block:'start'});
     setStatus(t('reviewStarted'),'success');
   }catch(error){setStatus(friendlyError(error),'error')}
   finally{
@@ -2400,7 +2573,7 @@ $('history').addEventListener('click',event=>{
   $('verify-evidence-id').value=action.dataset.verifyEvidenceId;
   $('verify-class').value='';
   $('verify-severity').value='';
-  $('verify-remediation').value='';
+  $('verify-extra').value=$('verify-why').value=$('verify-severity-why').value=$('verify-remediation').value='';
   $('verify-dialog').showModal();
 });
 $('verify-cancel').onclick=()=>$('verify-dialog').close();
@@ -2435,6 +2608,8 @@ $('verify-form').addEventListener('submit',async event=>{
     await api('/api/v1/supervisor/findings/verify',{
       run_id:$('verify-dialog').dataset.runId,
       evidence_id:$('verify-evidence-id').value,
+      evidence_ids:[$('verify-evidence-id').value,...$('verify-extra').value.split(',').map(v=>v.trim()).filter(Boolean)],
+      justification:$('verify-why').value,severity_reason:$('verify-severity-why').value,
       vuln_class:$('verify-class').value,
       severity:$('verify-severity').value,
       remediation_note:$('verify-remediation').value.trim()
@@ -2502,6 +2677,7 @@ async function downloadReport(format,runId=null){
   finally{setBusy(false);if(queueState)renderQueue();}
 }
 $('download-html').onclick=()=>downloadReport('html');
+$('download-sarif').onclick=()=>downloadReport('sarif');
 $('download-json').onclick=()=>downloadReport('json');
 $('historical-report-list').addEventListener('click',event=>{
   const button=event.target.closest('[data-report-id][data-report-format]');

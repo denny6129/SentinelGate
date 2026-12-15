@@ -2539,6 +2539,7 @@ class TestBrowserSupervisorIntegration:
             ("edit_approve", "POST", "balanced"),
             ("reject", "GET", "double_check_all"),
             ("read_only_deny", "POST", "read_only"),
+            ("partial", "POST", "read_only"),
         ],
     )
     def test_browser_supervisor_runner_loopback_and_reports(
@@ -2592,7 +2593,7 @@ class TestBrowserSupervisorIntegration:
                     "authorized_scope": True,
                     "policy_mode": policy_mode,
                     "provider": {"kind": "mock"},
-                    "max_steps": 4,
+                    "max_steps": 1 if decision == "partial" else 4,
                 },
             )
             assert started.status_code == 200
@@ -2641,7 +2642,10 @@ class TestBrowserSupervisorIntegration:
             assert snapshot["turn_count"] == len(snapshot["runner"]["turns"])
             assert snapshot["turn_count"] == 1
 
-            if decision == "read_only_deny":
+            if decision == "partial":
+                assert snapshot["runner"]["status"] == "max_turns"
+                assert snapshot["pending"] == []
+            elif decision == "read_only_deny":
                 assert snapshot["pending"] == []
                 assert snapshot["runner"]["status"] == "provider_complete"
                 assert snapshot["runner"]["turns"][0]["outcome"]["result"] == "rejected"
@@ -2678,6 +2682,18 @@ class TestBrowserSupervisorIntegration:
                 threading.Event().wait(0.01)
             report_html = client.get("/api/v1/supervisor/report?format=html")
             final_snapshot = client.get("/api/v1/supervisor").json()
+            if decision == "partial":
+                doc = report_json.json()
+                base = "/api/v1/supervisor/"
+                body = {"session_id": doc["session_id"], "revision": doc["progress_accounting"]["revision"]}
+                assert client.post(base + "review/complete", json=body).status_code == 400
+                body["reason"] = "Budget exhausted before evidence review"
+                assert client.post(base + "review/complete", json=body).status_code == 200
+                closed = client.get(base + "report").json()
+                assert closed["review_state"] == "SIGNED_OFF"
+                assert closed["assessment_completeness"] == "INCOMPLETE"
+                assert closed["termination_reason"] == "BUDGET_EXHAUSTED"
+                assert closed["coverage_counts"] == doc["coverage_counts"]
             if decision == "approve":
                 initial = report_json.json()
                 assert initial["progress_accounting"] == final_snapshot["runner"]["accounting"]
@@ -2723,6 +2739,25 @@ class TestBrowserSupervisorIntegration:
                 assert final["termination_reason"] == "COMPLETED_REVIEW"
                 assert final["progress_accounting"]["evaluated_controls"] == 1
                 assert client.get(path + "?revision=2").json() == updated
+                assert client.get(base + "report?format=sarif").json()["runs"][0]["results"] == []
+                assert final["review_state"] == "SIGNED_OFF"
+                reopen = dict(signoff, revision=final["progress_accounting"]["revision"], reason="Additional records")
+                assert client.post(base + "review/reopen", json=reopen).status_code == 200
+                assert client.post(base + "review/reopen", json=reopen).status_code == 409
+                opened = client.get(base + "report").json()
+                assert opened["review_state"] == "OPEN"
+                manifest = dict(signoff, revision=opened["progress_accounting"]["revision"],
+                                source="qa", routes=["/docs"], auth_role="reviewer")
+                assert client.post(base + "inventory", json=dict(manifest, routes=["//outside"])).status_code == 400
+                preview = client.post(base + "inventory", json=manifest).json()
+                assert client.post(base + "inventory", json=dict(manifest, digest="wrong")).status_code == 409
+                assert client.post(base + "inventory", json=dict(manifest, digest=preview["digest"])).status_code == 200
+                registered = client.get(base + "report").json()
+                assert registered["evidence_inventory"]["operator_supplied_inventory"][0]["content_sha256"] == preview["digest"]
+                assert registered["progress_accounting"]["persisted_observations"] == counts["persisted_observations"]
+                missing = next(row for row in registered["role_matrix"] if row["route"] == "/docs")
+                assert missing["auth_role"] == "reviewer" and missing["evidence_ids"] == []
+                assert missing["inventory"][0]["context_status"] == "unevaluated"
 
         assert report_json.status_code == 200
         assert report_json.json()["wstg_version"] == "4.2"
@@ -2929,6 +2964,26 @@ class TestBrowserSupervisorIntegration:
                     break
                 threading.Event().wait(0.01)
             report_html = client.get("/api/v1/supervisor/report?format=html")
+            base = "/api/v1/supervisor/"
+            current = report_json.json()
+            issue = current["findings"][0]["finding_id"]
+            result = client.get(base + "report?format=sarif").json()["runs"][0]["results"][0]
+            assert result["properties"]["findingId"] == issue
+            update = {"session_id": current["session_id"], "revision": current["progress_accounting"]["revision"],
+                      "finding_id": issue, "resolution": "REMEDIATION_PENDING", "reason": "Owner reviewing"}
+            assert client.post(base + "findings/remediation", json=update).status_code == 200
+            assert client.post(base + "findings/remediation", json=update).status_code == 409
+            amended = client.get(base + "report").json()
+            assert amended["remediation_history"][-1]["subject_id"] == issue
+            update.update(revision=amended["progress_accounting"]["revision"],
+                          resolution="WITHDRAWN", reason="Review no longer supports verification")
+            assert client.post(base + "findings/remediation", json=update).status_code == 200
+            withdrawn = client.get(base + "report").json()
+            assert withdrawn["finding_count"] == withdrawn["progress_accounting"]["verified_findings"] == 0
+            assert withdrawn["coverage_counts"]["VERIFIED"] == 0
+            assert withdrawn["finding_history"][0]["evidence_ids"] == [evidence_id]
+            assert withdrawn["finding_history"][-1]["event"] == "FINDING_WITHDRAWN"
+            assert client.get(base + "report?format=sarif").json()["runs"][0]["results"] == []
             second_started = client.post(
                 "/api/v1/supervisor/start",
                 json={
@@ -3105,14 +3160,32 @@ def test_all_taxonomy_categories_have_registered_strategies_and_report_mappings(
 
     assert len(categories) == 31
     assert {identifier.upper() for identifier in categories} == set(WSTG_CWE_MAP)
-    assert {
-        mapping[0].split("-")[1]
-        for mapping in WSTG_CWE_MAP.values()
-    } == {
+    # All categories belong in the ledger. Forcing a finding into each category
+    # incorrectly attributed privilege escalation to role definitions.
+    from reporting.assessment_report import WSTG_CONTROLS
+    assert {control.split("-")[1] for control in WSTG_CONTROLS} == {
         "INFO", "CONF", "IDNT", "ATHN", "ATHZ", "SESS",
         "INPV", "ERRH", "CRYP", "BUSL", "CLNT", "APIT",
     }
 
+    expected = {
+        "SQLI": "INPV-05", "XSS": "INPV-01", "IDOR": "ATHZ-04", "PATH_TRAVERSAL": "ATHZ-01",
+        "OPEN_REDIRECT": "CLNT-04", "NOSQL_INJECTION": "INPV-05.6", "COMMAND_INJECTION": "INPV-12",
+        "LDAP_INJECTION": "INPV-06", "XPATH_INJECTION": "INPV-09", "SSTI": "INPV-18",
+        "XXE": "INPV-07", "CSRF": "SESS-05", "CLICKJACKING": "CLNT-09",
+        "CORS_MISCONFIGURATION": "CLNT-07", "BROKEN_FUNCTION_LEVEL_AUTHORIZATION": "ATHZ-02",
+        "PRIVILEGE_ESCALATION": "ATHZ-03", "AUTHENTICATION_BYPASS": "ATHN-04",
+        "SESSION_FIXATION": "SESS-03", "LOCAL_FILE_INCLUSION": "INPV-11.1",
+        "REMOTE_FILE_INCLUSION": "INPV-11.2", "UNRESTRICTED_FILE_UPLOAD": "BUSL-08",
+        "SSRF": "INPV-19", "INSECURE_DESERIALIZATION": "ERRH-01",
+        "HTTP_REQUEST_SMUGGLING": "INPV-15", "INFORMATION_DISCLOSURE": "INFO-05",
+        "SECURITY_MISCONFIGURATION": "CONF-01", "WEAK_CRYPTOGRAPHY": "CRYP-04",
+        "INSECURE_TRANSPORT": "CRYP-03", "RACE_CONDITION": "BUSL-04",
+        "BUSINESS_LOGIC_FLAW": "BUSL-01", "UNCONTROLLED_RESOURCE_CONSUMPTION": "BUSL-05",
+    }
+    assert {key: value[0] for key, value in WSTG_CWE_MAP.items()} == {
+        key: "WSTG-" + value for key, value in expected.items()
+    }
     for identifier, category in categories.items():
         assert category["strategy_registered"] is True
         assert StrategyRegistry.has_strategy(identifier)

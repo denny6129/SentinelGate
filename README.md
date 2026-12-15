@@ -76,12 +76,11 @@ inference from response codes or model statements. Evaluations retain evidence
 and deterministic-decision references; `VERIFIED` additionally requires an
 independently recorded finding and reviewer identity. `NOT_OBSERVED` requires
 evidence of an evaluated test, while missing evidence remains
-`NOT_ASSESSED`. Operators can also register route manifests, OpenAPI/API
-inventories, redacted HTTP captures, QA records, frontend routes and approved
-configuration exports as known, evaluated, unevaluated, incomplete-evidence
-or unsupported contexts. Report HTML and JSON use the same saved report
-snapshot; content hashes check retained bytes but do not establish capture
-authenticity.
+`NOT_ASSESSED`. The current session accepts redacted route manifests
+through the review panel. Other inventory types are repository interfaces.
+JSON and HTML share a saved snapshot. SARIF exports verified findings only.
+See [review and recovery](docs/ASSESSMENT-INTERCHANGE.md#supervised-review-architecture)
+for publication, archive coverage and compatibility limits.
 
 `python main.py` is the single dashboard entry point, even if a demo-mode variable
 was inherited from a previous terminal command. `--native` remains a
@@ -703,8 +702,11 @@ are free of known vulnerabilities or guarantee byte-identical builds.
 The system is engineered with strict decoupling between the pre-execution control plane and the execution runtime:
 
 ```text
-sentinelgate/
-├── launcher.py            # Single authenticated dashboard entry point
+SentinelGate/
+├── sentinelgate/           # Python package, CLI, dashboard launcher and assets
+│   └── launcher.py         # Single authenticated dashboard entry point
+├── reporting/              # Report generation and export
+├── docs/                   # Guides and examples
 ├── contracts/              # [SHARED] Immutable data contracts (ActionProposal, EvidenceRecord, GateVerdict)
 ├── reasoning/              # [MEMBER 1] LLM Adapter, prompt template, circuit breaker, and proposal parser (Adapter + Command)
 ├── gate/                   # [MEMBER 1] 5-Stage Verification Gate (Chain of Responsibility + Strategy + Factory)
@@ -2656,7 +2658,7 @@ RUNNING, AWAITING_APPROVAL and PAUSED describe active work. A lost
 worker leaves INTERRUPTED. STOPPED reflects an operator stop or initial
 authorization refusal. FAILED has a separate classification for unavailable
 providers, invalid output, policy restriction or internal error.
-BUDGET_EXHAUSTED leaves review incomplete. COMPLETED can mean that the
+BUDGET_EXHAUSTED allows partial sign-off while assessment remains incomplete. COMPLETED can mean that the
 planner finished while the review still needs sign-off. Explicit operator
 sign-off covers the reviewed evidence only. Additional reviews or continuation
 reopen the assessment. Report creation alone supplies no sign-off.
@@ -2702,9 +2704,10 @@ are flagged and summarized as REVIEW_REQUIRED or INCONCLUSIVE. Partial
 child coverage cannot imply family-wide absence or exclusion. Rows retain
 historical evidence IDs and nested reviews, including superseded revisions.
 The 31 local finding associations are reporting aids. In particular,
-IDNT-01 concerns role definitions and APIT-01 concerns GraphQL. The legacy
-privilege and function-authorization associations require an applicability
-check before verification. Review the specific applicable control independently.
+IDNT-01 concerns role definitions and APIT-01 concerns GraphQL. New reports associate privilege escalation with ATHZ-03
+and function authorization with ATHZ-02. Local catalog revision 4.2-sg.2
+uses short display labels. Review applicability independently, particularly
+for broad classes and legacy mappings such as deserialization.
 
 ### Storage, integrity and limits
 
@@ -2726,7 +2729,7 @@ bytes when available and retained UTF-8 bytes separately. Only retained
 bytes can be rechecked locally. Hashes provide no proof of origin, capture
 authenticity or resistance to an attacker rewriting the directory.
 
-Current JSON and HTML are individually published from one snapshot. New
+Current JSON and HTML share one snapshot and a rollback procedure. New
 history files are created without overwriting prior versions. These files
 are ordinary local files, with no external signature or write-once storage.
 Historical inspection is read-only. Protect exports and keep credentials

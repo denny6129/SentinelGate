@@ -605,6 +605,46 @@ def test_operator_focus_reaches_planner_without_relaxing_scope(
     )
 
 
+def test_unproductive_runner_waits_for_explicit_resume(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contracts.schemas import ActionProposal
+
+    proposals = [ActionProposal(
+        proposal_id=f"review-{i}", target_id="local-header-fixture",
+        target_url="http://127.0.0.1:8765/", http_method="GET",
+        reasoning_note="Review the supplied document.",
+    ) for i in range(6)]
+    _, _, repo, session, provider, runner = _make_supervised_runner(
+        tmp_path, monkeypatch, proposals + [None], max_turns=7)
+    paused = threading.Event()
+
+    def reject(*args, **kwargs):
+        session.record_event("POLICY_REJECTED")
+        return {"result": "rejected"}
+
+    original_wait = session.wait_for_change
+
+    def wait(revision):
+        paused.set()
+        return original_wait(revision, timeout=5)
+
+    monkeypatch.setattr(runner.mediator, "process_proposal", reject)
+    monkeypatch.setattr(session, "wait_for_change", wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner.run)
+        try:
+            assert paused.wait(5)
+            assert session.state == "PAUSED"
+            assert len(provider.calls) == 6 and not future.done()
+            assert repo.get_session_accounting()["policy_rejections"] == 6
+        finally:
+            if session.state == "PAUSED":
+                session.resume(session.revision)
+        assert future.result(timeout=5)["status"] == "provider_complete"
+    events = [row["event"] for row in repo.load_session_events()]
+    assert events.index("PROGRESS_SUSPENDED") < events.index("PAUSE") < events.index("RESUME")
+
+
 def test_max_turns_session_continues_with_existing_observations(
     tmp_path, monkeypatch
 ):
