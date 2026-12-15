@@ -11,7 +11,10 @@ venv/
 /.test-tmp/
 .coverage
 .coverage.*
-/htmlcov/
+htmlcov/
+*.bak*
+*.orig
+*.tmp
 .env
 .env.*
 *.log
