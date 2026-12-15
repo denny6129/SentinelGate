@@ -1434,7 +1434,8 @@ class EvidenceRepository:
         from reporting.assessment_report import combine_statuses, latest_reviews
 
         statuses = {}
-        for entry in latest_reviews(self.get_control_evaluations(target_id=target_id)):
+        reviews = self.get_control_evaluations(target_id=target_id)
+        for entry in latest_reviews(self.current_evaluations(reviews)):
             statuses.setdefault(entry["control_id"], set()).add(entry["status"])
         return {key: combine_statuses(values) for key, values in statuses.items()}
 
@@ -1457,7 +1458,7 @@ class EvidenceRepository:
         }
         allowed_statuses = {
             "known", "evaluated", "unevaluated",
-            "incomplete_evidence", "unsupported_context",
+            "incomplete_evidence", "unsupported_context", "excluded",
         }
         if (type(target_id) is not str or not target_id.strip()
                 or type(inventory_type) is not str or inventory_type not in allowed_types
@@ -1467,7 +1468,7 @@ class EvidenceRepository:
             raise ValueError("Invalid application inventory entry")
         if inventory_type == "redacted_http_capture" and not redacted:
             raise ValueError("HTTP captures must be explicitly redacted")
-        if context_status == "evaluated" and not reason.strip():
+        if context_status in {"evaluated", "excluded"} and not reason.strip():
             raise ValueError("Evaluated inventory context requires a reason")
         if type(content) not in (str, dict, list):
             raise ValueError("Invalid application inventory content")
@@ -1540,7 +1541,7 @@ class EvidenceRepository:
                     or type(entry.get("context_status")) is not str
                     or entry["context_status"] not in {
                         "known", "evaluated", "unevaluated",
-                        "incomplete_evidence", "unsupported_context",
+                        "incomplete_evidence", "unsupported_context", "excluded",
                     }
                     or entry.get("operator_supplied") is not True
                     or type(entry.get("redacted")) is not bool
@@ -1555,7 +1556,7 @@ class EvidenceRepository:
                     or type(entry.get("content")) is not str
                     or type(entry.get("content_sha256")) is not str
                     or (
-                        entry.get("context_status") == "evaluated"
+                        entry.get("context_status") in {"evaluated", "excluded"}
                         and not entry.get("reason")
                     )
                     or type(entry.get("timestamp")) is not str
@@ -1624,10 +1625,29 @@ class EvidenceRepository:
             ),
         }
 
+    def current_evaluations(self, evaluations):
+        """Keep original reviews in the journal and flag withdrawn support in projections."""
+        withdrawn = self._withdrawn_findings()
+        projected = []
+        for review in evaluations:
+            ids = review["decision_ids"]
+            if review["status"] == "VERIFIED" and ids and set(ids) <= withdrawn:
+                review = dict(review, status="REVIEW_REQUIRED", original_status="VERIFIED",
+                              verification_withdrawn=True)
+            projected.append(review)
+        return projected
+
+    def _withdrawn_findings(self):
+        return {row["data"]["subject_id"] for row in self._ledger_events
+                if row["event"] == "FINDING_WITHDRAWN"
+                and isinstance(row["data"].get("subject_id"), str)
+                and row["data"].get("reviewer_id") and row["data"].get("reason")}
+
     def reviewed_findings(self, evaluations, target_id=None):
         """Only explicit verification records corroborated by a reviewed evaluation."""
         from reporting.assessment_report import map_verified_finding
 
+        withdrawn = self._withdrawn_findings()
         linked = {decision: item for item in evaluations if item["status"] == "VERIFIED"
                   for decision in item["decision_ids"]}
         result = []
@@ -1649,7 +1669,8 @@ class EvidenceRepository:
                     or set(data.get("evidence_ids", [])) != set(item["evidence_ids"])):
                 self._integrity_issues.append("UNRECONCILED_FINDING")
                 continue
-            result.append(deepcopy(data))
+            if data["finding_id"] not in withdrawn:
+                result.append(deepcopy(data))
         return result
 
     def _session_accounting(self, events, target_id=None):
@@ -1657,7 +1678,9 @@ class EvidenceRepository:
         from reporting.assessment_report import coverage_summary
 
         counts = Counter(event["event"] for event in events)
-        human = Counter(event["event"] for event in events
+        from sentinelgate.governance import HUMAN_REJECTIONS
+        human = Counter("REJECTED" if event["event"] in HUMAN_REJECTIONS else event["event"]
+                        for event in events
                         if event["data"].get("supervisor_event") is True)
         subjects = set()
         for event in events:
@@ -1689,7 +1712,7 @@ class EvidenceRepository:
             "persisted_observations": len(observations),
             "distinct_assets": len({(r.target_id, r.route_template or r.endpoint)
                                     for r in observations}),
-            **coverage_summary(evaluations),
+            **coverage_summary(self.current_evaluations(evaluations)),
             "verified_findings": len(findings),
             "operational_errors": sum(counts[name] for name in (
                 "ERROR", "SESSION_ERROR", "OPERATIONAL_ERROR", "REASONING_FAILED", "EXECUTION_FAILED"

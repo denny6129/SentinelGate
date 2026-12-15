@@ -981,6 +981,8 @@ def mount_supervisor_dashboard(app, supervisor, *, guard=None):
     def local_guard(request):
         if guard is not None:
             guard(request)
+        elif supervisor.decision_callback or supervisor.persistence_callback:
+            raise HTTPException(403, detail={"code": "SUPERVISOR_GUARD_REQUIRED"})
 
     mount_supervisor_api(app, supervisor, local_guard)
 
@@ -1008,6 +1010,8 @@ def mount_supervisor_dashboard(app, supervisor, *, guard=None):
 
 
 def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
+    if not callable(guard):
+        raise ValueError("Workspace guard required")
     lock = broker.lock
     run = None
     provider = None
@@ -1426,8 +1430,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         archive = str(mirror)
                 except (OSError, ValueError):
                     pass
+            from reporting.integrity_manifest import verify_audit_directory
             reports.append({
                 "run_id": run_id,
+                "review_state": saved.get("review_state", "UNKNOWN"),
+                "archive_integrity": verify_audit_directory(run_dir)["state"],
                 "audit_report_dir": archive,
                 "revision_count": revision_count,
                 "termination_reason": saved.get("termination_reason") if session_state == saved.get("lifecycle")
@@ -1481,6 +1488,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 if supervisor_repository is not None else {}
             )
             runtime["accounting"] = accounting
+            if supervisor.state == "PAUSED":
+                runtime["suspension"] = next((row for row in reversed(supervisor.snapshot()["history"])
+                                              if row["event"] == "PAUSE"), None)
             runtime["observation_count"] = accounting.get(
                 "persisted_observations",
                 _supervised_observation_count(
@@ -1538,7 +1548,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         supervisor_run_dir / "sentinelgate-wstg-report.json"
                     )
                     if saved.get("report_revision_id"):
-                        for field in ("assessment_completeness", "termination_reason",
+                        for field in ("review_state", "assessment_completeness", "termination_reason",
                                       "termination_explanation", "report_revision_id", "provider_model_metadata"):
                             runtime[field] = saved.get(field)
                         runtime["accounting"] = saved["progress_accounting"]
@@ -2527,6 +2537,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 mediator,
                 supervisor,
                 repository,
+                context_profile="compact_local",
                 tool_registry=tool_registry,
                 max_turns=max_turns,
                 report_out=run_dir / "sentinelgate-wstg-report.json",
@@ -2812,11 +2823,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 raise HTTPException(
                     409, detail={"code": "SUPERVISOR_STEP_BUDGET_EXHAUSTED"}
                 ) from None
-            supervisor.record_event(
-                "SESSION_CONTINUED",
-                target_id=supervisor_profile.target_id,
-                max_steps=runner.max_turns,
-            )
             supervisor_runtime["status"] = "running"
             if supervisor_archive_metadata is not None:
                 supervisor_archive_metadata.update({
@@ -2853,34 +2859,99 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             }), headers={"Cache-Control": "no-store"})
         raise HTTPException(404, detail={"code": "EVIDENCE_NOT_FOUND"})
 
+    def export_review():
+        try:
+            supervisor_runner._export_report()
+        except (OSError, ValueError):
+            raise HTTPException(503, detail={"code": "REVIEW_SAVED_REPORT_UNAVAILABLE"}) from None
+
     def publish_review():
-        if supervisor.snapshot().get("assessment_completeness") == "COMPLETE":
-            supervisor.record_event("REVIEW_REOPENED", target_id=supervisor_profile.target_id)
-        supervisor_runner._export_report()
+        if supervisor.snapshot()["review_state"] == "SIGNED_OFF":
+            supervisor.record_event("REVIEW_REOPENED", target_id=supervisor_profile.target_id,
+                                    reviewer_id="authenticated-supervisor-operator",
+                                    reason="Review records changed")
+        export_review()
+
+    def require_review_revision(body):
+        if (type(body) is not dict or type(body.get("revision")) is not int
+                or not supervisor_repository or not supervisor_thread or supervisor_thread.is_alive()
+                or not supervisor_profile or not supervisor_profile.authorized):
+            raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
+        events = supervisor_repository.load_session_events()
+        if (not events or events[-1]["session_id"] != body.get("session_id")
+                or events[-1]["revision"] != body["revision"]):
+            raise HTTPException(409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"})
+        if not any(row["event"] == "AUTHORIZATION_CONFIRMED"
+                   and row["data"].get("target_id") == supervisor_profile.target_id for row in events):
+            raise HTTPException(403, detail={"code": "AUTHORIZATION_REQUIRED"})
+
+    @app.post("/api/v1/supervisor/inventory")
+    def inventory(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        with supervisor_lock:
+            require_review_revision(body)
+            routes = body.get("routes")
+            source = body.get("source")
+            role = body.get("auth_role", "anonymous")
+            status = body.get("context_status", "unevaluated")
+            reason = body.get("reason", "")
+            if (set(body) - {"session_id", "revision", "source", "routes", "digest",
+                             "auth_role", "context_status", "reason"}
+                    or not isinstance(role, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", role)
+                    or not isinstance(status, str) or status not in {
+                        "known", "evaluated", "unevaluated", "excluded", "incomplete_evidence", "unsupported_context"}
+                    or not isinstance(reason, str) or len(reason) > 1000
+                    or (status not in {"known", "unevaluated"} and not reason.strip())
+                    or not isinstance(source, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,80}", source)
+                    or not isinstance(routes, list) or not 1 <= len(routes) <= 256
+                    or any(not isinstance(route, str) or not re.fullmatch(
+                        r"/(?!/)[A-Za-z0-9/._{}-]{0,255}", route) for route in routes)
+                    or len(routes) != len(set(routes))):
+                raise HTTPException(400, detail={"code": "INVALID_ROUTE_MANIFEST"})
+            manifest = supervisor_repository.redact({
+                "source": source, "routes": routes, "auth_role": role,
+                "context_status": status, "reason": reason.strip()})
+            if manifest["auth_role"] != role or manifest["source"] != source or manifest["routes"] != routes:
+                raise HTTPException(400, detail={"code": "REDACT_MANIFEST_IDENTIFIERS"})
+            digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False,
+                                               separators=(",", ":")).encode()).hexdigest()
+            if "digest" not in body:
+                return JSONResponse({**manifest, "digest": digest}, headers={"Cache-Control": "no-store"})
+            if digest != body["digest"]:
+                raise HTTPException(409, detail={"code": "STALE_PREVIEW"})
+            entry = supervisor_repository.save_application_inventory(
+                target_id=supervisor_profile.target_id, inventory_type="route_manifest",
+                asset_identity={"source": source, "auth_role": role}, content=manifest, redacted=True,
+                context_status=status, reason=manifest["reason"] or "Operator supplied route manifest")
+            publish_review()
+            return JSONResponse({"inventory_id": entry["inventory_id"]}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/review/complete")
+    @app.post("/api/v1/supervisor/review/reopen")
     def complete_review(request: Request, body: object = Body(...)):
         guard(request)
         if request.headers.getlist("origin") != [origin]:
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         with supervisor_lock:
-            if (not supervisor_repository or not supervisor_thread or supervisor_thread.is_alive()
-                    or supervisor_runner.status != "provider_complete" or not supervisor_profile.authorized
-                    or type(body) is not dict or set(body) != {"session_id", "revision"}
-                    or type(body["revision"]) is not int):
+            require_review_revision(body)
+            reopening = request.url.path.endswith("/reopen")
+            partial = supervisor_runner.status == "max_turns"
+            reason = body.get("reason", "" if partial or reopening else "Reviewed the recorded evaluations")
+            if (set(body) - {"session_id", "revision", "reason"} or type(reason) is not str
+                    or not reason.strip() or len(reason) > 1000):
+                raise HTTPException(400, detail={"code": "REVIEW_REASON_REQUIRED"})
+            if ((supervisor.snapshot()["review_state"] == "SIGNED_OFF") != reopening
+                    or supervisor_runner.status not in {"provider_complete", "max_turns"}
+                    or (not reopening and (supervisor_repository.get_evidence_integrity()["integrity_issues"]
+                        or (not partial and not supervisor_repository.get_session_accounting()["evaluated_wstg_controls"])))):
                 raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
-            events = supervisor_repository.load_session_events()
-            if (not events or events[-1]["session_id"] != body["session_id"]
-                    or events[-1]["revision"] != body["revision"]
-                    or not any(row["event"] == "AUTHORIZATION_CONFIRMED"
-                               and row["data"].get("target_id") == supervisor_profile.target_id for row in events)
-                    or not supervisor_repository.get_session_accounting()["evaluated_wstg_controls"]
-                    or supervisor_repository.get_evidence_integrity()["integrity_issues"]
-                    or supervisor.snapshot()["assessment_completeness"] == "COMPLETE"):
-                raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
-            supervisor.record_event("REVIEW_COMPLETED", target_id=supervisor_profile.target_id,
+            supervisor.record_event("REVIEW_REOPENED" if reopening else "REVIEW_COMPLETED",
+                                    target_id=supervisor_profile.target_id,
+                                    reason=supervisor_repository.redact(reason.strip()),
                                     reviewer_id="authenticated-supervisor-operator")
-            supervisor_runner._export_report()
+            export_review()
             return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/evaluations")
@@ -2922,6 +2993,30 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             publish_review()
             return JSONResponse(entry, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/v1/supervisor/findings/remediation")
+    def review_remediation(request: Request, body: object = Body(...)):
+        guard(request)
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
+        with supervisor_lock:
+            require_review_revision(body)
+            if (set(body) != {"session_id", "revision", "finding_id", "resolution", "reason"}
+                    or type(body["resolution"]) is not str or body["resolution"] not in {
+                        "ACCEPTED_RISK", "REMEDIATION_PENDING", "RESOLVED", "REVIEW_REQUIRED", "WITHDRAWN"}
+                    or type(body["reason"]) is not str or not body["reason"].strip()
+                    or len(body["reason"]) > 1000):
+                raise HTTPException(400, detail={"code": "INVALID_REMEDIATION"})
+            findings = supervisor_repository.reviewed_findings(
+                supervisor_repository.get_control_evaluations(), supervisor_profile.target_id)
+            if not any(row["finding_id"] == body["finding_id"] for row in findings):
+                raise HTTPException(404, detail={"code": "UNKNOWN_FINDING"})
+            event = "FINDING_WITHDRAWN" if body["resolution"] == "WITHDRAWN" else "REMEDIATION_REVIEWED"
+            supervisor.record_event(event, subject_id=body["finding_id"], target_id=supervisor_profile.target_id,
+                                    resolution=body["resolution"], reviewer_id="authenticated-supervisor-operator",
+                                    reason=supervisor_repository.redact(body["reason"].strip()))
+            publish_review()
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/v1/supervisor/findings/verify")
     def verify_supervisor_finding(request: Request, body: object = Body(...)):
         guard(request)
@@ -2930,10 +3025,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         required_fields = {
             "evidence_id", "vuln_class", "severity", "remediation_note"
         }
-        if type(body) is not dict or set(body) - {"run_id"} != required_fields:
+        if type(body) is not dict or set(body) - {"run_id", "evidence_ids", "justification", "severity_reason"} != required_fields:
             raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
 
         evidence_id = body["evidence_id"]
+        evidence_ids = body.get("evidence_ids", [evidence_id])
+        justification = body.get("justification", "Verified by authenticated operator")
+        severity_reason = body.get("severity_reason", "Operator severity assessment")
+        if (type(evidence_ids) is not list or not 1 <= len(evidence_ids) <= 64
+                or any(type(key) is not str for key in evidence_ids)
+                or len(set(evidence_ids)) != len(evidence_ids) or evidence_id not in evidence_ids
+                or any(type(value) is not str or not value.strip() or len(value) > 1000
+                       for value in (justification, severity_reason))):
+            raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
         vuln_class = body["vuln_class"]
         severity = body["severity"]
         remediation_note = body["remediation_note"]
@@ -2959,6 +3063,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             auth_vault = supervisor_auth_vault
             if repository is None or profile is None or auth_vault is None:
                 raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            if not supervisor_thread or supervisor_thread.is_alive():
+                raise HTTPException(409, detail={"code": "REVIEW_REQUIRES_ENDED_SESSION"})
             if ("run_id" in body and body["run_id"] != supervisor_runtime["run_id"]):
                 raise HTTPException(409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"})
             if not profile.authorized or not any(
@@ -2968,16 +3074,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             ):
                 raise HTTPException(403, detail={"code": "AUTHORIZATION_REQUIRED"})
             records = repository.get_evidence_records(target_id=profile.target_id)
-            if not any(record.evidence_id == evidence_id for record in records):
+            if not set(evidence_ids) <= {record.evidence_id for record in records}:
                 raise HTTPException(404, detail={"code": "EXECUTED_EVIDENCE_NOT_FOUND"})
-            for event in repository.get_all_evidences():
+            mapped = map_verified_finding(vuln_class.strip())
+            for event in repository.reviewed_findings(repository.get_control_evaluations(), profile.target_id):
                 if (
                     event.get("finding_verified") is True
-                    and evidence_id in event.get("evidence_ids", [])
+                    and set(evidence_ids) == set(event.get("evidence_ids", []))
+                    and map_verified_finding(event.get("vuln_class")) == mapped
                 ):
                     raise HTTPException(409, detail={"code": "EVIDENCE_ALREADY_VERIFIED"})
 
-            mapped = map_verified_finding(vuln_class.strip())
             if mapped is None:
                 raise HTTPException(400, detail={"code": "UNSUPPORTED_VULN_CLASS"})
             safe_remediation = auth_vault.redact(remediation_note.strip())
@@ -2995,11 +3102,18 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "severity": severity,
                 "remediation_note": safe_remediation,
                 "evidence_id": evidence_id,
-                "evidence_ids": [evidence_id],
+                "evidence_ids": evidence_ids,
+                "reviewer_id": "authenticated-supervisor-operator",
+                "justification": auth_vault.redact(justification),
+                "severity_reason": auth_vault.redact(severity_reason),
             }
             record = next(
                 item for item in records if item.evidence_id == evidence_id
             )
+            if any(item.auth_role != record.auth_role or
+                   (item.route_template or item.endpoint) != (record.route_template or record.endpoint)
+                   for item in records if item.evidence_id in evidence_ids):
+                raise HTTPException(400, detail={"code": "INCOMPATIBLE_EVIDENCE"})
             repository.record_control_evaluation(
                 target_id=profile.target_id,
                 asset_identity={
@@ -3008,10 +3122,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 },
                 control_id=mapped[0],
                 status="VERIFIED",
-                evidence_ids=[evidence_id],
+                evidence_ids=evidence_ids,
                 decision_ids=[finding_id],
                 _finding=finding,
-                reason="Finding verified by an authenticated supervisor operator.",
+                reason=finding["justification"],
                 reviewer_id="authenticated-supervisor-operator",
             )
             publish_review()
@@ -3094,7 +3208,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         revision: int | None = None, compare_to: int | None = None,
     ):
         guard(request)
-        if format not in {"json", "html"}:
+        if format not in {"json", "html", "sarif"}:
             raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
         if _SUPERVISOR_ARCHIVE_ID.fullmatch(run_id) is None:
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
@@ -3122,7 +3236,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 return JSONResponse(compare_assessment_reports(
                     load_assessment_report_snapshot(revisions[compare_to - 1]), report_data
                 ), headers={"Cache-Control": "no-store"})
-        except ValueError:
+        except (OSError, ValueError):
             _LOGGER.exception(
                 "Could not read historical supervisor report %s", run_id
             )
@@ -3139,6 +3253,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 + format + '"'
             ),
         }
+        if format == "sarif":
+            from reporting.sarif import render_sarif
+            try:
+                output = render_sarif(report_data)
+            except (KeyError, ValueError, TypeError):
+                raise HTTPException(503, detail={"code": "INVALID_REPORT_FINDINGS"}) from None
+            return JSONResponse(output, headers={
+                **headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.sarif"'})
         if format == "json":
             return JSONResponse(report_data, headers=headers)
         from reporting.assessment_report import render_assessment_html
@@ -3150,7 +3272,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         request: Request, format: str = "json", run_id: str | None = None
     ):
         guard(request)
-        if format not in {"json", "html"}:
+        if format not in {"json", "html", "sarif"}:
             raise HTTPException(400, detail={"code": "INVALID_REPORT_FORMAT"})
         if run_id is not None:
             return historical_supervisor_report(request, run_id, format)
@@ -3175,6 +3297,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 503, detail={"code": "REPORT_UNAVAILABLE"}
             ) from None
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if format == "sarif":
+            from reporting.sarif import render_sarif
+            try:
+                output = render_sarif(report_data)
+            except (KeyError, ValueError, TypeError):
+                raise HTTPException(503, detail={"code": "INVALID_REPORT_FINDINGS"}) from None
+            return JSONResponse(output, headers={
+                **headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.sarif"'})
         if format == "json":
             return JSONResponse(
                 report_data,
