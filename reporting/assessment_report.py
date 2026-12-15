@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from contracts.schemas import EvidenceRecord, validate_proposal_report_metadata
+from contracts.schemas import REPORT_ACTION_TYPES, EvidenceRecord, validate_proposal_report_metadata
 from gate.taxonomy import classify_weakness
 from reporting.control_catalog import REVISION, control_metadata
 from sentinelgate.governance import HUMAN_REJECTIONS, engagement
@@ -1269,8 +1269,10 @@ def render_assessment_html(report, *, package=None):
         return "<td>" + escape(str(value if value is not None else "Unavailable")) + "</td>"
 
     rows = []
+    action_counts = Counter()
     for row in overview["rows"]:
         proposal = row["proposal_metadata"] or {}
+        action_counts[_enum(proposal.get("action_type"), REPORT_ACTION_TYPES)] += 1
         stages = "; ".join(step["stage"] + (": pass" if step["passed"] else ": reject")
                            for step in row["filter_outcomes"])
         rows.append("<tr>" + "".join(cell(value) for value in (
@@ -1367,7 +1369,10 @@ def render_assessment_html(report, *, package=None):
             f"<br>Decision journal closed: {report['closed']}"
             "<br>Website assessment completion: not established</p>"
             f"<h2>Recorded outcomes</h2><p>{counts}</p>"
-            f"<p>Showing {overview['shown_rows']} of {overview['row_count']} rows in journal file order. "
+            "<h2>Declared actions in displayed rows</h2>"
+            + table(("Action", "Rows"), ((key, action_counts[key])
+                                        for key in (*REPORT_ACTION_TYPES, "UNAVAILABLE") if action_counts[key]))
+            + f"<p>Showing {overview['shown_rows']} of {overview['row_count']} rows in journal file order. "
             "Proposal descriptions are declarations, not confirmed vulnerabilities. Raw request data omitted.</p>"
             "<div class='scroll'><table><thead><tr>"
             + "".join(f"<th>{heading}</th>" for heading in ("Row", "Source", "Action", "Declared weakness",

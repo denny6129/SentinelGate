@@ -1244,10 +1244,14 @@ class EvidenceRecord:
         return [t.value for t in self.tags] + list(self.custom_tags)
 
 
+# Historical declarations are independent of the live proposal vocabulary.
+REPORT_ACTION_TYPES = ("RECON", "ENUMERATION", "VERIFICATION", "EXPLOIT")
+
+
 def validate_proposal_report_metadata(value: Any) -> Dict[str, Any]:
     """Validate the finite report projection of a proposal; reject extra text."""
     choices = {
-        "action_type": {item.value for item in ActionType},
+        "action_type": REPORT_ACTION_TYPES,
         "declared_weakness": {item.value for item in VulnClass} | {"OTHER_DECLARED"},
         "http_method": set(_PROFILE_METHODS) | {"OTHER"},
         "parameter_location": {item.value for item in ParamLocation} | {"INVALID"},

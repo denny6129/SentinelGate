@@ -522,3 +522,27 @@ def test_runner_rejects_offline_sessions_before_start(tmp_path):
     with pytest.raises(ValueError, match="closed for execution"):
         SupervisedAssessmentRunner.run(subject)
     assert len(repo.load_session_events()) == 2
+
+
+def test_offline_action_summary_preserves_journal_and_report():
+    actions = ("RECON", "ENUMERATION", "VERIFICATION", "EXPLOIT")
+    metadata = dict(version=1, declared_weakness="SQLI", http_method="GET",
+                    parameter_location="query", parameter_present=True,
+                    payload_present=False, citation_count=1)
+    event = dict(status="RUN_DECISION", decision_result={"decision": "DENY"})
+    events = [dict(event, proposal_metadata=dict(metadata, action_type=name)) for name in actions]
+    events.append(event)
+    original = json.dumps(events)
+    overview = reports.build_assessment_overview(events)
+    assert json.dumps(events) == original
+    assert all(row["execution_authorized"] is False for row in overview["rows"])
+    report = dict(assessment_overview=overview, run_id="offline", target_id="test",
+                  policy_digest="a" * 64, integrity_state="UNKNOWN", closed=True)
+    snapshot = json.dumps(report)
+    html = reports.render_assessment_html(report)
+    assert json.dumps(report) == snapshot
+    for name in (*actions, "UNAVAILABLE"):
+        assert f"<td>{name}</td><td>1</td>" in html
+    for invalid in ("", "VERIFY", "UNKNOWN", None):
+        with pytest.raises(ValueError, match="Invalid proposal report metadata"):
+            reports.build_assessment_overview([dict(event, proposal_metadata=dict(metadata, action_type=invalid))])
