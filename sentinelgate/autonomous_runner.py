@@ -77,6 +77,8 @@ class SupervisedAssessmentRunner:
         self.tool_registry = tool_registry
         self.max_turns = max_turns
         self.report_out = Path(report_out) if report_out is not None else None
+        from sentinelgate.governance import ProgressMonitor
+        self.monitor = ProgressMonitor()
         self.context_budget = budget
         self.context_diagnostics = None
         self.status = "ready"
@@ -145,16 +147,18 @@ class SupervisedAssessmentRunner:
             if self.max_turns + additional_steps > 256:
                 raise ValueError("Assessment step budget cannot exceed 256")
             previous = self.max_turns
-            self.max_turns += additional_steps
-            if continuation_id is not None:
-                self._continuation_ids.add(continuation_id)
             self.supervisor.record_event(
                 "BUDGET_AMENDED",
                 previous_max_steps=previous,
-                max_steps=self.max_turns,
+                max_steps=previous + additional_steps,
                 additional_steps=additional_steps,
                 continuation_id=continuation_id,
             )
+            self.supervisor.record_event("SESSION_CONTINUED", target_id=self.mediator.profile.target_id,
+                                         max_steps=previous + additional_steps)
+            self.max_turns += additional_steps
+            if continuation_id is not None:
+                self._continuation_ids.add(continuation_id)
             return True
 
     def has_continuation(self, continuation_id: str) -> bool:
@@ -245,6 +249,9 @@ class SupervisedAssessmentRunner:
             snapshot = self.supervisor.snapshot()
             if snapshot["state"] == "INTERRUPTED":
                 return {"state": "INTERRUPTED", "feedback": None}
+            if snapshot["state"] == "PAUSED":
+                self.supervisor.wait_for_change(snapshot["revision"])
+                continue
             for event in reversed(snapshot["history"]):
                 if (
                     event.get("action_id") == action_id
@@ -291,8 +298,12 @@ class SupervisedAssessmentRunner:
             report = build_session_report(
                 self.evidence_repository, self.mediator.profile,
                 self.mediator.gate_pipeline.config,
-                provider_details(self.llm_provider, self.context_budget,
-                                 getattr(self, "provider_diagnostic", None)),
+                {**provider_details(self.llm_provider, self.context_budget,
+                                    getattr(self, "provider_diagnostic", None)),
+                 "context_diagnostics": getattr(self, "context_diagnostics", None),
+                 "input_truncated": getattr(self.llm_provider, "last_prompt_truncated", None),
+                 "latency_ms": getattr(self, "provider_latency_ms", None),
+                 "output_contract": getattr(self, "output_contract", "UNKNOWN")},
                 self.lifecycle_state,
                 {"steps_completed": self.steps_completed, "max_steps": self.max_turns},
             )
@@ -410,6 +421,7 @@ class SupervisedAssessmentRunner:
             if not self._wait_if_paused():
                 status = "killed"
                 break
+            before = self.evidence_repository.get_session_accounting()
             self.steps_completed = turn_number
 
             self._record_activity(
@@ -451,6 +463,9 @@ class SupervisedAssessmentRunner:
                     target_id=self.mediator.profile.target_id,
                 )
                 try:
+                    from time import monotonic
+                    started = monotonic()
+                    self.output_contract = "UNKNOWN"
                     result = self.llm_provider.generate_supervised_decision(
                         context_evidence=records,
                         rejection_history=rejection_history,
@@ -462,6 +477,8 @@ class SupervisedAssessmentRunner:
                         ),
                     )
                 except ProviderOutputError as exc:
+                    self.output_contract = "INVALID"
+                    self.provider_latency_ms = round((monotonic() - started) * 1000, 2)
                     err_code = getattr(exc, "code", "INVALID_MODEL_OUTPUT")
                     self.supervisor.record_event(
                         "MODEL_OUTPUT_INVALID",
@@ -491,6 +508,8 @@ class SupervisedAssessmentRunner:
                         error_type=type(exc).__name__,
                     )
                     raise
+                self.provider_latency_ms = round((monotonic() - started) * 1000, 2)
+                self.output_contract = "INVALID"
                 if type(result) is not tuple or len(result) != 2:
                     self.supervisor.record_event(
                         "MODEL_OUTPUT_INVALID",
@@ -524,6 +543,8 @@ class SupervisedAssessmentRunner:
                         turn=turn_number,
                         output_type=type(proposal_result).__name__,
                     )
+                    raise ProviderOutputError("INVALID_MODEL_OUTPUT")
+                self.output_contract = "VALID"
                 return result
 
             proposal, completion_reason = generate(operator_guidance)
@@ -702,6 +723,18 @@ class SupervisedAssessmentRunner:
                 )
                 if guidance:
                     operator_guidance.append(guidance)
+
+            suspension = self.monitor.observe(before, self.evidence_repository.get_session_accounting())
+            if suspension:
+                with self.supervisor.lock:
+                    if self.supervisor.state == "RUNNING":
+                        self.supervisor.record_event("PROGRESS_SUSPENDED", **suspension)
+                        self.supervisor.decide("", "pause", self.supervisor.revision,
+                                               reason=suspension["reason"])
+                if not self._wait_if_paused():
+                    status = "killed"
+                    break
+                self.monitor.unsuccessful = 0
 
         if self.supervisor.snapshot()["state"] == "INTERRUPTED":
             status = "interrupted"

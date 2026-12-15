@@ -49,7 +49,7 @@ def _proposal_revision(proposal: Dict[str, Any]) -> str:
 
 
 TERMINATION_REASONS = {
-    "BUDGET_EXHAUSTED": "The step budget was used up. Review remains incomplete.",
+    "BUDGET_EXHAUSTED": "The step budget was used up. Assessment remains incomplete.",
     "OPERATOR_STOPPED": "The operator stopped the session or declined the initial observation.",
     "INTERRUPTED": "The session ended without a reconciled outcome. No operation was retried.",
     "PROVIDER_UNAVAILABLE": "The provider could not complete the request.",
@@ -67,7 +67,7 @@ def session_outcome(events, lifecycle=None):
     signed_off = None
     for event in reversed(events):
         name = event.get("event")
-        if name in {"SESSION_CONTINUED", "SESSION_CREATED", "BUDGET_AMENDED"}:
+        if name in {"SESSION_CONTINUED", "SESSION_CREATED"}:
             break
         if name in {"REVIEW_COMPLETED", "REVIEW_REOPENED"} and signed_off is None:
             signed_off = name == "REVIEW_COMPLETED"
@@ -96,6 +96,7 @@ def session_outcome(events, lifecycle=None):
         "lifecycle": lifecycle,
         "termination_reason": reason,
         "termination_explanation": TERMINATION_REASONS.get(reason, "Review in progress."),
+        "review_state": "SIGNED_OFF" if signed_off else "OPEN",
         "assessment_completeness": "COMPLETE" if reason == "COMPLETED_REVIEW" else "INCOMPLETE",
     }
 
@@ -129,13 +130,20 @@ class SupervisorSession:
 
     def record_event(self, event: str, **fields: Any) -> Dict[str, Any]:
         with self.lock:
+            if (event == "EXECUTION_OUTCOME" and not fields.get("action_id")
+                    and fields.get("lifecycle") not in {None, "COMPLETED", "BUDGET_EXHAUSTED",
+                                                        "STOPPED", "FAILED", "INTERRUPTED"}):
+                raise ValueError("Invalid runtime outcome")
+            if event == "SESSION_CONTINUED" and self.state not in {"BUDGET_EXHAUSTED", "COMPLETED"}:
+                raise ValueError("Cannot continue this session")
             self._record(event, **fields)
             if event == "EXECUTION_OUTCOME" and not fields.get("action_id") and fields.get("lifecycle"):
                 self.state = fields["lifecycle"]
                 self.pending.clear()
                 self.revision = secrets.token_urlsafe(32)
                 self._changed.notify_all()
-            elif event in {"SESSION_CONTINUED", "BUDGET_AMENDED"}:
+            elif event == "SESSION_CONTINUED":
+                self.revision = secrets.token_urlsafe(32)
                 self.state = "RUNNING"
             return self.snapshot()
 
@@ -144,6 +152,7 @@ class SupervisorSession:
         if type(events) is not list:
             raise ValueError("Invalid supervisor event history")
         with self.lock:
+            self._authorization = None
             if not events:
                 self.pending = {}
                 self.history = []
@@ -201,7 +210,7 @@ class SupervisorSession:
                for key in ("reasoning_note", "rationale")):
             raise ValueError("Private reasoning is not accepted")
         with self.lock:
-            if self.state not in ("RUNNING", "PAUSED"):
+            if self.state != "RUNNING":
                 raise ValueError("Supervisor session is closed")
             if action_id in self.pending:
                 raise ValueError("Duplicate pending action")
@@ -285,6 +294,10 @@ class SupervisorSession:
                 raise ValueError("Stale supervisor revision")
             if self.state not in ("RUNNING", "PAUSED", "AWAITING_APPROVAL"):
                 raise ValueError("Supervisor session is closed")
+            if self._authorization is not None:
+                raise ValueError("Decision already in progress")
+            if self.state == "PAUSED" and decision not in {"reject", "kill"}:
+                raise ValueError("Explicit resume required")
             if decision == "pause":
                 if type(reason) is not str:
                     raise ValueError("Invalid human feedback")
@@ -314,8 +327,6 @@ class SupervisorSession:
                 raise ValueError("Invalid human feedback")
             if decision == "edit_approve" and type(edited_proposal) is not dict:
                 raise ValueError("Edited proposal required")
-            if self._authorization is not None:
-                raise ValueError("Decision already in progress")
             name = {"approve": "APPROVED", "edit_approve": "EDIT_APPROVED",
                     "reject": "REJECTED"}[decision]
             result = None if decision == "reject" else deepcopy(
@@ -364,7 +375,8 @@ class SupervisorSession:
             item.status = name
             self.pending.pop(action_id)
             self.revision = secrets.token_urlsafe(32)
-            self.state = "RUNNING" if not self.pending else "AWAITING_APPROVAL"
+            if self.state != "PAUSED":
+                self.state = "RUNNING" if not self.pending else "AWAITING_APPROVAL"
             self._changed.notify_all()
             return {
                 "state": self.snapshot()["state"],
@@ -404,6 +416,7 @@ class SupervisorSession:
             return self.snapshot()
 
     def _interrupt(self):
+        self._authorization = None
         self.pending.clear()
         self.state = "INTERRUPTED"
         self.feedback = None
@@ -455,6 +468,8 @@ def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_ext
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
 
+    if not callable(guard):
+        raise ValueError("Supervisor guard required")
     get_session = session if callable(session) else lambda: session
 
     @app.get("/api/v1/supervisor")

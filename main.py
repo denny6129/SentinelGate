@@ -114,7 +114,7 @@ app = FastAPI(
 )
 
 
-def create_app(*, supervisor=None, profile=None):
+def create_app(*, supervisor=None, profile=None, guard=None):
     """Create an active FastAPI app and optionally mount the unified supervisor UI."""
     application = FastAPI(
         title="SentinelGate Supervisor",
@@ -123,7 +123,7 @@ def create_app(*, supervisor=None, profile=None):
     )
     if supervisor is not None:
         from sentinelgate.supervised_workspace import mount_supervisor_dashboard
-        mount_supervisor_dashboard(application, supervisor)
+        mount_supervisor_dashboard(application, supervisor, guard=guard)
     return application
 
 
