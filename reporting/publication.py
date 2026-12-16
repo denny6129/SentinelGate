@@ -120,12 +120,30 @@ def _load_transaction(path):
     return record
 
 
+def _stage_path(path: Path, token: str, version: int = 2) -> Path:
+    if version == 1:
+        return path.with_name(f".{path.name}.{token}.stage")
+    tag = sha256(path.name.encode("utf-8")).hexdigest()[:4]
+    return path.with_name(f".sg-{token}-{tag}.stage")
+
+
+def _staged_layout(destination, mirror, tx):
+    seen = set()
+    for path, immutable in _layout(destination, mirror, tx["proposed"], tx["metadata"]):
+        stage = _stage_path(path, tx["id"], tx["version"])
+        if stage in seen:
+            raise ValueError("Duplicate publication stage path")
+        seen.add(stage)
+        yield path, immutable, stage
+
+
 def _finish(destination, mirror, tx, *, recovering=True):
     roots = list(dict.fromkeys((destination.parent, mirror.parent)))
     _check_unsealed(roots)
     revision = tx.get("proposed")
     token = tx.get("id")
-    if (tx.get("version") != 1 or tx.get("state") not in ("PREPARING", "READY")
+    if (type(tx.get("version")) is not int or tx["version"] not in (1, 2)
+            or tx.get("state") not in ("PREPARING", "READY")
             or type(token) is not str or not re.fullmatch(r"[a-f0-9]{32}", token)
             or not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{8}", str(revision))
             or tx.get("destination") != destination.name or tx.get("mirror") != str(mirror)
@@ -135,15 +153,15 @@ def _finish(destination, mirror, tx, *, recovering=True):
         raise ValueError("Invalid publication transaction")
     for root in roots[1:]:
         marker = root / PENDING
-        if os.path.lexists(marker) and _read(marker) != {"version": 1, "id": token}:
+        if os.path.lexists(marker) and _read(marker) != {"version": tx["version"], "id": token}:
             raise ValueError("Conflicting publication markers")
-    layout = list(_layout(destination, mirror, revision, tx["metadata"]))
+    layout = list(_staged_layout(destination, mirror, tx))
     if len(layout) != len(tx["artifacts"]):
         raise ValueError("Incomplete publication inventory")
     ready = tx["state"] == "READY"
     entries = []
     pairs = {}
-    for (path, immutable), item in zip(layout, tx["artifacts"]):
+    for (path, immutable, stage), item in zip(layout, tx["artifacts"]):
         if not isinstance(item, dict) or item.get("path") != str(path):
             raise ValueError("Unexpected publication path")
         old, new = item.get("old"), item.get("new")
@@ -156,7 +174,6 @@ def _finish(destination, mirror, tx, *, recovering=True):
                                  mirror.with_suffix(".html")):
             if pairs.setdefault(path.suffix, new) != new:
                 raise ValueError("Divergent report copies")
-        stage = path.with_name("." + path.name + "." + token + ".stage")
         current, staged = _digest(path), _digest(stage)
         if (current not in (old, new) or staged not in (None, new)
                 or (not ready and current != old)):
@@ -217,7 +234,19 @@ def recover_publication(destination):
     with archive_lock(destination.parent, mirror.parent):
         if not os.path.lexists(marker):
             return None
-        return _finish(destination, mirror, _load_transaction(marker))
+        result = _finish(destination, mirror, _load_transaction(marker))
+    _flush_metadata(destination.parent)
+    return result
+
+
+def _flush_metadata(folder):
+    # Flush only after releasing both file locks. The report is already committed.
+    from sentinelgate.archive_service import flush_deferred_metadata
+    try:
+        flush_deferred_metadata(folder)
+    except (OSError, ValueError):
+        import logging
+        logging.getLogger(__name__).warning("Deferred metadata still pending for %s", folder.name)
 
 
 def publish(destination, mirror, revision, session_id, json_text, html_text, diagnostics, source_revision=None):
@@ -239,11 +268,11 @@ def publish(destination, mirror, revision, session_id, json_text, html_text, dia
         check_report_path(source)
         metadata = len(roots) > 1 and source.is_file()
         token = uuid4().hex
-        tx = dict(version=1, id=token, session_id=session_id or roots[0].name,
+        tx = dict(version=2, id=token, session_id=session_id or roots[0].name,
                   previous=_digest(destination), proposed=revision, source_revision=source_revision, state="PREPARING",
                   destination=destination.name, mirror=str(mirror), metadata=metadata, artifacts=[])
         stages = []
-        for path, immutable in _layout(destination, mirror, revision, metadata):
+        for path, immutable, stage in _staged_layout(destination, mirror, tx):
             old = _digest(path)
             if immutable and old is not None:
                 raise FileExistsError("Revision already exists")
@@ -257,12 +286,12 @@ def publish(destination, mirror, revision, session_id, json_text, html_text, dia
                 content = source.read_bytes().decode("utf-8")
             tx["artifacts"].append(dict(path=str(path), old=old,
                                         new=sha256(content.encode()).hexdigest()))
-            stages.append((path.with_name("." + path.name + "." + token + ".stage"), content))
+            stages.append((stage, content))
         _publish(marker, _transaction_text(tx), immutable=True)
         sync_directory(roots[0])
         try:
             for root in roots[1:]:
-                _publish(root / PENDING, json.dumps(dict(version=1, id=token)), immutable=True)
+                _publish(root / PENDING, json.dumps(dict(version=2, id=token)), immutable=True)
                 sync_directory(root)
             for (stage, content), item in zip(stages, tx["artifacts"]):
                 _publish(stage, content, immutable=True)
@@ -276,3 +305,4 @@ def publish(destination, mirror, revision, session_id, json_text, html_text, dia
             _finish(destination, mirror, _load_transaction(marker), recovering=False)
             raise
         _finish(destination, mirror, tx, recovering=False)
+    _flush_metadata(destination.parent)

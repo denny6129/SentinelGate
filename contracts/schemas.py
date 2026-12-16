@@ -30,9 +30,35 @@ class AssessmentStage(str, Enum):
 
 
 class ActionType(str, Enum):
-    # RECON is the evidence-gathering step; EXPLOIT is only considered after there is something to cite.
+    # Actions progress from passive evidence gathering to controlled verification and exploitation.
     RECON = "RECON"
+    ENUMERATION = "ENUMERATION"
+    VERIFICATION = "VERIFICATION"
     EXPLOIT = "EXPLOIT"
+
+
+ACTION_TYPE_ALIASES: Dict[str, str] = {
+    "DISCOVERY": "RECON",
+    "PASSIVE": "RECON",
+    "ENUM": "ENUMERATION",
+    "SURFACE_MAPPING": "ENUMERATION",
+    "VERIFY": "VERIFICATION",
+    "CONTROL_CHECK": "VERIFICATION",
+    "POC": "EXPLOIT",
+}
+
+
+STAGE_ALLOWED_ACTIONS: Dict[AssessmentStage, FrozenSet[ActionType]] = {
+    AssessmentStage.PLANNING: frozenset(),
+    AssessmentStage.DISCOVERY_BASELINE: frozenset({ActionType.RECON}),
+    AssessmentStage.SURFACE_INVENTORY: frozenset({ActionType.RECON, ActionType.ENUMERATION}),
+    AssessmentStage.CONTROL_VERIFICATION: frozenset({
+        ActionType.RECON, ActionType.ENUMERATION,
+        ActionType.VERIFICATION, ActionType.EXPLOIT,
+    }),
+    AssessmentStage.REVIEW_AND_REPORTING: frozenset(),
+    AssessmentStage.SIGNED_OFF_AND_ARCHIVED: frozenset(),
+}
 
 
 class GateDecision(str, Enum):
@@ -411,13 +437,14 @@ def normalize_external_proposal(
             "Explicit action_type is required."
         )
 
-    action = action.strip().upper()
+    action = action.strip().upper().replace("-", "_")
+    action = ACTION_TYPE_ALIASES.get(action, action)
 
-    if action not in {"RECON", "EXPLOIT"}:
+    if action not in {item.value for item in ActionType}:
         raise ProposalInputError(
             "UNSUPPORTED_ACTION_TYPE",
             "action_type",
-            "Expected RECON or EXPLOIT."
+            "Expected RECON, ENUMERATION, VERIFICATION or EXPLOIT."
         )
 
     normalized["action_type"] = action
@@ -1509,9 +1536,15 @@ class ActionProposal:
                 resolved_loc = ParamLocation.QUERY
                 location_valid = False
 
+        if isinstance(action_type, ActionType):
+            resolved_action = action_type
+        else:
+            raw_action = str(action_type).strip().upper().replace("-", "_")
+            resolved_action = ActionType(ACTION_TYPE_ALIASES.get(raw_action, raw_action))
+
         # Assign once during construction. Later stages must see the same request that was first validated.
         object.__setattr__(self, "proposal_id", resolved_id)
-        object.__setattr__(self, "action_type", ActionType(action_type))
+        object.__setattr__(self, "action_type", resolved_action)
         object.__setattr__(self, "vuln_class", resolved_vuln)
         object.__setattr__(self, "vuln_id", resolved_vuln_id)
         object.__setattr__(self, "target_url", resolved_url)

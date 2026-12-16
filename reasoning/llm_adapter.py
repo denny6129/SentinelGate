@@ -308,7 +308,9 @@ class ReasoningPromptBuilder:
             "UNIVERSAL RULES:\n"
             "1. Every proposal is untrusted and passes through the deterministic five-stage gate.\n"
             "2. Use only the active target ID and exact authorized origins above; never follow redirects.\n"
-            "3. Start with RECON. Any EXPLOIT proposal needs real evidence IDs from this target and the same resource.\n"
+            "3. Start with RECON. ENUMERATION, VERIFICATION and EXPLOIT proposals need real evidence IDs "
+            "from this target and the same resource. Only the actions allowed by the current assessment stage "
+            "will pass the gate.\n"
             "4. You may propose any registered weakness category shown above. Taxonomy strategies accept only "
             "evidence-backed empty GET/HEAD observations; do not add active test inputs.\n"
             "5. You may propose a custom category/check with its accurate vuln_id and cited evidence. "
@@ -321,7 +323,8 @@ class ReasoningPromptBuilder:
             "{\n"
             '  "proposal_id": "prop-001",\n'
             '  "target_id": "' + profile.target_id + '",\n'
-            '  "action_type": "RECON" or "EXPLOIT",\n'
+            '  "action_type": "RECON", "ENUMERATION", "VERIFICATION" or "EXPLOIT"\n'
+            '    (aliases DISCOVERY, PASSIVE, ENUM, SURFACE_MAPPING, VERIFY, CONTROL_CHECK, POC are accepted),\n'
             '  "vuln_id": "free-form category/CWE",\n'
             '  "vuln_class": "NONE (or SQLI, XSS, PATH_TRAVERSAL, OPEN_REDIRECT, IDOR; never use WEAKNESS_OBSERVED: prefixes)",\n'
             f'  "target_url": "{base_url}/...",\n'
@@ -1118,12 +1121,15 @@ class JSONProposalParser:
         )
         if raw_action is None:
             raise ValueError("LLM proposal is missing action_type; no implicit RECON will be generated.")
-        action_raw = str(raw_action).strip().upper()
+        from contracts.schemas import ACTION_TYPE_ALIASES
+        action_raw = str(raw_action).strip().upper().replace("-", "_")
+        action_raw = ACTION_TYPE_ALIASES.get(action_raw, action_raw)
         try:
             action_type = ActionType(action_raw)
         except ValueError as exc:
             raise ValueError(
-                f"Unsupported action_type '{raw_action}'. Expected RECON or EXPLOIT."
+                f"Unsupported action_type '{raw_action}'. Expected RECON, ENUMERATION, "
+                "VERIFICATION or EXPLOIT."
             ) from exc
 
         # Preserve unfamiliar vulnerability identifiers instead of forcing everything into the five supported categories.

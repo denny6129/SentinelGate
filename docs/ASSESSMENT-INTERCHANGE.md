@@ -147,13 +147,13 @@ files and local hard links. An ordinary write failure rolls back the report
 files. The authoritative journal can be ahead of the published snapshot.
 The mirror includes metadata and diagnostics and is not a journal backup.
 
-A surviving `.sentinelgate-publication-pending` file blocks primary report
-loading. Stop the writer, preserve both directories and the journal, and
-inspect the revision named by the marker. Compare prior JSON and HTML pairs,
-the journal revision and any matching `.bak` files in a separate recovery
-copy. Restore a known good complete backup before returning to service.
-There is no automatic repair after process loss or cross-volume commit
-guarantee. Never reseal an unexplained mismatch.
+A surviving `.sentinelgate-publication-pending` marker blocks primary report
+loading. Startup and reconciliation automatically roll back a verified
+`PREPARING` transaction or roll a verified `READY` transaction forward.
+If the marker is corrupt or the artifact digests are ambiguous, recovery
+retains the marker for manual intervention. Stop the writer, preserve both
+directories and the journal, and compare the report pairs against a known
+good backup in a separate copy. Never reseal an unexplained mismatch.
 
 Seal a finalized, quiescent run explicitly with
 `reporting.integrity_manifest.seal_audit_directory`. Keep the HMAC key

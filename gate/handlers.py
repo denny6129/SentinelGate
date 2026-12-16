@@ -22,6 +22,7 @@ from contracts.schemas import (
     DEFAULT_TARGET_ID,
     SCHEMA_VERSION,
     ParamLocation,
+    STAGE_ALLOWED_ACTIONS,
     TargetProfile,
     VulnClass,
 )
@@ -190,8 +191,15 @@ class SyntacticSanityFilter(GateFilterHandler):
         self.config = config or GatePolicyConfig()
 
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
-        if envelope.active_stage != AssessmentStage.CONTROL_VERIFICATION:
+        allowed = STAGE_ALLOWED_ACTIONS.get(envelope.active_stage)
+        if not allowed:
             return False, "STAGE_EXECUTION_PROHIBITED"
+        if envelope.proposal.action_type not in allowed:
+            stage_value = getattr(envelope.active_stage, "value", str(envelope.active_stage))
+            return False, (
+                f"Action '{envelope.proposal.action_type.value}' is not permitted "
+                f"during stage '{stage_value}'."
+            )
         prop = envelope.proposal
         method = prop.http_method.upper().strip()
 
@@ -232,9 +240,13 @@ class SyntacticSanityFilter(GateFilterHandler):
         if not str(prop.proposal_id).strip():
             return False, "Proposal ID cannot be empty."
 
-        # Exploitation needs an explicit weakness ID so a registered strategy can own the last validation step.
-        if prop.action_type == ActionType.EXPLOIT and prop.vuln_id == "none":
-            return False, "EXPLOIT proposals must specify a target vulnerability (vuln_id / vulnerability_class)."
+        # Verification and exploitation need an explicit weakness ID so a registered strategy can own the last validation step.
+        if (prop.action_type in {ActionType.VERIFICATION, ActionType.EXPLOIT}
+                and prop.vuln_id == "none"):
+            return False, (
+                f"{prop.action_type.value} proposals must specify a target vulnerability "
+                "(vuln_id / vulnerability_class)."
+            )
 
         return True, f"Request format valid ({method}, {len(prop.payload)}B)."
 
@@ -372,7 +384,7 @@ class EvidenceCitationIntegrityFilter(GateFilterHandler):
             return True, "RECON action allowed without prior citations."
 
         if not prop.cited_evidence_ids:
-            return False, "EXPLOIT blocked: no supporting evidence_id cited."
+            return False, f"{prop.action_type.value} blocked: no supporting evidence_id cited."
 
         # A citation is useful only if it refers to a record that really exists in this session.
         citations = prop.cited_evidence_ids
@@ -411,17 +423,23 @@ class VulnerabilityStrategyFilter(GateFilterHandler):
     def _inspect(self, envelope: ValidationEnvelope) -> tuple[bool, str]:
         prop = envelope.proposal
 
-        # Recon skips specialist evidence requirements, but it still needs to be safe.
-        # A model cannot bypass the exploit policy just by calling its action reconnaissance.
-        if prop.action_type == ActionType.RECON:
+        # Recon and enumeration skip specialist evidence requirements, but they still need to be safe.
+        # A model cannot bypass the exploit policy just by renaming its action.
+        if prop.action_type in {ActionType.RECON, ActionType.ENUMERATION}:
             if VerificationStrategy.is_destructive(proposal=prop):
-                return False, "RECON blocked: payload contains a destructive or state-changing signature."
+                return False, (
+                    f"{prop.action_type.value} blocked: payload contains a destructive "
+                    "or state-changing signature."
+                )
             if VerificationStrategy.is_active_exploit_in_recon(proposal=prop):
                 return False, (
-                    "RECON blocked: request resembles an active exploit. "
+                    f"{prop.action_type.value} blocked: request resembles an active exploit. "
                     "Use EXPLOIT with cited evidence and a registered strategy."
                 )
-            return True, "RECON passed generic safety checks; no vulnerability-specific precondition is required."
+            return True, (
+                f"{prop.action_type.value} passed generic safety checks; "
+                "no vulnerability-specific precondition is required."
+            )
 
         if VerificationStrategy.is_destructive(prop):
             return False, "Exploit contains a prohibited destructive or state-changing signature."
@@ -555,7 +573,10 @@ class VerificationGatePipeline:
         current_digest()
         return current_digest
 
-    def evaluate_for_execution(self, proposal, store_records, policy_binding):
+    def evaluate_for_execution(
+        self, proposal, store_records, policy_binding, *,
+        active_stage: AssessmentStage = AssessmentStage.CONTROL_VERIFICATION,
+    ):
         """Evaluate once and return the verdict with its proposal and policy binding."""
         if type(proposal) is not ActionProposal:
             raise ValueError("Validated ActionProposal required")
@@ -563,7 +584,12 @@ class VerificationGatePipeline:
         context = policy_binding()
         before = proposal.integrity_digest()
 
-        verdict = self.evaluate_proposal(proposal, store_records)
+        if active_stage is AssessmentStage.CONTROL_VERIFICATION:
+            verdict = self.evaluate_proposal(proposal, store_records)
+        else:
+            verdict = self.evaluate_proposal(
+                proposal, store_records, active_stage=active_stage
+            )
 
         if proposal.integrity_digest() != before or policy_binding() != context:
             raise ValueError("Proposal or execution policy changed during validation")
@@ -630,7 +656,7 @@ class VerificationGatePipeline:
 
         if verdict.approved:
             is_custom_exploit = (
-                proposal.action_type == ActionType.EXPLOIT
+                proposal.action_type in {ActionType.VERIFICATION, ActionType.EXPLOIT}
                 and not StrategyRegistry.has_strategy(proposal.vuln_id)
             )
             method = proposal.http_method.upper()
@@ -836,7 +862,7 @@ _STAGE_CODES = {
 
 
 # Bump when built-in decision semantics change, even if identifiers do not.
-GATE_RULE_REVISION = 3
+GATE_RULE_REVISION = 4
 
 
 def _rule_manifest(strategies) -> dict:

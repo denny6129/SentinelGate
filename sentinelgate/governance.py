@@ -2,12 +2,40 @@
 
 import json
 from copy import deepcopy
-from contracts.schemas import AssessmentStage, ActionType
+from contracts.schemas import AssessmentStage, ActionType, STAGE_ALLOWED_ACTIONS
 from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 HUMAN_REJECTIONS = frozenset({"REJECTED", "HUMAN_REJECTED", "APPROVAL_REJECTED"})
+OPERATOR_ROLE = "authenticated-supervisor-operator"
+
+STAGE_FORWARD_TRANSITIONS = {
+    AssessmentStage.PLANNING: AssessmentStage.DISCOVERY_BASELINE,
+    AssessmentStage.DISCOVERY_BASELINE: AssessmentStage.SURFACE_INVENTORY,
+    AssessmentStage.SURFACE_INVENTORY: AssessmentStage.CONTROL_VERIFICATION,
+    AssessmentStage.CONTROL_VERIFICATION: AssessmentStage.REVIEW_AND_REPORTING,
+    AssessmentStage.REVIEW_AND_REPORTING: AssessmentStage.SIGNED_OFF_AND_ARCHIVED,
+}
+STAGE_CONTROLLED_RETURNS = {
+    AssessmentStage.CONTROL_VERIFICATION: frozenset({
+        AssessmentStage.DISCOVERY_BASELINE,
+        AssessmentStage.SURFACE_INVENTORY,
+    }),
+}
+
+
+def allowed_next_stages(stage):
+    try:
+        stage = AssessmentStage(stage)
+    except (TypeError, ValueError):
+        return []
+    targets = set()
+    forward = STAGE_FORWARD_TRANSITIONS.get(stage)
+    if forward is not None:
+        targets.add(forward)
+    targets.update(STAGE_CONTROLLED_RETURNS.get(stage, frozenset()))
+    return [item.value for item in AssessmentStage if item in targets]
 
 
 @dataclass
@@ -112,9 +140,36 @@ class ReviewProjection:
     def can_archive(self):
         return bool(self.stage == AssessmentStage.REVIEW_AND_REPORTING
                     and self.authorized_target and self.signed
-                    and self.signed.get("reviewer_id") == "authenticated-supervisor-operator"
+                    and self.signed.get("reviewer_id") == OPERATOR_ROLE
                     and self.signed.get("content_revision") == self.revision
                     and self.signed.get("review_digest") == self.digest.hexdigest())
+
+    def accepts_stage_transition(self, row):
+        """Validate a non-archive stage transition against the current stage."""
+        data = row["data"]
+        to_stage = data.get("to_stage")
+        if not isinstance(to_stage, str):
+            return False
+        try:
+            target = AssessmentStage(to_stage)
+        except ValueError:
+            return False
+        if target == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
+            return False
+        if data.get("from_stage") != self.stage:
+            return False
+        if STAGE_FORWARD_TRANSITIONS.get(self.stage) == target:
+            return True
+        # Legacy journals that only knew the old single-step chain emitted
+        # CONTROL_VERIFICATION directly after authorization.
+        if (self.stage == AssessmentStage.DISCOVERY_BASELINE
+                and target == AssessmentStage.CONTROL_VERIFICATION):
+            return True
+        return bool(
+            self.stage == AssessmentStage.CONTROL_VERIFICATION
+            and target in STAGE_CONTROLLED_RETURNS[AssessmentStage.CONTROL_VERIFICATION]
+            and data.get("reviewer_id") == OPERATOR_ROLE
+        )
 
     def accepts_archive(self, row):
         data = row["data"]
@@ -136,17 +191,28 @@ class ReviewProjection:
             return
         if name == "AUTHORIZATION_CONFIRMED":
             self.authorized_target = data.get("target_id")
-        if name in {"AUTHORIZATION_CONFIRMED", "SESSION_CONTINUED"}:
+            stage = (
+                AssessmentStage.CONTROL_VERIFICATION
+                if data.get("stage") == AssessmentStage.CONTROL_VERIFICATION.value
+                else AssessmentStage.DISCOVERY_BASELINE
+            )
+        elif name == "SESSION_CONTINUED":
             stage = AssessmentStage.CONTROL_VERIFICATION
         elif name == "EXECUTION_OUTCOME" and not data.get("action_id") and data.get(
                 "lifecycle") in {"STOPPED", "FAILED", "INTERRUPTED", "COMPLETED", "BUDGET_EXHAUSTED"}:
             stage = AssessmentStage.REVIEW_AND_REPORTING
         elif name == "STAGE_TRANSITIONED":
-            stage = AssessmentStage.SIGNED_OFF_AND_ARCHIVED
-            if not self.accepts_archive(row):
-                self.signed = None
+            to_stage = data.get("to_stage")
+            if to_stage == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
+                stage = AssessmentStage.SIGNED_OFF_AND_ARCHIVED
+                if not self.accepts_archive(row):
+                    self.signed = None
+                else:
+                    self.archive_revision = data["source_revision"]
+            elif self.accepts_stage_transition(row):
+                stage = AssessmentStage(to_stage)
             else:
-                self.archive_revision = data["source_revision"]
+                return
         else:
             return
         if stage != self.stage:
@@ -177,10 +243,15 @@ class ReviewProjection:
             self.position += 1
         fields = {"review_digest": self.digest.hexdigest(), "content_revision": self.revision}
         valid = self.signed and all(self.signed.get(k) == v for k, v in fields.items())
-        active = self.stage == AssessmentStage.CONTROL_VERIFICATION
+        allowed = STAGE_ALLOWED_ACTIONS.get(self.stage, frozenset())
         return {**fields, "current_stage": self.stage.value,
                 "stage_history": deepcopy(self.history),
-                "stage_readiness": {"can_archive": self.can_archive()},
-                "allowed_action_types": [item.value for item in ActionType] if active else [],
+                "stage_readiness": {
+                    "can_archive": self.can_archive(),
+                    "allowed_next_stages": allowed_next_stages(self.stage),
+                },
+                "allowed_action_types": [
+                    item.value for item in ActionType if item in allowed
+                ],
                 "review_state": "SIGNED_OFF" if valid else "OPEN",
                 "reviewed_revision": self.revision if valid else None}

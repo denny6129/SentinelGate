@@ -187,7 +187,7 @@ counts. Retention and excerpt clipping have distinct flags. Retained hashes
 can detect a local mismatch. Original bytes may have been discarded. Neither
 hash attests to origin. Provider response names are self-reported, and a
 missing name stays unavailable even when a requested name is configured.
-See [accounting and integrity details](../README.md#supervised-governance-and-evidence-review).
+See [accounting and integrity details](../README.md#review-and-publication).
 
 ### Offline fixture and troubleshooting
 

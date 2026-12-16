@@ -30,9 +30,17 @@ from starlette.background import BackgroundTask
 
 from sentinelgate.branding import LOGO_SVG
 from contracts.schemas import AssessmentStage, TargetProfile
-from sentinelgate.governance import ReviewProjection
+from sentinelgate.governance import (
+    OPERATOR_ROLE,
+    ReviewProjection,
+    STAGE_FORWARD_TRANSITIONS,
+    STAGE_CONTROLLED_RETURNS,
+)
 from reasoning.llm_adapter import (
     ContextBudget, ILLMProvider, build_configured_provider, provider_compatibility_metadata,
+)
+from sentinelgate.supervisor_presenter import (
+    _dashboard_context, _redacted_failure_reason, _supervised_observation_count,
 )
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
@@ -220,48 +228,6 @@ async def browse_local_file(kind: Literal["binary", "model"]) -> str:
             return ""
 
     return await asyncio.to_thread(choose)
-
-
-def _redacted_failure_reason(exc):
-    error_name = type(exc).__name__
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_name):
-        error_name = "unexpected error"
-    return f"Assessment stopped because of {error_name}."
-
-
-def _dashboard_context(runner, provider):
-    budget = getattr(runner, "context_budget", None)
-    if not isinstance(budget, ContextBudget):
-        budget = ContextBudget.for_profile("compact_local")
-    diagnostics = getattr(runner, "context_diagnostics", None)
-    truncated = None
-    if isinstance(diagnostics, dict):
-        truncated = (
-            any(diagnostics.values())
-            or getattr(provider, "last_prompt_truncated", False) is True
-        )
-    return {**budget.to_dict(), "truncated": truncated}
-
-
-def _supervised_observation_count(initial_observation, turns):
-    evidence_ids = set()
-    anonymous_count = 0
-    executions = [initial_observation]
-    for turn in turns:
-        executions.append(turn.get("outcome"))
-        feedback = (turn.get("supervisor") or {}).get("feedback") or {}
-        executions.append(feedback.get("execution_result"))
-    for execution in executions:
-        if not isinstance(execution, dict) or execution.get(
-            "observed_http_response"
-        ) is not True:
-            continue
-        evidence_id = execution.get("evidence_id")
-        if isinstance(evidence_id, str) and evidence_id:
-            evidence_ids.add(evidence_id)
-        else:
-            anonymous_count += 1
-    return len(evidence_ids) + anonymous_count
 
 
 def _run_docker_command(*arguments, timeout):
@@ -1015,6 +981,25 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     from sentinelgate.archive_service import persist_supervisor_archive, recover_workspace
     recovery_errors = recover_workspace(getattr(broker, "root", None))
     supervisor_archive_metadata = None
+    supervisor_archive_dirty: bool = False
+
+    def save_archive_metadata():
+        nonlocal supervisor_archive_dirty
+        with supervisor_lock:
+            supervisor_archive_dirty = True
+            if supervisor_repository is not None:
+                accounting = supervisor_repository.get_session_accounting()
+                supervisor_archive_metadata["accounting"] = accounting
+                if "persisted_observations" in accounting:
+                    supervisor_archive_metadata["observation_count"] = accounting["persisted_observations"]
+            flush_archive_metadata()
+
+    def flush_archive_metadata():
+        nonlocal supervisor_archive_dirty
+        if supervisor_archive_dirty and supervisor_archive_metadata is not None:
+            if persist_supervisor_archive(supervisor_run_dir, supervisor_archive_metadata) == "PERSISTED":
+                supervisor_archive_dirty = False
+
     supervisor_worker = None
     invalid_archive_metadata_logged = set()
     origin = f"http://127.0.0.1:{broker.port}"
@@ -1326,34 +1311,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     runtime["initial_observation"], runtime["turns"]
                 ),
             )
-            if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
-                supervisor_state = supervisor.snapshot()["state"]
-                session_state = _supervisor_session_state(
-                    runtime["status"],
-                    running=bool(supervisor_thread and supervisor_thread.is_alive()),
-                    awaiting_approval=supervisor_state == "AWAITING_APPROVAL",
-                    paused=supervisor_state == "PAUSED",
-                )
-                if runtime["current_stage"] != AssessmentStage.SIGNED_OFF_AND_ARCHIVED and (
-                    supervisor_archive_metadata.get("turn_count") != runtime["turn_count"]
-                    or supervisor_archive_metadata.get("observation_count")
-                    != runtime["observation_count"]
-                    or supervisor_archive_metadata.get("accounting") != accounting
-                    or supervisor_archive_metadata.get("status") != runtime["status"]
-                    or supervisor_archive_metadata.get("session_state")
-                    != session_state
-                ):
-                    supervisor_archive_metadata.update({
-                        "status": runtime["status"],
-                        "session_state": session_state,
-                        "turn_count": runtime["turn_count"],
-                        "observation_count": runtime["observation_count"],
-                        "accounting": accounting,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    })
-                    persist_supervisor_archive(
-                        supervisor_run_dir, supervisor_archive_metadata
-                    )
             runtime["report_available"] = bool(
                 runtime["started"]
                 and supervisor_thread is not None
@@ -2296,19 +2253,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     raise ValueError("Unsafe supervisor report directory")
                 supervisor_run_dir = run_dir
             now = datetime.now(timezone.utc).isoformat()
-            supervisor_archive_metadata = {
-                "version": 1,
-                "run_id": run_dir.name[3:],
-                "target_id": profile.target_id,
-                "policy_mode": policy_mode,
-                "status": "starting",
-                "session_state": "READY",
-                "turn_count": 0,
-                "observation_count": 0,
-                "created_at": now,
-                "updated_at": now,
-            }
-            persist_supervisor_archive(run_dir, supervisor_archive_metadata)
+            with supervisor_lock:
+                supervisor_archive_metadata = {
+                    "version": 1,
+                    "run_id": run_dir.name[3:],
+                    "target_id": profile.target_id,
+                    "policy_mode": policy_mode,
+                    "status": "starting",
+                    "session_state": "READY",
+                    "turn_count": 0,
+                    "observation_count": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                save_archive_metadata()
             repository = EvidenceRepository(storage_dir=str(run_dir / "evidence"))
             tool_directory = broker.root.parent / "tools"
             if tool_directory.is_symlink():
@@ -2427,7 +2385,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "session_state": "RUNNING",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 })
-                persist_supervisor_archive(run_dir, supervisor_archive_metadata)
+                save_archive_metadata()
 
             def run_supervised_assessment():
                 try:
@@ -2458,9 +2416,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             ],
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                         })
-                        persist_supervisor_archive(
-                            run_dir, supervisor_archive_metadata
-                        )
+                        save_archive_metadata()
                 except Exception as exc:
                     _LOGGER.error("Supervised assessment failed (%s)", type(exc).__name__)
                     runner.status = "failed"
@@ -2497,9 +2453,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             ),
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                         })
-                        persist_supervisor_archive(
-                            run_dir, supervisor_archive_metadata
-                        )
+                        save_archive_metadata()
                     supervisor.record_event(
                         "SESSION_ACTIVITY",
                         category="assessment_progress",
@@ -2572,9 +2526,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                         "status": "failed",
                         "updated_at": datetime.now(timezone.utc).isoformat(),
                     })
-                    persist_supervisor_archive(
-                        supervisor_run_dir, supervisor_archive_metadata
-                    )
+                    save_archive_metadata()
             raise HTTPException(
                 400, detail={"code": "SUPERVISOR_START_FAILED"}
             ) from None
@@ -2675,9 +2627,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "status": "running", "session_state": "RUNNING",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 })
-                persist_supervisor_archive(
-                    supervisor_run_dir, supervisor_archive_metadata
-                )
+                save_archive_metadata()
             supervisor_thread = threading.Thread(
                 target=supervisor_worker,
                 name="sentinelgate-supervisor-runner",
@@ -2708,6 +2658,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def export_review():
         try:
             supervisor_runner._export_report()
+            save_archive_metadata()
         except (OSError, ValueError):
             raise HTTPException(503, detail={"code": "REVIEW_SAVED_REPORT_UNAVAILABLE"}) from None
 
@@ -2737,20 +2688,50 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         guard_change(request)
         with supervisor_lock:
             require_review_revision(body)
-            if (set(body) != {"session_id", "revision", "stage", "confirm"}
-                    or body["stage"] != AssessmentStage.SIGNED_OFF_AND_ARCHIVED
-                    or body["confirm"] is not True):
+            if (type(body) is not dict
+                    or set(body) not in (
+                        {"session_id", "revision", "stage"},
+                        {"session_id", "revision", "stage", "confirm"},
+                    )
+                    or type(body.get("stage")) is not str
+                    or body["stage"] not in {item.value for item in AssessmentStage}
+                    or ("confirm" in body and type(body["confirm"]) is not bool)):
+                raise HTTPException(400, detail={"code": "INVALID_STAGE_TRANSITION"})
+            archive = body["stage"] == AssessmentStage.SIGNED_OFF_AND_ARCHIVED.value
+            if archive and body.get("confirm") is not True:
                 raise HTTPException(400, detail={"code": "INVALID_STAGE_TRANSITION"})
             runtime = supervisor_snapshot_extra()["runner"]
-            if not runtime["stage_readiness"]["can_archive"]:
-                raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
-            supervisor.record_event(
-                "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
-                from_stage=runtime["current_stage"], to_stage=body["stage"],
-                source_revision=body["revision"], content_revision=runtime["content_revision"],
-                review_digest=runtime["review_digest"], report_revision_id=runtime["report_revision_id"],
-                reviewer_id="authenticated-supervisor-operator",
-            )
+            current = runtime["current_stage"]
+            valid = False
+            if current in {item.value for item in AssessmentStage}:
+                if archive:
+                    valid = STAGE_FORWARD_TRANSITIONS.get(AssessmentStage(current)) == AssessmentStage.SIGNED_OFF_AND_ARCHIVED
+                else:
+                    target = AssessmentStage(body["stage"])
+                    valid = (
+                        STAGE_FORWARD_TRANSITIONS.get(AssessmentStage(current)) == target
+                        or target in STAGE_CONTROLLED_RETURNS.get(
+                            AssessmentStage(current), frozenset()
+                        )
+                    )
+            if not valid:
+                raise HTTPException(400, detail={"code": "INVALID_STAGE_TRANSITION"})
+            if archive:
+                if not runtime["stage_readiness"]["can_archive"]:
+                    raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
+                supervisor.record_event(
+                    "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
+                    from_stage=current, to_stage=body["stage"],
+                    source_revision=body["revision"], content_revision=runtime["content_revision"],
+                    review_digest=runtime["review_digest"], report_revision_id=runtime["report_revision_id"],
+                    reviewer_id=OPERATOR_ROLE,
+                )
+            else:
+                supervisor.record_event(
+                    "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
+                    from_stage=current, to_stage=body["stage"],
+                    source_revision=body["revision"], reviewer_id=OPERATOR_ROLE,
+                )
             return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/report/regenerate")

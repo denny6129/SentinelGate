@@ -1772,7 +1772,10 @@ class EvidenceRepository:
                 self._review = ReviewProjection()
             result = self._review.project(self._ledger_events)
             if self._integrity_issues:
-                result.update(review_state="OPEN", reviewed_revision=None, stage_readiness={"can_archive": False})
+                result.update(
+                    review_state="OPEN", reviewed_revision=None,
+                    stage_readiness={"can_archive": False, "allowed_next_stages": []},
+                )
             return result
 
     def _write_session_state(self) -> None:
@@ -1851,9 +1854,15 @@ class EvidenceRepository:
                              content_revision=projection["content_revision"])
             record = self._new_event(event)
             data = record["data"]
-            if record["event"] == "STAGE_TRANSITIONED" and (
-                    _preceding or self._integrity_issues or not self._review.accepts_archive(record)):
-                raise ValueError("Invalid archive transition")
+            if record["event"] == "STAGE_TRANSITIONED":
+                if _preceding or self._integrity_issues:
+                    raise ValueError("Invalid archive transition")
+                self.review_projection()
+                if data.get("to_stage") == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
+                    if not self._review.accepts_archive(record):
+                        raise ValueError("Invalid archive transition")
+                elif not self._review.accepts_stage_transition(record):
+                    raise ValueError("Invalid stage transition")
             log_path = os.path.join(directory, "session-events.jsonl")
             if os.path.islink(log_path):
                 raise OSError("Unsafe session event log")

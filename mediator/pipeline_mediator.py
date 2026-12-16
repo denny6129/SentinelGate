@@ -13,6 +13,7 @@ import requests
 from contracts.schemas import (
     normalize_response_header_metadata,
     ActionProposal,
+    AssessmentStage,
     EvidenceRecord,
     FindingTag,
     GateVerdict,
@@ -229,9 +230,40 @@ class PipelineMediator:
         proposal: ActionProposal,
         verdict: Optional[GateVerdict] = None,
         *, occurrence_id=None,
+        active_stage: Optional[AssessmentStage] = None,
     ) -> Dict[str, Any]:
         proposal = self._normalize_proposal_target(proposal)
-        return self._process_proposal(proposal, verdict=verdict, occurrence_id=occurrence_id)
+        return self._process_proposal(
+            proposal, verdict=verdict, occurrence_id=occurrence_id,
+            active_stage=active_stage,
+        )
+
+    @staticmethod
+    def _normalize_active_stage(active_stage):
+        if active_stage is None:
+            return AssessmentStage.CONTROL_VERIFICATION
+        if isinstance(active_stage, AssessmentStage):
+            return active_stage
+        try:
+            return AssessmentStage(str(active_stage))
+        except ValueError:
+            # Leave malformed stages intact so the gate fails closed.
+            return active_stage
+
+    def _current_active_stage(self) -> AssessmentStage:
+        repo = getattr(self, "evidence_repo", None)
+        review_projection = getattr(repo, "review_projection", None)
+        if callable(review_projection):
+            try:
+                projection = review_projection()
+            except (AttributeError, TypeError, ValueError):
+                projection = None
+            if isinstance(projection, dict) and projection.get("stage_history"):
+                try:
+                    return AssessmentStage(projection.get("current_stage"))
+                except ValueError:
+                    return AssessmentStage.PLANNING
+        return AssessmentStage.CONTROL_VERIFICATION
 
     def _normalize_proposal_target(self, proposal: ActionProposal) -> ActionProposal:
         if not isinstance(proposal, ActionProposal):
@@ -249,7 +281,9 @@ class PipelineMediator:
         *,
         passive_seed: bool = False,
         occurrence_id=None,
+        active_stage: Optional[AssessmentStage] = None,
     ) -> Dict[str, Any]:
+        active_stage = self._normalize_active_stage(active_stage)
         # Ignore external approvals. Every request gets a fresh gate verdict.
         if verdict is not None:
             raise ValueError("Pre-approved gate verdicts are not accepted.")
@@ -276,15 +310,20 @@ class PipelineMediator:
         managed = self._managed_execution
 
         audit_binding = {"proposal_metadata": proposal.report_metadata()}
+        evaluation = (
+            {}
+            if active_stage is AssessmentStage.CONTROL_VERIFICATION
+            else {"active_stage": active_stage}
+        )
         if managed is None:
             verdict = self.gate_pipeline.evaluate_proposal(
-                proposal, same_target_records
+                proposal, same_target_records, **evaluation
             )
         else:
             authority, binding = managed
             verdict, proposal_digest, context_digest = (
                 self.gate_pipeline.evaluate_for_execution(
-                    proposal, same_target_records, binding
+                    proposal, same_target_records, binding, **evaluation
                 )
             )
             audit_binding["managed_decision_binding"] = {
@@ -687,7 +726,9 @@ class PipelineMediator:
             "verdict": _to_serializable(verdict),
         }
 
-    def observe_initial_target(self) -> Dict[str, Any]:
+    def observe_initial_target(
+        self, *, active_stage: Optional[AssessmentStage] = None
+    ) -> Dict[str, Any]:
         """Fetch the exact registered origin once as bounded RECON context."""
         proposal = ActionProposal(
             proposal_id="initial-target-observation",
@@ -713,6 +754,10 @@ class PipelineMediator:
         return self._process_proposal(
             proposal,
             passive_seed=self.gate_pipeline.config.policy_mode != "double_check_all",
+            active_stage=(
+                active_stage if active_stage is not None
+                else self._current_active_stage()
+            ),
         )
 
     def execute_supervisor_decision(
@@ -767,15 +812,21 @@ class PipelineMediator:
             target_id=self.profile.target_id
         )
         managed = self._managed_execution
+        active_stage = self._current_active_stage()
+        evaluation = (
+            {}
+            if active_stage is AssessmentStage.CONTROL_VERIFICATION
+            else {"active_stage": active_stage}
+        )
         if managed is None:
             verdict = self.gate_pipeline.evaluate_proposal(
-                proposal, same_target_records
+                proposal, same_target_records, **evaluation
             )
         else:
             authority, binding = managed
             verdict, proposal_digest, context_digest = (
                 self.gate_pipeline.evaluate_for_execution(
-                    proposal, same_target_records, binding
+                    proposal, same_target_records, binding, **evaluation
                 )
             )
         revalidation_id = uuid4().hex

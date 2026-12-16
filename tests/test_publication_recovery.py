@@ -100,3 +100,62 @@ def test_startup_reconciles_both_receipt_gaps(tmp_path, monkeypatch):
     receipts.write_bytes(repaired + b'{"event":"REPORT_PUBLICATION_COMPLETED","source_revision":99}\n')
     assert recover_workspace(tmp_path) == {folder.name}
     assert journal.read_bytes() == original
+
+
+def test_deep_stage_path(tmp_path):
+    from reporting.publication import _stage_path
+    path = tmp_path.joinpath(*(["directory"] * 27), REPORT)
+    stage = _stage_path(path, "a" * 32)
+    assert len(str(stage)) > 260 and len(stage.name) == 47
+    stage.parent.mkdir(parents=True)
+    stage.write_bytes(b"test")
+    assert stage.read_bytes() == b"test"
+
+
+def test_legacy_ready_recovery(tmp_path, monkeypatch):
+    from reporting import publication as pub
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    path = tmp_path / "run" / REPORT
+    result = subprocess.run([sys.executable, "-c", CHILD, str(path), "12"],
+                            cwd=Path(__file__).parents[1], timeout=30)
+    assert result.returncode == 73
+    marker = path.parent / PENDING
+    tx = pub._load_transaction(marker)
+    assert tx["version"] == 2 and tx["state"] == "READY"
+    tx["version"] = 1
+    for item in tx["artifacts"]:
+        target = Path(item["path"])
+        pub._stage_path(target, tx["id"]).rename(target.with_name(f".{target.name}.{tx['id']}.stage"))
+    marker.write_text(pub._transaction_text(tx))
+    (Path(tx["mirror"]).parent / PENDING).write_text(json.dumps(dict(version=1, id=tx["id"])))
+    assert recover_publication(path) == "RECOVERED"
+    assert json.loads(path.read_bytes())["target_id"] == "new"
+    assert not list(tmp_path.rglob("*.stage"))
+
+
+def test_stage_collision(tmp_path, monkeypatch):
+    from reporting import publication as pub
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    monkeypatch.setattr(pub, "_stage_path", lambda path, *_: path.parent / ".same.stage")
+    path = tmp_path / "run" / REPORT
+    with pytest.raises(ValueError, match="Duplicate publication stage"):
+        persist_verified_findings_report(build_verified_findings_report([], [], target_id="sample"), path)
+    assert not path.exists() and not (path.parent / PENDING).exists()
+
+
+def test_recovery_retains_colliding_stages(tmp_path, monkeypatch):
+    from reporting import publication as pub
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    path = tmp_path / "run" / REPORT
+    result = subprocess.run([sys.executable, "-c", CHILD, str(path), "12"],
+                            cwd=Path(__file__).parents[1], timeout=30)
+    assert result.returncode == 73
+    marker = path.parent / PENDING
+    original = marker.read_bytes()
+    staged = {p: p.read_bytes() for p in tmp_path.rglob("*.stage")}
+    assert staged
+    monkeypatch.setattr(pub, "_stage_path", lambda path, *_: path.parent / ".same.stage")
+    with pytest.raises(ValueError, match="Duplicate publication stage"):
+        recover_publication(path)
+    assert marker.read_bytes() == original and not path.exists()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.stage")} == staged

@@ -1,6 +1,8 @@
 """Offline release acceptance. No provider, network or signing key configuration required."""
 
+import importlib
 import json
+import os
 
 import pytest
 
@@ -194,9 +196,18 @@ def test_review_digest_replay(tmp_path, event):
     assert state["review_state"] == "OPEN" and state["projection_revision"] == 4
 
 
+def _release_dependency(module):
+    if os.getenv("SG_REQUIRE_RELEASE_CHECKS") != "1":
+        return pytest.importorskip(module)
+    try:
+        return importlib.import_module(module)
+    except ImportError:
+        pytest.fail(f"SG_REQUIRE_RELEASE_CHECKS=1 requires {module}", pytrace=False)
+
+
 def test_sarif_schema_and_rules():
     from pathlib import Path
-    validator = pytest.importorskip("jsonschema")
+    validator = _release_dependency("jsonschema")
     schema = json.loads((Path(__file__).parent / "schemas/sarif-schema-2.1.0.json").read_bytes())
     report = reports.build_verified_findings_report([], [])
     validator.validate(render_sarif(report), schema)
@@ -258,7 +269,7 @@ def test_delayed_decision_is_reserved():
 
 
 def test_sarif_tools_readback(tmp_path):
-    loader = pytest.importorskip("sarif.loader")
+    loader = _release_dependency("sarif.loader")
     report = reports.build_verified_findings_report([], [])
     row = dict(finding_id="b", severity="HIGH", cwe_id="CWE-269",
                wstg_category="WSTG-ATHZ-03", evidence_ids=["ev-001"])
@@ -546,3 +557,72 @@ def test_offline_action_summary_preserves_journal_and_report():
     for invalid in ("", "VERIFY", "UNKNOWN", None):
         with pytest.raises(ValueError, match="Invalid proposal report metadata"):
             reports.build_assessment_overview([dict(event, proposal_metadata=dict(metadata, action_type=invalid))])
+
+
+def test_sdist_manifest_includes_release_inputs():
+    from pathlib import Path
+    root = Path(__file__).parents[1]
+    rules = (root / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
+    assert {"include tests/schemas/*.json", "include tests/__init__.py",
+            "graft docs", "graft demos", "include requirements.txt",
+            "include requirements-docker.lock"} <= set(rules)
+
+
+@pytest.mark.parametrize("version,stage,error", [
+    ("1.2.3rc4", "install", OSError),
+    ("1.2.3rc40", "wheel_metadata", RuntimeError),
+])
+def test_release_smoke_failure_receipt(tmp_path, monkeypatch, version, stage, error):
+    from pathlib import Path
+    from zipfile import ZipFile
+    from demos import release_smoke
+
+    wheel = tmp_path / "sentinelgate-1.2.3rc4-py3-none-any.whl"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr("sentinelgate-1.2.3rc4.dist-info/METADATA",
+                         f"Metadata-Version: 2.1\nName: sentinelgate\nVersion: {version}\n\n")
+    output = tmp_path / "receipt"
+    targets = []
+
+    def fail_install(command, **kwargs):
+        target = Path(command[command.index("--target") + 1])
+        target.mkdir()
+        targets.append(target)
+        raise OSError("synthetic-private-diagnostic")
+
+    monkeypatch.setattr(release_smoke.subprocess, "run", fail_install)
+    with pytest.raises(error):
+        release_smoke.exercise(wheel, output)
+    raw = (output / "release-smoke.json").read_text(encoding="utf-8")
+    receipt = json.loads(raw)
+    assert receipt["status"] == "FAILED"
+    assert receipt["failed_stage"] == stage
+    assert receipt["error_type"] == error.__name__
+    assert "synthetic-private-diagnostic" not in raw
+    assert receipt["temporary_install_removed"] is True
+    assert len(targets) == (1 if stage == "install" else 0)
+    assert all(not target.parent.exists() for target in targets)
+
+
+@pytest.mark.parametrize("directory", ["Scripts", "bin"])
+def test_release_smoke_uses_target_launchers(tmp_path, monkeypatch, directory):
+    from subprocess import CompletedProcess
+    from demos import release_smoke
+
+    installed = tmp_path / "installed"
+    scripts = installed / directory
+    scripts.mkdir(parents=True)
+    calls = []
+
+    def run(command, *, cwd, env, check, **kwargs):
+        assert cwd == tmp_path and check
+        assert env["PYTHONPATH"] == str(installed)
+        calls.append(command)
+        stdout = "sentinelgate 1.2.3rc4\n" if command[1] == "--version" else "--workspace"
+        return CompletedProcess(command, 0, stdout)
+
+    monkeypatch.setattr(release_smoke.subprocess, "run", run)
+    release_smoke.check_launchers(installed, tmp_path, {}, "1.2.3rc4")
+    suffix = ".exe" if os.name == "nt" else ""
+    assert calls == [[str(scripts / ("sentinelgate" + suffix)), "--version"],
+                     [str(scripts / ("sentinelgate-api" + suffix)), "--help"]]

@@ -1605,6 +1605,11 @@ def test_supervisor_failure_reason_is_redacted_from_session_snapshot(
                 break
             time.sleep(0.01)
 
+        # A dashboard refresh must never repair or rewrite session metadata.
+        monkeypatch.setattr("sentinelgate.archive_service.write_archive_metadata",
+                            lambda *_: pytest.fail("GET wrote archive metadata"))
+        assert client.get("/api/v1/supervisor", headers=headers).status_code == 200
+
     assert "models.list()" in snapshot["provider_compatibility"]["connectivity"]
     assert snapshot["runner"]["context"]["profile"] == "compact_local"
     runner_state = snapshot["runner"]
@@ -2088,3 +2093,120 @@ def test_supervised_redaction_lengths_and_duplicate_event_recovery(tmp_path):
     restored = EvidenceRepository(storage_dir=str(tmp_path))
     assert "INVALID_OR_DUPLICATE_EVENT_ID" in restored.get_evidence_integrity()["integrity_issues"]
     assert restored.get_session_accounting()["persisted_observations"] == 1
+
+
+@pytest.mark.parametrize("completion", ["publish", "reconcile"])
+def test_deferred_archive_metadata(tmp_path, monkeypatch, completion):
+    from reporting.assessment_report import (
+        audit_report_dir, build_verified_findings_report, persist_verified_findings_report,
+    )
+    from reporting.publication import PENDING, REPORT
+    from sentinelgate.archive_service import MANIFEST_NAME, persist_supervisor_archive, reconcile
+
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    folder = tmp_path / "run"
+    folder.mkdir()
+    metadata = folder / "supervisor-session.json"
+    assert persist_supervisor_archive(folder, {"n": 0}) == "PERSISTED"
+    marker = folder / PENDING
+    marker.touch()
+    for n in (1, 2):
+        assert persist_supervisor_archive(folder, {"n": n}) == "DEFERRED_PENDING_PUBLICATION"
+    assert json.loads(metadata.read_bytes()) == {"n": 0}
+    pending = folder / ".sentinelgate-archive-pending.json"
+    assert json.loads(pending.read_bytes()) == {"n": 2}
+    marker.unlink()
+    if completion == "publish":
+        report = build_verified_findings_report([], [], target_id="sample")
+        persist_verified_findings_report(report, folder / REPORT)
+        assert (audit_report_dir(folder) / metadata.name).read_bytes() == metadata.read_bytes()
+    else:
+        reconcile(folder)
+    assert json.loads(metadata.read_bytes()) == {"n": 2}
+    assert not pending.exists()
+    (folder / MANIFEST_NAME).touch()
+    assert persist_supervisor_archive(folder, {"n": 3}) == "SKIPPED_SEALED"
+    assert json.loads(metadata.read_bytes()) == {"n": 2}
+
+
+def test_deferred_archive_survives_writer_exit(tmp_path, monkeypatch):
+    import subprocess
+    from reporting.assessment_report import audit_report_dir
+    from reporting.publication import PENDING
+    from sentinelgate.archive_service import ARCHIVE_PENDING, recover_workspace
+
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    folder = tmp_path / ("sg-" + "c" * 32)
+    folder.mkdir()
+    writer = """
+import os, sys
+from pathlib import Path
+from reporting import publication
+from reporting.assessment_report import build_verified_findings_report, persist_verified_findings_report
+from sentinelgate.archive_service import persist_supervisor_archive
+
+folder = Path(sys.argv[1])
+persist_supervisor_archive(folder, {"n": 0})
+
+def interrupt(*args, **kwargs):
+    raise SystemExit
+
+publication._finish = interrupt
+try:
+    report = build_verified_findings_report([], [], target_id="fixture")
+    persist_verified_findings_report(report, folder / publication.REPORT)
+except SystemExit:
+    result = persist_supervisor_archive(folder, {"n": 1})
+    if result == "DEFERRED_PENDING_PUBLICATION":
+        os._exit(73)
+"""
+    result = subprocess.run([sys.executable, "-c", writer, str(folder)],
+                            cwd=Path(__file__).parents[1], timeout=30)
+    assert result.returncode == 73
+    metadata = folder / "supervisor-session.json"
+    assert json.loads(metadata.read_bytes()) == {"n": 0}
+    assert (folder / PENDING).exists()
+    assert json.loads((folder / ARCHIVE_PENDING).read_bytes()) == {"n": 1}
+    assert recover_workspace(tmp_path) == set()
+    assert not (folder / ARCHIVE_PENDING).exists()
+    assert not (folder / PENDING).exists()
+    assert json.loads(metadata.read_bytes()) == {"n": 1}
+    assert (audit_report_dir(folder) / metadata.name).read_bytes() == metadata.read_bytes()
+    assert recover_workspace(tmp_path) == set()
+
+
+def test_deferred_archive_retry_and_fresh_write(tmp_path, monkeypatch):
+    from reporting.publication import PENDING
+    from sentinelgate import archive_service as service
+
+    marker = tmp_path / PENDING
+    pending = tmp_path / service.ARCHIVE_PENDING
+    marker.touch()
+    service.persist_supervisor_archive(tmp_path, {"n": 1})
+    marker.unlink()
+    original = pending.read_bytes()
+
+    def fail_replace(*args):
+        raise OSError("interrupted replacement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="interrupted replacement"):
+            service.reconcile(tmp_path)
+    assert pending.read_bytes() == original
+    assert service.persist_supervisor_archive(tmp_path, {"n": 2}) == "PERSISTED"
+    assert not pending.exists()
+    service.reconcile(tmp_path)
+    assert json.loads((tmp_path / "supervisor-session.json").read_bytes()) == {"n": 2}
+
+
+def test_deferred_archive_retains_invalid_snapshot(tmp_path):
+    from sentinelgate import archive_service as service
+
+    service.persist_supervisor_archive(tmp_path, {"n": 0})
+    pending = tmp_path / service.ARCHIVE_PENDING
+    pending.write_bytes(b"[]")
+    with pytest.raises(ValueError, match="Invalid supervisor metadata"):
+        service.reconcile(tmp_path)
+    assert pending.read_bytes() == b"[]"
+    assert json.loads((tmp_path / "supervisor-session.json").read_bytes()) == {"n": 0}

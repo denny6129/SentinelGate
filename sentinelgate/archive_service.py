@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import re
 
-from reporting.assessment_report import check_report_path, audit_report_dir, mirror_supervisor_session
+from reporting.assessment_report import _publish, check_report_path, audit_report_dir, mirror_supervisor_session
 from reporting.integrity_manifest import MANIFEST_NAME
-from reporting.publication import (REPORT, PENDING, archive_lock, recover_publication,
+from reporting.publication import (REPORT, PENDING, sync_directory, archive_lock, recover_publication,
                                    publication_event, _digest)
 from reporting.session_catalog import (load_assessment_report_snapshot, OFFLINE_EVENT_MAX_BYTES,
                                        assessment_revisions)
@@ -63,6 +63,7 @@ def reconcile(folder):
     check_report_path(folder)
     path = folder / REPORT
     recovered = recover_publication(path)
+    flush_deferred_metadata(folder)
     journal = folder / "evidence" / "session-events.jsonl"
     check_report_path(journal)
     if not journal.exists():
@@ -148,30 +149,67 @@ def recover_workspace(root):
     return errors
 
 
+ARCHIVE_PENDING = ".sentinelgate-archive-pending.json"
+_METADATA_LIMIT = 16 * 1024 * 1024
+
+
+def _write_metadata(path, metadata):
+    check_report_path(path)
+    if not isinstance(metadata, dict):
+        raise ValueError("Invalid supervisor metadata")
+    text = json.dumps(metadata, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    if len(text.encode("utf-8")) > _METADATA_LIMIT:
+        raise ValueError("Oversized supervisor metadata")
+    # _publish fsyncs a private temporary file before os.replace.
+    _publish(path, text)
+    sync_directory(path.parent)
+
+
+def flush_deferred_metadata(run_dir):
+    run_dir = Path(run_dir).absolute()
+    if os.path.lexists(run_dir / ARCHIVE_PENDING):
+        return _persist_metadata(run_dir, None)
+
+
 def persist_supervisor_archive(run_dir, metadata):
-    from reporting.publication import _check_unsealed
+    if not isinstance(metadata, dict):
+        raise ValueError("Invalid supervisor metadata")
+    return _persist_metadata(Path(run_dir).absolute(), metadata)
+
+
+def _persist_metadata(run_dir, metadata):
+    pending = run_dir / ARCHIVE_PENDING
     with archive_lock(run_dir):
-        _check_unsealed([run_dir])
+        if os.path.lexists(run_dir / MANIFEST_NAME):
+            return "SKIPPED_SEALED"
         if os.path.lexists(run_dir / PENDING):
-            _LOGGER.warning("Metadata update deferred during publication")
-            return
-        write_archive_metadata(run_dir, metadata)
+            if metadata is not None:
+                _write_metadata(pending, metadata)
+            return "DEFERRED_PENDING_PUBLICATION"
+        if os.path.lexists(pending):
+            check_report_path(pending)
+            if not pending.is_file() or pending.stat().st_size > _METADATA_LIMIT:
+                raise ValueError("Invalid pending supervisor metadata")
+            deferred = json.loads(pending.read_text(encoding="utf-8"))
+            # Retire the durable snapshot before installing a newer one so
+            # recovery can never replay an older update over a fresh write.
+            write_archive_metadata(run_dir, deferred)
+            pending.unlink()
+            sync_directory(run_dir)
+        elif metadata is None:
+            return None
+        if metadata is not None:
+            write_archive_metadata(run_dir, metadata)
     if (run_dir / "sentinelgate-wstg-report.json").is_file():
         try:
             mirror_supervisor_session(run_dir)
         except (OSError, ValueError):
             _LOGGER.warning("Unable to update mirrored supervisor metadata for %s", run_dir.name)
+    return "PERSISTED"
+
 
 def write_archive_metadata(run_dir, metadata):
-    destination = run_dir / "supervisor-session.json"
-    temporary = run_dir / ".supervisor-session.json.tmp"
-    if destination.is_symlink() or temporary.is_symlink():
-        raise OSError("Unsafe supervisor archive metadata path")
-    temporary.write_text(
-        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
+    _write_metadata(run_dir / "supervisor-session.json", metadata)
 
 
 def _supervisor_session_state(

@@ -102,6 +102,8 @@ manual recovery, coverage limits, and Windows verification.
 
 ## Running Tests
 
+Set `SG_REQUIRE_RELEASE_CHECKS=1` to fail SARIF validation when the test dependencies `jsonschema` or `sarif-tools` are missing. Otherwise pytest skips the affected checks.
+
 From the repository root with the virtual environment active, run the full suite or just the governance and reporting tests.
 
 ```sh

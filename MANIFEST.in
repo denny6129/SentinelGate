@@ -1,0 +1,7 @@
+include tests/schemas/*.json
+include tests/__init__.py
+graft docs
+graft demos
+include requirements.txt
+include requirements-docker.lock
+global-exclude *.py[cod]
