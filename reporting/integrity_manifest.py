@@ -95,7 +95,7 @@ def seal_audit_directory(
 ) -> Dict[str, Any]:
     """Seal once. Never automatically replace a baseline."""
 
-    from reporting.publication import archive_lock, PENDING
+    from reporting.publication import archive_lock
     directory = Path(session_dir).absolute()
     with archive_lock(directory):
         if mutation_blocker([directory]) in {"PENDING", "DELETION_INCOMPLETE"}:
@@ -177,7 +177,6 @@ def verify_audit_directory(
         result["state"] = "NO_SESSION"
         return result
 
-    from reporting.publication import PENDING
     if mutation_blocker([directory]) in {"PENDING", "DELETION_INCOMPLETE"}:
         result["state"] = "INCOMPLETE"
         return result

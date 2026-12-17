@@ -10,7 +10,6 @@ import pathlib
 import subprocess
 import sys
 import threading
-import time
 from datetime import datetime, timezone
 from importlib.resources import files as package_files
 from uuid import uuid4
@@ -30,6 +29,7 @@ from contracts.schemas import (
     SCHEMA_VERSION,
     TARGET_PROFILES,
     VulnClass,
+    _reject_duplicate_json_keys,
     resolve_profile,
 )
 from reporting.audit_report import build_audit_report, build_campaign_metrics, build_campaign_run_reports
@@ -530,21 +530,13 @@ async def _read_live_proposal_body(request: ASGIRequest) -> Dict[str, Any]:
             reject("PROPOSAL_TOO_LARGE", 413)
         raw.extend(chunk)
 
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate JSON key")
-            result[key] = value
-        return result
-
     def invalid_constant(value):
         raise ValueError("Nonfinite JSON number")
 
     try:
         data = json.loads(
             raw.decode("utf-8-sig"),
-            object_pairs_hook=unique,
+            object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=invalid_constant,
         )
 

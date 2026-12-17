@@ -24,6 +24,7 @@ from contracts.schemas import (
     ProposalInputError,
     TargetProfile,
     VulnClass,
+    _reject_duplicate_json_keys,
     normalize_vuln_class,
     resolve_profile,
 )
@@ -587,21 +588,13 @@ class ReasoningPromptBuilder:
 
 
 def _load_model_json(text: str) -> Any:
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate JSON key")
-            result[key] = value
-        return result
-
     def finite_number(value):
         number = float(value)
         if not math.isfinite(number):
             raise ValueError("Non-finite JSON number")
         return number
 
-    data = json.loads(text, object_pairs_hook=unique_object,
+    data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys,
                       parse_constant=finite_number, parse_float=finite_number)
     # JSON escapes can decode to isolated surrogates, even in valid UTF-8 input.
     json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")

@@ -20,6 +20,15 @@ from urllib.parse import urlsplit
 SCHEMA_VERSION = 3
 
 
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
 class AssessmentStage(str, Enum):
     PLANNING = "PLANNING"
     DISCOVERY_BASELINE = "DISCOVERY_BASELINE"
@@ -489,14 +498,9 @@ def normalize_external_proposal(
 
         if isinstance(payload, str):
             try:
-                def unique_object(pairs):
-                    result = {}
-                    for key, value in pairs:
-                        if key in result:
-                            raise ValueError("Duplicate JSON key")
-                        result[key] = value
-                    return result
-                payload = json.loads(payload, object_pairs_hook=unique_object)
+                payload = json.loads(
+                    payload, object_pairs_hook=_reject_duplicate_json_keys
+                )
             except (ValueError, TypeError):
                 pass
 

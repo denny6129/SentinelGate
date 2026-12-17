@@ -10,7 +10,6 @@ from contracts.schemas import (
     ActionProposal,
     EvidenceRecord,
     FindingTag,
-    PluginDecision,
     ParamLocation,
     VulnClass,
     normalize_vuln_class,

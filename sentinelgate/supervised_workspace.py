@@ -38,17 +38,17 @@ from sentinelgate.governance import (
     STAGE_CONTROLLED_RETURNS,
 )
 from reasoning.llm_adapter import (
-    ContextBudget, ILLMProvider, build_configured_provider, provider_compatibility_metadata,
+    ILLMProvider, build_configured_provider, provider_compatibility_metadata,
 )
 from sentinelgate.supervisor_presenter import (
     _dashboard_context, _redacted_failure_reason, _supervised_observation_count,
 )
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
-from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api, session_outcome
+from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 from sentinelgate.archive_service import _supervisor_session_state, supervisor_archive_reports
 from reporting.assessment_report import (
-    audit_report_dir, check_report_path, is_report_link, mirror_supervisor_session,
+    audit_report_dir, check_report_path, is_report_link,
 )
 from reporting.session_catalog import (
     assessment_revisions, compare_assessment_reports, load_assessment_report_snapshot,
@@ -70,6 +70,25 @@ _LOCAL_LLM_MODEL_DIRS = (
     Path(r"C:\LLM\models"),
     Path(r"E:\LLM"),
 )
+
+
+def _supervisor_ui_response():
+    return HTMLResponse(
+        (Path(__file__).parent / "assets" / "supervised.html").read_text(
+            encoding="utf-8"
+        ).replace("__SG_LOGO__", LOGO_SVG),
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": (
+                "default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src 'self'; "
+                "base-uri 'none'; frame-ancestors 'none'"
+            ),
+        },
+    )
 
 
 def _is_local_llm_executable(path, *, windows=None):
@@ -927,22 +946,7 @@ def mount_supervisor_dashboard(app, supervisor, *, guard=None):
     @app.get("/supervisor", response_class=HTMLResponse)
     @app.get("/supervised", response_class=HTMLResponse)
     def supervisor_ui():
-        return HTMLResponse(
-            (Path(__file__).parent / "assets" / "supervised.html").read_text(
-                encoding="utf-8"
-            ).replace("__SG_LOGO__", LOGO_SVG),
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "X-Frame-Options": "DENY",
-                "Content-Security-Policy": (
-                    "default-src 'none'; script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; connect-src 'self'; "
-                    "base-uri 'none'; frame-ancestors 'none'"
-                ),
-            },
-        )
+        return _supervisor_ui_response()
 
     return supervisor
 
@@ -1444,22 +1448,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     @app.get("/supervisor", response_class=HTMLResponse)
     @app.get("/supervised", response_class=HTMLResponse)
     def supervisor_ui():
-        return HTMLResponse(
-            (Path(__file__).parent / "assets" / "supervised.html").read_text(
-                encoding="utf-8"
-            ).replace("__SG_LOGO__", LOGO_SVG),
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "X-Frame-Options": "DENY",
-                "Content-Security-Policy": (
-                    "default-src 'none'; script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; connect-src 'self'; "
-                    "base-uri 'none'; frame-ancestors 'none'"
-                ),
-            },
-        )
+        return _supervisor_ui_response()
 
     @app.post("/api/v1/supervisor/auth/login")
     def workspace_login(request: Request, body: object = Body(...)):
@@ -3231,7 +3220,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
 
         from reporting.assessment_report import render_assessment_html
-        from reporting.session_catalog import load_assessment_report_snapshot
+
 
         try:
             report_data = read_export(report_path)

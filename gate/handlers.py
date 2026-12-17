@@ -24,7 +24,6 @@ from contracts.schemas import (
     ParamLocation,
     STAGE_ALLOWED_ACTIONS,
     TargetProfile,
-    VulnClass,
 )
 from gate.strategies import (
     StrategyRegistry,

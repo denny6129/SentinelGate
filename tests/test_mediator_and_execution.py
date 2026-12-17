@@ -9090,8 +9090,6 @@ def test_sg_pinned_response_accounting_rejects_unconfirmed_write(profile, monkey
 def test_sg_assessment_package_catalog_and_read_only_exports(sg_run_journal, tmp_path):
     import json
     from sentinelgate.workbench import mount_managed_observation_catalog
-    from sentinelgate.workspace_auth import mount_workspace_login
-    from fastapi.testclient import TestClient
 
     client, profile, root = sg_run_journal
     run = client.post('/api/v1/runs', json={'context_id': profile.target_id}).json()

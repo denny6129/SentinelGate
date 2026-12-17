@@ -1,5 +1,5 @@
 import ipaddress
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from contracts.schemas import TargetProfile

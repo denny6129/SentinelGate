@@ -959,7 +959,6 @@ class TestFeatureSecurity:
     def test_supervisor_pause_and_kill_stop_mediator_turns(self):
         from unittest.mock import Mock
 
-        from contracts.schemas import ActionProposal
         from mediator.pipeline_mediator import PipelineMediator
         from sentinelgate.supervisor import SupervisorSession
 

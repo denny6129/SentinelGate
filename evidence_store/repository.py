@@ -34,7 +34,6 @@ from contracts.schemas import (
     AssessmentStage,
     EvidenceRecord,
     FindingTag,
-    DEFAULT_TARGET_ID,
     normalize_response_header_metadata,
 )
 

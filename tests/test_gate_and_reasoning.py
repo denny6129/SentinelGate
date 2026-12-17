@@ -8261,7 +8261,7 @@ def test_sg_provider_independent_text_adapter(monkeypatch):
     import socket
     from gate.handlers import OfflineEvaluationRun
     from reasoning.llm_adapter import (
-        ModelTextAdapter, ProviderFailure, ProviderOutputError, evaluate_text_adapter,
+        ModelTextAdapter, evaluate_text_adapter,
     )
 
     def forbidden(*args, **kwargs):

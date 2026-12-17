@@ -395,7 +395,7 @@ $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:LLM_PROVIDER_MODE = "mock"
 python -m pytest -q -ra --tb=short -p no:cacheprovider --basetemp (Join-Path $state "pytest")
 if ($LASTEXITCODE -ne 0) { throw "Regression suite failed." }
-python demos/release_artifacts.py (Join-Path $state "source.zip") --expected-version 0.1.0rc6 --source . --out (Join-Path $state "source-inventory.json")
+python demos/release_smoke.py (Join-Path $state "source.zip") --expected-version 0.1.0rc6 --source . --out (Join-Path $state "source-inventory.json")
 if ($LASTEXITCODE -ne 0) { throw "Allowlisted source inventory failed." }
 python -m build --outdir (Join-Path $state "dist")
 if ($LASTEXITCODE -ne 0) { throw "Build failed." }
@@ -405,8 +405,8 @@ $extracted = Join-Path $state "sdist"
 python -c "import tarfile,sys; tarfile.open(sys.argv[1]).extractall(sys.argv[2])" $sdist.FullName $extracted
 python -m build (Join-Path $extracted "sentinelgate-0.1.0rc6") --wheel --outdir (Join-Path $state "rebuilt-wheel")
 if ($LASTEXITCODE -ne 0) { throw "sdist wheel rebuild failed." }
-python demos/release_artifacts.py $wheel.FullName --expected-version 0.1.0rc6 --out (Join-Path $state "wheel-inventory.json")
-python demos/release_artifacts.py (Get-Item (Join-Path $state "rebuilt-wheel\*.whl")).FullName --expected-version 0.1.0rc6 --out (Join-Path $state "rebuilt-wheel-inventory.json")
+python demos/release_smoke.py $wheel.FullName --expected-version 0.1.0rc6 --out (Join-Path $state "wheel-inventory.json")
+python demos/release_smoke.py (Get-Item (Join-Path $state "rebuilt-wheel\*.whl")).FullName --expected-version 0.1.0rc6 --out (Join-Path $state "rebuilt-wheel-inventory.json")
 python demos/release_smoke.py $wheel.FullName (Join-Path $state "release-smoke-out") --expected-version 0.1.0rc6
 if ($LASTEXITCODE -ne 0) { throw "Installed release smoke failed." }
 git diff --check
