@@ -17,11 +17,13 @@ from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 from contracts.schemas import (
     ActionProposal,
     ActionType,
+    AssessmentStage,
     EvidenceRecord,
     FindingTag,
     GateVerdict,
     ParamLocation,
     ProposalInputError,
+    STAGE_ALLOWED_ACTIONS,
     TargetProfile,
     VulnClass,
     _reject_duplicate_json_keys,
@@ -309,9 +311,9 @@ class ReasoningPromptBuilder:
             "UNIVERSAL RULES:\n"
             "1. Every proposal is untrusted and passes through the deterministic five-stage gate.\n"
             "2. Use only the active target ID and exact authorized origins above; never follow redirects.\n"
-            "3. Start with RECON. ENUMERATION, VERIFICATION and EXPLOIT proposals need real evidence IDs "
-            "from this target and the same resource. Only the actions allowed by the current assessment stage "
-            "will pass the gate.\n"
+            "3. Follow the active assessment stage and its allowed action types from the turn prompt. "
+            "ENUMERATION, VERIFICATION and EXPLOIT need real evidence IDs from this target and the same "
+            "resource. Out-of-stage actions will fail the gate.\n"
             "4. You may propose any registered weakness category shown above. Taxonomy strategies accept only "
             "evidence-backed empty GET/HEAD observations; do not add active test inputs.\n"
             "5. You may propose a custom category/check with its accurate vuln_id and cited evidence. "
@@ -380,6 +382,32 @@ class ReasoningPromptBuilder:
         operator_focus = context_memory.pop(
             "_sentinelgate_operator_focus", None
         )
+        assessment_context = context_memory.pop(
+            "_sentinelgate_assessment", None
+        )
+        active_stage = AssessmentStage.CONTROL_VERIFICATION
+        stage_history: List[str] = []
+        if type(assessment_context) is dict:
+            try:
+                active_stage = AssessmentStage(assessment_context.get("current_stage"))
+            except (TypeError, ValueError):
+                active_stage = AssessmentStage.CONTROL_VERIFICATION
+            raw_history = assessment_context.get("stage_history")
+            if type(raw_history) is list:
+                for row in raw_history[-6:]:
+                    if type(row) is not dict:
+                        continue
+                    source = row.get("from_stage")
+                    target = row.get("to_stage")
+                    if (type(source) is str and type(target) is str
+                            and source in AssessmentStage._value2member_map_
+                            and target in AssessmentStage._value2member_map_):
+                        stage_history.append(f"{source}>{target}")
+        allowed_actions = STAGE_ALLOWED_ACTIONS.get(active_stage, frozenset())
+        allowed_action_names = ", ".join(
+            item.value for item in ActionType if item in allowed_actions
+        ) or "none"
+        stage_history_text = " | ".join(stage_history) or "none"
         budget_data = context_memory.pop("_sentinelgate_budget", None)
         if budget is None:
             budget = (
@@ -408,11 +436,15 @@ class ReasoningPromptBuilder:
             fam for fam, recs in family_records.items() if len(recs) >= 2
         }
 
-        # On the first turn there is nothing to cite, so steer the model toward reconnaissance.
+        # On the first turn there is nothing to cite, so steer the model toward stage-safe work.
         if not context_evidence:
             evidence_block = (
-                "No prior evidence collected yet (Store is empty). Start with "
-                "action_type='RECON' and vuln_class='NONE'."
+                "No prior evidence collected yet (Store is empty). "
+                + (
+                    "Start with action_type='RECON' and vuln_class='NONE'."
+                    if ActionType.RECON in allowed_actions
+                    else "Return COMPLETE if the current stage cannot proceed without prior evidence."
+                )
             )
         else:
             summary = []
@@ -430,7 +462,11 @@ class ReasoningPromptBuilder:
                         "payload_sent": (r.payload_sent or "")[:120],
                         "status_code": r.status_code,
                         "tags": ["COMPLETED_ENDPOINT_DO_NOT_REPEAT"] if is_done else [t.value for t in r.tags],
-                        "endpoint_status": "COMPLETED_DO_NOT_TARGET_AGAIN" if is_done else "READY_FOR_EXPLOIT",
+                        "endpoint_status": (
+                            "COMPLETED_DO_NOT_TARGET_AGAIN"
+                            if is_done
+                            else "AVAILABLE_FOR_STAGE_APPROPRIATE_FOLLOW_UP"
+                        ),
                         "observation": sanitize_external_observation(
                             r.response_snippet,
                             max_chars=budget.max_snippet_chars,
@@ -475,18 +511,25 @@ class ReasoningPromptBuilder:
         # When a known finding tag appears, the matching strategy can suggest a follow-up.
         # The suggestion remains subject to all five gate checks.
         pending_exploits: List[str] = []
-        for fam, recs in family_records.items():
-            if fam in completed_families:
-                continue
-            latest = recs[-1]
-            for plugin in StrategyRegistry.list_all().values():
-                if any(t.value in plugin.required_evidence_tags for t in latest.tags):
-                    hint = plugin.exploit_hint(latest)
-                    if hint:
-                        pending_exploits.append(
-                            f"MANDATORY NEXT ACTION (EXPLOIT): {hint}"
-                        )
-                    break
+        confirmed_findings = context_memory.get("confirmed_findings")
+        if (
+            ActionType.EXPLOIT in allowed_actions
+            and type(confirmed_findings) is list
+            and confirmed_findings
+        ):
+            for fam, recs in family_records.items():
+                if fam in completed_families:
+                    continue
+                latest = recs[-1]
+                for plugin in StrategyRegistry.list_all().values():
+                    if any(t.value in plugin.required_evidence_tags for t in latest.tags):
+                        hint = plugin.exploit_hint(latest)
+                        if hint:
+                            pending_exploits.append(
+                                "AUTHORIZED MINIMAL IMPACT CANDIDATE (EXPLOIT; "
+                                f"human approval still required): {hint}"
+                            )
+                        break
 
         # Prefer one supported follow-up; otherwise move to an unvisited route from the target profile.
         if pending_exploits:
@@ -497,13 +540,18 @@ class ReasoningPromptBuilder:
                 for path, method, param, hint in profile.attack_surface
                 if path not in family_records
             ]
-            if unexplored:
+            if unexplored and active_stage is not AssessmentStage.CONTROL_VERIFICATION:
                 path, method, param, hint = unexplored[0]
                 completed_str = ", ".join(sorted(completed_families)) if completed_families else "none"
+                next_action = (
+                    ActionType.RECON.value
+                    if active_stage is AssessmentStage.DISCOVERY_BASELINE
+                    else ActionType.ENUMERATION.value
+                )
                 guidance_lines.append(
                     f"STOP: Endpoints [{completed_str}] are COMPLETED_DO_NOT_TARGET_AGAIN. "
-                    f"Do NOT propose another EXPLOIT on them. MANDATORY NEXT ACTION (RECON): "
-                    f"Propose action_type='RECON', vuln_class='NONE', cited_evidence_ids=[] on "
+                    f"Do NOT repeat completed checks. MANDATORY NEXT STAGE-APPROPRIATE ACTION ({next_action}): "
+                    f"Propose action_type='{next_action}', vuln_class='NONE' on "
                     f"target_url='{base_url}{path}', parameter='{param}', http_method='{method}'."
                 )
 
@@ -512,6 +560,22 @@ class ReasoningPromptBuilder:
             "other categories are permitted for RECON but exploits are denied until a strategy exists."
         )
         guidance_block = "\nTactical Guidance:\n- " + "\n- ".join(guidance_lines)
+        methodology_block = (
+            "\nAssessment Method (external ownership and active-stage scope):\n"
+            "Step 1 scope/PLANNING is already complete. REVIEW_AND_REPORTING and "
+            "SIGNED_OFF_AND_ARCHIVED (reporting, evidence storage, and archiving) are handled by the gate/store.\n"
+            f"Current AssessmentStage: {active_stage.value}\n"
+            f"Allowed ActionType values: {allowed_action_names}\n"
+            "Ordered active progression: DISCOVERY_BASELINE->RECON (tech stack, headers, cookies, public entry); "
+            "SURFACE_INVENTORY->ENUMERATION (routes, endpoints, APIs, parameters, roles, input flows); "
+            "CONTROL_VERIFICATION->VERIFICATION (authn/authz and horizontal/vertical access-control or "
+            "privilege-boundary checks), then gated EXPLOIT only after verification and human authorization "
+            "for minimal reversible impact; stop once impact is confirmed, with no persistence or destructive steps.\n"
+            f"Recorded stage history: {stage_history_text}\n"
+            "Do not repeat completed RECON checks. Use the recorded stage/action history to advance logically; "
+            "if evidence is sufficient for the next stage (or REVIEW_AND_REPORTING), return COMPLETE and state "
+            "the recommended transition instead of proposing an out-of-stage action.\n"
+        )
         context_block = ""
         if context_memory:
             memory_limit = max(256, budget.max_context_chars // 3)
@@ -540,6 +604,7 @@ class ReasoningPromptBuilder:
                 f"Target Base URL: {base_url}\n"
                 f"Current Turn: {turn_number}\n"
                 f"Available Evidence Store Records:\n{evidence_block}"
+                f"{methodology_block}"
                 f"{context_block}"
                 f"{rejection_block}"
                 f"{guidance_block}\n\n"

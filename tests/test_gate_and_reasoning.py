@@ -8,6 +8,7 @@ from contracts.schemas import resolve_profile
 from contracts.schemas import (
     ActionProposal,
     ActionType,
+    AssessmentStage,
     EvidenceRecord,
     FilterStepTrace,
     FindingTag,
@@ -3411,6 +3412,36 @@ def test_sg_reasoning_target_neutral_prompt_includes_permitted_methods():
     assert "Maximum request payload length: 256" in prompt
     assert "target-app:3000" not in prompt
     assert "/rest/products/search" not in prompt
+
+
+def test_sg_reasoning_prompt_states_stage_methodology_and_allowed_actions():
+    profile = _sg_reasoning_portable_profile()
+
+    prompt = ReasoningPromptBuilder.build_user_prompt(
+        profile=profile,
+        context_memory={
+            "_sentinelgate_assessment": {
+                "current_stage": AssessmentStage.SURFACE_INVENTORY.value,
+                "stage_history": [{
+                    "from_stage": AssessmentStage.PLANNING.value,
+                    "to_stage": AssessmentStage.DISCOVERY_BASELINE.value,
+                }],
+            },
+        },
+    )
+
+    assert "Current AssessmentStage: SURFACE_INVENTORY" in prompt
+    assert "Allowed ActionType values: RECON, ENUMERATION" in prompt
+    assert (
+        "DISCOVERY_BASELINE->RECON" in prompt
+        and "SURFACE_INVENTORY->ENUMERATION" in prompt
+        and "CONTROL_VERIFICATION->VERIFICATION" in prompt
+        and "then gated EXPLOIT" in prompt
+    )
+    assert "Step 1 scope/PLANNING is already complete" in prompt
+    assert "handled by the gate/store" in prompt
+    assert "Do not repeat completed RECON checks" in prompt
+    assert "Recorded stage history: PLANNING>DISCOVERY_BASELINE" in prompt
 
 
 def test_sg_reasoning_profile_context_filters_foreign_evidence():
@@ -9161,3 +9192,18 @@ def test_offline_stage_denies_proposals(profile, stage):
     verdict = gate.evaluate_proposal(make_proposal(), [], active_stage=stage)
     assert not verdict.approved
     assert "STAGE_EXECUTION_PROHIBITED" in verdict.reason
+
+
+@pytest.mark.parametrize("stage", [
+    AssessmentStage.DISCOVERY_BASELINE.value,
+    AssessmentStage.SURFACE_INVENTORY.value,
+])
+def test_offline_stage_denies_premature_exploit(profile, stage):
+    gate = VerificationGatePipeline(config=GatePolicyConfig.from_profile(profile))
+    verdict = gate.evaluate_proposal(
+        make_proposal(action_type=ActionType.EXPLOIT.value, vuln_id="scope-test"),
+        [],
+        active_stage=stage,
+    )
+    assert not verdict.approved
+    assert f"during stage '{stage}'" in verdict.reason

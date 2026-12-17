@@ -1096,6 +1096,14 @@ class PipelineMediator:
             self.profile.target_id,
             supervisor_snapshot=supervisor_snapshot,
         )
+        stage_projection = {}
+        project_review = getattr(self.evidence_repo, "review_projection", None)
+        if callable(project_review):
+            stage_projection = project_review()
+        context_memory["_sentinelgate_assessment"] = {
+            "current_stage": self._current_active_stage().value,
+            "stage_history": stage_projection.get("stage_history", []),
+        }
         try:
             contextual_provider = getattr(
                 type(self.llm_provider), "generate_contextual_proposal", None

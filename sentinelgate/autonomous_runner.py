@@ -242,6 +242,11 @@ class SupervisedAssessmentRunner:
         memory["_sentinelgate_budget"] = self.context_budget.to_dict()
         memory["_sentinelgate_active_target_profile"] = profile
         memory["_sentinelgate_operator_focus"] = self.operator_focus
+        stage_projection = self.evidence_repository.review_projection()
+        memory["_sentinelgate_assessment"] = {
+            "current_stage": stage_projection["current_stage"],
+            "stage_history": stage_projection["stage_history"],
+        }
         return bounded, memory
 
     def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
