@@ -12,7 +12,7 @@ from reporting.integrity_manifest import verify_audit_directory
 
 _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MAX_SESSIONS = 40
-OFFLINE_EVENT_MAX_BYTES = 1024 * 1024
+from reporting.publication import EVENT_LIMIT as OFFLINE_EVENT_MAX_BYTES
 OFFLINE_JOURNAL_MAX_BYTES = 32 * 1024 * 1024
 ASSESSMENT_REPORT_MAX_BYTES = 16 * 1024 * 1024
 
@@ -103,6 +103,28 @@ def _read_snapshot(report_path):
         if any(not finding.get("evidence_ids") or not isinstance(finding.get("finding_id"), str)
                for finding in findings):
             raise ValueError("Malformed verified finding")
+        if (report.get("source_revision", sequence[-1]) != sequence[-1]
+                or report.get("session_accounting") not in (None, accounting)
+                or len({row["finding_id"] for row in findings}) != len(findings)):
+            raise ValueError("Inconsistent report accounting")
+    from reporting.assessment_report import WSTG_CHILD_CONTROLS
+    counts = dict.fromkeys(WSTG_COVERAGE_STATUSES, 0)
+    for row in controls:
+        if row["control_id"] not in WSTG_CHILD_CONTROLS:
+            counts[row["status"]] += 1
+    matrix = report.get("wstg_coverage_matrix") or {}
+    if (matrix.get("controls", controls) != controls
+            or matrix.get("counts", counts) != counts
+            or report.get("coverage_counts", counts) != counts):
+        raise ValueError("Inconsistent coverage aggregates")
+    summary = matrix.get("summary", {})
+    if not isinstance(summary, dict):
+        raise ValueError("Invalid coverage summary")
+    for field in ("wstg_total", "evaluated_controls", "evaluated_wstg_controls", "coverage_percent"):
+        values = [part[field] for part in (summary, report.get("progress_accounting"),
+                  report.get("executive_summary")) if isinstance(part, dict) and field in part]
+        if values and any(value != values[0] for value in values):
+            raise ValueError("Inconsistent coverage summary")
     return report
 
 
@@ -115,7 +137,25 @@ def assessment_revisions(path):
     paths = sorted(directory.glob(path.stem + "-*.json"))
     if any(item.is_symlink() or not item.is_file() for item in paths):
         raise ValueError("Unsafe archived revision")
-    return paths or [path]
+    if not paths:
+        return [path]
+    current = load_assessment_report_snapshot(path)
+    ordered = []
+    seen = set()
+    for item in paths:
+        snapshot = load_assessment_report_snapshot(item)
+        history = snapshot.get("report_revision_history") or []
+        if not history:
+            ordered.append((0, item))
+            continue
+        revision = history[-1]["session_revision"]
+        if (revision in seen or snapshot.get("session_id") != current.get("session_id")
+                or snapshot.get("target_id") != current.get("target_id")
+                or (current.get("report_revision_history") or [])[:len(history)] != history):
+            raise ValueError("Inconsistent historical report lineage")
+        seen.add(revision)
+        ordered.append((revision, item))
+    return [item for _, item in sorted(ordered)]
 
 
 def compare_evidence(previous, current):

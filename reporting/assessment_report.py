@@ -152,12 +152,18 @@ def coverage_summary(evaluations):
     evaluated = {item["control_id"].split(".")[0] for item in current
                  if item["status"] in {"OBSERVED", "NOT_OBSERVED", "VERIFIED", "INCONCLUSIVE"}
                  and item.get("evidence_ids")}
+    families = {}
+    for item in current:
+        families.setdefault(item["control_id"].split(".")[0], set()).add(item["status"])
     total = len(WSTG_CONTROLS) - len(WSTG_CHILD_CONTROLS)
     return {
         "wstg_control_evaluations": len(evaluations),
         "evaluated_wstg_controls": len(evaluated),
         "evaluated_controls": len(evaluated),
         "wstg_total": total,
+        "coverage_resolved": len(evaluated) == total and all(
+            combine_statuses(values) in {"OBSERVED", "NOT_OBSERVED", "VERIFIED"}
+            for values in families.values()),
         "coverage_percent": round(100 * len(evaluated) / total, 2),
     }
 
@@ -590,6 +596,13 @@ def build_repository_report_context(
     evidence_rows = [
         {
             "evidence_id": record.evidence_id,
+            **({"action_type": action_type} if (
+                action_type := (
+                    (sources.get(record.evidence_id, {}).get("proposal_metadata") or {}).get(
+                        "action_type"
+                    )
+                )
+            ) in REPORT_ACTION_TYPES else {}),
             **{key: sources.get(record.evidence_id, {}).get(key) for key in (
                 "occurrence_id", "policy_decision_id", "approval_id", "revalidation_id",
                 "retained_truncated", "excerpt_truncated",
@@ -770,10 +783,8 @@ def build_session_report(repository, profile, config, provider_metadata, lifecyc
                 if phase["phase_id"] in {"operator_review", "sign_off"}:
                     phase.update(status="OUTSTANDING", completed_at=None, event_id=None,
                                  outstanding=[phase["requirement"]])
-        if report["review_state"] != "SIGNED_OFF" or any(
-                report["coverage_counts"][key] for key in
-                ("NOT_ASSESSED", "BLOCKED_BY_POLICY", "REVIEW_REQUIRED", "INCONCLUSIVE")):
-            report["assessment_completeness"] = "INCOMPLETE"
+        from sentinelgate.governance import assessment_completeness
+        report["assessment_completeness"] = assessment_completeness(report, report["progress_accounting"])
         report["source_revision"] = report["progress_accounting"]["revision"]
         report["executive_summary"].update(
             assessment_completeness=report["assessment_completeness"],
@@ -862,7 +873,20 @@ def mirror_supervisor_session(run_dir):
                 _check_unsealed([run_dir, destination.parent])
                 if any(os.path.lexists(root / PENDING) for root in (run_dir, destination.parent)):
                     raise ValueError("Incomplete report publication")
-                _publish(destination, source.read_bytes().decode("utf-8"))
+                from reporting.publication import METADATA_LIMIT, MIRROR_PENDING, sync_directory
+                with source.open("rb") as stream:
+                    content = stream.read(METADATA_LIMIT + 1)
+                if len(content) > METADATA_LIMIT:
+                    raise ValueError("Oversized supervisor metadata")
+                _publish(destination, content.decode("utf-8"))
+                sync_directory(destination.parent)
+                (run_dir / MIRROR_PENDING).unlink(missing_ok=True)
+                sync_directory(run_dir)
+        else:
+            from reporting.publication import MIRROR_PENDING, archive_lock, sync_directory
+            with archive_lock(run_dir):
+                (run_dir / MIRROR_PENDING).unlink(missing_ok=True)
+                sync_directory(run_dir)
 
 
 def persist_verified_findings_report(report, path):
@@ -896,7 +920,14 @@ def load_verified_findings_history(path):
     if not history_dir.is_dir():
         return []
     reports = []
-    for item in sorted(history_dir.glob("*.json")):
+    from reporting.session_catalog import assessment_revisions
+    paths = sorted(history_dir.glob("*.json"))
+    if paths and Path(path).exists():
+        revisions = assessment_revisions(path)
+        if set(revisions) != set(paths):
+            raise ValueError("Invalid historical assessment report path")
+        paths = revisions
+    for item in paths:
         if item.is_symlink() or not item.is_file():
             raise ValueError("Invalid historical assessment report path")
         from reporting.session_catalog import load_assessment_report_snapshot

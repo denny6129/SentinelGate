@@ -14,6 +14,8 @@ import re
 from typing import Any, Dict, Optional, Union
 
 
+from reporting.publication import MANIFEST_LIMIT, mutation_blocker
+
 MANIFEST_NAME = ".sentinelgate-integrity.manifest"
 KEY_ENV = "SG_AUDIT_INTEGRITY_KEY"
 _DOMAIN = b"SentinelGate audit manifest v1\x00"
@@ -96,7 +98,7 @@ def seal_audit_directory(
     from reporting.publication import archive_lock, PENDING
     directory = Path(session_dir).absolute()
     with archive_lock(directory):
-        if os.path.lexists(directory / PENDING):
+        if mutation_blocker([directory]) in {"PENDING", "DELETION_INCOMPLETE"}:
             raise ValueError("Incomplete report publication")
         return _seal(directory, _secret(key))
 
@@ -128,6 +130,8 @@ def _seal(directory, secret):
     from reporting.assessment_report import _publish
     from reporting.publication import sync_directory
 
+    if len(content) > MANIFEST_LIMIT:
+        raise ValueError("Oversized integrity manifest")
     _publish(manifest_path, content.decode("utf-8"), immutable=True)
     sync_directory(directory)
 
@@ -174,7 +178,7 @@ def verify_audit_directory(
         return result
 
     from reporting.publication import PENDING
-    if os.path.lexists(directory / PENDING):
+    if mutation_blocker([directory]) in {"PENDING", "DELETION_INCOMPLETE"}:
         result["state"] = "INCOMPLETE"
         return result
 
@@ -187,8 +191,8 @@ def verify_audit_directory(
 
     try:
         with path.open("rb") as stream:
-            raw = stream.read(16 * 1024 * 1024 + 1)
-        if len(raw) > 16 * 1024 * 1024:
+            raw = stream.read(MANIFEST_LIMIT + 1)
+        if len(raw) > MANIFEST_LIMIT:
             raise ValueError("Oversized integrity manifest")
         signed = json.loads(raw.decode("utf-8"))
 

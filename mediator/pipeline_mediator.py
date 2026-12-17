@@ -283,7 +283,11 @@ class PipelineMediator:
         occurrence_id=None,
         active_stage: Optional[AssessmentStage] = None,
     ) -> Dict[str, Any]:
-        active_stage = self._normalize_active_stage(active_stage)
+        active_stage = (
+            self._current_active_stage()
+            if active_stage is None
+            else self._normalize_active_stage(active_stage)
+        )
         # Ignore external approvals. Every request gets a fresh gate verdict.
         if verdict is not None:
             raise ValueError("Pre-approved gate verdicts are not accepted.")

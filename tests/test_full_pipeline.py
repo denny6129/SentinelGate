@@ -1,6 +1,9 @@
 from unittest.mock import MagicMock
+import os
 import pytest
 import requests
+
+os.environ.setdefault("SENTINELGATE_MODE", "demo")
 
 import main
 from contracts.schemas import (
@@ -504,6 +507,7 @@ def test_web_control_console_is_still_served():
     assert response.status_code == 200
     assert "SentinelGate" in response.text
     assert "submitManualProposal" in response.text
+    assert sum(getattr(route, "path", None) == "/" for route in main.app.routes) == 1
 
 
 
@@ -546,7 +550,8 @@ def test_compose_local_only_network_configuration():
         r"(?m)^FROM python:3\.11-slim-trixie@sha256:[0-9a-f]{64}$",
         dockerfile,
     )
-    assert "-r requirements-docker.lock" in dockerfile
+    assert "--constraint requirements-docker.lock" in dockerfile
+    assert "-r requirements.txt" not in dockerfile
     lock = (root / "requirements-docker.lock").read_text(encoding="utf-8")
     entries = [line for line in lock.splitlines()
                if line.strip() and not line.startswith("#")]

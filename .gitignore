@@ -28,8 +28,14 @@ htmlcov/
 .idea/
 .DS_Store
 audit_logs/
+.clinerules
 
 # Python package build metadata
 *.egg-info/
 /build/
 /dist/
+release-smoke-out/
+**/release-smoke-out/
+release-smoke*.tmp
+release-receipt*.json
+release-inventory*.json

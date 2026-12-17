@@ -1,6 +1,9 @@
 """No-network checks for the HTTP executor and end-to-end rejection boundary."""
 
+import os
 import pytest
+
+os.environ.setdefault("SENTINELGATE_MODE", "demo")
 
 from contracts.schemas import ActionProposal, TargetProfile
 from evidence_store.audit_observer import AuditObserver
@@ -12,6 +15,24 @@ from mediator.pipeline_mediator import PipelineMediator
 class FakeResponse:
     status_code = 200
     text = "healthy local response"
+    headers = {}
+
+
+def test_audit_observer_bounds_and_redacts_transient_details(caplog):
+    observer = AuditObserver()
+    secret = "private-provider-token"
+    for number in range(2050):
+        observer.notify("TEST_EVENT", {
+            "sequence": number,
+            "api_key": secret,
+            "nested": {"authorization": secret},
+        })
+
+    assert observer.event_count == 2050
+    assert len(observer.events) == 2048
+    assert observer.events[0]["details"]["sequence"] == 2
+    assert observer.events[-1]["details"]["api_key"] == "[REDACTED]"
+    assert secret not in caplog.text
     headers = {}
 
 
@@ -6941,6 +6962,13 @@ def test_installed_offline_service(tmp_path, application_id):
 
     env = os.environ.copy()
     installed = env.pop("SENTINELGATE_INSTALLED_PYTHON", None)
+    if installed is not None:
+        candidate = Path(installed)
+        if not candidate.is_absolute() or not candidate.is_file():
+            pytest.fail(
+                "SENTINELGATE_INSTALLED_PYTHON must name an existing "
+                "absolute Python executable; no checkout fallback is allowed."
+            )
     for name in ("SG_PILOT_API_KEY", "GROQ_API_KEY", "LLM_API_KEY", "OPENAI_API_KEY"):
         env.pop(name, None)
     env.pop("PYTHONPATH", None)
@@ -6949,7 +6977,8 @@ def test_installed_offline_service(tmp_path, application_id):
     env["SENTINELGATE_PROVIDER_CONFIG"] = "invalid and unused offline"
     if installed is None:
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    command = [installed or sys.executable, "-m", "sentinelgate.service"]
+    command = [installed if installed is not None else sys.executable,
+               "-m", "sentinelgate.service"]
     refused = subprocess.run(command, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                              text=True, timeout=15)
     assert refused.returncode == 2
@@ -7413,6 +7442,10 @@ def test_sg_workspace_registration_is_append_only(tmp_path):
     broker = ConnectedJobs(workspace=tmp_path, provider_path=config, env_file=None,
                            port=8001, profiles=profiles, register_profile=register)
     mount_connected_jobs(app, broker)
+    paths = [getattr(item, "path", None) for item in app.routes]
+    assert paths.count("/") == 1
+    assert {"/api/v1/connected/capability", "/api/v1/connected/job",
+            "/api/v1/connected/providers", "/api/v1/connected/profiles"} <= set(paths)
     route = "/api/v1/connected/profiles"
     headers = {"origin": "http://127.0.0.1:8001", "x-sg-connected-token": broker.token}
     body = {"version": 1, "target_id": "new-lab", "authorized": True,

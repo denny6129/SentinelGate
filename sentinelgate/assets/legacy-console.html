@@ -480,6 +480,7 @@
     </label>
     <input type="password" id="operatorTokenInput"
            autocomplete="off" spellcheck="false"
+           data-i18n-placeholder="phOperatorToken"
            placeholder="Enter your operator token" />
     <button class="secondary"
             onclick="document.getElementById('operatorTokenInput').value = ''; window.location.reload()">
@@ -833,6 +834,7 @@
     const I18N = {
       en: {
         appTitle: 'SentinelGate Control Console',
+        phOperatorToken: 'Enter your operator token',
         btnThemeDark: 'Theme: Dark',
         btnThemeLight: 'Theme: Light',
         btnLang: 'Lingua: IT',
@@ -928,6 +930,7 @@
       },
       it: {
         appTitle: 'Console di Controllo SentinelGate',
+        phOperatorToken: 'Inserisci il token operatore',
         btnThemeDark: 'Tema: Scuro',
         btnThemeLight: 'Tema: Chiaro',
         btnLang: 'Language: EN',

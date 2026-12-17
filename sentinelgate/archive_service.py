@@ -8,7 +8,7 @@ import re
 
 from reporting.assessment_report import _publish, check_report_path, audit_report_dir, mirror_supervisor_session
 from reporting.integrity_manifest import MANIFEST_NAME
-from reporting.publication import (REPORT, PENDING, sync_directory, archive_lock, recover_publication,
+from reporting.publication import (REPORT, PENDING, pending_delete, sync_directory, archive_lock, recover_publication,
                                    publication_event, _digest)
 from reporting.session_catalog import (load_assessment_report_snapshot, OFFLINE_EVENT_MAX_BYTES,
                                        assessment_revisions)
@@ -140,6 +140,8 @@ def recover_workspace(root):
         if not re.fullmatch(r"sg-[a-f0-9]{32}", folder.name):
             continue
         try:
+            if pending_delete(folder).exists():
+                raise ValueError("Incomplete deletion")
             result = reconcile(folder)
             if result:
                 _LOGGER.warning("Report publication %s for %s", result, folder.name)
@@ -149,8 +151,40 @@ def recover_workspace(root):
     return errors
 
 
-ARCHIVE_PENDING = ".sentinelgate-archive-pending.json"
-_METADATA_LIMIT = 16 * 1024 * 1024
+from reporting.publication import (ARCHIVE_PENDING, MIRROR_PENDING, METADATA_LIMIT as _METADATA_LIMIT,
+                                   mutation_blocker)
+
+
+def _validate_metadata(folder, data):
+    if not isinstance(data, dict):
+        raise ValueError("Invalid supervisor metadata")
+    # Earlier generic metadata users have no versioned session identity.
+    if "run_id" in data or "version" in data:
+        if (type(data.get("version")) is not int or data["version"] != 1
+                or data.get("run_id") != folder.name.removeprefix("sg-")
+                or any(type(data.get(k, 0)) is not int or data.get(k, 0) < 0
+                       for k in ("turn_count", "observation_count"))
+                or any(k in data and not isinstance(data[k], str)
+                       for k in ("created_at", "updated_at", "status", "session_state"))):
+            raise ValueError("Invalid supervisor metadata identity")
+    elif not data:
+        raise ValueError("Invalid supervisor metadata")
+    elif (folder / "supervisor-session.json").exists():
+        current = _read_metadata(folder / "supervisor-session.json")
+        if "run_id" in current or "version" in current:
+            raise ValueError("Missing supervisor metadata identity")
+
+
+def _read_metadata(path):
+    check_report_path(path)
+    with path.open("rb") as stream:
+        raw = stream.read(_METADATA_LIMIT + 1)
+    if len(raw) > _METADATA_LIMIT:
+        raise ValueError("Oversized supervisor metadata")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid supervisor metadata")
+    return data
 
 
 def _write_metadata(path, metadata):
@@ -167,7 +201,7 @@ def _write_metadata(path, metadata):
 
 def flush_deferred_metadata(run_dir):
     run_dir = Path(run_dir).absolute()
-    if os.path.lexists(run_dir / ARCHIVE_PENDING):
+    if any(os.path.lexists(run_dir / name) for name in (ARCHIVE_PENDING, MIRROR_PENDING)):
         return _persist_metadata(run_dir, None)
 
 
@@ -179,32 +213,42 @@ def persist_supervisor_archive(run_dir, metadata):
 
 def _persist_metadata(run_dir, metadata):
     pending = run_dir / ARCHIVE_PENDING
+    unsynced = run_dir / MIRROR_PENDING
     with archive_lock(run_dir):
-        if os.path.lexists(run_dir / MANIFEST_NAME):
+        blocker = mutation_blocker([run_dir], allow=(ARCHIVE_PENDING, MIRROR_PENDING))
+        if blocker == "SEALED":
             return "SKIPPED_SEALED"
-        if os.path.lexists(run_dir / PENDING):
+        if blocker == "DELETION_INCOMPLETE":
+            raise ValueError("Incomplete archive deletion")
+        deferred = None
+        if os.path.lexists(pending):
+            deferred = _read_metadata(pending)
+            _validate_metadata(run_dir, deferred)
+        if metadata is not None:
+            _validate_metadata(run_dir, metadata)
+        if blocker:
             if metadata is not None:
                 _write_metadata(pending, metadata)
             return "DEFERRED_PENDING_PUBLICATION"
-        if os.path.lexists(pending):
-            check_report_path(pending)
-            if not pending.is_file() or pending.stat().st_size > _METADATA_LIMIT:
-                raise ValueError("Invalid pending supervisor metadata")
-            deferred = json.loads(pending.read_text(encoding="utf-8"))
-            # Retire the durable snapshot before installing a newer one so
-            # recovery can never replay an older update over a fresh write.
+        if deferred is None and metadata is None and not os.path.lexists(unsynced):
+            return None
+        if (run_dir / REPORT).is_file():
+            _publish(unsynced, "pending")
+            sync_directory(run_dir)
+        if deferred is not None:
             write_archive_metadata(run_dir, deferred)
             pending.unlink()
             sync_directory(run_dir)
-        elif metadata is None:
-            return None
         if metadata is not None:
             write_archive_metadata(run_dir, metadata)
-    if (run_dir / "sentinelgate-wstg-report.json").is_file():
+    if os.path.lexists(unsynced):
         try:
             mirror_supervisor_session(run_dir)
+            if os.path.lexists(unsynced):
+                return "DEFERRED_PENDING_MIRROR"
         except (OSError, ValueError):
-            _LOGGER.warning("Unable to update mirrored supervisor metadata for %s", run_dir.name)
+            _LOGGER.warning("Mirror synchronization pending for %s", run_dir.name)
+            return "DEFERRED_PENDING_MIRROR"
     return "PERSISTED"
 
 
@@ -272,11 +316,8 @@ def supervisor_archive_reports(root, current_dir, running, state, recovery_error
         if metadata_path.is_file():
             try:
                 check_report_path(metadata_path)
-                with metadata_path.open("rb") as stream:
-                    raw = stream.read(1024 * 1024 + 1)
-                if len(raw) > 1024 * 1024:
-                    raise ValueError("Oversized supervisor archive")
-                metadata = json.loads(raw)
+                metadata = _read_metadata(metadata_path)
+                _validate_metadata(run_dir, metadata)
             except (OSError, ValueError, RecursionError):
                 if run_id not in invalid_archive_metadata_logged:
                     invalid_archive_metadata_logged.add(run_id)
@@ -316,6 +357,7 @@ def supervisor_archive_reports(root, current_dir, running, state, recovery_error
                 saved = load_assessment_report_snapshot(report_path)
                 revision_count = len(assessment_revisions(report_path))
             except (OSError, ValueError):
+                saved = {}
                 report_available = False
         if evidence_dir.is_dir() and not evidence_dir.is_symlink() and run_dir.name not in recovery_errors:
             from evidence_store.repository import EvidenceRepository
@@ -396,6 +438,8 @@ def supervisor_archive_reports(root, current_dir, running, state, recovery_error
             "turn_count": turn_count,
             "observation_count": observation_count,
             "accounting": accounting,
+            "metadata_pending": any(os.path.lexists(run_dir / name)
+                                    for name in (ARCHIVE_PENDING, MIRROR_PENDING)),
             "report_available": report_available,
             "created_at": metadata.get("created_at"),
         })

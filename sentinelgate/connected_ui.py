@@ -4,8 +4,10 @@ The default API does not mount these routes. The browser cannot supply a provide
 endpoint, credential, filesystem path, command, or execution authorization.
 """
 
+import asyncio
 import hmac
 import json
+import logging
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import os
@@ -22,6 +24,8 @@ from fastapi.responses import JSONResponse
 
 from contracts.schemas import _read_contract_json, load_target_profile
 from sentinelgate.workbench import describe_profile
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProfileRegistration:
@@ -348,10 +352,19 @@ def mount_connected_jobs(app, broker, *, supervised_headers=False):
             async with previous_lifespan(application) as state:
                 yield state
         finally:
-            try:
-                if shutdown_headers:
-                    shutdown_headers()
-            finally:
-                broker.close()
+            for name, callback, timeout in (
+                ("supervised workspace", shutdown_headers, 15),
+                ("connected broker", broker.close, 5),
+            ):
+                if callback is None:
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(callback), timeout=timeout
+                    )
+                except asyncio.TimeoutError:
+                    _LOGGER.error("%s cleanup timed out", name)
+                except Exception as exc:
+                    _LOGGER.error("%s cleanup failed (%s)", name, type(exc).__name__)
 
     app.router.lifespan_context = connected_lifespan

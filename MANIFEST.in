@@ -5,3 +5,6 @@ graft demos
 include requirements.txt
 include requirements-docker.lock
 global-exclude *.py[cod]
+include Dockerfile docker-compose.yml .dockerignore
+include tests/test_*.py
+global-exclude .env .env.* *.log release-smoke*.tmp release-receipt*.json release-inventory*.json

@@ -1,5 +1,6 @@
 """Human-operated, catalog-bound HTTP header observations."""
 import argparse
+import asyncio
 import hashlib
 import hmac
 import json
@@ -267,9 +268,15 @@ def application(run, token, port):
             value = _load_model_json(data.decode())
             if type(value) is not dict or set(value) != {"command","revision","key"}:
                 raise ValueError
-            with lock:
-                run.act(value["command"], value["revision"], value["key"])
-                return JSONResponse(run.state())
+            def decide():
+                with lock:
+                    run.act(value["command"], value["revision"], value["key"])
+                    return run.state()
+            try:
+                state = await asyncio.wait_for(asyncio.to_thread(decide), timeout=30)
+            except asyncio.TimeoutError:
+                raise HTTPException(504, "Operator action timed out") from None
+            return JSONResponse(state)
         except (ValueError, TypeError, RecursionError):
             raise HTTPException(409, "Invalid or stale decision") from None
     return app

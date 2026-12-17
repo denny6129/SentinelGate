@@ -12,6 +12,30 @@ from sentinelgate.locking import OrderedLock, ARCHIVE
 PUBLICATION_LOCK = OrderedLock(ARCHIVE)
 PENDING = ".sentinelgate-publication-pending"
 REPORT = "sentinelgate-wstg-report.json"
+ARCHIVE_PENDING = ".sentinelgate-archive-pending.json"
+MIRROR_PENDING = ".sentinelgate-mirror-pending"
+TRANSACTION_LIMIT = 16384
+METADATA_LIMIT = 16 * 1024 * 1024
+EVENT_LIMIT = 1024 * 1024
+MANIFEST_LIMIT = 16 * 1024 * 1024
+
+
+def pending_delete(folder):
+    return folder.parent / ("." + folder.name + ".deleting")
+
+
+def mutation_blocker(roots, *, allow=()):
+    from reporting.integrity_manifest import MANIFEST_NAME
+    for root in roots:
+        if os.path.lexists(pending_delete(root)):
+            return "DELETION_INCOMPLETE"
+        if os.path.lexists(root / MANIFEST_NAME):
+            return "SEALED"
+        for name in (PENDING, ARCHIVE_PENDING, MIRROR_PENDING):
+            if name not in allow and os.path.lexists(root / name):
+                return "PENDING"
+    return None
+
 
 
 def sync_directory(path):
@@ -30,6 +54,10 @@ def archive_lock(*directories):
     with PUBLICATION_LOCK, ExitStack() as stack:
         for directory in sorted(set(directories)):
             path = directory / ".sentinelgate-writer.lock"
+            # Workspace archives must remain locked while both trees are
+            # removed, including on Windows where open files cannot be deleted.
+            if re.fullmatch(r"sg-[a-f0-9]{32}", directory.name):
+                path = directory.parent / ("." + directory.name + ".writer.lock")
             check_report_path(path)
             handle = stack.enter_context(path.open("a+b"))
             if os.name == "nt":
@@ -71,8 +99,8 @@ def _read(marker):
     from reporting.assessment_report import check_report_path
     check_report_path(marker)
     with marker.open("rb") as stream:
-        raw = stream.read(16385)
-    if len(raw) > 16384:
+        raw = stream.read(TRANSACTION_LIMIT + 1)
+    if len(raw) > TRANSACTION_LIMIT:
         raise ValueError("Oversized publication transaction")
     record = json.loads(raw)
     if not isinstance(record, dict):
@@ -81,9 +109,8 @@ def _read(marker):
 
 
 def _check_unsealed(roots):
-    from reporting.integrity_manifest import MANIFEST_NAME
-    if any(os.path.lexists(root / MANIFEST_NAME) for root in roots):
-        raise ValueError("Cannot publish to a sealed archive")
+    if mutation_blocker(roots, allow=(PENDING, ARCHIVE_PENDING, MIRROR_PENDING)):
+        raise ValueError("Cannot publish to a sealed archive or incomplete deletion")
 
 
 def publication_event(directory, event, revision, classification=None):
@@ -271,6 +298,8 @@ def publish(destination, mirror, revision, session_id, json_text, html_text, dia
         tx = dict(version=2, id=token, session_id=session_id or roots[0].name,
                   previous=_digest(destination), proposed=revision, source_revision=source_revision, state="PREPARING",
                   destination=destination.name, mirror=str(mirror), metadata=metadata, artifacts=[])
+        # A new revision can be allocated on a historical filename collision.
+        # Keep v1/v2 derivation identical for all previously written markers.
         stages = []
         for path, immutable, stage in _staged_layout(destination, mirror, tx):
             old = _digest(path)
@@ -281,13 +310,16 @@ def publish(destination, mirror, revision, session_id, json_text, html_text, dia
             if path == mirror.parent / "errors-and-blocks.json":
                 content = diagnostics
             elif path == mirror.parent / source.name:
-                if source.stat().st_size > 16 * 1024 * 1024:
+                if source.stat().st_size > METADATA_LIMIT:
                     raise ValueError("Oversized session metadata")
                 content = source.read_bytes().decode("utf-8")
             tx["artifacts"].append(dict(path=str(path), old=old,
                                         new=sha256(content.encode()).hexdigest()))
             stages.append((stage, content))
-        _publish(marker, _transaction_text(tx), immutable=True)
+        marker_text = _transaction_text(tx)
+        if len(marker_text.encode()) > TRANSACTION_LIMIT:
+            raise ValueError("Oversized publication transaction")
+        _publish(marker, marker_text, immutable=True)
         sync_directory(roots[0])
         try:
             for root in roots[1:]:

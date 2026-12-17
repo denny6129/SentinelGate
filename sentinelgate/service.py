@@ -9,9 +9,6 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from sentinelgate.branding import LOGO_SVG
-
-
 def _desktop_workspace():
     if os.name == "nt":
         root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "SentinelGate"
@@ -220,33 +217,6 @@ def main(argv=None):
     if args.managed_backend_status:
         from sentinelgate.workbench import mount_managed_backend_status
         mount_managed_backend_status(app)
-    if args.supervised_headers:
-        def supervised_landing(request):
-            return fastapi.responses.HTMLResponse(
-                (Path(__file__).parent / "assets" / "supervised.html").read_text(
-                    encoding="utf-8"
-                ).replace("__SG_LOGO__", LOGO_SVG),
-                headers={
-                    "Cache-Control": "no-store",
-                    "Referrer-Policy": "no-referrer",
-                    "X-Content-Type-Options": "nosniff",
-                    "X-Frame-Options": "DENY",
-                    "Content-Security-Policy": (
-                        "default-src 'none'; script-src 'unsafe-inline'; "
-                        "style-src 'unsafe-inline'; connect-src 'self'; "
-                        "base-uri 'none'; frame-ancestors 'none'"
-                    ),
-                },
-            )
-
-        app.add_route("/", supervised_landing, methods=["GET"])
-        landing_route = app.router.routes.pop()
-        root_index = next(
-            (index for index, route in enumerate(app.router.routes)
-             if getattr(route, "path", None) == "/"),
-            0,
-        )
-        app.router.routes.insert(root_index, landing_route)
     if args.open_browser or args.copy_token or args.shutdown_on_cleanup:
         # Uvicorn sets started only after binding the listening socket. Never
         # open a browser (or copy a token) for a failed or conflicting launch.

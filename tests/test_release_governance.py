@@ -309,6 +309,73 @@ def test_dashboard_refresh_and_neutral_focus():
         assert html.count(label + ":'") == 2
 
 
+def test_dashboard_action_badges_and_evidence_payload():
+    from pathlib import Path
+    from contracts.schemas import EvidenceRecord
+
+    html = (Path(__file__).parents[1] / "sentinelgate/assets/supervised.html").read_text(
+        encoding="utf-8"
+    )
+    assert "function renderActionLabels(container,actionType,assessmentStage)" in html
+    assert 'id="pending-action-labels" class="action-labels"' in html
+    assert 'id="evidence-action-labels" class="action-labels"' in html
+    assert all(f".action-badge[data-action={name}]" in html for name in (
+        "RECON", "ENUMERATION", "VERIFICATION", "EXPLOIT"
+    ))
+    assert html.count("actionTypeLabel:'") == 2
+    assert html.count("actionTypeUnlabeled:'") == 2
+    assert html.count("assessmentStageLabel:'") == 2
+    assert "#121212" not in html
+    assert "html{container-type:inline-size;min-height:100%;" in html
+    assert "scroll-padding-top:var(--header-offset,6rem);background:var(--page)" in html
+    assert "min-height:100dvh;margin:0;padding:0;background:var(--page)" in html
+    assert "min-height:100dvh" in html
+
+    record = EvidenceRecord(
+        evidence_id="ev-001", endpoint="/", http_method="GET", parameter="",
+        payload_sent="", status_code=200, response_snippet="observed",
+        target_id="dashboard-test",
+    )
+
+    class Repository:
+        def load_session_events(self):
+            return [{
+                "event_id": "event-001", "revision": 1,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "session_id": "session-001", "event": "EXECUTION_OUTCOME",
+                "data": {
+                    "target_id": "dashboard-test", "status": "EXECUTED",
+                    "evidence_id": "ev-001",
+                    "proposal_metadata": {
+                        "action_type": "RECON",
+                        "declared_weakness": "NONE",
+                        "http_method": "GET",
+                    },
+                },
+            }]
+
+        def get_control_evaluations(self, **_kwargs):
+            return []
+
+        def get_evidence_records(self, **_kwargs):
+            return [record]
+
+        def get_application_inventory(self, **_kwargs):
+            return []
+
+        def get_session_accounting(self, **_kwargs):
+            return {}
+
+        def get_evidence_integrity(self, **_kwargs):
+            return {}
+
+    context = reports.build_repository_report_context(
+        Repository(), target_id="dashboard-test", authorized_scope={},
+        policy_config={}, provider_model_metadata={}, lifecycle="RUNNING",
+    )
+    assert context["context"]["evidence_inventory"]["observations"][0]["action_type"] == "RECON"
+
+
 def test_legacy_manifest_coverage(tmp_path):
     import hmac
     from reporting import integrity_manifest as integrity

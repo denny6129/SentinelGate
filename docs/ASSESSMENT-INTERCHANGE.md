@@ -1,4 +1,8 @@
-# Assessment interchange, 0.1.0rc2
+# Assessment interchange, 0.1.0rc6
+
+The SentinelGate package version is `0.1.0rc6`. The FastAPI/OpenAPI application
+version remains `1.0.0`; interchange `version: 1` and integrity/publication `v1`
+or `v2` identifiers are separate compatibility contracts.
 
 ## Start a private workspace
 
@@ -148,8 +152,10 @@ files. The authoritative journal can be ahead of the published snapshot.
 The mirror includes metadata and diagnostics and is not a journal backup.
 
 A surviving `.sentinelgate-publication-pending` marker blocks primary report
-loading. Startup and reconciliation automatically roll back a verified
-`PREPARING` transaction or roll a verified `READY` transaction forward.
+loading. Startup and reconciliation automatically recover to the previous verified
+generation for a verified `PREPARING` transaction or complete a verified
+`READY` transaction forward from its staged artifacts. This does not roll back
+or replay the authoritative journal.
 If the marker is corrupt or the artifact digests are ambiguous, recovery
 retains the marker for manual intervention. Stop the writer, preserve both
 directories and the journal, and compare the report pairs against a known
@@ -164,3 +170,5 @@ An unavailable key prevents verification. Retain the trusted baseline
 separately so loss of the manifest is detectable. Hashes cannot establish
 capture authenticity. The snapshot reader accepts native version 1 WSTG
 4.2 reports up to 16 MiB. Earlier snapshots retain their original labels.
+Exports rendered again from a historical snapshot are labeled as derived
+renderings rather than native signed artifacts.

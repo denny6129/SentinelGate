@@ -65,7 +65,7 @@ runpy.run_module(module, run_name="__main__")
 '''
 
 
-def wheel_version(wheel):
+def wheel_version(wheel, expected_version=None):
     parts = wheel.stem.split("-")
     require(wheel.suffix == ".whl" and len(parts) in (5, 6) and parts[0] == "sentinelgate",
             "Invalid SentinelGate wheel filename")
@@ -75,6 +75,10 @@ def wheel_version(wheel):
         metadata = BytesParser().parsebytes(archive.read(paths[0]), headersonly=True)
     versions = metadata.get_all("Version", [])
     require(versions == [parts[1]] and parts[1], "Wheel metadata version mismatch")
+    require(metadata.get_all("Name", []) == ["sentinelgate"]
+            and paths[0] == f"sentinelgate-{parts[1]}.dist-info/METADATA",
+            "Wheel distribution identity mismatch")
+    require(expected_version is None or expected_version == parts[1], "Unexpected release version")
     return versions[0]
 
 
@@ -91,33 +95,66 @@ def check_launchers(installed, work, env, expected_version):
             require("--workspace" in process.stdout, "Missing API help")
 
 
-def exercise(wheel, output, recorded=()):
-    output.mkdir(parents=True, exist_ok=False)
-    result = {"status": "INCOMPLETE",
-              "python_version": sys.version.split()[0], "model_requests": 0,
-              "target_requests_by_runner": 0, "interactive_browser_tested": False,
-              "windows_console_launcher_tested": False}
-    work = None
+def _receipt(output, result):
+    temp = output / ("release-smoke-" + uuid.uuid4().hex + ".tmp")
     try:
+        with temp.open("x", encoding="utf-8") as stream:
+            json.dump(result, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, output / "release-smoke.json")
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def exercise(wheel, output, recorded=(), *, expected_version=None):
+    result = dict(status="INCOMPLETE", failed_stage="output_setup",
+                  python_version=sys.version.split()[0], model_requests=0,
+                  target_requests_by_runner=0, interactive_browser_tested=False,
+                  windows_console_launcher_tested=False, cleanup_errors=[])
+    created = False
+    temporary = work = None
+    failure = None
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+        created = True
         result["failed_stage"] = "wheel_metadata"
         wheel = wheel.resolve()
-        result["wheel_sha256"] = digest(wheel)
-        expected_version = wheel_version(wheel)
-        result["version"] = expected_version
+        version = wheel_version(wheel, expected_version)
+        result.update(version=version, expected_version=expected_version, wheel_sha256=digest(wheel))
         result["failed_stage"] = "setup"
-        with tempfile.TemporaryDirectory(prefix="sg-release-smoke-") as temporary:
-            work = Path(temporary).resolve()
-            _exercise(wheel, output, recorded, work, expected_version, result)
-            result["failed_stage"] = "cleanup"
+        temporary = tempfile.TemporaryDirectory(prefix="sg-release-smoke-")
+        work = Path(temporary.name).resolve()
+        _exercise(wheel, output, recorded, work, version, result)
+    except BaseException as exc:
+        failure = exc
+        result.update(status="FAILED" if isinstance(exc, Exception) else "INTERRUPTED",
+                      error_type=type(exc).__name__)
+        if getattr(exc, "winerror", None) is not None:
+            result["winerror"] = exc.winerror
+    if temporary:
+        try:
+            temporary.cleanup()
+        except BaseException as exc:
+            result["cleanup_errors"].append(type(exc).__name__)
+            if failure is None:
+                failure = exc
+                result.update(failed_stage="cleanup", error_type=type(exc).__name__, status="FAILED")
+    result["temporary_install_removed"] = work is None or not work.exists()
+    if failure is None:
         del result["failed_stage"]
         result["status"] = "PASSED"
-    except Exception as exc:
-        result.update(status="FAILED", error_type=type(exc).__name__)
-        raise
-    finally:
-        result["temporary_install_removed"] = work is None or not work.exists()
-        write_json(output / "release-smoke.json", result)
-    print(json.dumps(result, indent=2), flush=True)
+    if created:
+        try:
+            _receipt(output, result)
+        except BaseException as exc:
+            result["receipt_error"] = type(exc).__name__
+            if failure is None:
+                failure = exc
+                result.update(status="FAILED", failed_stage="receipt", error_type=type(exc).__name__)
+    print(json.dumps(result, indent=2), file=sys.stderr if failure else sys.stdout, flush=True)
+    if failure is not None:
+        raise failure
 
 
 def _exercise(wheel, output, recorded, work, expected_version, result):
@@ -129,7 +166,7 @@ def _exercise(wheel, output, recorded, work, expected_version, result):
     subprocess.run([sys.executable, "-I", "-m", "pip", "install", "--no-index",
                     "--no-deps", "--no-cache-dir", "--no-compile", "--disable-pip-version-check",
                     "--target", str(installed), str(wheel)], cwd=work, env=env,
-                   check=True, timeout=120)
+                   check=True, timeout=120, capture_output=True)
 
     def command(module, args, standalone=False):
         return [sys.executable, "-I", *(["-S"] if standalone else []), "-c", _BOOTSTRAP,
@@ -278,21 +315,21 @@ def _exercise(wheel, output, recorded, work, expected_version, result):
             result["failed_stage"] = "service_cleanup"
             print("Installed authenticated session, reviewed decisions, and HTML export: PASSED", flush=True)
     finally:
+        primary = sys.exc_info()[0]
         if service is not None:
-            if service.poll() is None:
-                service.terminate()
             try:
-                service.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                service.kill()
-                service.wait(timeout=10)
-        if logfile.exists():
-            log = logfile.read_text(encoding="utf-8", errors="replace")
-            log = re.sub(r"(Local browser session token: )[A-Za-z0-9_-]+", r"\1[REDACTED]", log)
-            if token:
-                log = log.replace(token, "[REDACTED]")
-            (output / "service.log").write_text(log, encoding="utf-8")
-
+                if service.poll() is None:
+                    service.terminate()
+                try:
+                    service.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    service.kill()
+                    service.wait(timeout=10)
+            except BaseException as exc:
+                result["cleanup_errors"].append(type(exc).__name__)
+                if primary is None:
+                    raise
+        # The private startup log stays in the disposable installation.
     result["failed_stage"] = "console_scripts"
     check_launchers(installed, work, env, expected_version)
     result["console_scripts_tested"] = True
@@ -304,8 +341,12 @@ def main():
     parser.add_argument("wheel", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--recorded-response", type=Path, action="append", default=[])
+    parser.add_argument("--expected-version", required=True)
     args = parser.parse_args()
-    exercise(args.wheel, args.output.resolve(), args.recorded_response)
+    try:
+        exercise(args.wheel, args.output, args.recorded_response, expected_version=args.expected_version)
+    except BaseException:
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

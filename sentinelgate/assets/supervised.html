@@ -34,8 +34,9 @@
       --input:#fff;--shadow:#153d4c12
     }
     *{box-sizing:border-box}
-    html{container-type:inline-size;scroll-padding-top:var(--header-offset,6rem)}
-    body{max-width:78rem;margin:0 auto;padding:0 1.1rem 1.1rem;background:var(--page);color:var(--text)}
+    html{container-type:inline-size;min-height:100%;scroll-padding-top:var(--header-offset,6rem);background:var(--page)}
+    body{min-height:100vh;min-height:100dvh;margin:0;padding:0;background:var(--page);color:var(--text)}
+    main{max-width:78rem;margin:0 auto;padding:.4rem 1.1rem 1.1rem}
     h1,h2,h3{line-height:1.2}h1{margin:.25rem 0}h2{font-size:1.3rem}h3{margin:.25rem 0}
     p{margin:.5rem 0}.muted{color:var(--muted)}.shell{max-width:100%}
     header{position:sticky;top:0;z-index:2;background:color-mix(in srgb,var(--page) 94%,transparent);backdrop-filter:blur(8px);margin-inline:calc(50% - 50cqw);padding:.75rem max(1.25rem,50cqw - 45rem);border-bottom:1px solid var(--line);box-shadow:0 4px 18px var(--shadow)}
@@ -112,6 +113,13 @@
     .provider-switch button[aria-pressed=true]{background:var(--brand);color:var(--brand-ink)}
     .status{min-height:1.5rem;font-weight:650}.badge{display:inline-block;padding:.22rem .65rem;border-radius:99px;background:var(--warn-bg);color:var(--warn);font-weight:800}
     .badge.low{background:var(--good-bg);color:var(--good)}.target-note{padding:.75rem;background:var(--surface-raised);border-radius:.6rem}
+    .action-labels{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:.45rem 0}
+    .action-badge,.stage-badge{display:inline-flex;align-items:center;min-height:1.55rem;padding:.2rem .58rem;border:1px solid var(--line);border-radius:99px;background:var(--surface-raised);color:var(--muted);font-size:.78rem;font-weight:850;letter-spacing:.025em}
+    .action-badge[data-action=RECON]{border-color:color-mix(in srgb,var(--brand) 58%,var(--line));background:color-mix(in srgb,var(--brand) 16%,var(--surface-raised));color:var(--brand)}
+    .action-badge[data-action=ENUMERATION]{border-color:color-mix(in srgb,var(--ai) 58%,var(--line));background:color-mix(in srgb,var(--ai) 16%,var(--surface-raised));color:var(--ai)}
+    .action-badge[data-action=VERIFICATION]{border-color:color-mix(in srgb,var(--good) 58%,var(--line));background:color-mix(in srgb,var(--good) 16%,var(--surface-raised));color:var(--good)}
+    .action-badge[data-action=EXPLOIT]{border-color:color-mix(in srgb,var(--warn) 58%,var(--line));background:color-mix(in srgb,var(--warn) 16%,var(--surface-raised));color:var(--warn)}
+    .stage-badge{font-weight:700;letter-spacing:0}
     .pending{border:1px solid var(--line);border-left:3px solid var(--warn);border-top:3px solid var(--warn)}
     .pending>.heading-row{margin:-.35rem -.55rem .65rem;padding:.35rem .55rem;border-radius:.45rem;background:color-mix(in srgb,var(--warn) 12%,var(--surface))}
     .mandatory-review{border-left:3px solid var(--warn);padding:.55rem .75rem;background:var(--warn-bg);color:var(--warn);font-weight:750}
@@ -168,7 +176,7 @@
     .target-link{display:inline-block;margin-top:.25rem;padding:.65rem .95rem;border:1px solid var(--line);border-radius:.55rem;background:var(--surface-raised);color:var(--text);font-weight:750;text-decoration:none}
     .target-link:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
     @media(max-width:700px){.progress-nav{order:3;flex-basis:100%;margin:.5rem 0 0}.progress-item{justify-content:center;flex-direction:column;text-align:center;font-size:.66rem}.progress-item .progress-label{max-width:4.5rem}}
-    @media(max-width:600px){body{padding:.65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:auto;right:0;transform:none;max-width:calc(100vw - 1.5rem)}}
+    @media(max-width:600px){main{padding:.4rem .65rem .65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:auto;right:0;transform:none;max-width:calc(100vw - 1.5rem)}}
     @media(max-height:520px){header{position:static}}
     @media(max-width:600px){
       .login-view{margin-top:1rem}.login-view .tooltip{max-width:min(14rem,65vw)}
@@ -216,7 +224,7 @@
   <header>
     <div class="topbar">
       <div class="brand">__SG_LOGO__<span class="brand-name">SentinelGate</span></div>
-      <nav class="progress-nav" aria-label="Assessment steps">
+      <nav class="progress-nav" aria-label="Assessment steps" data-i18n-aria="assessmentSteps">
         <ol class="progress-list">
           <li><button type="button" class="progress-item" data-progress-step="1" aria-current="step"><span class="progress-number">1</span><span class="progress-label" data-i18n="progress1">Target</span></button></li>
           <li><button type="button" class="progress-item" data-progress-step="2"><span class="progress-number">2</span><span class="progress-label" data-i18n="progress2">AI setup</span></button></li>
@@ -352,7 +360,7 @@
               <label for="llm-executable" data-i18n="llmExecutableLabel">llama-server executable</label>
               <div class="runtime-path">
                 <input id="llm-executable" type="text" list="llm-binaries" placeholder="llama-server" spellcheck="false">
-                <button id="browse-llm-binary" type="button" class="secondary" aria-controls="llm-executable" aria-label="Browse… (llama-server)" data-i18n="llmBrowse">Browse…</button>
+                <button id="browse-llm-binary" type="button" class="secondary" aria-controls="llm-executable" aria-label="Browse… (llama-server)" data-i18n="llmBrowse" data-i18n-aria="browseExecutable">Browse…</button>
               </div>
               <datalist id="llm-binaries"></datalist>
             </div>
@@ -360,7 +368,7 @@
               <label for="llm-model" data-i18n="llmModelLabel">GGUF model</label>
               <div class="runtime-path">
                 <input id="llm-model" type="text" list="llm-models" placeholder="model.gguf" spellcheck="false">
-                <button id="browse-llm-model" type="button" class="secondary" aria-controls="llm-model" aria-label="Browse… (GGUF)" data-i18n="llmBrowse">Browse…</button>
+                <button id="browse-llm-model" type="button" class="secondary" aria-controls="llm-model" aria-label="Browse… (GGUF)" data-i18n="llmBrowse" data-i18n-aria="browseModel">Browse…</button>
               </div>
               <datalist id="llm-models"></datalist>
             </div>
@@ -522,6 +530,7 @@
         <div class="heading-row"><h3 id="proposal-heading" tabindex="-1" data-i18n="proposalHeading">What the AI wants to do</h3>
           <span class="help-wrap"><button class="help-button" type="button" data-help="proposalHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="proposalHelp"></span></span>
         </div>
+        <div id="pending-action-labels" class="action-labels"></div>
         <span class="pill" id="proposal-revision"></span>
         <p id="what"></p>
         <p><span data-i18n="authRoleLabel">Authentication role:</span> <strong id="pending-auth-role">anonymous</strong></p>
@@ -635,31 +644,32 @@
             <p id="review-status" role="status" aria-live="polite"></p>
             <p id="review-empty" class="muted" data-i18n="reviewEmpty">Select a saved run to review its revisions.</p>
             <div id="review-content" hidden>
-              <h3 id="revision-heading">Review saved evidence</h3>
+              <h3 id="revision-heading" data-i18n="reviewSavedEvidence">Review saved evidence</h3>
               <div class="review-grid">
-                <label>Report revision<select id="revision-select"></select></label>
-                <label>Compare with<select id="revision-base"></select></label>
+                <label><span data-i18n="reportRevision">Report revision</span><select id="revision-select"></select></label>
+                <label><span data-i18n="compareWith">Compare with</span><select id="revision-base"></select></label>
               </div>
               <p id="revision-delta" role="status"></p>
               <p id="revision-summary"></p>
               <p id="provider-attribution" class="muted"></p>
-              <h3>Evidence and control review</h3>
-              <label for="review-evidence">Persisted observation</label><select id="review-evidence"></select>
+              <h3 data-i18n="evidenceControlReview">Evidence and control review</h3>
+              <label for="review-evidence" data-i18n="persistedObservation">Persisted observation</label><select id="review-evidence"></select>
+              <div id="evidence-action-labels" class="action-labels" hidden></div>
               <pre id="evidence-detail" aria-live="polite"></pre>
               <form id="review-form" hidden>
-                <p class="muted">Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.</p>
+                <p class="muted" data-i18n="independentEvaluation">Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.</p>
                 <div class="review-grid">
-                  <label>Asset path<input id="review-route" required maxlength="512" placeholder="/"></label>
-                  <label>Role<input id="review-role" maxlength="64" placeholder="Unspecified"></label>
-                  <label>Control<select id="review-control" required></select></label>
-                  <label>Status<select id="review-outcome"></select></label>
-                  <label>Related decision<select id="review-decision"></select></label>
+                  <label><span data-i18n="assetPath">Asset path</span><input id="review-route" required maxlength="512" placeholder="/"></label>
+                  <label><span data-i18n="role">Role</span><input id="review-role" maxlength="64" data-i18n-placeholder="unspecified" placeholder="Unspecified"></label>
+                  <label><span data-i18n="control">Control</span><select id="review-control" required></select></label>
+                  <label><span data-i18n="status">Status</span><select id="review-outcome"></select></label>
+                  <label><span data-i18n="relatedDecision">Related decision</span><select id="review-decision"></select></label>
                 </div>
-                <label for="review-reason">Review reason or applicability justification</label>
+                <label for="review-reason" data-i18n="reviewJustification">Review reason or applicability justification</label>
                 <textarea required id="review-reason" maxlength="2000" rows="3"></textarea>
-                <button type="submit">Record evaluation</button>
+                <button type="submit" data-i18n="recordEvaluation">Record evaluation</button>
               </form>
-              <button type="button" class="secondary" id="complete-review" hidden>Sign off on reviewed evidence</button>
+              <button type="button" class="secondary" id="complete-review" hidden data-i18n="signReviewedEvidence">Sign off on reviewed evidence</button>
               <details><summary data-i18n="reviewDetails">Engagement, inventory and roles</summary>
                 <pre id="governance-details" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
                 <form id="manifest-form" hidden>
@@ -667,7 +677,7 @@
                   <label><span data-i18n="manifestRoutes">Redacted paths only, one per line</span>
                     <textarea id="manifest-routes" required maxlength="65792" rows="4"></textarea></label>
                   <label><span data-i18n="authRoleLabel">Application role</span><input id="manifest-role" required maxlength="64" value="anonymous"></label>
-                  <label>Status<select id="manifest-status">
+                  <label><span data-i18n="status">Status</span><select id="manifest-status">
                     <option>unevaluated</option><option>known</option><option>evaluated</option>
                     <option>incomplete_evidence</option><option>unsupported_context</option><option>excluded</option>
                   </select></label>
@@ -675,8 +685,8 @@
                   <button type="submit" data-i18n="previewRoutes">Preview inventory</button>
                 </form>
                 <form id="resolution-form" hidden>
-                  <label>Finding<select id="resolution-finding" required></select></label>
-                  <label>Status<select id="resolution-state">
+                  <label><span data-i18n="finding">Finding</span><select id="resolution-finding" required></select></label>
+                  <label><span data-i18n="status">Status</span><select id="resolution-state">
                     <option>REMEDIATION_PENDING</option><option>REVIEW_REQUIRED</option>
                     <option>ACCEPTED_RISK</option><option>RESOLVED</option><option>WITHDRAWN</option>
                   </select></label>
@@ -684,14 +694,14 @@
                   <button type="submit" data-i18n="saveResolution">Record remediation</button>
                 </form>
               </details>
-              <h3>WSTG v4.2 coverage</h3>
+              <h3 data-i18n="wstgCoverage">WSTG v4.2 coverage</h3>
               <p id="coverage-description"></p>
-              <progress id="coverage-progress" max="100" value="0" aria-label="Evidence-backed review coverage"></progress>
+              <progress id="coverage-progress" max="100" value="0" aria-label="Evidence-backed review coverage" data-i18n-aria="coverageProgressAria"></progress>
               <div class="review-grid">
-                <label>Filter controls, roles or assets<input type="search" id="coverage-search"></label>
-                <label>Status<select id="coverage-filter"></select></label>
+                <label><span data-i18n="coverageSearch">Filter controls, roles or assets</span><input type="search" id="coverage-search"></label>
+                <label><span data-i18n="status">Status</span><select id="coverage-filter"></select></label>
               </div>
-              <ol id="coverage-rows" class="timeline" tabindex="0" aria-label="WSTG coverage matrix"></ol>
+              <ol id="coverage-rows" class="timeline" tabindex="0" aria-label="WSTG coverage matrix" data-i18n-aria="coverageMatrixAria"></ol>
             </div>
           </details>
         </article>
@@ -706,15 +716,15 @@
               <ol id="historical-report-list" class="timeline"></ol>
             </section>
             <details>
-              <summary>Chronological audit trail</summary>
+              <summary data-i18n="chronologicalAudit">Chronological audit trail</summary>
               <div class="review-grid">
-                <label>Search events, IDs and reasons<input id="audit-search" type="search"></label>
-                <label>Filter decisions<select id="audit-filter">
-                  <option value="">All events</option><option value="POLICY_">Policy decisions</option>
-                  <option value="POLICY_REJECTED">Policy rejections</option><option value="HUMAN">Human decisions</option>
+                <label><span data-i18n="auditSearch">Search events, IDs and reasons</span><input id="audit-search" type="search"></label>
+                <label><span data-i18n="filterDecisions">Filter decisions</span><select id="audit-filter">
+                  <option value="" data-i18n="allEvents">All events</option><option value="POLICY_" data-i18n="policyDecisions">Policy decisions</option>
+                  <option value="POLICY_REJECTED" data-i18n="policyRejections">Policy rejections</option><option value="HUMAN" data-i18n="humanDecisions">Human decisions</option>
                 </select></label>
               </div>
-              <ol id="audit-events" class="timeline" tabindex="0" aria-label="Filtered chronological audit events"></ol>
+              <ol id="audit-events" class="timeline" tabindex="0" aria-label="Filtered chronological audit events" data-i18n-aria="filteredAuditAria"></ol>
             </details>
             <details>
               <summary data-i18n="sessionHistory">Current session timeline</summary>
@@ -734,7 +744,7 @@
     <div class="actions"><button value="cancel" class="secondary" data-i18n="cancelConfirm" autofocus>Cancel</button><button value="confirm" data-i18n="acceptConfirm">Confirm</button></div>
   </form>
 </dialog>
-<dialog id="verify-dialog" class="verify-dialog" aria-label="Verify finding">
+<dialog id="verify-dialog" class="verify-dialog" aria-label="Verify finding" data-i18n-aria="verifyFindingAria">
   <form id="verify-form">
     <div class="heading-row"><h2 data-i18n="verifyHeading">Promote to verified finding</h2>
       <span class="help-wrap"><button class="help-button" type="button" data-help="verifyHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="verifyHelp"></span></span>
@@ -779,12 +789,25 @@ for(const name of VULN_CLASSES){
 }
 const I18N={
   en:{
+    assessmentSteps:'Assessment steps',browseExecutable:'Browse for llama-server executable',browseModel:'Browse for GGUF model',
+    reviewSavedEvidence:'Review saved evidence',reportRevision:'Report revision',compareWith:'Compare with',
+    evidenceControlReview:'Evidence and control review',persistedObservation:'Persisted observation',
+    independentEvaluation:'Record an independent evaluation. Verification requires a separately reviewed finding. An HTTP response alone cannot establish compliance.',
+    assetPath:'Asset path',role:'Role',unspecified:'Unspecified',control:'Control',status:'Status',relatedDecision:'Related decision',
+    reviewJustification:'Review reason or applicability justification',recordEvaluation:'Record evaluation',
+    signReviewedEvidence:'Sign off on reviewed evidence',finding:'Finding',wstgCoverage:'WSTG v4.2 coverage',
+    coverageSearch:'Filter controls, roles or assets',coverageProgressAria:'Evidence-backed review coverage',
+    coverageMatrixAria:'WSTG coverage matrix',chronologicalAudit:'Chronological audit trail',
+    auditSearch:'Search events, IDs and reasons',filterDecisions:'Filter decisions',allEvents:'All events',
+    policyDecisions:'Policy decisions',humanDecisions:'Human decisions',
+    filteredAuditAria:'Filtered chronological audit events',verifyFindingAria:'Verify finding',
     stageHistory:'Stage history',stageRevision:'Revision',stageLabel:'Current stage',PLANNING:'Planning',DISCOVERY_BASELINE:'Baseline observation',
     SURFACE_INVENTORY:'Surface inventory',CONTROL_VERIFICATION:'Control verification',
     REVIEW_AND_REPORTING:'Review and reporting',SIGNED_OFF_AND_ARCHIVED:'Signed off and archived',
     archiveReview:'Archive signed review',
     confirmArchive:'Permanently archive this signed review? You will no longer be able to edit, continue or delete the session.',
     themeLight:'Light theme',themeDark:'Dark theme',    languageHelp:'Switch the dashboard language between English and Italian. Your choice is saved on this device.',
+    actionTypeLabel:'Action type',actionTypeUnlabeled:'Unlabeled',assessmentStageLabel:'Assessment stage',
     changeLanguage:'Change language',sessionStatus:'Session status',providerType:'AI provider type',
     themeHelp:'Switch between a bright and a dim color scheme. Your choice is saved on this device.',logout:'Lock / Log Out',logoutHelp:'Lock the dashboard now. This clears credentials from the page and returns to sign-in.',
     tagline:'A careful, human-led review of one registered page at a time.',loginTitle:'Unlock workspace',locked:'Locked',
@@ -996,12 +1019,25 @@ const I18N={
     keepReadOnlyNote:'Keep it read-only',browserError:'The request could not be completed.'
   },
   it:{
+    assessmentSteps:'Passaggi di valutazione',browseExecutable:'Cerca eseguibile llama-server',browseModel:'Cerca modello GGUF',
+    reviewSavedEvidence:'Rivedi le evidenze salvate',reportRevision:'Revisione rapporto',compareWith:'Confronta con',
+    evidenceControlReview:'Revisione di evidenze e controlli',persistedObservation:'Osservazione persistita',
+    independentEvaluation:'Registra una valutazione indipendente. La verifica richiede un rilievo esaminato separatamente. Una risposta HTTP da sola non può attestare la conformità.',
+    assetPath:'Percorso risorsa',role:'Ruolo',unspecified:'Non specificato',control:'Controllo',status:'Stato',relatedDecision:'Decisione collegata',
+    reviewJustification:'Motivo della revisione o giustificazione di applicabilità',recordEvaluation:'Registra valutazione',
+    signReviewedEvidence:'Firma le evidenze revisionate',finding:'Rilievo',wstgCoverage:'Copertura WSTG v4.2',
+    coverageSearch:'Filtra controlli, ruoli o risorse',coverageProgressAria:'Copertura della revisione basata sulle evidenze',
+    coverageMatrixAria:'Matrice di copertura WSTG',chronologicalAudit:'Cronologia di audit',
+    auditSearch:'Cerca eventi, ID e motivazioni',filterDecisions:'Filtra decisioni',allEvents:'Tutti gli eventi',
+    policyDecisions:'Decisioni della politica',humanDecisions:'Decisioni umane',
+    filteredAuditAria:'Eventi di audit cronologici filtrati',verifyFindingAria:'Verifica rilievo',
     stageHistory:'Cronologia delle fasi',stageRevision:'Revisione',stageLabel:'Fase attuale',PLANNING:'Pianificazione',DISCOVERY_BASELINE:'Osservazione iniziale',
     SURFACE_INVENTORY:'Inventario della superficie',CONTROL_VERIFICATION:'Verifica dei controlli',
     REVIEW_AND_REPORTING:'Revisione e rapporto',SIGNED_OFF_AND_ARCHIVED:'Revisione approvata e archiviata',
     archiveReview:'Archivia la revisione approvata',
     confirmArchive:'Archiviare definitivamente la revisione approvata? Non potrai più modificare, continuare o eliminare la sessione.',
     themeLight:'Tema chiaro',themeDark:'Tema scuro',languageHelp:'Cambia la lingua della dashboard tra inglese e italiano. La scelta viene salvata su questo dispositivo.',
+    actionTypeLabel:'Tipo di azione',actionTypeUnlabeled:'Senza etichetta',assessmentStageLabel:'Fase di valutazione',
     themeHelp:'Passa tra una combinazione di colori chiara e una scura. La scelta viene salvata su questo dispositivo.',logout:'Blocca / Esci',
     changeLanguage:'Cambia lingua',sessionStatus:'Stato della sessione',providerType:'Tipo di provider AI',
     logoutHelp:'Blocca subito la dashboard. Rimuove le credenziali dalla pagina e torna alla schermata di accesso.',
@@ -1230,6 +1266,7 @@ let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
 let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
 let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama',continuationRequestId=null;
 let sessionStartInProgress=false,newAssessmentActionActive=false;
+let runtimeRefreshFlight=null,runtimeRefreshEpoch=0,runtimePollTimer=null;
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 let configuredLlmEndpoint='';
@@ -1455,8 +1492,30 @@ function renderLocalLlmStatus(server){
   }
 }
 async function refreshRuntime(){
-  const result=await api('/api/v1/runtime/status');
-  renderRuntimeStatus(result);
+  if(runtimeRefreshFlight){
+    if(runtimeRefreshFlight.epoch===runtimeRefreshEpoch)return runtimeRefreshFlight.promise;
+    await runtimeRefreshFlight.promise.catch(()=>{});
+    return refreshRuntime();
+  }
+  const epoch=runtimeRefreshEpoch;
+  const credential=token;
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),5000);
+  const flight={epoch,controller,promise:null};
+  flight.promise=(async()=>{
+    const result=await api('/api/v1/runtime/status',undefined,'GET',controller.signal);
+    if(epoch!==runtimeRefreshEpoch||credential!==token||document.hidden)return;
+    renderRuntimeStatus(result);
+  })().finally(()=>{
+    clearTimeout(timeout);
+    if(runtimeRefreshFlight===flight)runtimeRefreshFlight=null;
+  });
+  runtimeRefreshFlight=flight;
+  return flight.promise;
+}
+function cancelRuntimeRefresh(){
+  runtimeRefreshEpoch++;
+  if(runtimeRefreshFlight)runtimeRefreshFlight.controller.abort();
 }
 async function dockerAction(action){
   if(busy)return;
@@ -1554,9 +1613,9 @@ function friendlyError(error){
   };
   return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
 }
-async function api(path,body,method=body?'POST':'GET'){
+async function api(path,body,method=body?'POST':'GET',signal=null){
   const headers={'X-SG-Operator-Token':token,'Accept':'application/json'};
-  const options={method,headers,cache:'no-store'};
+  const options={method,headers,cache:'no-store',signal};
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
@@ -1564,7 +1623,10 @@ async function api(path,body,method=body?'POST':'GET'){
   return data;
 }
 function setBusy(value){
-  if(value)refreshEpoch++;
+  if(value){
+    refreshEpoch++;
+    cancelRuntimeRefresh();
+  }
   busy=value;
   $('workspace').setAttribute('aria-busy',String(value));
   for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
@@ -1746,8 +1808,11 @@ async function showEvidence(){
   $('review-route').value=row?.asset_identity||'';
   $('review-role').value=row?.auth_role||'';
   const detail=$('evidence-detail');
+  const actionLabels=$('evidence-action-labels');
+  actionLabels.hidden=!row;
   detail.textContent='Select an observation or enter a scoped asset for an operator record.';
   if(!row)return;
+  renderActionLabels(actionLabels,row.action_type,row.assessment_stage);
   detail.textContent=[key,row.asset_identity,row.auth_role||'Unspecified role',row.timestamp,
     'Original '+(row.original_length??'unknown'),'Retained '+(row.retained_length??'unknown'),
     'Excerpt '+(row.displayed_excerpt_length??'unknown'),row.retained_truncated?'Retention clipped':'',
@@ -1794,7 +1859,8 @@ async function loadRevision(){
     $('review-outcome').required=true;
     $('review-control').replaceChildren(new Option('Select control',''),...(doc.coverage_ledger||[]).map(row=>new Option([row.control_id,row.title].filter(Boolean).join(' '),row.control_id)));
     $('review-evidence').replaceChildren(new Option('No observation',''),...(doc.evidence_inventory?.observations||[])
-      .map(row=>new Option([row.evidence_id,row.asset_identity,row.auth_role].filter(Boolean).join(' · '),row.evidence_id)));
+      .map(row=>new Option([(row.action_type?row.action_type:t('actionTypeUnlabeled')),
+        row.evidence_id,row.asset_identity,row.auth_role].filter(Boolean).join(' · '),row.evidence_id)));
     const decisions=(doc.deterministic_decision_history||[]).map(row=>new Option(
       [row.event,row.asset_identity,row.auth_role,row.decision_id||row.event_id].filter(Boolean).join(' · '),row.decision_id||row.event_id));
     $('review-decision').replaceChildren(new Option('None',''),...decisions,...(doc.findings||[]).map(row=>
@@ -2108,6 +2174,7 @@ function renderQueue(){
   $('empty').hidden=!!item;
   if(item){
     const proposal=item.proposal||{};
+    renderActionLabels($('pending-action-labels'),proposal.action_type,runState?.current_stage);
     $('what').textContent=[
       proposal.action_type||'Action',
       proposal.http_method||proposal.execution_type||'',
@@ -2214,6 +2281,12 @@ function renderQueue(){
     REJECTED:'Step rejected',EXECUTION_OUTCOME:'Execution outcome',
     TERMINATED:'Terminated'
   };
+  const actionTypesById=new Map();
+  for(const row of queueState.history||[]){
+    const actionType=row.action_type||row.proposal?.action_type||
+      row.proposal_metadata?.action_type;
+    if(actionType&&row.action_id)actionTypesById.set(row.action_id,actionType);
+  }
   for(const event of queueState.history||[]){
     const item=document.createElement('li');
     const eventName=String(event.event||'').toUpperCase();
@@ -2223,9 +2296,18 @@ function renderQueue(){
     else if(eventName.includes('DENY')||eventName.includes('REJECT'))item.classList.add('outcome-denied');
     const title=document.createElement('strong');
     title.textContent=lifecycleTitles[eventName];
+    const actionType=event.action_type||event.proposal?.action_type||
+      event.proposal_metadata?.action_type||actionTypesById.get(event.action_id);
     const detail=document.createElement('span');
     detail.textContent=operatorText(event.feedback?.decision||event.status||event.reason||event.feedback?.reason)||t('updated');
-    item.append(title,detail);
+    item.append(title);
+    if(actionType){
+      const actionLabels=document.createElement('span');
+      actionLabels.className='action-labels';
+      renderActionLabels(actionLabels,actionType,event.assessment_stage);
+      item.append(actionLabels);
+    }
+    item.append(detail);
     if(event.approved_proposal_revision){
       const badge=document.createElement('span');
       badge.className='pill';
@@ -2247,6 +2329,10 @@ function renderQueue(){
     const label=document.createElement('strong');
     label.textContent=t('executedEvidence')+' · '+evidenceId;
     row.append(label);
+    const actionLabels=document.createElement('span');
+    actionLabels.className='action-labels';
+    renderActionLabels(actionLabels,turn.action_type,turn.assessment_stage);
+    row.append(actionLabels);
     const role=document.createElement('span');
     role.className='pill';
     role.textContent=t('authRoleLabel')+' '+(turn.auth_role||'anonymous');
@@ -2289,6 +2375,23 @@ function renderQueue(){
   if(!history.children.length){const item=document.createElement('li');item.textContent=t('emptyHistory');history.append(item);}
   history.scrollTop=historyWasAtBottom?history.scrollHeight:historyScrollTop;
   renderHistoricalReports();
+}
+function renderActionLabels(container,actionType,assessmentStage){
+  const known=['RECON','ENUMERATION','VERIFICATION','EXPLOIT'];
+  const action=typeof actionType==='string'?actionType.toUpperCase():'';
+  const badge=document.createElement('span');
+  badge.className='action-badge';
+  badge.dataset.action=known.includes(action)?action:'UNLABELED';
+  badge.textContent=known.includes(action)?action:t('actionTypeUnlabeled');
+  badge.setAttribute('aria-label',t('actionTypeLabel')+': '+badge.textContent);
+  container.replaceChildren(badge);
+  if(typeof assessmentStage==='string'&&assessmentStage){
+    const stage=document.createElement('span');
+    stage.className='stage-badge';
+    stage.textContent=t(assessmentStage);
+    stage.setAttribute('aria-label',t('assessmentStageLabel')+': '+stage.textContent);
+    container.append(stage);
+  }
 }
 let refreshFlight=null,refreshEpoch=0,catalogRevision=null;
 async function refresh(){
@@ -2554,6 +2657,7 @@ $('show-token').onclick=()=>{
 };
 $('logout').onclick=()=>{
   $('roles-json').value='';
+  cancelRuntimeRefresh();
   token='';setupData=null;queueState=null;runState=null;
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
@@ -2834,15 +2938,23 @@ document.addEventListener('keydown',event=>{
   wrapper.dataset.dismissed='true';
   wrapper.querySelector('.help-button').setAttribute('aria-expanded','false');
 });
-window.setInterval(()=>{
-  if(token&&!busy&&!$('live').hidden)refresh().catch(()=>setStatus(t('couldNotRefresh'),'error'));
-},3000);
-window.setInterval(()=>{
-  if(token&&!busy)refreshRuntime().catch(error=>{
-    $('llm-message').textContent=error.message||t('browserError');
-    $('llm-message').dataset.tone='error';
-  });
-},3000);
+async function pollVisibleWorkspace(){
+  clearTimeout(runtimePollTimer);
+  if(document.hidden){cancelRuntimeRefresh();return;}
+  if(token&&!busy){
+    if(!$('live').hidden){
+      refresh().catch(()=>setStatus(t('couldNotRefresh'),'error'));
+    }
+    await refreshRuntime().catch(error=>{
+      if(error.name==='AbortError')return;
+      $('llm-message').textContent=error.message||t('browserError');
+      $('llm-message').dataset.tone='error';
+    });
+  }
+  runtimePollTimer=setTimeout(pollVisibleWorkspace,3000);
+}
+document.addEventListener('visibilitychange',pollVisibleWorkspace);
+runtimePollTimer=setTimeout(pollVisibleWorkspace,3000);
 {
   const fragmentToken=new URLSearchParams(location.hash.slice(1)).get('token');
   if(fragmentToken){

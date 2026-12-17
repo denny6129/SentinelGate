@@ -104,12 +104,22 @@ manual recovery, coverage limits, and Windows verification.
 
 Set `SG_REQUIRE_RELEASE_CHECKS=1` to fail SARIF validation when the test dependencies `jsonschema` or `sarif-tools` are missing. Otherwise pytest skips the affected checks.
 
-From the repository root with the virtual environment active, run the full suite or just the governance and reporting tests.
+From the repository root with the virtual environment active, isolate test state and run the full suite or just the governance and reporting tests.
 
-```sh
-python -m pytest -q
-python -m pytest -q tests/test_release_governance.py
+```powershell
+$state = Join-Path $env:TEMP ("sentinelgate-tests-" + [guid]::NewGuid())
+$env:SENTINELGATE_CONFIG_DIR = Join-Path $state "config"
+$env:AUDIT_LOG_DIR = Join-Path $state "audit"
+New-Item -ItemType Directory -Force $env:SENTINELGATE_CONFIG_DIR | Out-Null
+$env:SG_REQUIRE_RELEASE_CHECKS = "1"
+$env:PYTHONDONTWRITEBYTECODE = "1"
+$env:LLM_PROVIDER_MODE = "mock"
+python -m pytest -q -ra --tb=short -p no:cacheprovider --basetemp (Join-Path $state "pytest")
+python -m pytest -q tests/test_release_governance.py -p no:cacheprovider
 ```
+
+The FastAPI/OpenAPI API version is `1.0.0`; that is independent of the
+SentinelGate package release version `0.1.0rc6`.
 
 Optional integrations are disabled by default. Examples follow. Set the corresponding environment variable before running pytest.
 

@@ -2707,13 +2707,19 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile,
     if kind not in ("groq", "openai-compatible"):
         raise ValueError("Unsupported provider kind")
 
-    fields = {"kind", "model", "credential_env", "json_mode"}
+    fields = {"kind", "model", "credential_env", "timeout_seconds", "json_mode"}
     if kind == "openai-compatible":
         fields.add("base_url")
-    if set(config) != fields:
+    required = fields - {"timeout_seconds"}
+    if not required <= set(config) or set(config) - fields:
         raise ValueError("Invalid provider configuration fields")
     if type(config["json_mode"]) is not bool:
         raise ValueError("json_mode must be a boolean")
+    timeout_seconds = config.get("timeout_seconds", 15.0)
+    if (type(timeout_seconds) not in (int, float)
+            or isinstance(timeout_seconds, bool)
+            or not 0 < timeout_seconds <= 120):
+        raise ValueError("Invalid provider timeout")
 
     reference = config["credential_env"]
     if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", reference):
@@ -2727,7 +2733,8 @@ def build_configured_provider(config: Dict[str, Any], *, profile: TargetProfile,
                 else config["base_url"])
     return OpenAICompatibleAdapter(base_url=endpoint, api_key=key, model=config["model"],
                                    profile=profile, json_mode=config["json_mode"],
-                                   timeout_seconds=15.0, max_output_tokens=384)
+                                   timeout_seconds=float(timeout_seconds),
+                                   max_output_tokens=384)
 
 
 def evaluate_fixed_health_case(provider: ILLMProvider, *, profile: TargetProfile,

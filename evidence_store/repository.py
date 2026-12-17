@@ -13,6 +13,22 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 from html.parser import HTMLParser
 from uuid import uuid4
+from pathlib import Path
+from reporting.publication import EVENT_LIMIT, archive_lock, pending_delete
+
+
+class JournalWriteError(OSError):
+    """Storage failure before commit or during an uncertain append."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+        super().__init__(outcome)
+
+
+def _writer_root(directory):
+    folder = Path(directory).absolute()
+    return folder.parent if folder.name == "evidence" else folder
+
 
 from contracts.schemas import (
     AssessmentStage,
@@ -223,6 +239,8 @@ class EvidenceRepository:
         self._ledger_events: List[Dict[str, Any]] = []
         self._ledger_revision = 0
         self._ledger_stamp = None
+        self.commit_status = None
+        self.projection_error = None
         self._ledger_session_id: Optional[str] = None
         self._session_ledger_enabled = False
         self._integrity_issues: List[str] = []
@@ -454,7 +472,9 @@ class EvidenceRepository:
             if (not isinstance(saved, dict) or saved.get("session_id") != self._ledger_session_id
                     or saved.get("projection_revision") != self._ledger_revision
                     or saved.get("revision") != self._ledger_revision):
-                self._write_session_state()
+                with self._ledger_lock, archive_lock(_writer_root(self.storage_dir)):
+                    if self._ledger_stamp == self._log_stamp(log_path) and not self._sealed():
+                        self._write_session_state()
 
     def _iter_legacy_evidence(self, directory: str):
         for filename in sorted(os.listdir(directory)):
@@ -942,7 +962,8 @@ class EvidenceRepository:
             self._session_ledger_enabled = True
             directory = self._ensure_session_dir(create=True)
             if self._ledger_directory != directory:
-                self._load_session_ledger(directory)
+                with archive_lock(_writer_root(directory)):
+                    self._load_session_ledger(directory)
 
     @staticmethod
     def _log_stamp(path):
@@ -963,7 +984,9 @@ class EvidenceRepository:
             raise OSError("Unsafe session event log")
         if os.path.isfile(log_path):
             with open(log_path, "rb") as stream:
-                for raw_line in stream:
+                while raw_line := stream.readline(EVENT_LIMIT + 1):
+                    if len(raw_line) > EVENT_LIMIT:
+                        raise ValueError("Oversized session event requires manual recovery")
                     try:
                         line = raw_line.decode("utf-8")
                         event = json.loads(line)
@@ -1034,7 +1057,10 @@ class EvidenceRepository:
                     raise OSError("Unsafe session event log staging path")
                 with open(temporary, "w", encoding="utf-8") as stream:
                     for event in events:
-                        stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+                        line = json.dumps(event, ensure_ascii=False) + "\n"
+                        if len(line.replace("\n", os.linesep).encode()) > EVENT_LIMIT:
+                            raise ValueError("Oversized legacy session event")
+                        stream.write(line)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary, log_path)
@@ -1803,8 +1829,8 @@ class EvidenceRepository:
             "counters": self._session_accounting(self._ledger_events),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        if state["counters"]["evaluated_controls"] < state["counters"]["wstg_total"]:
-            state["assessment_completeness"] = "INCOMPLETE"
+        from sentinelgate.governance import assessment_completeness
+        state["assessment_completeness"] = assessment_completeness(state, state["counters"])
         destination = os.path.join(directory, "session-state.json")
         temporary = os.path.join(directory, ".session-state.json.tmp")
         if os.path.islink(destination) or os.path.islink(temporary):
@@ -1842,74 +1868,118 @@ class EvidenceRepository:
         if type(event) is not dict:
             raise ValueError("Invalid session event")
         with self._ledger_lock:
+            if self.commit_status == "APPEND_UNCERTAIN":
+                raise JournalWriteError("APPEND_UNCERTAIN")
+            self.commit_status = "PRECOMMIT"
             self._session_ledger_enabled = True
-            directory = self._ensure_session_dir(create=True)
-            if directory != self._ledger_directory:
-                self._load_session_ledger(directory)
-            if self._sealed() or self.is_archived():
-                raise ValueError("Sealed session is read-only")
-            if event.get("event") == "REVIEW_COMPLETED":
-                projection = self.review_projection()
-                event = dict(event, review_digest=projection["review_digest"],
-                             content_revision=projection["content_revision"])
-            record = self._new_event(event)
-            data = record["data"]
-            if record["event"] == "STAGE_TRANSITIONED":
-                if _preceding or self._integrity_issues:
+            try:
+                directory = self._ensure_session_dir(create=True)
+                root = _writer_root(directory)
+                with archive_lock(root):
+                    if pending_delete(root).exists():
+                        raise ValueError("Incomplete archive deletion")
+                    return self._append_locked(directory, event, _preceding)
+            except JournalWriteError:
+                raise
+            except OSError as exc:
+                self.commit_status = "PRECOMMIT_FAILED"
+                raise JournalWriteError("PRECOMMIT_FAILED") from exc
+
+    def _append_locked(self, directory, event, _preceding):
+        if directory != self._ledger_directory:
+            self._load_session_ledger(directory)
+        if self._sealed() or self.is_archived():
+            raise ValueError("Sealed session is read-only")
+        if event.get("event") == "REVIEW_COMPLETED":
+            projection = self.review_projection()
+            event = dict(event, review_digest=projection["review_digest"],
+                         content_revision=projection["content_revision"])
+        record = self._new_event(event)
+        data = record["data"]
+        if record["event"] == "STAGE_TRANSITIONED":
+            if _preceding or self._integrity_issues:
+                raise ValueError("Invalid archive transition")
+            self.review_projection()
+            if data.get("to_stage") == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
+                if not self._review.accepts_archive(record):
                     raise ValueError("Invalid archive transition")
-                self.review_projection()
-                if data.get("to_stage") == AssessmentStage.SIGNED_OFF_AND_ARCHIVED:
-                    if not self._review.accepts_archive(record):
-                        raise ValueError("Invalid archive transition")
-                elif not self._review.accepts_stage_transition(record):
-                    raise ValueError("Invalid stage transition")
-            log_path = os.path.join(directory, "session-events.jsonl")
-            if os.path.islink(log_path):
-                raise OSError("Unsafe session event log")
-            if self._log_stamp(log_path) != self._ledger_stamp:
-                raise OSError("Session changed outside this writer")
-            candidate = self._dict_to_evidence_record(data)
-            if candidate is not None and candidate.evidence_id in self._records:
-                raise ValueError("Duplicate evidence record ID")
-            records = []
-            if (
-                "CORRUPTED_SESSION_EVENT" in self._integrity_issues
-                and not any(
-                    item["event"] == "INTEGRITY_RECOVERY"
-                    for item in self._ledger_events
-                )
-            ):
-                recovery = {
-                    "session_id": self._ledger_session_id,
-                    "revision": record["revision"],
-                    "event_id": uuid4().hex,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "event": "INTEGRITY_RECOVERY",
-                    "data": {"integrity_issue": "CORRUPTED_SESSION_EVENT"},
-                }
-                records.append(recovery)
-            records.extend(_preceding)
-            records.append(record)
-            for offset, item in enumerate(records, 1):
-                item["revision"] = self._ledger_revision + offset
-            payload = b"".join((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
-                               for item in records)
+            elif not self._review.accepts_stage_transition(record):
+                raise ValueError("Invalid stage transition")
+        log_path = os.path.join(directory, "session-events.jsonl")
+        if os.path.islink(log_path):
+            raise OSError("Unsafe session event log")
+        if self._log_stamp(log_path) != self._ledger_stamp:
+            raise OSError("Session changed outside this writer")
+        candidate = self._dict_to_evidence_record(data)
+        if candidate is not None and candidate.evidence_id in self._records:
+            raise ValueError("Duplicate evidence record ID")
+        records = []
+        if (
+            "CORRUPTED_SESSION_EVENT" in self._integrity_issues
+            and not any(
+                item["event"] == "INTEGRITY_RECOVERY"
+                for item in self._ledger_events
+            )
+        ):
+            recovery = {
+                "session_id": self._ledger_session_id,
+                "revision": record["revision"],
+                "event_id": uuid4().hex,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "event": "INTEGRITY_RECOVERY",
+                "data": {"integrity_issue": "CORRUPTED_SESSION_EVENT"},
+            }
+            records.append(recovery)
+        records.extend(_preceding)
+        records.append(record)
+        for offset, item in enumerate(records, 1):
+            item["revision"] = self._ledger_revision + offset
+        lines = [(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n").encode()
+                 for item in records]
+        if any(len(line) > EVENT_LIMIT for line in lines):
+            raise ValueError("Oversized session event")
+        payload = b"".join(lines)
+        writing = False
+        try:
             with open(log_path, "a+b") as stream:
                 if stream.tell():
                     stream.seek(-1, os.SEEK_END)
                     if stream.read(1) != b"\n":
                         payload = b"\n" + payload
+                writing = True
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
+                self.commit_status = "COMMITTED"
+        except OSError as exc:
+            if not writing:
+                raise
+            if self.commit_status != "COMMITTED":
+                self.commit_status = "APPEND_UNCERTAIN"
+                self._records.clear()
+                self._counter = 0
+                rebuild, self._rebuild_projection = self._rebuild_projection, False
+                try:
+                    self._load_existing_records()
+                except (OSError, ValueError) as reload_error:
+                    raise JournalWriteError("APPEND_UNCERTAIN") from reload_error
+                finally:
+                    self._rebuild_projection = rebuild
+                raise JournalWriteError("APPEND_UNCERTAIN") from exc
+        if candidate is not None:
+            self._records[candidate.evidence_id] = candidate
+            self._counter = max(self._counter, int(candidate.evidence_id[3:]))
+        self._ledger_events.extend(records)
+        self._ledger_revision = record["revision"]
+        try:
             self._ledger_stamp = self._log_stamp(log_path)
-            if candidate is not None:
-                self._records[candidate.evidence_id] = candidate
-                self._counter = max(self._counter, int(candidate.evidence_id[3:]))
-            self._ledger_events.extend(records)
-            self._ledger_revision = record["revision"]
             self._write_session_state()
-            return deepcopy(record)
+            self.projection_error = None
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            # The event is already committed. Never invite the caller to repeat it.
+            self.commit_status = "COMMITTED_PROJECTION_PENDING"
+            self.projection_error = type(exc).__name__
+        return deepcopy(record)
 
     def load_session_events(self) -> List[Dict[str, Any]]:
         with self._ledger_lock:

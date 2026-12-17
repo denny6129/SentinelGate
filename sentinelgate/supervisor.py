@@ -61,7 +61,7 @@ TERMINATION_REASONS = {
 }
 
 
-def session_outcome(events, lifecycle=None):
+def session_outcome(events, lifecycle=None, *, accounting=None):
     """Project terminal state from session events, ignoring individual operations."""
     reason = None
     signed_off = None
@@ -92,13 +92,15 @@ def session_outcome(events, lifecycle=None):
             "BUDGET_EXHAUSTED": "BUDGET_EXHAUSTED", "FAILED": "INTERNAL_ERROR",
             "COMPLETED": "INCOMPLETE_REVIEW",
         }.get(lifecycle)
-    return {
+    from sentinelgate.governance import assessment_completeness
+    outcome = {
         "lifecycle": lifecycle,
         "termination_reason": reason,
         "termination_explanation": TERMINATION_REASONS.get(reason, "Review in progress."),
         "review_state": "SIGNED_OFF" if signed_off else "OPEN",
-        "assessment_completeness": "COMPLETE" if reason == "COMPLETED_REVIEW" else "INCOMPLETE",
     }
+    outcome["assessment_completeness"] = assessment_completeness(outcome, accounting or {})
+    return outcome
 
 
 class SupervisorSession:
@@ -126,6 +128,7 @@ class SupervisorSession:
         if not callable(getattr(repository, "save_supervisor_event", None)):
             raise ValueError("Invalid evidence repository")
         self.persistence_callback = repository.save_supervisor_event
+        self._repository = repository
         self._redact = getattr(repository, "redact", None)
         self._review_projection = getattr(repository, "review_projection", None)
         self._accounting = getattr(repository, "get_session_accounting", None)
@@ -252,10 +255,10 @@ class SupervisorSession:
                     outcome.update(termination_reason="INCOMPLETE_REVIEW",
                                    termination_explanation=TERMINATION_REASONS["INCOMPLETE_REVIEW"],
                                    assessment_completeness="INCOMPLETE")
-                if outcome["assessment_completeness"] == "COMPLETE" and self._accounting:
-                    counts = self._accounting()
-                    if counts["evaluated_controls"] < counts["wstg_total"]:
-                        outcome["assessment_completeness"] = "INCOMPLETE"
+                if self._accounting:
+                    from sentinelgate.governance import assessment_completeness
+                    outcome["assessment_completeness"] = assessment_completeness(outcome, self._accounting())
+                outcome["commit_status"] = getattr(self._repository, "commit_status", None)
             reconciled = {row.get("approval_id") for row in self.history
                           if row["event"] == "OUTCOME_RECONCILED"}
             return {
@@ -491,19 +494,24 @@ class SupervisorSession:
             try:
                 if self.persistence_callback(persisted) is False:
                     raise OSError("Supervisor event was not persisted")
-            except Exception:
+            except Exception as exc:
                 self._interrupt()
+                if getattr(exc, "outcome", None) == "APPEND_UNCERTAIN":
+                    repository = getattr(self, "_repository", None)
+                    if repository is not None:
+                        self.history = [dict(row, time=row.get("timestamp"))
+                                        for row in repository.load_supervisor_events()]
                 raise
         self.history.append(record)
 
 
-def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_extra=None):
+def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_extra=None, snapshot_capture=None):
     """Mount authenticated one-use operator decisions on a FastAPI application."""
     from fastapi import Body, HTTPException, Request
     from fastapi.responses import JSONResponse
 
-    def no_store(value):
-        redact = getattr(get_session(), "_redact", None)
+    def no_store(value, source=None):
+        redact = getattr(source or get_session(), "_redact", None)
         return JSONResponse(
             redact(value) if callable(redact) else value,
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
@@ -516,7 +524,11 @@ def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_ext
     @app.get("/api/v1/supervisor")
     def snapshot(request: Request):
         guard(request)
-        result = get_session().snapshot()
+        if snapshot_capture:
+            source, result = snapshot_capture()
+        else:
+            source = get_session()
+            result = source.snapshot()
         for pending in result.get("pending", []):
             proposal = pending.get("proposal")
             if isinstance(proposal, dict):
@@ -529,7 +541,7 @@ def mount_supervisor_api(app, session: SupervisorSession, guard, *, snapshot_ext
             extra = snapshot_extra()
             if type(extra) is dict:
                 result.update(extra)
-        return no_store(result)
+        return no_store(result, source)
 
     @app.post("/api/v1/supervisor/checkpoint")
     def checkpoint(request: Request, body: dict = Body(...)):

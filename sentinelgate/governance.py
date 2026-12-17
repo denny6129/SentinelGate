@@ -25,7 +25,19 @@ STAGE_CONTROLLED_RETURNS = {
 }
 
 
+def assessment_completeness(outcome, accounting):
+    """Review activity alone does not establish completion."""
+    if (outcome.get("lifecycle") == "COMPLETED"
+            and outcome.get("review_state") == "SIGNED_OFF"
+            and accounting.get("coverage_resolved") is True
+            and accounting.get("evaluated_controls") == accounting.get("wstg_total")
+            and accounting.get("wstg_total", 0) > 0):
+        return "COMPLETE"
+    return "INCOMPLETE"
+
+
 def allowed_next_stages(stage):
+    """Journal graph only. Public requests additionally require a stopped worker."""
     try:
         stage = AssessmentStage(stage)
     except (TypeError, ValueError):

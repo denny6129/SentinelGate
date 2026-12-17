@@ -1,5 +1,6 @@
 """Authenticated browser workflow for human-supervised assessments."""
 import asyncio
+from contextlib import nullcontext
 import atexit
 import copy
 import hashlib
@@ -29,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 from sentinelgate.branding import LOGO_SVG
-from contracts.schemas import AssessmentStage, TargetProfile
+from contracts.schemas import ActionType, AssessmentStage, TargetProfile
 from sentinelgate.governance import (
     OPERATOR_ROLE,
     ReviewProjection,
@@ -744,6 +745,7 @@ def _browser_provider_config(value):
             "kind": "groq",
             "model": model.strip(),
             "credential_env": api_key_env,
+            "timeout_seconds": float(timeout),
             "json_mode": True,
         }
     base_url = value.get("base_url")
@@ -977,6 +979,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     supervisor_auth_vault = None
     supervisor_tool_registry = None
     supervisor_thread = None
+    closing = threading.Event()
     supervisor_run_dir = None
     from sentinelgate.archive_service import persist_supervisor_archive, recover_workspace
     recovery_errors = recover_workspace(getattr(broker, "root", None))
@@ -1167,29 +1170,42 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
 
     def stop_managed_llm():
-        nonlocal managed_llm_process
-        with llm_lock:
-            process = managed_llm_process
-            if process is None:
-                return
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            managed_llm_process = None
-            managed_llm_info.update({
-                "status": "stopped",
-                "pid": None,
-                "port": None,
-                "model_path": None,
-                "model": None,
-                "served_model_id": None,
-                "endpoint_url": None,
-                "error": None,
-            })
+        nonlocal managed_llm_process, llm_atexit_registered
+        try:
+            with llm_lock:
+                process = managed_llm_process
+                if process is None:
+                    return
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                managed_llm_process = None
+                managed_llm_info.update({
+                    "status": "stopped",
+                    "pid": None,
+                    "port": None,
+                    "model_path": None,
+                    "model": None,
+                    "served_model_id": None,
+                    "endpoint_url": None,
+                    "error": None,
+                })
+        finally:
+            atexit.unregister(stop_managed_llm_at_exit)
+            llm_atexit_registered = False
+
+    def stop_managed_llm_at_exit():
+        try:
+            stop_managed_llm()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            _LOGGER.warning(
+                "Managed local model cleanup failed at exit (%s)",
+                type(exc).__name__,
+            )
 
     def stop_managed_docker_target():
         nonlocal managed_docker_container_id
@@ -1231,7 +1247,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     getattr(resource, "client", None), "close", None
                 )
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception as exc:
+                    _LOGGER.error("Supervisor client cleanup failed (%s)", type(exc).__name__)
         supervisor_http_client = None
         supervisor_provider = None
 
@@ -1261,7 +1280,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         supervisor_runtime.update(copy.deepcopy(idle_runtime))
 
     def supervisor_snapshot_extra():
-        with supervisor_lock:
+        return capture_snapshot(include_base=False)[1]
+
+    def capture_snapshot(include_base=True):
+        # Pin the supervisor and all journal projections before doing report I/O.
+        with (supervisor_lock,
+              getattr(supervisor_runner, "_continuation_lock", nullcontext()),
+              supervisor.lock,
+              supervisor_repository.snapshot_lock() if supervisor_repository else nullcontext()):
+            source_session = supervisor
+            base = supervisor.snapshot()
+            folder = supervisor_run_dir
+            running = bool(supervisor_thread and supervisor_thread.is_alive())
+            ready = supervisor_thread is not None and not running and supervisor_profile is not None
             runtime = copy.deepcopy(supervisor_runtime)
             runtime["context"] = _dashboard_context(
                 supervisor_runner, getattr(supervisor_runner, "llm_provider", None)
@@ -1269,6 +1300,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if supervisor_runner is not None:
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
+                action_types = {}
+                for event in base["history"]:
+                    proposal = event.get("proposal") or event.get("proposal_metadata") or {}
+                    action_type = proposal.get("action_type")
+                    if action_type not in {value.value for value in ActionType}:
+                        continue
+                    for key in (event.get("action_id"), event.get("proposal_id")):
+                        if isinstance(key, str) and key:
+                            action_types[key] = action_type
+                for turn in runtime["turns"]:
+                    action_type = action_types.get(turn.get("proposal_id"))
+                    if action_type:
+                        turn["action_type"] = action_type
                 runtime["max_turns"] = getattr(
                     supervisor_runner, "max_turns", 0
                 )
@@ -1303,7 +1347,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             else:
                 runtime.update(ReviewProjection().project([]))
             if supervisor.state == "PAUSED":
-                runtime["suspension"] = next((row for row in reversed(supervisor.snapshot()["history"])
+                runtime["suspension"] = next((row for row in reversed(base["history"])
                                               if row["event"] == "PAUSE"), None)
             runtime["observation_count"] = accounting.get(
                 "persisted_observations",
@@ -1311,95 +1355,90 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     runtime["initial_observation"], runtime["turns"]
                 ),
             )
-            runtime["report_available"] = bool(
-                runtime["started"]
-                and supervisor_thread is not None
-                and not supervisor_thread.is_alive()
-                and supervisor_repository is not None
-                and supervisor_profile is not None
-                and supervisor_run_dir is not None
-                and (supervisor_run_dir / "sentinelgate-wstg-report.json").is_file()
-            )
-            runtime["session_state"] = _supervisor_session_state(
-                runtime["status"],
-                running=bool(supervisor_thread and supervisor_thread.is_alive()),
-                report_available=runtime["report_available"],
-                awaiting_approval=supervisor.snapshot()["state"]
-                == "AWAITING_APPROVAL",
-                paused=supervisor.snapshot()["state"] == "PAUSED",
-            )
-            saved = {}
-            if runtime["report_available"]:
-                try:
-                    saved = load_assessment_report_snapshot(
-                        supervisor_run_dir / "sentinelgate-wstg-report.json"
-                    )
-                    if saved.get("report_revision_id"):
-                        source = saved.get("source_revision", saved["progress_accounting"]["revision"])
-                        runtime["published_revision"] = source
-                        runtime["report_stale"] |= source != accounting.get("archived_source_revision", accounting.get("revision"))
-                        if not runtime["report_stale"]:
-                            runtime["publication_status"] = "PUBLISHED"
-                            for field in ("assessment_completeness", "termination_reason",
-                                          "termination_explanation", "report_revision_id", "provider_model_metadata"):
-                                runtime[field] = saved.get(field)
-                            runtime["session_state"] = saved["lifecycle"]
-                        elif not runtime["publication_error"]:
-                            runtime["publication_status"] = "STALE"
-                except (OSError, ValueError):
-                    runtime.update(report_available=False, report_stale=True,
-                                   publication_status="UNAVAILABLE")
-            if runtime["report_available"]:
-                try:
-                    runtime["audit_report_dir"] = str(audit_report_dir(supervisor_run_dir))
-                except (OSError, ValueError):
-                    _LOGGER.warning("Unsafe or inaccessible supervisor report mirror")
-            runtime["stage_readiness"]["can_archive"] = (
-                runtime["stage_readiness"]["can_archive"]
-                and runtime["publication_status"] == "PUBLISHED"
-                and saved.get("session_id") == runtime["session_id"]
-                and saved.get("review_state") == "SIGNED_OFF"
-                and saved.get("review_digest") == runtime["review_digest"]
-            )
-            activity = []
-            for turn in runtime["turns"]:
-                outcome = turn.get("outcome") or {}
-                feedback = (
-                    (turn.get("supervisor") or {}).get("feedback") or {}
-                )
-                execution = feedback.get("execution_result") or outcome
-                tags = execution.get("tags", [])
-                activity.append({
-                    "turn": turn.get("turn"),
-                    "proposal_id": turn.get("proposal_id"),
-                    "auth_role": turn.get("auth_role", "anonymous"),
-                    "tags": [tag for tag in tags if isinstance(tag, str)],
-                    "result": execution.get("result"),
-                    "evidence_id": execution.get("evidence_id"),
-                })
             verified_evidence_ids = set()
             if supervisor_repository is not None:
                 with supervisor_repository.snapshot_lock():
                     evaluations = supervisor_repository.get_control_evaluations()
                     for finding in supervisor_repository.reviewed_findings(evaluations):
                         verified_evidence_ids.update(finding["evidence_ids"])
-            return {
-                "provider_compatibility": provider_compatibility_metadata(),
-                **{key: runtime[key] for key in ("current_stage", "allowed_action_types",
-                                                  "stage_history", "stage_readiness")},
-                "runner": runtime,
-                "runner_status": runtime["status"],
-                "turn_count": runtime["turn_count"],
-                "report_available": runtime["report_available"],
-                "resolved_ip": list(runtime["resolved_ip"]),
-                "allowed_cidr": list(runtime["allowed_cidr"]),
-                "tools": copy.deepcopy(runtime["tools"]),
-                "verified_evidence_ids": sorted(verified_evidence_ids),
-                "activity": activity,
-            }
+
+            available = bool(runtime["started"] and ready and supervisor_repository is not None and folder)
+            runtime["session_state"] = _supervisor_session_state(
+                runtime["status"], running=running,
+                awaiting_approval=base["state"] == "AWAITING_APPROVAL", paused=base["state"] == "PAUSED",
+            )
+            runtime["stage_readiness"]["allowed_next_stages"] = (
+                runtime["stage_readiness"]["allowed_next_stages"] if ready else []
+            )
+        runtime["report_available"] = bool(available and (folder / "sentinelgate-wstg-report.json").is_file())
+        saved = {}
+        if runtime["report_available"]:
+            try:
+                saved = load_assessment_report_snapshot(
+                    folder / "sentinelgate-wstg-report.json"
+                )
+                if saved.get("report_revision_id"):
+                    source = saved.get("source_revision", saved["progress_accounting"]["revision"])
+                    runtime["published_revision"] = source
+                    runtime["report_stale"] |= source != accounting.get("archived_source_revision", accounting.get("revision"))
+                    if not runtime["report_stale"]:
+                        runtime["publication_status"] = "PUBLISHED"
+                        for field in ("assessment_completeness", "termination_reason",
+                                      "termination_explanation", "report_revision_id", "provider_model_metadata"):
+                            runtime[field] = saved.get(field)
+                        runtime["session_state"] = saved["lifecycle"]
+                    elif not runtime["publication_error"]:
+                        runtime["publication_status"] = "STALE"
+            except (OSError, ValueError):
+                runtime.update(report_available=False, report_stale=True,
+                               publication_status="UNAVAILABLE")
+        if runtime["report_available"]:
+            try:
+                runtime["audit_report_dir"] = str(audit_report_dir(folder))
+            except (OSError, ValueError):
+                _LOGGER.warning("Unsafe or inaccessible supervisor report mirror")
+        runtime["stage_readiness"]["can_archive"] = (
+            runtime["stage_readiness"]["can_archive"]
+            and runtime["publication_status"] == "PUBLISHED"
+            and saved.get("session_id") == runtime["session_id"]
+            and saved.get("review_state") == "SIGNED_OFF"
+            and saved.get("review_digest") == runtime["review_digest"]
+        )
+        activity = []
+        for turn in runtime["turns"]:
+            outcome = turn.get("outcome") or {}
+            feedback = (
+                (turn.get("supervisor") or {}).get("feedback") or {}
+            )
+            execution = feedback.get("execution_result") or outcome
+            tags = execution.get("tags", [])
+            activity.append({
+                "turn": turn.get("turn"),
+                "proposal_id": turn.get("proposal_id"),
+                "auth_role": turn.get("auth_role", "anonymous"),
+                "tags": [tag for tag in tags if isinstance(tag, str)],
+                **({"action_type": turn["action_type"]} if "action_type" in turn else {}),
+                "result": execution.get("result"),
+                "evidence_id": execution.get("evidence_id"),
+            })
+        return source_session, {
+            **(base if include_base else {}),
+            "provider_compatibility": provider_compatibility_metadata(),
+            **{key: runtime[key] for key in ("current_stage", "allowed_action_types",
+                                              "stage_history", "stage_readiness")},
+            "runner": runtime,
+            "runner_status": runtime["status"],
+            "turn_count": runtime["turn_count"],
+            "report_available": runtime["report_available"],
+            "resolved_ip": list(runtime["resolved_ip"]),
+            "allowed_cidr": list(runtime["allowed_cidr"]),
+            "tools": copy.deepcopy(runtime["tools"]),
+            "verified_evidence_ids": sorted(verified_evidence_ids),
+            "activity": activity,
+        }
 
     mount_supervisor_api(
-        app, lambda: supervisor, guard, snapshot_extra=supervisor_snapshot_extra
+        app, lambda: supervisor, guard, snapshot_capture=capture_snapshot
     )
 
     @app.get("/supervisor", response_class=HTMLResponse)
@@ -1767,7 +1806,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "error": None,
             })
             if not llm_atexit_registered:
-                atexit.register(stop_managed_llm)
+                atexit.register(stop_managed_llm_at_exit)
                 llm_atexit_registered = True
             try:
                 save_runtime_prefs(PREFS_PATH, {"binary": str(executable), "model": str(model)})
@@ -2171,16 +2210,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     raise HTTPException(
                         409, detail={"code": "SUPERVISOR_ALREADY_STARTED"}
                     )
-                if supervisor_runner is not None and not any(
-                    event.get("event") == "TERMINATED"
-                    for event in supervisor.snapshot()["history"]
-                ):
-                    supervisor.record_event(
-                        "TERMINATED",
-                        status="TERMINATED",
-                        target_id=supervisor_profile.target_id
-                        if supervisor_profile is not None else None,
-                    )
+                # Disposal must never advance a finalized predecessor's journal.
                 reset_supervisor_session()
             else:
                 current = supervisor.snapshot()
@@ -2488,7 +2518,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             status="TERMINATED",
                             target_id=profile.target_id,
                         )
-                    if not can_continue:
+                    if not can_continue or closing.is_set():
                         close_supervisor_resources()
 
             with supervisor_lock:
@@ -2531,8 +2561,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 400, detail={"code": "SUPERVISOR_START_FAILED"}
             ) from None
 
-        result = supervisor.snapshot()
-        result.update(supervisor_snapshot_extra())
+        _, result = capture_snapshot()
         return JSONResponse(repository.redact(result), headers={"Cache-Control": "no-store"})
 
     def require_mutable_session():
@@ -3043,16 +3072,54 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     if any(is_report_link(child) for child in folder.rglob("*")):
                         raise ValueError("Unsafe archive entry")
                     folders.append(folder)
-                if (run_dir / "evidence" / "session-events.jsonl").is_file():
-                    from evidence_store.repository import EvidenceRepository
-                    stored = EvidenceRepository(storage_dir=str(run_dir / "evidence"), rebuild_projection=False)
-                    stored.load_session_events()
-                    if stored.is_archived():
-                        raise HTTPException(409, detail={"code": "SESSION_ARCHIVED"})
                 if not folders:
                     raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
-                for folder in folders:
-                    shutil.rmtree(folder)
+                from reporting.publication import archive_lock, mutation_blocker, pending_delete, sync_directory
+                from evidence_store.repository import EvidenceRepository
+                journal = run_dir / "evidence" / "session-events.jsonl"
+                stamp = EvidenceRepository._log_stamp(journal)
+                if stamp:
+                    stored = EvidenceRepository(storage_dir=str(journal.parent), rebuild_projection=False)
+                    if stored.is_archived():
+                        raise HTTPException(409, detail={"code": "SESSION_ARCHIVED"})
+                    if stored.get_evidence_integrity()["integrity_issues"]:
+                        raise HTTPException(409, detail={"code": "ARCHIVE_RECOVERY_REQUIRED"})
+                with archive_lock(*folders):
+                    if (run_dir.name in recovery_errors
+                            or os.path.lexists(pending_delete(run_dir))
+                            or mutation_blocker(folders)
+                            or any(any(folder.rglob("*.stage")) for folder in folders)):
+                        raise HTTPException(409, detail={"code": "ARCHIVE_RECOVERY_REQUIRED"})
+                    if stamp != EvidenceRepository._log_stamp(journal):
+                        raise HTTPException(409, detail={"code": "SESSION_CHANGED"})
+                    from reporting.session_catalog import assessment_revisions, load_assessment_report_snapshot
+                    from reporting.publication import REPORT
+                    from sentinelgate.archive_service import _read_metadata, _validate_metadata
+                    try:
+                        snapshots = []
+                        for folder in folders:
+                            metadata = folder / "supervisor-session.json"
+                            if metadata.exists():
+                                _validate_metadata(folder, _read_metadata(metadata))
+                            if (folder / REPORT).exists():
+                                snapshots.append(load_assessment_report_snapshot(folder / REPORT))
+                                assessment_revisions(folder / REPORT)
+                        if run_dir not in folders or (len(snapshots) == 2 and snapshots[0] != snapshots[1]):
+                            raise ValueError("Ambiguous archive")
+                    except (ValueError, RecursionError):
+                        raise HTTPException(409, detail={"code": "ARCHIVE_RECOVERY_REQUIRED"}) from None
+                    marker = pending_delete(run_dir)
+                    try:
+                        marker.touch(exist_ok=False)
+                        sync_directory(marker.parent)
+                        for folder in folders:
+                            shutil.rmtree(folder)
+                            sync_directory(folder.parent)
+                        marker.unlink()
+                        sync_directory(marker.parent)
+                    except OSError:
+                        recovery_errors.add(run_dir.name)
+                        raise HTTPException(503, detail={"code": "REPORT_DELETE_INCOMPLETE"}) from None
             except ValueError:
                 raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"}) from None
             except OSError:
@@ -3174,6 +3241,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 503, detail={"code": "REPORT_UNAVAILABLE"}
             ) from None
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        headers["X-Artifact-Mode"] = "rendered" if format != "json" else "stored-json-projection"
         if format == "sarif":
             from reporting.sarif import render_sarif
             try:
@@ -3381,18 +3449,38 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         return snapshot()
 
     def shutdown():
-        try:
-            stop_managed_llm()
-        finally:
+        def cleanup(callback):
             try:
-                stop_managed_docker_target()
+                callback()
+            except Exception as exc:
+                _LOGGER.error("Workspace cleanup failed (%s)", type(exc).__name__)
+
+        closing.set()
+        worker = supervisor_thread
+        if worker and worker.is_alive():
+            if supervisor.lock.acquire(timeout=0.5):
+                try:
+                    if supervisor.state in {"PAUSED", "AWAITING_APPROVAL"} and supervisor._decision_owner is None:
+                        supervisor._interrupt()
+                finally:
+                    supervisor.lock.release()
+            cleanup(lambda: worker.join(timeout=5))
+        if worker and worker.is_alive():
+            _LOGGER.error("Supervisor still active at shutdown")
+        cleanup(close_supervisor_resources)
+        cleanup(stop_managed_llm)
+        cleanup(stop_managed_docker_target)
+        acquired = header_idle.acquire(timeout=5)
+        if acquired:
+            try:
+                if not header_idle.wait_for(lambda: not header_busy, timeout=5):
+                    _LOGGER.error("Header worker still active at shutdown")
+                elif run and not run.closed:
+                    cleanup(lambda: run.finish("SERVICE_STOPPED"))
             finally:
-                with header_idle:
-                    header_idle.wait_for(lambda: not header_busy)
-                    try:
-                        if run and not run.closed:
-                            run.finish("SERVICE_STOPPED")
-                    finally:
-                        if provider:
-                            provider.client.close()
+                header_idle.release()
+        else:
+            _LOGGER.error("Header resources still busy at shutdown")
+        if provider:
+            cleanup(provider.client.close)
     return shutdown

@@ -18,3 +18,8 @@ dist/
 .vscode/
 .sentinelgate/
 *.log
+release-smoke-out/
+**/release-smoke-out/
+release-smoke*.tmp
+release-receipt*.json
+release-inventory*.json

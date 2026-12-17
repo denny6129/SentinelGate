@@ -61,8 +61,16 @@ retain the recorded state. Partial coverage remains incomplete after sign-off.
 
 The workspace projects the current stage and stage history from the journal. Existing sessions
 use their authorization, continuation and terminal outcome records. A terminal outcome opens
-review and reporting. It never signs the review. Discovery and inventory are reserved stage names
-and have no execution transitions.
+review and reporting. It never signs the review. Supervised sessions enforce stage-gated
+action execution across DISCOVERY_BASELINE (RECON), SURFACE_INVENTORY (RECON and
+ENUMERATION), and CONTROL_VERIFICATION (all declared types remain subject to policy and approval).
+The full forward chain and controlled returns from verification to baseline or inventory
+are journal transitions exposed only after the worker has stopped. The direct
+baseline-to-verification shortcut is retained for historical journal compatibility only
+and is not offered by the public stage endpoint. POST /api/v1/supervisor/stage requires an authenticated
+operator, an authorized session, a stopped worker and the current session ID and journal
+revision. It cannot advance a live worker. After a normal terminal outcome the only next
+stage is archival, subject to the checks below.
 
 After sign-off, check the published revision and any incomplete coverage. Select **Archive signed
 review** only when further review, continuation and deletion are no longer needed. Cancel is the
@@ -88,12 +96,16 @@ A newer decision leaves the older snapshot stale. Repeated recovery appends no d
 receipt. Ambiguous records require manual reconciliation. Sealed and pre-receipt archives
 are excluded from automatic receipt repair.
 
-Each version 1 transaction identifies the session, prior JSON digest, new generation, paths and
-digests. PREPARING leaves the current files intact. READY follows validation of the staged files.
-Current files are replaced individually and history is installed without overwrite. Readers must
-respect the pending marker until validation completes. The supervised workspace scans sg- folders
-on mount. Interrupted preparation rolls back after verifying previous files. A ready transaction
-finishes from verified artifacts. This applies only to local reports. No provider or target is contacted.
+Each version 1 or 2 publication transaction identifies the session, prior JSON digest, new
+generation, paths and digests. PREPARING leaves the current files intact. READY follows
+validation of the staged files. Current files are replaced individually and history is
+installed without overwrite. Readers must respect the pending marker until validation
+completes. The supervised workspace scans sg- folders on mount. Interrupted PREPARING
+recovery returns to the previously verified generation after checking its artifacts; a
+verified READY transaction completes forward from its staged artifacts. This is recovery
+to a known boundary, not journal rollback or event replay. Native historical v1 reports
+remain readable and v1/v2 publication transactions remain supported. This applies only
+to local reports. No provider or target is contacted.
 
 If the dashboard reports stale content, check storage availability and access permissions. Use
 Regenerate report on the current stopped session. For an ambiguous marker, missing generation,

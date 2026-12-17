@@ -173,12 +173,7 @@ def run_connected(*, profile_path, provider_path, run_id, port, turns, task, out
     inputs = (scope_text, task, json.dumps(cfg, ensure_ascii=False))
     if any(secret in value for secret in local_secrets for value in inputs):
         raise ValueError("Workspace token must remain local")
-    key = (
-        None
-        if cfg.get("kind") in ("api", "openai_compatible")
-        and not cfg.get("api_key_env")
-        else _provider_key(cfg, env_file)
-    )
+    key = _provider_key(cfg, env_file)
     if key and any(key in value for value in inputs):
         raise ValueError("Credential must not appear in the task, profile or provider configuration")
     secrets = ((key,) if key else ()) + local_secrets

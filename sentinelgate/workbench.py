@@ -7,7 +7,7 @@ from pathlib import Path
 from importlib.resources import files as package_files
 from tempfile import TemporaryDirectory
 
-from fastapi import Body, HTTPException
+from fastapi import Body, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from contracts.schemas import load_target_profile
@@ -31,7 +31,12 @@ def describe_profile(profile):
 
 
 def mount_workbench(app, profiles):
-    app.add_api_route("/", serve_workbench, methods=["GET"], include_in_schema=False)
+    def workspace_root(request: Request):
+        if getattr(request.app.state, "supervised_landing", False):
+            return serve_supervised_workspace()
+        return serve_workbench()
+
+    app.add_api_route("/", workspace_root, methods=["GET"], include_in_schema=False)
 
     @app.get("/api/v1/evaluation-contexts/{context_id}")
     def context_details(context_id: str):
@@ -92,6 +97,23 @@ def serve_workbench():
             "default-src 'none'; connect-src 'self'; img-src data:; "
             f"script-src 'sha256-{hash_source(SCRIPT)}'; style-src 'sha256-{hash_source(STYLE)}'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        ),
+    })
+
+
+def serve_supervised_workspace():
+    page = _ASSETS.joinpath("supervised.html").read_text(
+        encoding="utf-8"
+    ).replace("__SG_LOGO__", LOGO_SVG)
+    return HTMLResponse(page, headers={
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": (
+            "default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; connect-src 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'"
         ),
     })
 

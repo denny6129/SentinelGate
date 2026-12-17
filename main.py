@@ -869,22 +869,8 @@ def health_check() -> Dict[str, Any]:
 @app.get("/", response_class=HTMLResponse)
 def serve_gui_dashboard():
     if getattr(app.state, "supervised_landing", False):
-        return HTMLResponse(
-            (ROOT_DIR / "sentinelgate" / "assets" / "supervised.html").read_text(
-                encoding="utf-8"
-            ).replace("__SG_LOGO__", LOGO_SVG),
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "X-Frame-Options": "DENY",
-                "Content-Security-Policy": (
-                    "default-src 'none'; script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; connect-src 'self'; "
-                    "base-uri 'none'; frame-ancestors 'none'"
-                ),
-            },
-        )
+        from sentinelgate.workbench import serve_supervised_workspace
+        return serve_supervised_workspace()
     return _GUI_HTML
 
 

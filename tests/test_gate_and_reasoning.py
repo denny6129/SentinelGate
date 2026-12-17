@@ -5156,9 +5156,11 @@ def test_sg_provider_explicit_factory(monkeypatch):
 
     groq = {key: value for key, value in config.items() if key != "base_url"}
     groq["kind"] = "groq"
+    groq["timeout_seconds"] = 7
     build_configured_provider(groq, profile=profile)
 
     assert calls[-1]["base_url"] == "https://api.groq.com/openai/v1"
+    assert calls[-1]["timeout"] == 7.0
     assert "api_key" not in config and "selected-test-key" not in repr(config)
 
 
