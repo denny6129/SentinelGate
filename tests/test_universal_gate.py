@@ -1031,6 +1031,14 @@ class TestFeatureSecurity:
         assert report["findings"][0]["wstg_category"] == "WSTG-INPV-05"
         assert report["findings"][0]["cwe_id"] == "CWE-89"
         assert report["findings"][0]["severity"] == "HIGH"
+        assert report["executive_summary"]["severity_counts"] == {
+            "CRITICAL": 0, "HIGH": 1, "MEDIUM": 0, "LOW": 0, "INFO": 0
+        }
+        assert report["executive_summary"]["wstg_family_counts"]["INPV"] == 1
+        assert sum(report["executive_summary"]["wstg_family_counts"].values()) == 1
+        assert "<caption>Verified findings by severity</caption>" in html
+        assert "<span class='severity-badge'>HIGH</span>" in html
+        assert "<caption>Verified findings by WSTG category family</caption>" in html
         assert report["findings"][0]["evidence_ids"] == ["ev-001"]
         assert report["findings"][0]["remediation"]
         verified_control = next(
@@ -1048,6 +1056,33 @@ class TestFeatureSecurity:
             build_verified_findings_report(
                 [{**finding, "evidence_ids": ["ev-999"]}], [record]
             )
+
+    def test_executive_breakdowns_count_only_exported_findings(self):
+        record = EvidenceRecord(
+            evidence_id="ev-1", endpoint="/", http_method="GET", parameter="",
+            payload_sent="", status_code=200, response_snippet="observed",
+            target_id="lab",
+        )
+        common = {"target_id": "lab", "verified": True, "evidence_ids": ["ev-1"]}
+        findings = [
+            {**common, "finding_id": "one", "vuln_class": "SQLI", "severity": "INFO"},
+            {**common, "finding_id": "two", "vuln_class": "XSS", "severity": "INFO"},
+            {**common, "finding_id": "three", "vuln_class": "IDOR", "severity": "CRITICAL"},
+        ]
+        report = build_verified_findings_report(
+            findings, [record], report_context={"executive_summary": {
+                "note": "<unsafe>", "severity_counts": {"HIGH": 999}
+            }},
+        )
+        summary = report["executive_summary"]
+        assert summary["severity_counts"] == {
+            "CRITICAL": 1, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 2
+        }
+        assert summary["wstg_family_counts"]["INPV"] == 2
+        assert summary["wstg_family_counts"]["ATHZ"] == 1
+        assert sum(summary["wstg_family_counts"].values()) == 3
+        html = render_assessment_html(report)
+        assert "<unsafe>" not in html and "&lt;unsafe&gt;" in html
 
     def test_http_response_lengths_and_header_metadata_survive_reload(
         self, tmp_path, loopback_server
@@ -2387,6 +2422,7 @@ class TestLauncherAndUX:
                 "target_url": target_url,
                 "authorized_scope": True,
                 "policy_mode": "balanced",
+                "driver_mode": "autonomous",
                 "provider": dict(provider),
                 "prerequisites": dict(prerequisites),
                 "max_steps": 1,
@@ -2533,6 +2569,7 @@ class TestLauncherAndUX:
                 "target_url": "http://127.0.0.1:3000/",
                 "authorized_scope": True,
                 "policy_mode": "balanced",
+                "driver_mode": "autonomous",
                 "provider": provider_config,
                 "prerequisites": prerequisites,
                 "max_steps": 1,
@@ -2730,6 +2767,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": policy_mode,
+                    "driver_mode": "autonomous",
                     "provider": provider_config,
                     "prerequisites": prerequisites,
                     "max_steps": 1 if decision == "partial" else 4,
@@ -2742,6 +2780,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": policy_mode,
+                    "driver_mode": "autonomous",
                     "provider": provider_config,
                     "prerequisites": prerequisites,
                     "max_steps": 4,
@@ -3021,6 +3060,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
+                    "driver_mode": "autonomous",
                     "provider": provider_config,
                     "prerequisites": prerequisites,
                     "max_steps": 2,
@@ -3164,6 +3204,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
+                    "driver_mode": "autonomous",
                     "provider": provider_config,
                     "prerequisites": prerequisites,
                     "max_steps": 2,
@@ -3263,6 +3304,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
+                    "driver_mode": "autonomous",
                     "provider": provider_config,
                     "prerequisites": prerequisites,
                     "max_steps": 64,
@@ -3275,6 +3317,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
+                    "driver_mode": "autonomous",
                     "provider": provider_config,
                     "prerequisites": prerequisites,
                     "max_steps": 65,
@@ -3327,6 +3370,7 @@ class TestBrowserSupervisorIntegration:
                     "target_url": "http://169.254.169.254/",
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
+                    "driver_mode": "autonomous",
                     "provider": {"kind": "mock"},
                     "prerequisites": {
                         "target_verification": "unused",

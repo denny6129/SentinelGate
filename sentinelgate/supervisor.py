@@ -103,12 +103,20 @@ def session_outcome(events, lifecycle=None, *, accounting=None):
     return outcome
 
 
+DRIVER_MODES = ("human_driven", "autonomous")
+MAX_OPERATOR_TASKS = 8
+_OPEN_STATES = ("RUNNING", "PAUSED", "AWAITING_APPROVAL")
+
+
 class SupervisorSession:
     def __init__(self, decision_callback=None, persistence_callback=None, evidence_repository=None) -> None:
         from sentinelgate.locking import OrderedLock, SUPERVISOR
         self.lock = OrderedLock(SUPERVISOR)
         self._changed = Condition(self.lock.mutex)
         self.state = "RUNNING"
+        self.driver_mode = "autonomous"
+        self.operator_tasks: list[dict[str, Any]] = []
+        self.active_task: Optional[dict[str, Any]] = None
         self.revision = secrets.token_urlsafe(32)
         self.pending: Dict[str, PendingAction] = {}
         self.history: list[dict[str, Any]] = []
@@ -155,6 +163,95 @@ class SupervisorSession:
                 self.state = "RUNNING"
             return self.snapshot()
 
+    def set_driver_mode(self, mode: str, *, reason: str = "operator_request", force: bool = False) -> bool:
+        """Atomically switch the planner driver; returns False when nothing changed."""
+        if type(mode) is not str or mode not in DRIVER_MODES:
+            raise ValueError("Invalid driver mode")
+        with self.lock:
+            if self.state not in _OPEN_STATES:
+                raise ValueError("Supervisor session is closed")
+            if mode == self.driver_mode and not force:
+                return False
+            previous = self.driver_mode
+            self.driver_mode = mode
+            self._record("DRIVER_MODE_CHANGED", previous_mode=previous,
+                         driver_mode=mode, reason=reason)
+            self._changed.notify_all()
+            return True
+
+    def submit_operator_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock:
+            if self.state not in _OPEN_STATES:
+                raise ValueError("Supervisor session is closed")
+            if len(self.operator_tasks) >= MAX_OPERATOR_TASKS:
+                raise ValueError("Operator task queue is full")
+            self.operator_tasks.append(task)
+            self._record(
+                "OPERATOR_TASK_SUBMITTED", task_id=task["task_id"],
+                driver_mode=self.driver_mode, behavior=task["behavior"],
+                max_task_steps=task["max_task_steps"],
+                prompt_length=task["prompt_length"],
+                prompt_sha256=task["prompt_sha256"],
+                recent_turns=task["context"]["recent_turns"],
+                evidence_ids=list(task["context"]["evidence_ids"]),
+                queue_depth=len(self.operator_tasks),
+            )
+            self._changed.notify_all()
+            return self._task_view(task)
+
+    def start_next_task(self) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            if self.active_task is not None or not self.operator_tasks:
+                return self.active_task
+            task = self.operator_tasks.pop(0)
+            task["steps_used"] = 0
+            task["started_mode"] = self.driver_mode
+            self.active_task = task
+            self._changed.notify_all()
+            return task
+
+    def finish_active_task(self, reason: str) -> None:
+        with self.lock:
+            task, self.active_task = self.active_task, None
+            if task is None:
+                return
+            self._record(
+                "OPERATOR_TASK_FINISHED", task_id=task["task_id"],
+                driver_mode=self.driver_mode,
+                max_task_steps=task["max_task_steps"],
+                steps_used=task.get("steps_used", 0), termination_reason=reason,
+            )
+            self._changed.notify_all()
+
+    def wait_until(self, predicate) -> None:
+        """Block without polling until the predicate holds or the session is stopped."""
+        with self.lock:
+            self._changed.wait_for(
+                lambda: self.state in {"KILLED", "INTERRUPTED"} or bool(predicate())
+            )
+
+    @staticmethod
+    def _task_view(task: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "task_id": task["task_id"],
+            "prompt": task["prompt"][:200],
+            "behavior": task["behavior"],
+            "max_task_steps": task["max_task_steps"],
+            "steps_used": task.get("steps_used", 0),
+            "submitted_at": task["submitted_at"],
+        }
+
+    def _task_state(self) -> str:
+        if self.state not in _OPEN_STATES:
+            return "CLOSED"
+        if self.state == "PAUSED":
+            return "PAUSED"
+        if self.active_task is not None:
+            return "TASK_RUNNING"
+        if self.driver_mode == "autonomous":
+            return "AUTONOMOUS_RUNNING"
+        return "QUEUED_TASK" if self.operator_tasks else "AWAITING_OPERATOR_TASK"
+
     def restore_from_events(self, events: list[dict[str, Any]]) -> Dict[str, Any]:
         """Recover history without restoring consumed approvals or live pending state."""
         if type(events) is not list:
@@ -195,6 +292,11 @@ class SupervisorSession:
             self.pending = {}
             self.history = history
             self.feedback = feedback
+            modes = [row.get("driver_mode") for row in history if row["event"] == "DRIVER_MODE_CHANGED"]
+            if modes and modes[-1] in DRIVER_MODES:
+                self.driver_mode = modes[-1]
+            self.operator_tasks = []
+            self.active_task = None
             outcome = session_outcome(events)
             self.state = outcome["lifecycle"] or "INTERRUPTED"
             self.revision = secrets.token_urlsafe(32)
@@ -265,6 +367,11 @@ class SupervisorSession:
                 "state": self.state,
                 **outcome,
                 "revision": self.revision,
+                "driver_mode": self.driver_mode,
+                "task_state": self._task_state(),
+                "active_task": self._task_view(self.active_task) if self.active_task else None,
+                "operator_tasks": [self._task_view(task) for task in self.operator_tasks],
+                "operator_task_limit": MAX_OPERATOR_TASKS,
                 "decision_in_progress": self._decision_owner is not None,
                 "outcome_uncertain": self.state == "INTERRUPTED" and any(
                     row["event"] in {"APPROVED", "EDIT_APPROVED"}

@@ -257,6 +257,7 @@ _EXTERNAL_ALIASES = {
     "reasoning_note": ("reasoning_note", "rationale", "reasoning"),
     "param_location": ("param_location", "payload_location"),
     "auth_role": ("auth_role",),
+    "suggested_severity": ("suggested_severity",),
     "target_id": ("target_id",),
     "execution_type": ("execution_type", "execution_kind", "adapter"),
     "tool_manifest": ("tool_manifest", "manifest"),
@@ -1459,6 +1460,7 @@ class ActionProposal:
         targets: Optional[List[str]] = None,
         timeout_seconds: Optional[float] = None,
         auth_role: str = "anonymous",
+        suggested_severity: Optional[str] = None,
     ):
         # Older callers use action_id/target_endpoint, while newer ones use proposal_id/target_url. Accept both.
         resolved_id = proposal_id or action_id or "prop-000"
@@ -1565,6 +1567,10 @@ class ActionProposal:
         object.__setattr__(self, "param_location_valid", location_valid)
         object.__setattr__(self, "target_id", (str(target_id).strip() or None) if target_id else None)
         object.__setattr__(self, "auth_role", auth_role)
+        # A model hint only; anything outside the fixed scale is discarded.
+        hint = suggested_severity.strip().upper() if isinstance(suggested_severity, str) else ""
+        object.__setattr__(self, "suggested_severity",
+                           hint if hint in {"INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"} else "")
         object.__setattr__(self, "schema_version", SCHEMA_VERSION)
 
         kind = execution_kind or execution_type or "http"
@@ -1746,6 +1752,8 @@ class ActionProposal:
         }
         if self.auth_role != "anonymous":
             data["auth_role"] = self.auth_role
+        if self.suggested_severity:
+            data["suggested_severity"] = self.suggested_severity
         if self.execution_kind != "http":
             data.update({
                 "execution_type": self.execution_kind,
@@ -1790,6 +1798,7 @@ class ActionProposal:
             vulnerability_class=data.get("vulnerability_class"),
             target_id=data.get("target_id"),
             auth_role=data.get("auth_role", "anonymous"),
+            suggested_severity=data.get("suggested_severity"),
             execution_type=data.get("execution_type") or data.get("execution_kind") or "http",
             execution_kind=data.get("execution_kind"),
             tool_manifest=data.get("tool_manifest"),

@@ -35,7 +35,10 @@ def render_sarif(report):
                         "partialFingerprints": {"sentinelgateFinding/v1": key},
                         "level": LEVELS[severity], "message": {"text": f"Verified finding {key} ({cwe})"},
                         "properties": {"findingId": key, "severity": severity, "cwe": cwe,
-                                       "wstgVersion": "4.2"}})
+                                       "wstgVersion": "4.2",
+                                       **({"owaspTop10": finding["owasp_top10_2025"]}
+                                          if re.fullmatch(r"A(?:0[1-9]|10):2025",
+                                                          str(finding.get("owasp_top10_2025"))) else {})}})
     if len(results) != report["finding_count"]:
         raise ValueError("Unreconciled verified findings")
     return {"version": "2.1.0", "runs": [{"tool": {"driver": {

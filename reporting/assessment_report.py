@@ -16,7 +16,7 @@ import re
 from uuid import uuid4
 
 from contracts.schemas import REPORT_ACTION_TYPES, EvidenceRecord, validate_proposal_report_metadata
-from gate.taxonomy import classify_weakness
+from gate.taxonomy import classify_weakness, owasp_top10_2025
 from reporting.control_catalog import REVISION, control_metadata
 from sentinelgate.governance import HUMAN_REJECTIONS, engagement
 
@@ -128,7 +128,7 @@ ASSESSMENT_REPORT_SECTIONS = (
     "provider_model_metadata", "lifecycle", "termination_reason",
     "progress_accounting", "event_timeline", "human_approval_history",
     "deterministic_decision_history", "evidence_inventory",
-    "wstg_coverage_matrix", "verified_findings", "remediation_notes",
+    "wstg_coverage_matrix", "verified_findings", "candidate_signals", "remediation_notes",
     "inconclusive_evaluations", "unevaluated_controls",
     "applicability_exclusions", "assessment_limitations",
     "evidence_integrity", "report_revision_history", "assessment_completeness",
@@ -290,7 +290,10 @@ def build_verified_findings_report(
             "severity": severity,
             "evidence_ids": list(evidence_ids),
             "remediation": remediation,
-            **{key: item[key] for key in ("reviewer_id", "justification", "severity_reason")
+            **({"owasp_top10_2025": owasp} if (owasp := owasp_top10_2025(str(
+                vuln_class.value if hasattr(vuln_class, "value") else vuln_class))) else {}),
+            **{key: item[key] for key in ("reviewer_id", "justification", "severity_reason",
+                                          "initiator", "task_id")
                if key in item},
         })
 
@@ -460,6 +463,19 @@ def build_verified_findings_report(
         "assessment_completeness": report.get("assessment_completeness") or "INCOMPLETE",
         "execution_authorized": False,
     })
+    severity_counts = Counter(finding["severity"] for finding in exported)
+    family_counts = Counter(
+        finding["wstg_category"].split("-")[1] for finding in exported
+    )
+    report["executive_summary"].update({
+        "severity_counts": {
+            severity: severity_counts[severity]
+            for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+        },
+        "wstg_family_counts": {
+            family: family_counts[family] for family in _WSTG_CONTROL_RANGES
+        },
+    })
     report["wstg_coverage_matrix"] = {
         "version": WSTG_VERSION,
         "controls": coverage_ledger,
@@ -472,6 +488,7 @@ def build_verified_findings_report(
         "aggregation_counts_each_parent_and_its_subcontrols_once": True,
     }
     report["verified_findings"] = exported
+    report["candidate_signals"] = deepcopy(context.get("candidate_signals") or [])
     report["remediation_notes"] = [
         {"finding_id": finding["finding_id"], "note": finding["remediation"]}
         for finding in exported
@@ -751,13 +768,25 @@ def build_session_report(repository, profile, config, provider_metadata, lifecyc
             provider_model_metadata=provider_metadata, lifecycle=outcome["lifecycle"],
         )
         findings = repository.reviewed_findings(context["evaluations"], target)
+        provenance = repository.evidence_provenance(target)
+        findings = [
+            {**row, **next((provenance[item] for item in row.get("evidence_ids", [])
+                            if item in provenance), {})}
+            for row in findings
+        ]
         evaluations = repository.current_evaluations(context["evaluations"])
         details = context["context"]
-        details.update(outcome, budget=budget)
+        details.update(outcome, budget=budget,
+                       candidate_signals=repository.candidate_signals(findings, target))
         report = build_verified_findings_report(
             findings,
             repository.get_evidence_records(target_id=target), target_id=target,
             control_evaluations=evaluations, report_context=details,
+        )
+        report["executive_summary"].update(
+            driver_mode=repository.driver_mode(),
+            candidate_signals=sum(1 for row in report["candidate_signals"]
+                                  if row["status"] == "UNVERIFIED"),
         )
         events = repository.load_session_events()
         report["engagement"] = engagement(events)
@@ -1196,6 +1225,35 @@ def _readable_section(section, value):
             return "<ol>" + "".join(f"<li>{render(v)}</li>" for v in item) + "</ol>"
         return escape(str(item))
 
+    if section == "executive_summary" and isinstance(value, dict):
+        severities = value.get("severity_counts")
+        families = value.get("wstg_family_counts")
+        if isinstance(severities, dict) and isinstance(families, dict):
+            def rows(counts, badge=False):
+                return "".join(
+                    "<tr><th scope='row'>"
+                    + ("<span class='severity-badge'>" if badge else "")
+                    + render(key)
+                    + ("</span>" if badge else "")
+                    + "</th><td>" + render(count) + "</td></tr>"
+                    for key, count in counts.items()
+                )
+            table = (
+                "<table><caption>Verified findings by severity</caption>"
+                "<thead><tr><th>Severity</th><th>Count</th></tr></thead><tbody>"
+                + rows(severities, badge=True) + "</tbody></table>"
+                "<table><caption>Verified findings by WSTG category family</caption>"
+                "<thead><tr><th>WSTG family</th><th>Count</th></tr></thead><tbody>"
+                + rows(families) + "</tbody></table>"
+            )
+            return table + render({
+                key: item for key, item in value.items()
+                if key not in {"severity_counts", "wstg_family_counts"}
+            })
+    if section == "candidate_signals":
+        return ("<p>Unverified, model-suggested signals. They are not findings and are "
+                "excluded from verified counts and SARIF until an operator promotes them.</p>"
+                + render(value))
     if section == "wstg_coverage_matrix" and isinstance(value, dict):
         rows = []
         for row in value.get("controls", []):
@@ -1253,6 +1311,7 @@ def render_assessment_html(report, *, package=None):
                 "counts": report.get("coverage_counts", {}),
             }),
             "verified_findings": report.get("verified_findings", report.get("findings", [])),
+            "candidate_signals": report.get("candidate_signals", []),
             "remediation_notes": report.get("remediation_notes", []),
             "inconclusive_evaluations": report.get("inconclusive_evaluations", []),
             "unevaluated_controls": report.get("unevaluated_controls", []),
@@ -1282,7 +1341,8 @@ def render_assessment_html(report, *, package=None):
             "section{margin:1.5rem 0;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:32% 1fr}"
             "dt,dd,li,th,td{margin:0;padding:.4rem;border-bottom:1px solid #c8dce2;vertical-align:top}"
             "dt,th{background:#edf4f6;font-weight:600}dd{min-width:0}table{width:100%;border-collapse:collapse;"
-            "table-layout:fixed;text-align:left}summary{cursor:pointer;color:#075b62}pre{white-space:pre-wrap;"
+            "table-layout:fixed;text-align:left}.severity-badge{display:inline-block;border:1px solid currentColor;"
+            "border-radius:.3rem;padding:.1rem .35rem}summary{cursor:pointer;color:#075b62}pre{white-space:pre-wrap;"
             "overflow-wrap:anywhere;background:#f3f6f7;padding:1rem;border-radius:.4rem}"
             "@media(max-width:40rem){body{padding:.75rem}pre{font-size:.82rem;padding:.65rem}}"
             "@media print{body{max-width:none;padding:0;color:#000}details:not([open])>summary{display:none}tr,li{break-inside:avoid}pre{"

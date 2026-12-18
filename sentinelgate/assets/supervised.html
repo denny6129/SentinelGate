@@ -132,6 +132,22 @@
     #session-activity-feed,#history{max-height:280px;overflow-y:auto;overscroll-behavior:contain}
     .timeline li strong{display:block}.summary{display:flex;gap:.8rem;flex-wrap:wrap}.metric{background:var(--surface-raised);border-radius:.6rem;padding:.65rem .9rem}
     .small{font-size:.9rem}[hidden]{display:none!important}
+.driver-mode{display:flex;gap:.6rem;flex-wrap:wrap;margin:0 0 .75rem;padding:.55rem .8rem;border:1px solid var(--line);border-radius:.8rem}
+.driver-mode legend{padding:0 .35rem;font-weight:750}
+.driver-mode .mode-card{flex:1 1 14rem}
+.steer-panel{border:1px solid var(--line);border-left:3px solid var(--ai);margin:1rem 0}
+.steer-panel textarea{width:100%;box-sizing:border-box}
+.steer-panel input[type=number]{width:5rem}
+.steer-pinned{position:sticky;bottom:.6rem;z-index:5;display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-top:.9rem;padding:.6rem .8rem;border:1px solid var(--line);border-radius:.8rem;background:var(--surface-raised)}
+.steer-pinned strong{margin-right:auto}
+.initiator-badge{display:inline-flex;align-items:center;min-height:1.4rem;padding:.15rem .55rem;border:1px solid var(--line);border-radius:99px;background:var(--surface-raised);color:var(--muted);font-size:.78rem;font-weight:750}
+.initiator-badge[data-initiator=human]{border-color:var(--ai);color:var(--ai)}
+.candidate-list{list-style:none;padding:0;margin:.5rem 0}
+.candidate-list li{border:1px dashed var(--warn);border-radius:.7rem;padding:.6rem .8rem;margin:.5rem 0;background:var(--surface)}
+.candidate-list .actions{margin-top:.4rem}
+.suggestion-readonly{border:1px dashed var(--line);border-radius:.6rem;padding:.5rem .75rem;background:var(--surface-raised)}
+.suggestion-readonly dt{font-weight:750}.suggestion-readonly dd{margin:0 0 .35rem}
+.request-fields{border-left:3px solid var(--ai)}
     body:has(#workspace[hidden]) .progress-nav{display:none}
     .login-view{max-width:33rem;margin:clamp(1rem,9vh,6rem) auto 2rem;padding:clamp(1.1rem,5vw,2.25rem);box-shadow:0 18px 56px var(--shadow)}
     .login-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:1.25rem}
@@ -482,6 +498,15 @@
           <textarea id="tool-manifests-json" spellcheck="false" autocomplete="off" data-i18n-placeholder="toolManifestsJsonPlaceholder" placeholder='[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]'></textarea>
         </details>
         <div class="actions">
+          <fieldset id="driver-mode" class="driver-mode">
+            <legend data-i18n="driverMode">Driver Mode</legend>
+            <label class="mode-card"><input type="radio" name="driver-mode" value="human_driven" checked>
+              <strong data-i18n="driverHuman">Human-Driven</strong><span class="muted" data-i18n="driverHumanDescription">The AI waits for your prompt and runs 1 to 5 steps per prompt.</span>
+            </label>
+            <label class="mode-card"><input type="radio" name="driver-mode" value="autonomous">
+              <strong data-i18n="driverAutonomous">Autonomous</strong><span class="muted" data-i18n="driverAutonomousDescription">The AI plans the next step itself; you can steer or take over at any time.</span>
+            </label>
+          </fieldset>
           <span class="action-help"><button id="start" type="submit" data-i18n="startTarget">Start Target</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="startHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="startHelp"></span></span>
           </span>
@@ -536,6 +561,51 @@
           <button id="continue-assessment" type="button" hidden data-i18n="continueAssessment">Continue (+8 Steps)</button>
         </div>
       </section>
+      <section id="steer-panel" class="card steer-panel" aria-labelledby="steer-heading">
+        <div class="heading-row"><h3 id="steer-heading" data-i18n="steerTitle">Prompt / Steer AI</h3>
+          <span id="steer-state" class="pill" role="status" aria-live="polite" aria-atomic="true"></span>
+        </div>
+        <p class="small muted" data-i18n="steerNote">Your prompt is an instruction, not authority: scope, methods and the five filters still apply, and every action needs your approval.</p>
+        <label for="steer-prompt" data-i18n="steerPromptLabel">Instruction for the AI</label>
+        <textarea id="steer-prompt" maxlength="1000" rows="3" autocomplete="off" data-i18n-placeholder="steerPlaceholder" placeholder="Describe what the AI should look at next."></textarea>
+        <div class="chips" role="group" aria-labelledby="steer-templates-label">
+          <span id="steer-templates-label" class="small muted" data-i18n="templatesLabel">Templates (click to insert)</span>
+          <button type="button" class="chip" data-template="tplRobotsText" data-i18n="tplRobots">Check robots.txt</button>
+          <button type="button" class="chip" data-template="tplRoutesText" data-i18n="tplRoutes">Look for routes</button>
+          <button type="button" class="chip" data-template="tplSummaryText" data-i18n="tplSummary">Summarize and stop</button>
+        </div>
+        <label for="steer-steps"><span data-i18n="stepsPerPrompt">Steps per prompt</span> (1-5)</label>
+        <input id="steer-steps" type="number" min="1" max="5" value="1" inputmode="numeric">
+        <details class="compact-details">
+          <summary data-i18n="attachContext">Attach context</summary>
+          <p class="small muted" data-i18n="attachNote">Attachments are bounded by the local context budget and delimited as untrusted observations.</p>
+          <label for="steer-recent" data-i18n="recentTurns">Recent turns (0-5)</label>
+          <input id="steer-recent" type="number" min="0" max="5" value="0" inputmode="numeric">
+          <label for="steer-evidence" data-i18n="evidenceIdsLabel">Evidence IDs</label>
+          <input id="steer-evidence" type="text" autocomplete="off" placeholder="ev-001, ev-002">
+          <label><input id="steer-paths" type="checkbox"> <span data-i18n="pathObservations">Include observations that match paths in my prompt</span></label>
+        </details>
+        <div class="actions">
+          <button id="steer-run" type="button" data-i18n="runTask">Run Task</button>
+          <button id="steer-queue" type="button" data-i18n="queueNext">Queue Next &amp; Resume</button>
+          <button id="steer-takeover" class="secondary" type="button" data-i18n="takeOver">Take Over</button>
+          <button id="steer-resume-auto" class="secondary" type="button" data-i18n="resumeAutonomous">Resume Autonomous</button>
+        </div>
+        <h4 data-i18n="queuedTasks">Task queue</h4>
+        <ol id="steer-queue-entries" class="timeline"></ol>
+        <h4 data-i18n="recentTurnsHeading">Latest turns</h4>
+        <ol id="steer-turns" class="timeline"></ol>
+        <div id="steer-pinned" class="steer-pinned" role="group" aria-labelledby="steer-pinned-label">
+          <strong id="steer-pinned-label" data-i18n="pauseStop">Pause / Stop</strong>
+          <button id="steer-pause" type="button"></button>
+          <button id="steer-stop" class="danger" type="button" data-i18n="stop">Stop session</button>
+        </div>
+      </section>
+      <section id="candidate-section" class="card" aria-labelledby="candidate-heading" hidden>
+        <h3 id="candidate-heading" data-i18n="candidateTitle">Candidate signals</h3>
+        <p class="small muted"><span class="badge" data-i18n="candidateUnverified">Unverified / Suggested</span> <span data-i18n="candidateNote">Model suggestions only. They never count as findings until you review and promote them after the session ends.</span></p>
+        <ol id="candidate-list" class="candidate-list"></ol>
+      </section>
       <article id="pending-card" class="card pending" hidden>
         <div class="heading-row"><h3 id="proposal-heading" tabindex="-1" data-i18n="proposalHeading">What the AI wants to do</h3>
           <span class="help-wrap"><button class="help-button" type="button" data-help="proposalHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="proposalHelp"></span></span>
@@ -546,9 +616,11 @@
         <p><span data-i18n="authRoleLabel">Authentication role:</span> <strong id="pending-auth-role">anonymous</strong></p>
         <p><span data-i18n="executionKindLabel">Execution kind:</span> <span class="badge low" id="execution-kind-badge">HTTP</span></p>
         <h3 data-i18n="whyHeading">Why it wants to do this</h3>
+        <p class="small muted" data-i18n="rationaleNote">AI rationale: unverified and never authoritative. Review the exact request below.</p>
         <p id="why"></p>
         <p><span class="badge low" id="risk"></span></p>
-        <pre id="parameters" class="proposal-summary"></pre>
+        <h3 data-i18n="requestFieldsHeading">Exact request that will be sent</h3>
+        <pre id="parameters" class="proposal-summary request-fields"></pre>
         <details class="technical">
           <summary data-i18n="technicalDetails">View technical details</summary>
           <p data-i18n="technicalNote">Review the complete proposal, including its method, URL/path, headers and payload. Edited values are revalidated before dispatch.</p>
@@ -760,6 +832,10 @@
       <span class="help-wrap"><button class="help-button" type="button" data-help="verifyHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="verifyHelp"></span></span>
     </div>
     <input id="verify-evidence-id" type="hidden">
+    <section id="verify-suggestion-wrap" hidden aria-labelledby="verify-suggestion-heading">
+      <h3 id="verify-suggestion-heading" data-i18n="candidateSuggestion">Model suggestion (read-only, unverified)</h3>
+      <dl id="verify-suggestion" class="suggestion-readonly"></dl>
+    </section>
     <label for="verify-class" data-i18n="vulnClassLabel">Vulnerability class</label>
     <select id="verify-class" required><option value="" selected disabled data-i18n="selectVulnClass">Select a class</option></select>
     <label for="verify-severity" data-i18n="severityLabel">Severity</label>
@@ -836,6 +912,9 @@ const I18N={
     gateActive:'Gate Active · strict scope checks',brainNotChecked:'AI Brain Status · not checked',brainChecking:'AI Brain Status · checking…',
     brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
     testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
+    providerConnectivityOnly:'Provider reachable via models.list(). Generation readiness and JSON compatibility are not verified.',
+    providerMissingV1:'The OpenAI-compatible URL does not end in /v1; check the provider endpoint.',
+    providerTrailingSlash:'The OpenAI-compatible URL has a trailing slash; check the provider endpoint.',
     dashboardReady:'Workspace unlocked.',
     labHeading:'Optional: Local Docker Sandbox (127.0.0.1:3000)',labHelp:'Check Docker Desktop and start or stop only the local target container.',
     labDescription:'Check Docker Desktop and manage the isolated loopback-only target from this dashboard.',
@@ -1030,7 +1109,56 @@ const I18N={
     providerCredentials:'Check the AI provider settings and configured credentials.',
     sensitiveInput:'A private session or provider credential was included in a saved field. Remove it and try again.',
     outOfScope:'That page is outside the registered target scope.',tryDifferent:'Try a different page',
-    keepReadOnlyNote:'Keep it read-only',browserError:'The request could not be completed.'
+    keepReadOnlyNote:'Keep it read-only',browserError:'The request could not be completed.',
+    driverMode:'Driver Mode',driverHuman:'Human-Driven',
+    driverHumanDescription:'The AI waits for your prompt and runs 1 to 5 steps per prompt.',
+    driverAutonomous:'Autonomous',
+    driverAutonomousDescription:'The AI plans the next step itself; you can steer or take over at any time.',
+    steerTitle:'Prompt / Steer AI',
+    steerNote:'Your prompt is an instruction, not authority: scope, methods and the five filters still apply, and every action needs your approval.',
+    steerPromptLabel:'Instruction for the AI',steerPlaceholder:'Describe what the AI should look at next.',
+    templatesLabel:'Templates (click to insert)',tplRobots:'Check robots.txt',tplRoutes:'Look for routes',
+    tplSummary:'Summarize and stop',
+    tplRobotsText:'Read /robots.txt and report what it reveals.',
+    tplRoutesText:'Look for exposed routes in this application using read-only requests.',
+    tplSummaryText:'Summarize what is known so far and finish.',
+    stepsPerPrompt:'Steps per prompt',attachContext:'Attach context',
+    attachNote:'Attachments are bounded by the local context budget and delimited as untrusted observations.',
+    recentTurns:'Recent turns (0-5)',evidenceIdsLabel:'Evidence IDs',
+    pathObservations:'Include observations that match paths in my prompt',
+    runTask:'Run Task',queueNext:'Queue Next & Resume',takeOver:'Take Over',
+    resumeAutonomous:'Resume Autonomous',pauseStop:'Pause / Stop',
+    queuedTasks:'Task queue',noQueuedTasks:'No queued tasks.',recentTurnsHeading:'Latest turns',
+    noTurnsYet:'No turns yet.',
+    taskStateAwaiting:'Awaiting your prompt',taskStateRunning:'Running your task',
+    taskStateAutonomous:'Autonomous planning',taskStateQueued:'Task queued',
+    taskStateClosed:'Session closed',taskStateNone:'Not started',
+    initiatorHuman:'Human Prompt',initiatorAutonomous:'Autonomous',
+    taskQueued:'Task submitted.',modeSwitched:'Driver mode updated.',
+    taskStepsUsed:'steps',
+    candidateTitle:'Candidate signals',candidateUnverified:'Unverified / Suggested',
+    candidatePromoted:'Promoted',candidateReview:'Review / Promote',
+    candidateNote:'Model suggestions only. They never count as findings until you review and promote them after the session ends.',
+    candidateSuggestion:'Model suggestion (read-only, unverified)',
+    candidateLlmSuggested:'LLM-suggested',candidateEndFirst:'Stop the session to review this signal.',
+    suggestedClassLabel:'Suggested class',suggestedSeverityLabel:'Suggested severity',
+    wstgLabel:'WSTG category',owaspLabel:'OWASP Top 10:2025',evidenceLabel:'Evidence',
+    rationaleLabel:'Rationale',stageNameLabel:'Stage',
+    rationaleNote:'AI rationale: unverified and never authoritative. Review the exact request below.',
+    requestFieldsHeading:'Exact request that will be sent',
+    taskError_INVALID_TASK_PROMPT:'Enter a prompt of 1 to 1000 characters.',
+    taskError_INVALID_TASK_STEPS:'Steps per prompt must be a whole number from 1 to 5.',
+    taskError_INVALID_TASK_BEHAVIOR:'This action does not match the current driver mode.',
+    taskError_INVALID_TASK_CONTEXT:'Check the attached context: recent turns 0-5 and valid evidence IDs.',
+    taskError_UNKNOWN_EVIDENCE:'One of the evidence IDs does not belong to this session.',
+    taskError_OUT_OF_SCOPE:'OUT_OF_SCOPE: the prompt mentions an address outside the authorized origin. Scope is never widened by a prompt.',
+    taskError_SESSION_STEP_LIMIT:'The session step budget is used up.',
+    taskError_TASK_QUEUE_FULL:'The task queue is full. Wait for a task to finish.',
+    taskError_SESSION_CLOSED:'The session is no longer running.',
+    taskError_INVALID_OPERATOR_TASK:'The task request is not valid.',
+    taskError_INVALID_DRIVER_MODE:'Choose Human-Driven or Autonomous.',
+    taskError_SUPERVISOR_NOT_RUNNING:'The session is not running.',
+    taskError_SUPERVISOR_NOT_STARTED:'Start a session first.'
   },
   it:{
     assessmentSteps:'Passaggi di valutazione',browseExecutable:'Cerca eseguibile llama-server',browseModel:'Cerca modello GGUF',
@@ -1076,6 +1204,9 @@ const I18N={
     brainChecking:'Stato AI · verifica in corso…',brainConnected:'Stato AI · connesso',
     brainDisconnected:'Stato AI · non connesso',testConnection:'Verifica connessione AI',
     testHelp:'Invia una breve verifica al provider AI selezionato. Non avvia una revisione né contatta la pagina obiettivo.',
+    providerConnectivityOnly:'Provider raggiungibile tramite models.list(). Generazione e compatibilità JSON non sono verificate.',
+    providerMissingV1:'L’URL compatibile OpenAI non termina con /v1; verifica l’indirizzo del provider.',
+    providerTrailingSlash:'L’URL compatibile OpenAI termina con una barra; verifica l’indirizzo del provider.',
     dashboardReady:'Workspace sbloccato.',
     labHeading:'Opzionale: sandbox Docker locale (127.0.0.1:3000)',labHelp:'Verifica Docker Desktop e avvia o arresta solo il container del target locale.',
     labDescription:'Verifica Docker Desktop e gestisci il target locale da questa dashboard.',
@@ -1277,7 +1408,56 @@ const I18N={
     providerCredentials:'Controlla le impostazioni del provider AI e le credenziali configurate.',
     sensitiveInput:'Un token privato o una credenziale del provider è stato inserito in un campo salvato. Rimuovilo e riprova.',
     outOfScope:'La pagina non rientra nell’ambito registrato.',tryDifferent:'Prova un’altra pagina',
-    keepReadOnlyNote:'Mantieni la sola lettura',browserError:'Impossibile completare la richiesta.'
+    keepReadOnlyNote:'Mantieni la sola lettura',browserError:'Impossibile completare la richiesta.',
+    driverMode:'Modalità di guida',driverHuman:'Guidata dall’operatore',
+    driverHumanDescription:'L’AI attende la tua richiesta ed esegue da 1 a 5 passaggi per richiesta.',
+    driverAutonomous:'Autonoma',
+    driverAutonomousDescription:'L’AI pianifica da sola il passaggio successivo; puoi guidarla o subentrare in qualsiasi momento.',
+    steerTitle:'Dai istruzioni / Guida l’AI',
+    steerNote:'La tua richiesta è un’istruzione, non un’autorizzazione: ambito, metodi e i cinque filtri restano validi e ogni azione richiede la tua approvazione.',
+    steerPromptLabel:'Istruzione per l’AI',steerPlaceholder:'Descrivi cosa deve esaminare l’AI adesso.',
+    templatesLabel:'Modelli (clic per inserire)',tplRobots:'Controlla robots.txt',tplRoutes:'Cerca percorsi',
+    tplSummary:'Riassumi e termina',
+    tplRobotsText:'Leggi /robots.txt e riferisci cosa rivela.',
+    tplRoutesText:'Cerca percorsi esposti in questa applicazione usando solo richieste di lettura.',
+    tplSummaryText:'Riassumi quanto noto finora e termina.',
+    stepsPerPrompt:'Passaggi per richiesta',attachContext:'Allega contesto',
+    attachNote:'Gli allegati rispettano il budget di contesto locale e sono delimitati come osservazioni non attendibili.',
+    recentTurns:'Turni recenti (0-5)',evidenceIdsLabel:'ID delle evidenze',
+    pathObservations:'Includi le osservazioni che corrispondono ai percorsi nella mia richiesta',
+    runTask:'Esegui attività',queueNext:'Accoda e riprendi',takeOver:'Subentra',
+    resumeAutonomous:'Riprendi in autonomia',pauseStop:'Pausa / Stop',
+    queuedTasks:'Coda delle attività',noQueuedTasks:'Nessuna attività in coda.',recentTurnsHeading:'Ultimi turni',
+    noTurnsYet:'Nessun turno finora.',
+    taskStateAwaiting:'In attesa della tua richiesta',taskStateRunning:'Attività in esecuzione',
+    taskStateAutonomous:'Pianificazione autonoma',taskStateQueued:'Attività in coda',
+    taskStateClosed:'Sessione chiusa',taskStateNone:'Non avviata',
+    initiatorHuman:'Richiesta umana',initiatorAutonomous:'Autonoma',
+    taskQueued:'Attività inviata.',modeSwitched:'Modalità di guida aggiornata.',
+    taskStepsUsed:'passaggi',
+    candidateTitle:'Segnali candidati',candidateUnverified:'Non verificato / Suggerito',
+    candidatePromoted:'Promosso',candidateReview:'Rivedi / Promuovi',
+    candidateNote:'Solo suggerimenti del modello. Non contano come risultati finché non li rivedi e promuovi dopo la fine della sessione.',
+    candidateSuggestion:'Suggerimento del modello (sola lettura, non verificato)',
+    candidateLlmSuggested:'suggerito dal modello',candidateEndFirst:'Interrompi la sessione per rivedere questo segnale.',
+    suggestedClassLabel:'Classe suggerita',suggestedSeverityLabel:'Gravità suggerita',
+    wstgLabel:'Categoria WSTG',owaspLabel:'OWASP Top 10:2025',evidenceLabel:'Evidenze',
+    rationaleLabel:'Motivazione',stageNameLabel:'Fase',
+    rationaleNote:'Motivazione dell’AI: non verificata e mai autorevole. Controlla la richiesta esatta qui sotto.',
+    requestFieldsHeading:'Richiesta esatta che verrà inviata',
+    taskError_INVALID_TASK_PROMPT:'Inserisci una richiesta da 1 a 1000 caratteri.',
+    taskError_INVALID_TASK_STEPS:'I passaggi per richiesta devono essere un numero intero da 1 a 5.',
+    taskError_INVALID_TASK_BEHAVIOR:'Questa azione non corrisponde alla modalità di guida attuale.',
+    taskError_INVALID_TASK_CONTEXT:'Controlla il contesto allegato: turni recenti 0-5 e ID evidenza validi.',
+    taskError_UNKNOWN_EVIDENCE:'Uno degli ID evidenza non appartiene a questa sessione.',
+    taskError_OUT_OF_SCOPE:'OUT_OF_SCOPE: la richiesta cita un indirizzo fuori dall’origine autorizzata. L’ambito non viene mai ampliato da una richiesta.',
+    taskError_SESSION_STEP_LIMIT:'Il budget di passaggi della sessione è esaurito.',
+    taskError_TASK_QUEUE_FULL:'La coda delle attività è piena. Attendi il termine di un’attività.',
+    taskError_SESSION_CLOSED:'La sessione non è più in esecuzione.',
+    taskError_INVALID_OPERATOR_TASK:'La richiesta dell’attività non è valida.',
+    taskError_INVALID_DRIVER_MODE:'Scegli Guidata dall’operatore o Autonoma.',
+    taskError_SUPERVISOR_NOT_RUNNING:'La sessione non è in esecuzione.',
+    taskError_SUPERVISOR_NOT_STARTED:'Avvia prima una sessione.'
   }
 };
 let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
@@ -1642,7 +1822,15 @@ async function checkTarget(){
     setStatus(friendlyError(error),'error');
   }finally{setBusy(false);if(queueState)renderQueue();}
 }
+const TASK_ERROR_CODES=[
+  'INVALID_TASK_PROMPT','INVALID_TASK_STEPS','INVALID_TASK_BEHAVIOR','INVALID_TASK_CONTEXT',
+  'UNKNOWN_EVIDENCE','OUT_OF_SCOPE','SESSION_STEP_LIMIT','TASK_QUEUE_FULL','SESSION_CLOSED',
+  'INVALID_OPERATOR_TASK','INVALID_DRIVER_MODE','SUPERVISOR_NOT_RUNNING','SUPERVISOR_NOT_STARTED'
+];
 function friendlyError(error){
+  if(error.message==='SUPERVISOR_START_FAILED'&&error.failureReason){
+    return t('supervisorStartFailed')+' (SUPERVISOR_START_FAILED): '+error.failureReason;
+  }
   const messages={
     WORKSPACE_ACCESS_DENIED:'gateDenied',TARGET_AUTHORIZATION_REQUIRED:'authorizationRequired',
     TARGET_REACHABILITY_REQUIRED:'prerequisitesTarget',
@@ -1658,6 +1846,7 @@ function friendlyError(error){
     SUPERVISOR_START_FAILED:'supervisorStartFailed',
     INVALID_DOCKER_ACTION:'dockerCheckFailed'
   };
+  if(TASK_ERROR_CODES.includes(error.message))return t('taskError_'+error.message);
   return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
 }
 async function api(path,body,method=body?'POST':'GET',signal=null){
@@ -1667,7 +1856,12 @@ async function api(path,body,method=body?'POST':'GET',signal=null){
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
-  if(!response.ok)throw Error(data.detail?.message||data.detail?.code||data.docker?.error||data.llm_server?.error||'Request failed ('+response.status+').');
+  if(!response.ok){
+    const error=Error(data.detail?.message||data.detail?.code||data.docker?.error||data.llm_server?.error||'Request failed ('+response.status+').');
+    if(data.detail?.code==='SUPERVISOR_START_FAILED'&&typeof data.detail.failure_reason==='string')
+      error.failureReason=data.detail.failure_reason;
+    throw error;
+  }
   return data;
 }
 function setBusy(value){
@@ -2250,6 +2444,7 @@ function renderQueue(){
     else if(event.phase==='proposal_queued')activity.classList.add('outcome-awaiting');
     else if(event.phase==='assessment_completed')activity.classList.add('outcome-executed');
     activity.textContent=(event.category==='ai_decision'?'Model summary (unverified) · ':'')+operatorText(event.message);
+    if(event.initiator)activity.append(' ',initiatorBadge(event.initiator));
     sessionActivity.append(activity);
   }
   if(!sessionActivity.children.length){
@@ -2265,6 +2460,8 @@ function renderQueue(){
   if(item){
     const proposal=item.proposal||{};
     renderActionLabels($('pending-action-labels'),proposal.action_type,runState?.current_stage);
+    const initiator=initiatorForProposal(proposal.proposal_id||item.action_id);
+    if(initiator)$('pending-action-labels').append(initiatorBadge(initiator));
     $('what').textContent=[
       proposal.action_type||'Action',
       proposal.http_method||proposal.execution_type||'',
@@ -2278,15 +2475,20 @@ function renderQueue(){
     $('execution-kind-badge').textContent=executionKind.toUpperCase();
     $('technical-execution-kind').textContent=executionKind;
     $('risk').textContent=t('riskPrefix')+(operatorText(item.gate_reason)||'Pending operator decision');
+    const sentInHeader=proposal.param_location==='header';
     $('parameters').textContent=JSON.stringify({
       action_id:item.action_id,
       action_type:proposal.action_type||null,
       http_method:proposal.http_method||null,
       target_url:proposal.target_url||null,
+      headers:sentInHeader&&proposal.parameter?{[proposal.parameter]:proposal.payload??''}:{},
+      body:['json_body','form'].includes(proposal.param_location)?(proposal.raw_payload&&Object.keys(proposal.raw_payload).length?proposal.raw_payload:proposal.payload??null):null,
       parameter:proposal.parameter??null,
       payload:proposal.payload??null,
       param_location:proposal.param_location||null,
-      reasoning_note:operatorText(proposal.reasoning_note)||null
+      auth_role:proposal.auth_role||'anonymous',
+      execution_kind:executionKind,
+      tool_arguments:executionKind==='tool'?(proposal.tool_arguments||{}):null
     },null,2);
     if(item.proposal_revision&&$('proposal-editor').dataset.revision!==item.proposal_revision){
       pendingEditorActionId=null;
@@ -2353,6 +2555,8 @@ function renderQueue(){
   $('resume').disabled=busy||queueState.state!=='PAUSED';
   $('approve').disabled=$('edit-approve').disabled=busy||!item||queueState.state==='PAUSED';
   $('stop').disabled=busy||!runState?.started||terminal||queueState.state==='STOPPED';
+  renderSteering(terminal);
+  renderCandidates(terminal);
   const history=$('history');
   const historyWasAtBottom=
     history.scrollHeight-history.clientHeight-history.scrollTop<24;
@@ -2597,7 +2801,10 @@ async function testProvider(){
     brainTone=result.ok?'success':'error';
     $('brain-status').textContent=t(brainStatusKey);
     $('brain-status').dataset.tone=brainTone;
-    setStatus(result.message||t(result.ok?'providerOk':'providerNotOk'),result.ok?'success':'error');
+    const warningKeys={MISSING_V1:'providerMissingV1',TRAILING_SLASH:'providerTrailingSlash'};
+    const warnings=(result.warnings||[]).filter(code=>Object.prototype.hasOwnProperty.call(warningKeys,code)).map(code=>t(warningKeys[code]));
+    const message=result.ok?t('providerConnectivityOnly'):(result.message||t('providerNotOk'));
+    setStatus([message,...warnings].join(' '),result.ok?(warnings.length?'warning':'success'):'error');
   }catch(error){
     providerVerificationId='';
     brainStatusKey='brainDisconnected';
@@ -2827,7 +3034,8 @@ $('start-form').addEventListener('submit',async event=>{
         provider_verification:providerVerificationId,
         ...providerPrerequisiteContext()
       },
-      operator_focus:$('operator-focus-setup').value
+      operator_focus:$('operator-focus-setup').value,
+      driver_mode:document.querySelector('input[name="driver-mode"]:checked').value
     };
     const rolesText=$('roles-json').value.trim();
     if(rolesText){
@@ -2918,6 +3126,192 @@ $('reject').onclick=()=>command('decline');
 $('pause').onclick=()=>command('pause');
 $('resume').onclick=()=>command('resume');
 $('stop').onclick=()=>command('close');
+function initiatorBadge(initiator){
+  const badge=document.createElement('span');
+  const human=initiator==='human_prompt';
+  badge.className='initiator-badge';
+  badge.dataset.initiator=human?'human':'autonomous';
+  badge.textContent=t(human?'initiatorHuman':'initiatorAutonomous');
+  return badge;
+}
+function initiatorForProposal(proposalId){
+  for(const event of queueState?.history||[]){
+    if(event.event==='MODEL_OUTPUT_VALID'&&event.proposal_id===proposalId&&event.initiator)
+      return event.initiator;
+  }
+  return '';
+}
+function renderSteering(terminal){
+  const mode=queueState.driver_mode==='human_driven'?'human_driven':'autonomous';
+  const open=!terminal&&['RUNNING','PAUSED','AWAITING_APPROVAL'].includes(queueState.state);
+  const paused=queueState.state==='PAUSED';
+  const stateKey={
+    AWAITING_OPERATOR_TASK:'taskStateAwaiting',TASK_RUNNING:'taskStateRunning',
+    AUTONOMOUS_RUNNING:'taskStateAutonomous',QUEUED_TASK:'taskStateQueued',
+    PAUSED:'statePaused',CLOSED:'taskStateClosed'
+  }[queueState.task_state]||'taskStateNone';
+  const badge=$('steer-state');
+  const label=t(mode==='human_driven'?'driverHuman':'driverAutonomous')+' · '+t(open?stateKey:'taskStateClosed');
+  if(badge.textContent!==label)badge.textContent=label;
+  badge.dataset.tone=!open?'error':queueState.task_state==='AWAITING_OPERATOR_TASK'?'warning':'success';
+  const hasPrompt=$('steer-prompt').value.trim().length>0;
+  $('steer-run').hidden=mode!=='human_driven';
+  $('steer-resume-auto').hidden=mode!=='human_driven';
+  $('steer-queue').hidden=mode!=='autonomous';
+  $('steer-takeover').hidden=mode!=='autonomous';
+  $('steer-run').disabled=busy||!open||!hasPrompt;
+  $('steer-queue').disabled=busy||!open||!hasPrompt;
+  $('steer-takeover').disabled=busy||!open;
+  $('steer-resume-auto').disabled=busy||!open;
+  $('steer-pause').textContent=t(paused?'resume':'pause');
+  $('steer-pause').disabled=busy||!open;
+  $('steer-stop').disabled=busy||!open;
+  const queue=[queueState.active_task,...(queueState.operator_tasks||[])].filter(Boolean);
+  $('steer-queue-entries').replaceChildren(...(queue.length?queue.map(task=>{
+    const item=document.createElement('li');
+    item.textContent=task.task_id+' · '+task.steps_used+'/'+task.max_task_steps+' '+t('taskStepsUsed')+' · '+operatorText(task.prompt);
+    return item;
+  }):[Object.assign(document.createElement('li'),{textContent:t('noQueuedTasks')})]));
+  const turns=(queueState.activity||[]).slice(-5);
+  $('steer-turns').replaceChildren(...(turns.length?turns.map(turn=>{
+    const item=document.createElement('li');
+    item.append('#'+turn.turn+' · '+[turn.action_type,turn.result].filter(Boolean).join(' · ')+' ');
+    if(turn.initiator)item.append(initiatorBadge(turn.initiator));
+    return item;
+  }):[Object.assign(document.createElement('li'),{textContent:t('noTurnsYet')})]));
+}
+function insertTemplate(key){
+  const field=$('steer-prompt');
+  const text=t(key);
+  const start=field.selectionStart??field.value.length;
+  const end=field.selectionEnd??start;
+  const spacer=field.value&&start>0&&!/\s$/.test(field.value.slice(0,start))?' ':'';
+  const insertion=spacer+text;
+  if(field.value.length-(end-start)+insertion.length>field.maxLength)return;
+  field.value=field.value.slice(0,start)+insertion+field.value.slice(end);
+  field.focus();
+  field.setSelectionRange(start+insertion.length,start+insertion.length);
+  if(queueState)renderQueue();
+}
+async function submitOperatorTask(){
+  if(busy||!queueState)return;
+  const autonomous=queueState.driver_mode!=='human_driven';
+  const prompt=$('steer-prompt').value.trim();
+  if(!prompt){setStatus(t('taskError_INVALID_TASK_PROMPT'),'error');$('steer-prompt').focus();return;}
+  const steps=Number($('steer-steps').value);
+  const recent=Number($('steer-recent').value||0);
+  if(!Number.isInteger(steps)||steps<1||steps>5){setStatus(t('taskError_INVALID_TASK_STEPS'),'error');return;}
+  if(!Number.isInteger(recent)||recent<0||recent>5){setStatus(t('taskError_INVALID_TASK_CONTEXT'),'error');return;}
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/task',{
+      prompt,max_task_steps:steps,behavior:autonomous?'queue_next':'run_now',
+      recent_turns:recent,
+      evidence_ids:$('steer-evidence').value.split(',').map(value=>value.trim()).filter(Boolean),
+      include_path_observations:$('steer-paths').checked
+    });
+    $('steer-prompt').value='';
+    await refresh();
+    if(autonomous&&queueState?.state==='PAUSED')
+      await api('/api/v1/supervisor/resume',{revision:queueState.revision});
+    await refresh();
+    setStatus(t('taskQueued'),'success');
+  }catch(error){setStatus(friendlyError(error),'error')}
+  finally{setBusy(false);if(queueState)renderQueue();}
+}
+async function switchDriverMode(mode){
+  if(busy)return;
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/mode',{driver_mode:mode});
+    await refresh();
+    if(mode==='autonomous'&&queueState?.state==='PAUSED')
+      await api('/api/v1/supervisor/resume',{revision:queueState.revision});
+    await refresh();
+    setStatus(t('modeSwitched'),'success');
+  }catch(error){setStatus(friendlyError(error),'error')}
+  finally{setBusy(false);if(queueState)renderQueue();}
+}
+function describeSuggestion(row){
+  const list=$('verify-suggestion');
+  const entries=[
+    ['suggestedClassLabel',row.suggested_vuln_class],
+    ['suggestedSeverityLabel',row.suggested_severity?row.suggested_severity+' ('+t('candidateLlmSuggested')+')':null],
+    ['wstgLabel',row.wstg_category],['owaspLabel',row.owasp_top10_2025],
+    ['stageNameLabel',row.stage],['evidenceLabel',(row.evidence_ids||[]).join(', ')],
+    ['rationaleLabel',operatorText(row.rationale)]
+  ].filter(([,value])=>value);
+  list.replaceChildren(...entries.flatMap(([key,value])=>{
+    const term=document.createElement('dt');
+    const detail=document.createElement('dd');
+    term.textContent=t(key);
+    detail.textContent=String(value);
+    return [term,detail];
+  }));
+}
+function renderCandidates(terminal){
+  const rows=queueState?.candidate_signals||[];
+  $('candidate-section').hidden=!rows.length;
+  $('candidate-list').replaceChildren(...rows.map(row=>{
+    const item=document.createElement('li');
+    const promoted=row.status==='PROMOTED';
+    const state=document.createElement('span');
+    state.className='badge'+(promoted?' low':'');
+    state.textContent=t(promoted?'candidatePromoted':'candidateUnverified');
+    const summary=document.createElement('p');
+    summary.textContent=[
+      row.suggested_vuln_class,
+      row.suggested_severity?row.suggested_severity+' ('+t('candidateLlmSuggested')+')':'',
+      row.wstg_category||'',row.owasp_top10_2025||'',(row.evidence_ids||[]).join(', ')
+    ].filter(Boolean).join(' · ')+' ';
+    if(row.initiator)summary.append(initiatorBadge(row.initiator));
+    const rationale=document.createElement('p');
+    rationale.className='small muted';
+    rationale.textContent=operatorText(row.rationale);
+    const review=document.createElement('button');
+    review.type='button';
+    review.className='secondary';
+    review.dataset.signalId=row.signal_id;
+    review.textContent=t('candidateReview');
+    review.disabled=busy||promoted||!terminal;
+    if(!terminal)review.title=t('candidateEndFirst');
+    const actions=document.createElement('div');
+    actions.className='actions';
+    actions.append(review);
+    item.append(state,' ',summary,rationale,actions);
+    return item;
+  }));
+}
+$('candidate-list').addEventListener('click',event=>{
+  const button=event.target.closest('[data-signal-id]');
+  const row=(queueState?.candidate_signals||[]).find(entry=>entry.signal_id===button?.dataset.signalId);
+  if(!row||!row.evidence_ids?.length)return;
+  $('verify-dialog').dataset.runId=runState.run_id;
+  $('verify-evidence-id').value=row.evidence_ids[0];
+  $('verify-class').value='';
+  $('verify-severity').value='';
+  $('verify-extra').value=$('verify-why').value=$('verify-severity-why').value=$('verify-remediation').value='';
+  describeSuggestion(row);
+  $('verify-suggestion-wrap').hidden=false;
+  $('verify-dialog').showModal();
+});
+$('steer-run').onclick=submitOperatorTask;
+$('steer-queue').onclick=submitOperatorTask;
+$('steer-takeover').onclick=()=>switchDriverMode('human_driven');
+$('steer-resume-auto').onclick=()=>switchDriverMode('autonomous');
+$('steer-pause').onclick=()=>command(queueState?.state==='PAUSED'?'resume':'pause');
+$('steer-stop').onclick=()=>command('close');
+$('steer-prompt').addEventListener('input',()=>{if(queueState)renderQueue();});
+$('steer-prompt').addEventListener('keydown',event=>{
+  if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){
+    event.preventDefault();
+    const action=queueState?.driver_mode==='human_driven'?$('steer-run'):$('steer-queue');
+    if(!action.disabled)action.click();
+  }
+});
+document.querySelectorAll('[data-template]').forEach(button=>{
+  button.onclick=()=>insertTemplate(button.dataset.template);
+});
 $('save-operator-focus').onclick=saveOperatorFocus;
 $('continue-assessment').onclick=continueAssessment;
 $('history').addEventListener('click',event=>{
@@ -2928,6 +3322,7 @@ $('history').addEventListener('click',event=>{
   $('verify-class').value='';
   $('verify-severity').value='';
   $('verify-extra').value=$('verify-why').value=$('verify-severity-why').value=$('verify-remediation').value='';
+  $('verify-suggestion-wrap').hidden=true;
   $('verify-dialog').showModal();
 });
 $('verify-cancel').onclick=()=>$('verify-dialog').close();

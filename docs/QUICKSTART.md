@@ -84,7 +84,11 @@ for Python 3.11+. The dashboard with provider support uses the `service` and
 
 **Test AI Connection** calls `models.list()` for endpoint connectivity only.
 If generation fails after a successful check, confirm the model identifier
-and JSON support. The offline panel lists Python constructor fields without
+and JSON support. OpenAI-compatible URLs are flagged if they lack a `/v1`
+suffix or have a trailing slash; check these warnings against the provider's
+documented endpoint. Invalid model JSON or action schemas receive at most one
+repair attempt per turn; an invalid retry fails without executing the action.
+The offline panel lists Python constructor fields without
 values. The dashboard defaults to `compact_local` (6,000 context / 1,500 snippet
 characters). `standard_cloud` allows 24,000 / 6,000. The runner determines
 the effective limits independently of the provider name. A truncation warning
@@ -101,6 +105,25 @@ The default deterministic chain stops at the first rejection. Its five stages
 are `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
 `DuplicateActionSuppressionFilter`, `EvidenceCitationIntegrityFilter` and
 `VulnerabilityStrategyFilter`. A policy approval cannot replace human consent.
+
+### Driver modes, live steering and candidate signals
+
+Step 3 offers a **Driver Mode** next to **Start Assessment**. **Human-Driven**
+(the default) starts idle with no automatic model calls. Use **Prompt / Steer
+AI** in Step 4 to run 1 to 5 steps per prompt; the task ends early on a denial,
+a blocked or `OUT_OF_SCOPE` action, an error, a completion signal, a pause or
+the session step limit. **Autonomous** lets the planner continue by itself:
+**Queue Next & Resume** runs your prompt first, and **Take Over** switches to
+Human-Driven at once. **Resume Autonomous** switches back without losing
+evidence or history. A prompt never widens scope. Every action still passes the
+same five filters and your approval, and each turn is tagged `Human Prompt` or
+`Autonomous`.
+
+Model suggestions from earlier stages appear as **Unverified / Suggested**
+candidate signals. They are excluded from verified-finding counts, reports and
+SARIF until you stop the session, choose **Review / Promote**, and confirm the
+class, severity and remediation yourself. Severities are labelled
+`llm_suggested`; numeric CVSS scores from a model are never accepted.
 
 ### OWASP WSTG v4.2 report statuses
 
@@ -237,6 +260,17 @@ $env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host -AsSecu
 
 Never paste credentials into the dashboard, provider configuration, proposals
 or reports. The provider endpoint must remain separate from the target origin.
+
+For a Docker-hosted `sg-llama-server`, the tuned flags are `--parallel 1`,
+`-fa on`, `-ub 1024` and `--cache-reuse 256`. Omit `--no-mmap` and `--mlock`,
+which are no longer used. Keep the server bound to loopback and verify it with
+**Test AI Connection**:
+
+```powershell
+docker run -d --name sg-llama-server -p 127.0.0.1:8080:8080 -v ${PWD}\models:/models `
+  ghcr.io/ggml-org/llama.cpp:server --model /models/your-model.gguf --host 0.0.0.0 --port 8080 `
+  --alias local-model --parallel 1 -fa on -ub 1024 --cache-reuse 256
+```
 
 ## First decision-only assessment (no target traffic)
 

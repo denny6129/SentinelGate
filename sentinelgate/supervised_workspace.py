@@ -1418,11 +1418,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 ),
             )
             verified_evidence_ids = set()
+            candidate_signals = []
             if supervisor_repository is not None:
                 with supervisor_repository.snapshot_lock():
                     evaluations = supervisor_repository.get_control_evaluations()
-                    for finding in supervisor_repository.reviewed_findings(evaluations):
+                    reviewed = supervisor_repository.reviewed_findings(evaluations)
+                    for finding in reviewed:
                         verified_evidence_ids.update(finding["evidence_ids"])
+                    candidate_signals = supervisor_repository.candidate_signals(
+                        reviewed, supervisor_profile.target_id if supervisor_profile else None)
 
             available = bool(runtime["started"] and ready and supervisor_repository is not None and folder)
             runtime["session_state"] = _supervisor_session_state(
@@ -1482,6 +1486,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 **({"action_type": turn["action_type"]} if "action_type" in turn else {}),
                 "result": execution.get("result"),
                 "evidence_id": execution.get("evidence_id"),
+                "initiator": turn.get("initiator"),
+                "task_id": turn.get("task_id"),
             })
         return source_session, {
             **(base if include_base else {}),
@@ -1496,6 +1502,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             "allowed_cidr": list(runtime["allowed_cidr"]),
             "tools": copy.deepcopy(runtime["tools"]),
             "verified_evidence_ids": sorted(verified_evidence_ids),
+            "candidate_signals": candidate_signals,
             "activity": activity,
         }
 
@@ -2128,6 +2135,13 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 {"ok": False, "message": "Provider settings or credentials are incomplete or invalid."},
                 headers={"Cache-Control": "no-store"},
             )
+        warnings = []
+        if config["kind"] == "api":
+            path = urlsplit(config["base_url"]).path
+            if not path.rstrip("/").endswith("/v1"):
+                warnings.append("MISSING_V1")
+            if path.endswith("/"):
+                warnings.append("TRAILING_SLASH")
         try:
             client.client.models.list()
             verification_id = secrets.token_urlsafe(32)
@@ -2140,6 +2154,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 }
             return JSONResponse(
                 {"ok": True, "connectivity": "REACHABLE", "compatibility": "UNVERIFIED",
+                 "generation_readiness": "UNVERIFIED", "warnings": warnings,
                  "diagnostic_classification": "MODELS_LIST_ACCEPTED",
                  "verification_id": verification_id,
                  "message": "Provider reachable. Model compatibility remains unverified."},
@@ -2159,7 +2174,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             }
             return JSONResponse(
                 {"ok": False, "diagnostic_classification": failure.code,
-                 "compatibility": "UNVERIFIED", "message": messages.get(
+                 "compatibility": "UNVERIFIED", "generation_readiness": "UNVERIFIED",
+                 "warnings": warnings, "message": messages.get(
                     failure.code, "The AI provider connection check failed."
                 )},
                 headers={"Cache-Control": "no-store"},
@@ -2267,9 +2283,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if (
             type(body) is not dict
             or not required.issubset(body)
-            or set(body) - required - {"roles", "tool_manifests", "operator_focus"}
+            or set(body) - required - {"roles", "tool_manifests", "operator_focus", "driver_mode"}
         ):
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_START"})
+        driver_mode = body.get("driver_mode", "human_driven")
+        if type(driver_mode) is not str or driver_mode not in {"human_driven", "autonomous"}:
+            raise HTTPException(400, detail={"code": "INVALID_DRIVER_MODE"})
         if (
             "operator_focus" in body
             and (
@@ -2457,6 +2476,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     "run_id": run_dir.name[3:],
                     "target_id": profile.target_id,
                     "policy_mode": policy_mode,
+                    "driver_mode": driver_mode,
                     "status": "starting",
                     "session_state": "READY",
                     "turn_count": 0,
@@ -2565,7 +2585,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             )
             if body.get("operator_focus"):
                 runner.set_operator_focus(body["operator_focus"])
-
+            supervisor.set_driver_mode(driver_mode, reason="session_start", force=True)
             with supervisor_lock:
                 supervisor_runner = runner
                 supervisor_repository = repository
@@ -2731,7 +2751,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     })
                     save_archive_metadata()
             raise HTTPException(
-                400, detail={"code": "SUPERVISOR_START_FAILED"}
+                400, detail={
+                    "code": "SUPERVISOR_START_FAILED",
+                    "failure_reason": failure_reason,
+                }
             ) from None
 
         _, result = capture_snapshot()
@@ -2740,6 +2763,59 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     def require_mutable_session():
         if supervisor_repository and supervisor_repository.is_archived():
             raise HTTPException(409, detail={"code": "SESSION_ARCHIVED"})
+
+    @app.post("/api/v1/supervisor/task")
+    def submit_supervisor_task(request: Request, body: object = Body(...)):
+        from sentinelgate.autonomous_runner import OperatorTaskError
+
+        guard_change(request)
+        allowed = {"prompt", "max_task_steps", "behavior", "recent_turns",
+                   "evidence_ids", "include_path_observations"}
+        if type(body) is not dict or "prompt" not in body or set(body) - allowed:
+            raise HTTPException(400, detail={"code": "INVALID_OPERATOR_TASK"})
+        with supervisor_lock:
+            require_mutable_session()
+            runner = supervisor_runner
+            if runner is None or supervisor_thread is None:
+                raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            if not supervisor_thread.is_alive():
+                raise HTTPException(409, detail={"code": "SUPERVISOR_NOT_RUNNING"})
+            try:
+                task = runner.submit_operator_task(**body)
+            except OperatorTaskError as exc:
+                raise HTTPException(exc.status, detail={"code": exc.code}) from None
+            redact = supervisor_repository.redact
+        return JSONResponse(
+            redact({"ok": True, "task": task}), headers={"Cache-Control": "no-store"}
+        )
+
+    @app.post("/api/v1/supervisor/mode")
+    def switch_supervisor_driver_mode(request: Request, body: object = Body(...)):
+        guard_change(request)
+        if (
+            type(body) is not dict
+            or set(body) != {"driver_mode"}
+            or type(body["driver_mode"]) is not str
+            or body["driver_mode"] not in {"human_driven", "autonomous"}
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_DRIVER_MODE"})
+        with supervisor_lock:
+            require_mutable_session()
+            if supervisor_runner is None or supervisor_thread is None:
+                raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            if not supervisor_thread.is_alive():
+                raise HTTPException(409, detail={"code": "SUPERVISOR_NOT_RUNNING"})
+            try:
+                changed = supervisor.set_driver_mode(body["driver_mode"])
+            except ValueError:
+                raise HTTPException(409, detail={"code": "SUPERVISOR_NOT_RUNNING"}) from None
+            result = supervisor.snapshot()
+            redact = supervisor_repository.redact
+        return JSONResponse(
+            redact({"ok": True, "changed": changed, "driver_mode": result["driver_mode"],
+                    "task_state": result["task_state"], "revision": result["revision"]}),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/v1/supervisor/operator-focus")
     def update_supervisor_operator_focus(request: Request, body: object = Body(...)):
@@ -3633,7 +3709,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if worker and worker.is_alive():
             if supervisor.lock.acquire(timeout=0.5):
                 try:
-                    if supervisor.state in {"PAUSED", "AWAITING_APPROVAL"} and supervisor._decision_owner is None:
+                    idle = (supervisor.state == "RUNNING" and supervisor.driver_mode == "human_driven"
+                            and supervisor.active_task is None)
+                    if (supervisor.state in {"PAUSED", "AWAITING_APPROVAL"} or idle) \
+                            and supervisor._decision_owner is None:
                         supervisor._interrupt()
                 finally:
                     supervisor.lock.release()

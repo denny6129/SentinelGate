@@ -220,6 +220,33 @@ def classify_weakness(label: str) -> WeaknessClassification:
     )
 
 
+_OWASP_TOP10_2025 = MappingProxyType({
+    **dict.fromkeys((
+        "idor", "broken_function_level_authorization", "privilege_escalation",
+        "path_traversal", "ssrf", "csrf",
+    ), "A01:2025"),
+    "security_misconfiguration": "A02:2025",
+    **dict.fromkeys(("weak_cryptography", "insecure_transport"), "A04:2025"),
+    **dict.fromkeys((
+        "sqli", "nosql_injection", "command_injection", "ldap_injection",
+        "xpath_injection", "ssti", "xss",
+    ), "A05:2025"),
+    **dict.fromkeys(("authentication_bypass", "session_fixation"), "A07:2025"),
+    "insecure_deserialization": "A08:2025",
+})
+
+
+def owasp_top10_2025(label):
+    """Return an OWASP Top 10:2025 tag only for a known, cleanly mapped weakness."""
+    try:
+        classification = classify_weakness(label)
+    except ValueError:
+        return None
+    if classification.status != "known":
+        return None
+    return _OWASP_TOP10_2025.get(classification.identifier)
+
+
 def describe_capabilities(registered_ids):
     """Describe exact strategy registrations without authorizing actions."""
 

@@ -1,22 +1,44 @@
 """Human-supervised multi-turn assessment orchestration."""
 
+import hashlib
+import json
 import os
 import re
+from datetime import datetime, timezone
 from uuid import uuid4
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
-from contracts.schemas import ActionProposal, EvidenceRecord
+from contracts.schemas import ActionProposal, ActionType, EvidenceRecord, TargetProfile
 from evidence_store.repository import EvidenceRepository, sanitize_external_observation
+from gate.taxonomy import classify_weakness, owasp_top10_2025
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import ContextBudget, ILLMProvider, ProviderOutputError
 from reporting.assessment_report import (
     build_session_report,
+    map_verified_finding,
     provider_details,
     persist_verified_findings_report,
 )
 from sentinelgate.supervisor import SupervisorSession
+
+INITIATOR_HUMAN = "human_prompt"
+INITIATOR_AUTONOMOUS = "autonomous_planner"
+MAX_TASK_PROMPT_CHARS = 1000
+MAX_CANDIDATE_SIGNALS = 64
+_CANDIDATE_STAGES = frozenset({ActionType.RECON, ActionType.ENUMERATION, ActionType.VERIFICATION})
+_UNDECLARED_WEAKNESS = frozenset({"", "none", "na", "n_a", "recon"})
+
+
+class OperatorTaskError(ValueError):
+    """A rejected operator task with a stable API error code."""
+
+    def __init__(self, code: str, status: int = 400) -> None:
+        super().__init__(code)
+        self.code = code
+        self.status = status
 
 
 class SupervisedAssessmentRunner:
@@ -85,6 +107,8 @@ class SupervisedAssessmentRunner:
         self.initial_observation: Optional[Dict[str, Any]] = None
         self.steps_completed = 0
         self.operator_focus = ""
+        self._candidate_signals = 0
+        self._provenance: Optional[Dict[str, Any]] = None
         from sentinelgate.locking import OrderedLock, RUNNER
         self._continuation_lock = OrderedLock(RUNNER)
         self._continuation_ids: set[str] = set()
@@ -108,6 +132,198 @@ class SupervisedAssessmentRunner:
             sanitized=submitted != self.operator_focus,
             truncated="[TRUNCATED]" in self.operator_focus,
         )
+
+    def build_operator_task(
+        self,
+        *,
+        prompt: Any,
+        max_task_steps: Any = 1,
+        behavior: Any = None,
+        recent_turns: Any = 0,
+        evidence_ids: Any = None,
+        include_path_observations: Any = False,
+    ) -> Dict[str, Any]:
+        """Validate a live operator prompt; scope is never widened by its text."""
+        if type(prompt) is not str or not prompt.strip() or len(prompt) > MAX_TASK_PROMPT_CHARS:
+            raise OperatorTaskError("INVALID_TASK_PROMPT")
+        if type(max_task_steps) is not int or not 1 <= max_task_steps <= 5:
+            raise OperatorTaskError("INVALID_TASK_STEPS")
+        mode = self.supervisor.driver_mode
+        expected = "run_now" if mode == "human_driven" else "queue_next"
+        if behavior is None:
+            behavior = expected
+        if type(behavior) is not str or behavior != expected:
+            raise OperatorTaskError("INVALID_TASK_BEHAVIOR")
+        if type(recent_turns) is not int or not 0 <= recent_turns <= 5:
+            raise OperatorTaskError("INVALID_TASK_CONTEXT")
+        if type(include_path_observations) is not bool:
+            raise OperatorTaskError("INVALID_TASK_CONTEXT")
+        if evidence_ids is None:
+            evidence_ids = []
+        if (type(evidence_ids) is not list or len(evidence_ids) > 8
+                or any(type(item) is not str or not re.fullmatch(r"ev-[0-9]{3,9}", item)
+                       for item in evidence_ids)
+                or len(set(evidence_ids)) != len(evidence_ids)):
+            raise OperatorTaskError("INVALID_TASK_CONTEXT")
+        known = {record.evidence_id for record in self.evidence_repository.get_evidence_records(
+            target_id=self.mediator.profile.target_id)}
+        if not set(evidence_ids) <= known:
+            raise OperatorTaskError("UNKNOWN_EVIDENCE", 404)
+        profile = self.mediator.profile
+        origins = {TargetProfile._scope_origin(item) for item in profile.allowed_origins}
+        origins.add(profile._origin(profile.base_url))
+        for url in re.findall(r"https?://[^\s\"'<>)\]]+", prompt, flags=re.I):
+            if TargetProfile._origin(url) not in origins:
+                raise OperatorTaskError("OUT_OF_SCOPE")
+        if self.steps_completed >= self.max_turns:
+            raise OperatorTaskError("SESSION_STEP_LIMIT", 409)
+        submitted = prompt.strip()
+        safe = sanitize_external_observation(
+            submitted, max_chars=MAX_TASK_PROMPT_CHARS,
+            secrets=self.evidence_repository._secret_values(),
+        )
+        safe = safe[len("<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"):-len("\n<<<END UNTRUSTED EXTERNAL DATA>>>")]
+        if not safe.strip():
+            raise OperatorTaskError("INVALID_TASK_PROMPT")
+        return {
+            "task_id": "task-" + uuid4().hex[:16],
+            "prompt": safe,
+            "prompt_length": len(submitted),
+            "prompt_sha256": hashlib.sha256(submitted.encode("utf-8")).hexdigest(),
+            "behavior": behavior,
+            "max_task_steps": max_task_steps,
+            "steps_used": 0,
+            "context": {
+                "recent_turns": recent_turns,
+                "evidence_ids": list(evidence_ids),
+                "path_observations": include_path_observations,
+            },
+            "submitted_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def submit_operator_task(self, **fields: Any) -> Dict[str, Any]:
+        try:
+            return self.supervisor.submit_operator_task(self.build_operator_task(**fields))
+        except ValueError as exc:
+            if isinstance(exc, OperatorTaskError):
+                raise
+            raise OperatorTaskError(
+                "TASK_QUEUE_FULL" if "queue is full" in str(exc) else "SESSION_CLOSED", 409
+            ) from None
+
+    def _task_memory(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        """Bounded, explicitly selected context; observations stay untrusted."""
+        selectors = task["context"]
+        secrets = self.evidence_repository._secret_values()
+        records = self.evidence_repository.get_evidence_records(
+            target_id=self.mediator.profile.target_id)
+        by_id = {record.evidence_id: record for record in records}
+        remaining = max(256, self.context_budget.max_context_chars // 6)
+        snippet_chars = max(128, min(self.context_budget.max_snippet_chars, remaining // 3))
+        chosen = list(selectors["evidence_ids"])
+        if selectors["path_observations"]:
+            tokens = {token.lower() for token in re.findall(r"/[A-Za-z0-9._~/-]{2,100}", task["prompt"])}
+            for record in reversed(records):
+                if len(chosen) >= 8:
+                    break
+                path = (urlsplit(record.endpoint).path or "/").lower()
+                if record.evidence_id not in chosen and any(token in path for token in tokens):
+                    chosen.append(record.evidence_id)
+        evidence = []
+        for evidence_id in chosen:
+            record = by_id.get(evidence_id)
+            if record is None:
+                continue
+            item = {
+                "evidence_id": evidence_id, "endpoint": record.endpoint,
+                "method": record.http_method,
+                "snippet": sanitize_external_observation(
+                    record.response_snippet, max_chars=snippet_chars, secrets=secrets),
+            }
+            cost = len(item["snippet"]) + len(item["endpoint"]) + 64
+            if evidence and remaining - cost < 0:
+                break
+            remaining -= cost
+            evidence.append(item)
+        turns = []
+        for turn in self.turns[-selectors["recent_turns"]:] if selectors["recent_turns"] else []:
+            outcome = turn.get("outcome") or {}
+            item = {"turn": turn.get("turn"), "action": turn.get("action"),
+                    "result": outcome.get("result")}
+            cost = len(json.dumps(item, default=str)) + 16
+            if remaining - cost < 0:
+                break
+            remaining -= cost
+            turns.append(item)
+        return {"task_id": task["task_id"], "prompt": task["prompt"],
+                "recent_turns": turns, "evidence": evidence}
+
+    def _next_turn(self):
+        """Choose who drives the next planner turn, blocking without polling while idle."""
+        sup = self.supervisor
+        while True:
+            with sup.lock:
+                if sup.state in {"KILLED", "INTERRUPTED"}:
+                    return "stop", None
+                task = sup.active_task
+                if task is not None and sup.state == "PAUSED":
+                    sup.finish_active_task("OPERATOR_PAUSED")
+                elif task is not None and task["started_mode"] != sup.driver_mode:
+                    sup.finish_active_task(
+                        "OPERATOR_TAKEOVER" if sup.driver_mode == "human_driven"
+                        else "DRIVER_MODE_CHANGED")
+                if sup.state != "PAUSED":
+                    task = sup.active_task or sup.start_next_task()
+                    if task is not None:
+                        return "task", task
+                    if sup.driver_mode == "autonomous":
+                        return "auto", None
+            if sup.state == "PAUSED":
+                if not self._wait_if_paused():
+                    return "stop", None
+                continue
+            sup.wait_until(lambda: bool(sup.operator_tasks)
+                           or sup.driver_mode == "autonomous" or sup.state == "PAUSED")
+
+    def _record_turn_provenance(self, proposal, outcome, provenance) -> None:
+        evidence_id = outcome.get("evidence_id")
+        if not evidence_id or outcome.get("observed_http_response") is not True:
+            return
+        self.supervisor.record_event(
+            "TURN_EVIDENCE_LINKED", proposal_id=proposal.proposal_id,
+            evidence_id=evidence_id, target_id=self.mediator.profile.target_id, **provenance)
+        if proposal.action_type not in _CANDIDATE_STAGES:
+            return
+        label = (proposal.vuln_id or "").strip().lower()
+        if label in _UNDECLARED_WEAKNESS and not proposal.suggested_severity:
+            return
+        if self._candidate_signals >= MAX_CANDIDATE_SIGNALS:
+            return
+        known = {record.evidence_id for record in self.evidence_repository.get_evidence_records(
+            target_id=self.mediator.profile.target_id)}
+        cited = [item for item in proposal.cited_evidence_ids if item in known and item != evidence_id]
+        try:
+            classification = classify_weakness(label) if label not in _UNDECLARED_WEAKNESS else None
+        except ValueError:
+            classification = None
+        known_class = classification is not None and classification.status == "known"
+        mapped = map_verified_finding(label) if known_class else None
+        rationale = sanitize_external_observation(
+            proposal.reasoning_note, max_chars=300,
+            secrets=self.evidence_repository._secret_values())
+        rationale = rationale[len("<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"):-len("\n<<<END UNTRUSTED EXTERNAL DATA>>>")]
+        self._candidate_signals += 1
+        self.supervisor.record_event(
+            "CANDIDATE_SIGNAL_RECORDED",
+            signal_id="signal-" + uuid4().hex[:16],
+            target_id=self.mediator.profile.target_id,
+            suggested_vuln_class=classification.identifier.upper() if known_class else "OTHER",
+            suggested_severity=proposal.suggested_severity or None,
+            severity_source="llm_suggested" if proposal.suggested_severity else None,
+            wstg_category=mapped[0] if mapped else None,
+            owasp_top10_2025=owasp_top10_2025(label) if known_class else None,
+            rationale=rationale, evidence_ids=[evidence_id, *cited[:7]],
+            stage=proposal.action_type.value, **provenance)
 
     @property
     def lifecycle_state(self) -> str:
@@ -184,6 +400,10 @@ class SupervisedAssessmentRunner:
             return bounded[len(opening):-len(closing)]
 
         safe_message = safe_text(message)
+        if self._provenance:
+            fields.setdefault("initiator", self._provenance["initiator"])
+            if self._provenance["task_id"]:
+                fields.setdefault("task_id", self._provenance["task_id"])
         for key, value in fields.items():
             if isinstance(value, str):
                 fields[key] = safe_text(value, max_chars=500)
@@ -376,6 +596,10 @@ class SupervisedAssessmentRunner:
                 termination_reason=reason, target_id=self.mediator.profile.target_id,
                 steps_completed=self.steps_completed, max_steps=self.max_turns,
             )
+            try:
+                self.supervisor.finish_active_task("EXECUTION_ERROR")
+            except Exception:
+                pass
             raise
 
     def _run(self) -> Dict[str, Any]:
@@ -455,22 +679,33 @@ class SupervisedAssessmentRunner:
 
         last_decision = ""
         last_gate_rejection = ""
-        for turn_number in (
-            range(self.steps_completed + 1, self.max_turns + 1)
-            if status == "max_turns" else ()
-        ):
+        while status == "max_turns" and self.steps_completed < self.max_turns:
             if not self._wait_if_paused():
                 status = "killed"
                 break
+            turn_kind, task = self._next_turn()
+            if turn_kind == "stop":
+                status = "killed"
+                break
+            provenance = {
+                "initiator": INITIATOR_HUMAN if task else INITIATOR_AUTONOMOUS,
+                "task_id": task["task_id"] if task else None,
+            }
+            task_stop = None
+            self._provenance = provenance
             before = self.evidence_repository.get_session_accounting()
+            turn_number = self.steps_completed + 1
             self.steps_completed = turn_number
-
+            if task is not None:
+                task["steps_used"] += 1
             self._record_activity(
                 f"Waiting for AI proposal (Turn {turn_number})...",
                 phase="waiting_for_proposal",
                 turn=turn_number,
             )
             records, memory = self._context()
+            if task is not None:
+                memory["_sentinelgate_operator_task"] = self._task_memory(task)
             catalog = (
                 sanitize_external_observation(
                     self.tool_registry.render_prompt_catalog(),
@@ -496,12 +731,15 @@ class SupervisedAssessmentRunner:
             available_roles = getattr(auth_vault, "available_roles", ())
 
             occurrence_id = uuid4().hex
+            repair_used = False
 
-            def generate(guidance, *, allow_schema_retry=True):
+            def generate(guidance):
+                nonlocal repair_used
                 self.supervisor.record_event(
                     "MODEL_ATTEMPT",
                     turn=turn_number,
                     target_id=self.mediator.profile.target_id,
+                    **provenance,
                 )
                 try:
                     from time import monotonic
@@ -519,6 +757,26 @@ class SupervisedAssessmentRunner:
                             list(available_roles) if len(available_roles) > 1 else None
                         ),
                     )
+                    if type(result) is not tuple or len(result) != 2:
+                        raise ProviderOutputError("INVALID_MODEL_OUTPUT")
+                    proposal_result, completion_reason = result
+                    if completion_reason is not None and (
+                        type(completion_reason) is not str
+                        or not 1 <= len(completion_reason) <= 300
+                        or not completion_reason.isprintable()
+                    ):
+                        raise ProviderOutputError("INVALID_MODEL_OUTPUT")
+                    if proposal_result is not None:
+                        if not isinstance(proposal_result, ActionProposal):
+                            raise ProviderOutputError("INVALID_MODEL_OUTPUT")
+                        try:
+                            proposal_result = ActionProposal.from_external_dict(
+                                proposal_result.to_external_dict()
+                            )
+                        except (ValueError, TypeError, AttributeError,
+                                RecursionError, OverflowError):
+                            raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
+                    result = proposal_result, completion_reason
                 except ProviderOutputError as exc:
                     self.output_contract = "INVALID"
                     self._record_attempt_duration(started)
@@ -530,7 +788,8 @@ class SupervisedAssessmentRunner:
                         error_type=type(exc).__name__,
                         error_code=err_code,
                     )
-                    if allow_schema_retry and err_code in {"INVALID_JSON", "INVALID_MODEL_OUTPUT"}:
+                    if not repair_used and err_code in {"INVALID_JSON", "INVALID_MODEL_OUTPUT"}:
+                        repair_used = True
                         self._record_activity(
                             f"Model output failed validation ({err_code}); retrying once with stricter JSON schema reminder.",
                             phase="model_output_retry",
@@ -541,7 +800,7 @@ class SupervisedAssessmentRunner:
                             "Return ONLY one valid JSON object matching the exact schema; "
                             "set vuln_class='NONE' when specifying a custom or taxonomy vuln_id."
                         )
-                        return generate(list(guidance) + [schema_hint], allow_schema_retry=False)
+                        return generate(list(guidance) + [schema_hint])
                     raise
                 except Exception as exc:
                     self._record_attempt_duration(started)
@@ -554,15 +813,6 @@ class SupervisedAssessmentRunner:
                     raise
                 self._record_attempt_duration(started)
                 self.output_contract = "INVALID"
-                if type(result) is not tuple or len(result) != 2:
-                    self.supervisor.record_event(
-                        "MODEL_OUTPUT_INVALID",
-                        turn=turn_number,
-                        output_type=type(result).__name__,
-                    )
-                    raise TypeError(
-                        "Provider must return a proposal and completion reason"
-                    )
                 proposal_result = result[0]
                 if proposal_result is None:
                     self.supervisor.record_event(
@@ -573,25 +823,27 @@ class SupervisedAssessmentRunner:
                             and len(result) > 1 and isinstance(result[1], str)
                             else 0
                         ),
+                        **provenance,
                     )
-                elif isinstance(proposal_result, ActionProposal):
+                else:
                     self.supervisor.record_event(
                         "MODEL_OUTPUT_VALID",
                         turn=turn_number,
                         proposal_id=proposal_result.proposal_id,
                         occurrence_id=occurrence_id,
+                        **provenance,
                     )
-                else:
-                    self.supervisor.record_event(
-                        "MODEL_OUTPUT_INVALID",
-                        turn=turn_number,
-                        output_type=type(proposal_result).__name__,
-                    )
-                    raise ProviderOutputError("INVALID_MODEL_OUTPUT")
                 self.output_contract = "VALID"
                 return result
 
-            proposal, completion_reason = generate(operator_guidance)
+            try:
+                proposal, completion_reason = generate(operator_guidance)
+            except Exception:
+                if task is None:
+                    raise
+                # A failed model call ends only the operator task; the session stays usable.
+                self.supervisor.finish_active_task("EXECUTION_ERROR")
+                continue
             if proposal is None:
                 observation_count = len(
                     self.evidence_repository.get_evidence_records(
@@ -607,7 +859,8 @@ class SupervisedAssessmentRunner:
                 )
                 last_decision = "FINISH — " + finish_reason
                 retry_finish = (
-                    turn_number == 1
+                    task is None
+                    and turn_number == 1
                     and observation_count < 2
                     and self.max_turns >= 1
                 )
@@ -653,6 +906,9 @@ class SupervisedAssessmentRunner:
                         turn=turn_number,
                         decision="FINISH",
                     )
+                    if task is not None:
+                        self.supervisor.finish_active_task("TASK_COMPLETE")
+                        continue
                     status = "provider_complete"
                     break
             if not isinstance(proposal, ActionProposal):
@@ -681,7 +937,9 @@ class SupervisedAssessmentRunner:
                 "turn": turn_number,
                 "proposal_id": proposal.proposal_id,
                 "auth_role": proposal.auth_role,
+                "action": f"{proposal.http_method} {proposal.target_url}"[:300],
                 "outcome": outcome,
+                **provenance,
             }
             turns.append(turn)
 
@@ -704,6 +962,7 @@ class SupervisedAssessmentRunner:
                 ):
                     turn["outcome"] = feedback["execution_result"]
                 if feedback.get("decision") == "REJECTED":
+                    task_stop = "DENIED"
                     guidance = sanitize_external_observation(
                         feedback.get("reason", ""),
                         max_chars=500,
@@ -718,6 +977,7 @@ class SupervisedAssessmentRunner:
                 if outcome["result"] == "session_killed":
                     status = "killed"
                     break
+                self.supervisor.finish_active_task("OPERATOR_PAUSED")
                 continue
             elif outcome.get("result") == "rejected":
                 verdict = outcome.get("verdict") or {}
@@ -752,6 +1012,9 @@ class SupervisedAssessmentRunner:
                     reason=reason,
                 )
                 last_gate_rejection = f"{filter_name}: {reason}"
+                task_stop = (
+                    "OUT_OF_SCOPE" if filter_name == "NetworkScopeBoundaryFilter" else "BLOCKED"
+                )
                 guidance = sanitize_external_observation(
                     outcome.get("reason", ""),
                     max_chars=500,
@@ -768,6 +1031,20 @@ class SupervisedAssessmentRunner:
                 if guidance:
                     operator_guidance.append(guidance)
 
+            self._record_turn_provenance(proposal, turn["outcome"], provenance)
+            if task is not None:
+                final = turn["outcome"]
+                if task_stop is None and final.get("result") == "execution_failed":
+                    task_stop = "EXECUTION_ERROR"
+                if task_stop is None and self.supervisor.state == "PAUSED":
+                    task_stop = "OPERATOR_PAUSED"
+                if task_stop is None and task["steps_used"] >= task["max_task_steps"]:
+                    task_stop = "MAX_TASK_STEPS"
+                if task_stop is None and self.steps_completed >= self.max_turns:
+                    task_stop = "SESSION_MAX_STEPS"
+                if task_stop is not None:
+                    self.supervisor.finish_active_task(task_stop)
+
             suspension = self.monitor.observe(before, self.evidence_repository.get_session_accounting())
             if suspension and self.steps_completed < self.max_turns:
                 with self.supervisor.lock:
@@ -780,6 +1057,11 @@ class SupervisedAssessmentRunner:
                     break
                 self.monitor.unsuccessful = self.monitor.policy_streak = 0
 
+        if self.supervisor.active_task is not None:
+            self.supervisor.finish_active_task(
+                "OPERATOR_STOPPED" if status in {"killed", "stopped", "interrupted"}
+                else "SESSION_MAX_STEPS")
+        self._provenance = None
         if self.supervisor.snapshot()["state"] == "INTERRUPTED":
             status = "interrupted"
         self.status = status

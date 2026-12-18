@@ -1724,6 +1724,89 @@ class EvidenceRepository:
                 result.append(deepcopy(data))
         return result
 
+    def evidence_provenance(self, target_id=None):
+        """Map evidence IDs to the initiator and task recorded when they were captured."""
+        provenance = {}
+        for event in self._ledger_events:
+            data = event["data"]
+            if event["event"] != "TURN_EVIDENCE_LINKED" or type(data.get("evidence_id")) is not str:
+                continue
+            if target_id is not None and data.get("target_id") != target_id:
+                continue
+            initiator = data.get("initiator")
+            if initiator in {"human_prompt", "autonomous_planner"}:
+                task_id = data.get("task_id")
+                provenance[data["evidence_id"]] = {
+                    "initiator": initiator,
+                    "task_id": task_id if type(task_id) is str else None,
+                }
+        return provenance
+
+    def driver_mode(self):
+        """Latest recorded driver mode, or None for sessions that predate dual modes."""
+        for event in reversed(self._ledger_events):
+            if event["event"] == "DRIVER_MODE_CHANGED" and event["data"].get("driver_mode") in {
+                    "human_driven", "autonomous"}:
+                return event["data"]["driver_mode"]
+        return None
+
+    def candidate_signals(self, findings, target_id=None):
+        """Bounded, unverified model suggestions; they never count as findings."""
+        from gate.taxonomy import classify_weakness
+
+        known_evidence = {record.evidence_id for record in self._records.values()}
+        promoted = {}
+        for finding in findings:
+            for evidence_id in finding.get("evidence_ids", []):
+                promoted.setdefault(evidence_id, finding)
+        rows = []
+        for event in self._ledger_events:
+            data = event["data"]
+            if event["event"] != "CANDIDATE_SIGNAL_RECORDED":
+                continue
+            if target_id is not None and data.get("target_id") != target_id:
+                continue
+            evidence_ids = [item for item in data.get("evidence_ids", [])
+                            if type(item) is str and item in known_evidence][:8]
+            if type(data.get("signal_id")) is not str or not evidence_ids:
+                continue
+            vuln_class = data.get("suggested_vuln_class")
+            if type(vuln_class) is not str:
+                vuln_class = "OTHER"
+            else:
+                try:
+                    known = classify_weakness(vuln_class.lower()).status == "known"
+                except ValueError:
+                    known = False
+                vuln_class = vuln_class.upper() if known else "OTHER"
+            severity = data.get("suggested_severity")
+            if severity not in {"INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                severity = None
+            wstg = data.get("wstg_category")
+            match = next((promoted[item] for item in evidence_ids
+                          if item in promoted and wstg and promoted[item].get("wstg_category") == wstg), None)
+            task_id = data.get("task_id")
+            rows.append({
+                "signal_id": data["signal_id"],
+                "status": "PROMOTED" if match else "UNVERIFIED",
+                "promoted_finding_id": match["finding_id"] if match else None,
+                "suggested_vuln_class": vuln_class,
+                "suggested_severity": severity,
+                "severity_source": "llm_suggested" if severity else None,
+                "wstg_category": wstg if type(wstg) is str else None,
+                "owasp_top10_2025": data.get("owasp_top10_2025")
+                if type(data.get("owasp_top10_2025")) is str else None,
+                "rationale": str(data.get("rationale") or "")[:300],
+                "evidence_ids": evidence_ids,
+                "stage": data.get("stage") if data.get("stage") in {
+                    "RECON", "ENUMERATION", "VERIFICATION"} else None,
+                "initiator": data.get("initiator") if data.get("initiator") in {
+                    "human_prompt", "autonomous_planner"} else None,
+                "task_id": task_id if type(task_id) is str else None,
+                "recorded_at": event["timestamp"],
+            })
+        return rows[:64]
+
     def _session_accounting(self, events, target_id=None):
         from collections import Counter
         from reporting.assessment_report import coverage_summary
