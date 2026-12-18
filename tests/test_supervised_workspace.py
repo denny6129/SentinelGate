@@ -17,6 +17,27 @@ from sentinelgate.workspace_auth import mount_workspace_login
 from sentinelgate import supervised_workspace as workspace
 
 
+def _supervisor_prerequisites(client, target_url, provider):
+    checked = client.post("/api/v1/supervisor/check-target", json={
+        "target_url": target_url,
+        "authorized_scope": True,
+    })
+    tested = client.post("/api/v1/supervisor/test-provider", json={
+        **provider,
+        "target_url": target_url,
+        "provider_mode": "ollama",
+        "launcher": None,
+    })
+    assert checked.status_code == 200 and checked.json()["ok"] is True, checked.text
+    assert tested.status_code == 200 and tested.json()["ok"] is True, tested.text
+    return {
+        "target_verification": checked.json()["verification_id"],
+        "provider_verification": tested.json()["verification_id"],
+        "provider_mode": "ollama",
+        "launcher": None,
+    }
+
+
 def test_workbench_supervised_authorization(tmp_path, monkeypatch):
     from sentinelgate import supervised_workspace as workspace
     profile = load_target_profile(Path(__file__).resolve().parents[1] /
@@ -1050,7 +1071,11 @@ def test_supervisor_active_delete_and_completed_archive_reset(tmp_path, monkeypa
     )
     monkeypatch.setattr(workspace, "_browser_supervisor_profile",
                         lambda _: (profile, profile.base_url + "/"))
-    provider = SimpleNamespace(max_output_tokens=0, client=None, model_identity=lambda: "fixture")
+    provider = SimpleNamespace(
+        max_output_tokens=0,
+        client=SimpleNamespace(close=Mock(), models=SimpleNamespace(list=Mock())),
+        model_identity=lambda: "fixture",
+    )
     monkeypatch.setattr(workspace, "build_configured_provider", lambda *a, **k: provider)
     finish = threading.Event()
 
@@ -1071,11 +1096,25 @@ def test_supervisor_active_delete_and_completed_archive_reset(tmp_path, monkeypa
     monkeypatch.setattr("sentinelgate.autonomous_runner.SupervisedAssessmentRunner", LocalRunner)
     origin = "http://127.0.0.1:8000"
     headers = {"X-SG-Operator-Token": broker.token, "Origin": origin}
+    target_url = profile.base_url + "/"
+    provider_config = {
+        "kind": "ollama",
+        "model": "fixture",
+        "base_url": "http://127.0.0.1:11434/v1",
+    }
+    monkeypatch.setattr(
+        "execution.http_client.HTTPClient.send_request",
+        lambda self, target_url, *, method: {"status_code": 204},
+    )
     with TestClient(app, base_url=origin, headers=headers) as client:
+        prerequisites = _supervisor_prerequisites(
+            client, target_url, provider_config
+        )
         try:
             started = client.post("/api/v1/supervisor/start", json={
-                "target_url": profile.base_url + "/", "authorized_scope": True,
-                "policy_mode": "double_check_all", "provider": {"kind": "mock"}, "max_steps": 1,
+                "target_url": target_url, "authorized_scope": True,
+                "policy_mode": "double_check_all", "provider": provider_config,
+                "prerequisites": prerequisites, "max_steps": 1,
             })
             assert started.status_code == 200
             run_id = started.json()["runner"]["run_id"]
@@ -1565,7 +1604,9 @@ def test_supervisor_failure_reason_is_redacted_from_session_snapshot(
     )
     class FakeProvider:
         max_output_tokens = 0
-        client = None
+        client = SimpleNamespace(
+            close=Mock(), models=SimpleNamespace(list=Mock())
+        )
 
         def model_identity(self):
             return "fixture"
@@ -1593,10 +1634,22 @@ def test_supervisor_failure_reason_is_redacted_from_session_snapshot(
         "target_url": profile.base_url + "/",
         "authorized_scope": True,
         "policy_mode": "double_check_all",
-        "provider": {"kind": "mock"},
+        "provider": {
+            "kind": "ollama",
+            "model": "fixture",
+            "base_url": "http://127.0.0.1:11434/v1",
+        },
         "max_steps": 1,
     }
+    monkeypatch.setattr(
+        "execution.http_client.HTTPClient.send_request",
+        lambda self, target_url, *, method: {"status_code": 204},
+    )
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        client.headers.update(headers)
+        body["prerequisites"] = _supervisor_prerequisites(
+            client, body["target_url"], body["provider"]
+        )
         started = client.post("/api/v1/supervisor/start", json=body, headers=headers)
         assert started.status_code == 200
         for _ in range(100):

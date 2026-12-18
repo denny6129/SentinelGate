@@ -207,6 +207,14 @@
     #review-approval{background:#ffcf52;color:#122538;max-width:50%}
     #review-approval:focus-visible{outline-color:white}
     #workspace:has(#approval-toast:not([hidden])){padding-bottom:8rem}
+    #notification-center{position:fixed;z-index:5;top:calc(var(--header-offset,6rem) + .25rem);right:1rem;display:grid;gap:.65rem;width:min(28rem,calc(100% - 2rem));pointer-events:none}
+    .notification{display:flex;align-items:flex-start;gap:.75rem;padding:.85rem 1rem;border:1px solid var(--line);border-left:5px solid var(--sem-info);border-radius:.75rem;background:var(--surface-raised);color:var(--text);box-shadow:0 8px 28px var(--shadow);pointer-events:auto}
+    .notification[data-tone=error]{border-left-color:var(--danger)}
+    .notification[data-tone=warning]{border-left-color:var(--warn)}
+    .notification[data-tone=success]{border-left-color:var(--good)}
+    .notification>span{flex:1;min-width:0;overflow-wrap:anywhere}
+    .notification>button{padding:.2rem .45rem;background:transparent;color:var(--text);border-color:var(--line)}
+    #start-prerequisites.status-error{color:var(--warn);font-weight:700}
     .report-path{display:flex;gap:.75rem;align-items:baseline;flex-wrap:wrap;background:var(--surface-raised);padding:.75rem;border-radius:.6rem}
     #audit-report-path{user-select:all;min-width:0}
     .diagnostics-grid>div{min-width:0}
@@ -295,6 +303,7 @@
       <div><strong data-i18n="approvalPending">Approval pending</strong><span id="approval-target"></span></div>
       <button type="button" id="review-approval" data-i18n="reviewApproval">Review Approval</button>
     </div>
+    <div id="notification-center" role="region" aria-label="Notifications" aria-live="assertive" aria-atomic="false"></div>
     <p id="workspace-status" class="status" role="status" aria-live="polite" data-i18n="dashboardReady">Workspace unlocked.</p>
     <div id="registered-target-actions" class="target-note" hidden>
       <p data-i18n="registeredTargetHint">Website registered. Open it in a separate tab to view it while keeping SentinelGate open.</p>
@@ -476,6 +485,7 @@
           <span class="action-help"><button id="start" type="submit" data-i18n="startTarget">Start Target</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="startHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="startHelp"></span></span>
           </span>
+          <span id="start-prerequisites" class="small muted" role="status" aria-live="polite"></span>
         </div>
     </section>
     </form>
@@ -928,6 +938,10 @@ const I18N={
     cloudProviderKindLabel:'Cloud provider',compatibleProvider:'OpenAI-compatible API',
     providerCredentialsNote:'Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.',
     startTarget:'Start Assessment',startTargetOrigin:'Start Assessment ({origin})',
+    prerequisitesReady:'Target and AI connection checks passed.',
+    prerequisitesTarget:'Confirm exact-origin authorization and pass target reachability before starting.',
+    prerequisitesProvider:'Pass Test AI Connection for the current provider settings before starting.',
+    dismissNotification:'Dismiss notification',
     startHelp:'Register the page and start a review with the selected safety mode. The page scope is checked before work begins.',
     step3:'Step 3 · Governance & Session Config',governanceHeading:'Set the review safety policy',
     step4:'Step 4 · Human Supervision',sessionHeading:'Your review session',
@@ -1168,6 +1182,10 @@ const I18N={
     apiKeyLabel:'Chiave API (provider cloud)',
     providerCredentialsNote:'Incolla qui la chiave API cloud oppure lascia vuoto per usare una chiave già configurata nel servizio. La chiave non compare negli stati o nei report.',
     startTarget:'Avvia valutazione',startTargetOrigin:'Avvia valutazione ({origin})',
+    prerequisitesReady:'I controlli dell’obiettivo e della connessione IA sono superati.',
+    prerequisitesTarget:'Conferma l’autorizzazione per l’origine esatta e supera la verifica di raggiungibilità.',
+    prerequisitesProvider:'Supera Verifica connessione IA per le impostazioni del provider correnti.',
+    dismissNotification:'Chiudi notifica',
     startHelp:'Registra la pagina e avvia una revisione con la modalità di sicurezza selezionata. L’ambito della pagina viene verificato prima di iniziare.',
     step3:'Passaggio 3 · Politica di governance e avvio',governanceHeading:'Imposta la politica di sicurezza',
     step4:'Passaggio 4 · Coda obbligatoria di approvazione umana',sessionHeading:'La tua sessione di revisione',
@@ -1273,6 +1291,7 @@ let configuredLlmEndpoint='';
 let runtimeTargetAutofilled='';
 let returningToSetup=false;
 let lastNotifiedActionId=null;
+let targetVerificationId='',providerVerificationId='';
 // Keep the approval controls first in the live view and its keyboard navigation.
 $('run-state').before($('pending-card'),$('empty'));
 const revealedSteps=new Set();
@@ -1349,6 +1368,8 @@ function applyTranslations(){
   }[runState?.policy_mode||'double_check_all']);
   $('brain-status').textContent=t(brainStatusKey);
   $('brain-status').dataset.tone=brainTone;
+  $('notification-center').setAttribute('aria-label',language==='it'?'Notifiche':'Notifications');
+  updatePrerequisiteControls();
   if(dockerState)renderDockerStatus(dockerState,dockerActionName);
   if(queueState)renderQueue();
 }
@@ -1356,6 +1377,29 @@ function setStatus(message,tone='info'){
   // Workspace messages must never appear on the lock screen.
   $('workspace-status').textContent=message;
   $('workspace-status').dataset.tone=tone;
+  if(!token||tone==='info')return;
+  notify(message,tone);
+}
+function notify(message,tone='info'){
+  const center=$('notification-center');
+  const text=typeof message==='string'?message:String(message);
+  for(const item of center.children){
+    if(item.firstElementChild?.textContent===text&&item.dataset.tone===tone)return;
+  }
+  while(center.children.length>=4)center.firstElementChild.remove();
+  const item=document.createElement('div');
+  item.className='notification';
+  item.dataset.tone=tone;
+  const content=document.createElement('span');
+  content.textContent=text;
+  const dismiss=document.createElement('button');
+  dismiss.type='button';
+  dismiss.textContent='×';
+  dismiss.setAttribute('aria-label',t('dismissNotification'));
+  dismiss.onclick=()=>item.remove();
+  item.append(content,dismiss);
+  center.append(item);
+  window.setTimeout(()=>{item.remove();},tone==='error'?15000:8000);
 }
 function updateProgress(activeStep){
   document.querySelectorAll('[data-progress-step]').forEach(item=>{
@@ -1368,7 +1412,7 @@ function updateProgress(activeStep){
 function returnToSetup(){
   if(busy)return;
   returningToSetup=true;
-  $('start').disabled=false;
+  updatePrerequisiteControls();
   revealedSteps.clear();
   for(const id of ['setup','ai-setup','governance'])$(id).hidden=false;
   $('live').hidden=true;
@@ -1468,6 +1512,7 @@ async function browseLocalFile(kind,input){
   }catch(error){
     $('llm-message').textContent=friendlyError(error);
     $('llm-message').dataset.tone='error';
+    setStatus(friendlyError(error),'error');
   }finally{setBusy(false);}
 }
 function renderLocalLlmStatus(server){
@@ -1489,6 +1534,9 @@ function renderLocalLlmStatus(server){
       $('model').value=servedModelId;
       configuredLlmEndpoint=endpoint;
     }
+  }else if(configuredLlmEndpoint&&configuredLlmEndpoint===
+      $('provider-url').value.trim()+'|'+$('model').value.trim()){
+    invalidateProviderVerification();
   }
 }
 async function refreshRuntime(){
@@ -1558,6 +1606,7 @@ async function startLocalModel(){
     setPillStatus($('llm-status'),t('llmError'),'error');
     $('llm-message').textContent=error.message||t('llmStartFailed');
     $('llm-message').dataset.tone='error';
+    setStatus($('llm-message').textContent,'error');
   }finally{setBusy(false);}
 }
 async function stopLocalModel(){
@@ -1567,10 +1616,12 @@ async function stopLocalModel(){
     const result=await api('/api/v1/runtime/llm/stop',{});
     configuredLlmEndpoint='';
     renderLocalLlmStatus(result.llm_server);
+    invalidateProviderVerification();
   }catch(error){
     setPillStatus($('llm-status'),t('llmError'),'error');
     $('llm-message').textContent=error.message||t('llmStopFailed');
     $('llm-message').dataset.tone='error';
+    setStatus($('llm-message').textContent,'error');
   }finally{setBusy(false);}
 }
 async function checkTarget(){
@@ -1580,12 +1631,17 @@ async function checkTarget(){
     setStatus(t('authorizationRequired'),'error');
     return;
   }
+  targetVerificationId='';
+  const checkedUrl=$('target-url').value.trim();
   setBusy(true);
   setPillStatus($('target-reachability'),t('targetChecking'),'warning');
   try{
     const result=await api('/api/v1/supervisor/check-target',{
-      target_url:$('target-url').value.trim(),authorized_scope:true
+      target_url:checkedUrl,authorized_scope:true
     });
+    targetVerificationId=result.ok&&result.verification_id&&
+      checkedUrl===$('target-url').value.trim()&&$('authorized-scope').checked
+      ?result.verification_id:'';
     setPillStatus(
       $('target-reachability'),
       t(result.ok?'targetReachable':'targetUnreachable'),
@@ -1595,6 +1651,7 @@ async function checkTarget(){
       ?t('targetReachable')+(result.http_status?' ('+result.http_status+')':'')
       :result.message||t('targetUnreachable'),result.ok?'success':'error');
   }catch(error){
+    targetVerificationId='';
     setPillStatus($('target-reachability'),t('targetUnreachable'),'error');
     setStatus(friendlyError(error),'error');
   }finally{setBusy(false);if(queueState)renderQueue();}
@@ -1602,6 +1659,10 @@ async function checkTarget(){
 function friendlyError(error){
   const messages={
     WORKSPACE_ACCESS_DENIED:'gateDenied',TARGET_AUTHORIZATION_REQUIRED:'authorizationRequired',
+    TARGET_REACHABILITY_REQUIRED:'prerequisitesTarget',
+    PROVIDER_CONNECTION_REQUIRED:'prerequisitesProvider',
+    SUPERVISOR_PREREQUISITES_REQUIRED:'prerequisitesTarget',
+    INVALID_SUPERVISOR_PREREQUISITES:'invalidProvider',
     INVALID_TARGET_URL:'invalidTarget',TARGET_SCOPE_REGISTRATION_FAILED:'registrationFailed',
     INVALID_PROVIDER_CONFIGURATION:'invalidProvider',CHECK_PROVIDER_CONFIG_AND_CREDENTIAL:'providerCredentials',
     SENSITIVE_PROVIDER_INPUT:'sensitiveInput',REPORT_NOT_READY:'reportNotReady',
@@ -1631,12 +1692,56 @@ function setBusy(value){
   $('workspace').setAttribute('aria-busy',String(value));
   for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
     if($(id))$(id).disabled=value;
-  $('start').disabled=value||(!!runState?.started&&!returningToSetup);
+  updatePrerequisiteControls();
   $('test-provider').disabled=value||!token;
   $('browse-llm-binary').disabled=value||!token;
   $('browse-llm-model').disabled=value||!token;
 }
+function providerPrerequisiteContext(){
+  const managed=providerChoice==='local-compatible'&&configuredLlmEndpoint===
+    $('provider-url').value.trim()+'|'+$('model').value.trim();
+  return {
+    provider_mode:providerChoice,
+    launcher:managed?{
+      executable_path:$('llm-executable').value.trim(),
+      model_path:$('llm-model').value.trim(),
+      port:Number($('llm-port').value),
+      context_size:Number($('llm-context-size').value)
+    }:null
+  };
+}
+function providerDescriptor(){
+  return JSON.stringify({provider:providerConfig(),...providerPrerequisiteContext()});
+}
+function invalidateTargetVerification(){
+  targetVerificationId='';
+  setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
+  updatePrerequisiteControls();
+}
+function invalidateProviderVerification(){
+  providerVerificationId='';
+  brainStatusKey='brainNotChecked';
+  brainTone='warning';
+  $('brain-status').textContent=t(brainStatusKey);
+  $('brain-status').dataset.tone=brainTone;
+  updatePrerequisiteControls();
+}
+function prerequisiteMessage(){
+  if(!$('authorized-scope').checked||!targetVerificationId)return t('prerequisitesTarget');
+  if(!providerVerificationId)return t('prerequisitesProvider');
+  return t('prerequisitesReady');
+}
+function updatePrerequisiteControls(){
+  const ready=!!token&&$('authorized-scope').checked&&
+    !!targetVerificationId&&!!providerVerificationId;
+  const message=prerequisiteMessage();
+  $('start-prerequisites').textContent=message;
+  $('start-prerequisites').classList.toggle('status-error',!ready);
+  $('start').disabled=busy||!ready||(!!runState?.started&&!returningToSetup);
+  $('start').setAttribute('aria-describedby','start-prerequisites');
+}
 function selectProvider(kind){
+  invalidateProviderVerification();
   providerChoice=kind;
   const local=kind==='ollama';
   const localCompatible=kind==='local-compatible';
@@ -1652,6 +1757,7 @@ function selectProvider(kind){
   $('api-key').disabled=local||localCompatible;
   $('api-key').value='';
   $('api-key').placeholder=t(local||localCompatible?'localKeyPlaceholder':'apiKeyPlaceholder');
+  updatePrerequisiteControls();
 }
 function providerConfig(){
   const kind=providerChoice==='ollama'?'ollama':
@@ -2435,6 +2541,7 @@ async function refreshSnapshot(epoch){
   $('reports').hidden=(!started&&!historicalReports?.length)||returningToSetup;
   for(const id of revealedSteps)$(id).hidden=false;
   $('start').disabled=busy||(started&&!returningToSetup);
+  updatePrerequisiteControls();
   updateProgress(started&&!returningToSetup?(terminal?5:4):1);
   renderQueue();
   const revision=[runState?.run_id,runState?.report_revision_id,runState?.publication_status,runState?.current_stage,terminal].join('/');
@@ -2486,27 +2593,44 @@ $('republish').onclick=async()=>{
 };
 async function testProvider(){
   if(busy)return;
+  providerVerificationId='';
+  const descriptor=providerDescriptor();
+  const request={
+    ...providerConfig(),
+    ...providerPrerequisiteContext(),
+    target_url:$('target-url').value.trim()
+  };
   setBusy(true);
   brainStatusKey='brainChecking';
   brainTone='warning';
   $('brain-status').textContent=t('brainChecking');
   $('brain-status').dataset.tone='warning';
   try{
-    const result=await api('/api/v1/supervisor/test-provider',{
-      ...providerConfig(),target_url:$('target-url').value.trim()
-    });
+    const result=await api('/api/v1/supervisor/test-provider',request);
+    providerVerificationId=result.ok&&result.verification_id&&
+      descriptor===providerDescriptor()?result.verification_id:'';
     brainStatusKey=result.ok?'brainConnected':'brainDisconnected';
     brainTone=result.ok?'success':'error';
     $('brain-status').textContent=t(brainStatusKey);
     $('brain-status').dataset.tone=brainTone;
     setStatus(result.message||t(result.ok?'providerOk':'providerNotOk'),result.ok?'success':'error');
   }catch(error){
+    providerVerificationId='';
     brainStatusKey='brainDisconnected';
     brainTone='error';
     $('brain-status').textContent=t('brainDisconnected');
     $('brain-status').dataset.tone='error';
     setStatus(friendlyError(error),'error');
-  }finally{setBusy(false);if(queueState)renderQueue();}
+  }finally{
+    if(!providerVerificationId&&brainStatusKey==='brainConnected'){
+      brainStatusKey='brainNotChecked';
+      brainTone='warning';
+      $('brain-status').textContent=t(brainStatusKey);
+      $('brain-status').dataset.tone=brainTone;
+    }
+    setBusy(false);
+    if(queueState)renderQueue();
+  }
 }
 async function command(name,extra={}){
   if(busy)return;
@@ -2659,6 +2783,7 @@ $('logout').onclick=()=>{
   $('roles-json').value='';
   cancelRuntimeRefresh();
   token='';setupData=null;queueState=null;runState=null;
+  targetVerificationId='';providerVerificationId='';
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
   revealedSteps.clear();
@@ -2682,6 +2807,12 @@ $('logout').onclick=()=>{
 };
 $('start-form').addEventListener('submit',async event=>{
   event.preventDefault();
+  if(!targetVerificationId||!providerVerificationId||!$('authorized-scope').checked){
+    const message=prerequisiteMessage();
+    updatePrerequisiteControls();
+    setStatus(message,'error');
+    return;
+  }
   if($('start').disabled)return;
   sessionStartInProgress=true;
   setBusy(true);
@@ -2691,6 +2822,11 @@ $('start-form').addEventListener('submit',async event=>{
       policy_mode:document.querySelector('input[name="policy-mode"]:checked').value,
       authorized_scope:$('authorized-scope').checked,
       max_steps:Number($('max-steps').value),provider:providerConfig(),
+      prerequisites:{
+        target_verification:targetVerificationId,
+        provider_verification:providerVerificationId,
+        ...providerPrerequisiteContext()
+      },
       operator_focus:$('operator-focus-setup').value
     };
     const rolesText=$('roles-json').value.trim();
@@ -2737,6 +2873,7 @@ $('local-choice').onclick=()=>selectProvider('ollama');
 $('local-compatible-choice').onclick=()=>selectProvider('local-compatible');
 $('cloud-choice').onclick=()=>selectProvider('cloud');
 $('provider-kind').onchange=()=>{
+  invalidateProviderVerification();
   if($('provider-kind').value==='groq'){
     $('provider-url-wrap').hidden=true;
     $('provider-url').value='https://api.groq.com/openai/v1';
@@ -2751,12 +2888,22 @@ $('target-url').addEventListener('input',updateStartTargetLabel);
 $('authorized-scope').addEventListener('change',updateStartTargetLabel);
 $('target-url').addEventListener('input',()=>{
   if($('target-url').value!==runtimeTargetAutofilled)runtimeTargetAutofilled='';
-  setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
+  invalidateTargetVerification();
 });
 $('authorized-scope').addEventListener('change',()=>{
   $('check-target').disabled=!token||!$('authorized-scope').checked;
-  setPillStatus($('target-reachability'),t('targetNotChecked'),'warning');
+  invalidateTargetVerification();
 });
+for(const id of ['model','provider-url','api-key']){
+  $(id).addEventListener('input',invalidateProviderVerification);
+}
+for(const id of ['llm-executable','llm-model','llm-port','llm-context-size']){
+  $(id).addEventListener('input',()=>{
+    if(configuredLlmEndpoint&&configuredLlmEndpoint===
+        $('provider-url').value.trim()+'|'+$('model').value.trim())
+      invalidateProviderVerification();
+  });
+}
 $('max-steps').oninput=()=>{$('steps-value').value=$('max-steps').value;};
 $('check-target').onclick=checkTarget;
 $('docker-check').onclick=()=>dockerAction('check');

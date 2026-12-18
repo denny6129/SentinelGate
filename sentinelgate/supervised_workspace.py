@@ -809,6 +809,50 @@ def _browser_provider_is_loopback(config):
         return False
 
 
+def _provider_prerequisite_context(value):
+    if type(value) is not dict:
+        raise ValueError("Invalid provider prerequisite context")
+    if set(value) != {"provider_mode", "launcher"}:
+        raise ValueError("Invalid provider prerequisite fields")
+    mode = value["provider_mode"]
+    if mode not in {"ollama", "local-compatible", "cloud"}:
+        raise ValueError("Invalid provider mode")
+    launcher = value["launcher"]
+    if launcher is not None:
+        if (
+            type(launcher) is not dict
+            or set(launcher) != {
+                "executable_path", "model_path", "port", "context_size"
+            }
+            or type(launcher["executable_path"]) is not str
+            or len(launcher["executable_path"]) > 4096
+            or type(launcher["model_path"]) is not str
+            or len(launcher["model_path"]) > 4096
+            or type(launcher["port"]) is not int
+            or not 1024 <= launcher["port"] <= 65535
+            or type(launcher["context_size"]) is not int
+            or not 2048 <= launcher["context_size"] <= 65536
+        ):
+            raise ValueError("Invalid managed local provider settings")
+    return {"provider_mode": mode, "launcher": copy.deepcopy(launcher)}
+
+
+def _provider_prerequisite_fingerprint(config, credential, context):
+    credential_digest = (
+        hashlib.sha256(credential.encode("utf-8")).hexdigest()
+        if type(credential) is str and credential
+        else None
+    )
+    value = {
+        "config": config,
+        "credential_digest": credential_digest,
+        **context,
+    }
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def _persist_browser_provider_key(env_file, name, key):
     if env_file is None:
         return
@@ -1028,6 +1072,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         "endpoint_url": None,
         "error": None,
     }
+    target_verification = None
+    provider_verification = None
     llm_atexit_registered = False
     docker_atexit_registered = False
     supervisor = supervisor or getattr(broker, "supervisor_session", None)
@@ -1947,9 +1993,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/check-target")
     def check_target(request: Request, body: object = Body(...)):
+        nonlocal target_verification
         guard_change(request)
         if (type(body) is not dict or set(body) != {"target_url", "authorized_scope"}
                 or body.get("authorized_scope") is not True):
+            with supervisor_lock:
+                target_verification = None
             raise HTTPException(400, detail={"code": "TARGET_AUTHORIZATION_REQUIRED"})
         try:
             profile, target_url = _browser_target_profile(body["target_url"])
@@ -1961,24 +2010,39 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 timeout_seconds=5.0,
             )
         except (ValueError, OSError, TypeError):
+            with supervisor_lock:
+                target_verification = None
             return JSONResponse(
                 {"ok": False, "message": "Target URL is invalid or could not be safely resolved."},
                 headers={"Cache-Control": "no-store"},
             )
         try:
             result = client.send_request(target_url, method="HEAD")
+            ok = "error" not in result
+            verification_id = secrets.token_urlsafe(32) if ok else None
+            with supervisor_lock:
+                target_verification = (
+                    {
+                        "id": verification_id,
+                        "target_url": target_url,
+                    }
+                    if ok else None
+                )
             return JSONResponse(
                 {
-                    "ok": "error" not in result,
+                    "ok": ok,
                     "http_status": result.get("status_code"),
+                    "verification_id": verification_id,
                     "message": (
-                        None if "error" not in result
+                        None if ok
                         else "The target could not be reached within its authorized scope."
                     ),
                 },
                 headers={"Cache-Control": "no-store"},
             )
         except (OSError, ValueError, RuntimeError):
+            with supervisor_lock:
+                target_verification = None
             return JSONResponse(
                 {"ok": False, "message": "The target could not be reached within its authorized scope."},
                 headers={"Cache-Control": "no-store"},
@@ -1988,22 +2052,28 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
     @app.post("/api/v1/supervisor/test-provider")
     def test_provider(request: Request, body: object = Body(...)):
+        nonlocal provider_verification
         guard_change(request)
         try:
             if type(body) is not dict:
                 raise ValueError("Invalid provider check")
             target_url = body.get("target_url")
             submitted_key = body.get("api_key")
+            context = _provider_prerequisite_context({
+                "provider_mode": body.get("provider_mode", "ollama"
+                    if body.get("kind") == "ollama" else "cloud"
+                    if body.get("kind") == "groq" else "local-compatible"),
+                "launcher": body.get("launcher"),
+            })
             provider_body = {
                 key: value for key, value in body.items()
-                if key not in {"target_url", "api_key"}
+                if key not in {
+                    "target_url", "api_key", "provider_mode", "launcher"
+                }
             }
             config = _browser_provider_config(provider_body)
             target_profile = None
-            active_target = getattr(broker, "supervised_target", None)
-            if active_target:
-                target_profile = broker.profiles().get(active_target)
-            if target_profile is None and type(target_url) is str:
+            if type(target_url) is str:
                 target_profile, _ = _browser_target_profile(target_url)
             if target_profile is None:
                 raise ValueError("Target URL is required for a provider check")
@@ -2017,19 +2087,32 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 config, profile=provider_profile, credential=credential
             )
         except (ValueError, OSError, RuntimeError, TypeError, UnicodeError):
+            with supervisor_lock:
+                provider_verification = None
             return JSONResponse(
                 {"ok": False, "message": "Provider settings or credentials are incomplete or invalid."},
                 headers={"Cache-Control": "no-store"},
             )
         try:
             client.client.models.list()
+            verification_id = secrets.token_urlsafe(32)
+            with supervisor_lock:
+                provider_verification = {
+                    "id": verification_id,
+                    "fingerprint": _provider_prerequisite_fingerprint(
+                        config, credential, context
+                    ),
+                }
             return JSONResponse(
                 {"ok": True, "connectivity": "REACHABLE", "compatibility": "UNVERIFIED",
                  "diagnostic_classification": "MODELS_LIST_ACCEPTED",
+                 "verification_id": verification_id,
                  "message": "Provider reachable. Model compatibility remains unverified."},
                 headers={"Cache-Control": "no-store"},
             )
         except Exception as exc:
+            with supervisor_lock:
+                provider_verification = None
             from reasoning.llm_adapter import _classify_provider_exception
             failure = _classify_provider_exception(exc)
             messages = {
@@ -2143,7 +2226,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         nonlocal supervisor_worker
         guard_change(request)
         required = {
-            "target_url", "authorized_scope", "policy_mode", "provider", "max_steps"
+            "target_url", "authorized_scope", "policy_mode", "provider",
+            "max_steps", "prerequisites"
         }
         if (
             type(body) is not dict
@@ -2193,6 +2277,74 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 400, detail={"code": "TARGET_SCOPE_REJECTED"}
             ) from None
 
+        prerequisites = body["prerequisites"]
+        if (
+            type(prerequisites) is not dict
+            or set(prerequisites) != {
+                "target_verification", "provider_verification",
+                "provider_mode", "launcher"
+            }
+        ):
+            raise HTTPException(
+                400, detail={"code": "SUPERVISOR_PREREQUISITES_REQUIRED"}
+            )
+        try:
+            provider_context = _provider_prerequisite_context({
+                "provider_mode": prerequisites["provider_mode"],
+                "launcher": prerequisites["launcher"],
+            })
+        except ValueError:
+            raise HTTPException(
+                400, detail={"code": "INVALID_SUPERVISOR_PREREQUISITES"}
+            ) from None
+        target_id = prerequisites["target_verification"]
+        provider_id = prerequisites["provider_verification"]
+        if (
+            type(target_id) is not str
+            or not target_id.isascii()
+            or len(target_id) > 128
+            or target_verification is None
+            or target_verification["id"] != target_id
+            or target_verification["target_url"] != target_url
+        ):
+            raise HTTPException(
+                400, detail={"code": "TARGET_REACHABILITY_REQUIRED"}
+            )
+
+        if provider_input == {"kind": "mock"}:
+            provider_config = {"kind": "mock"}
+            provider_profile = profile
+            credential = None
+        else:
+            try:
+                provider_config = _browser_provider_config(provider_input)
+                provider_profile = _browser_provider_scope(profile, provider_config)
+                credential = _browser_provider_credential(
+                    provider_config, submitted_key, broker,
+                    (target_url, provider_config.get("model", ""),
+                     provider_config.get("base_url", "")),
+                )
+            except (ValueError, OSError, TypeError, UnicodeError):
+                raise HTTPException(
+                    400, detail={"code": "INVALID_PROVIDER_CONFIGURATION"}
+                ) from None
+        fingerprint = _provider_prerequisite_fingerprint(
+            provider_config, credential, provider_context
+        )
+        if (
+            type(provider_id) is not str
+            or not provider_id.isascii()
+            or len(provider_id) > 128
+            or provider_verification is None
+            or provider_verification["id"] != provider_id
+            or not hmac.compare_digest(
+                provider_verification["fingerprint"], fingerprint
+            )
+        ):
+            raise HTTPException(
+                400, detail={"code": "PROVIDER_CONNECTION_REQUIRED"}
+            )
+
         with supervisor_lock:
             if supervisor_thread is not None:
                 if supervisor_thread.is_alive():
@@ -2221,20 +2373,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         target_client = None
         model_provider = None
         try:
-            if provider_input == {"kind": "mock"}:
-                if submitted_key:
-                    raise ValueError("Mock providers do not accept credentials")
-                provider_config = {"kind": "mock"}
-                provider_profile = profile
-                credential = None
-            else:
-                provider_config = _browser_provider_config(provider_input)
-                provider_profile = _browser_provider_scope(profile, provider_config)
-                credential = _browser_provider_credential(
-                    provider_config, submitted_key, broker,
-                    (target_url, provider_config.get("model", ""),
-                     provider_config.get("base_url", "")),
-                )
+            if provider_config == {"kind": "mock"} and submitted_key:
+                raise ValueError("Mock providers do not accept credentials")
             if any(
                 reserved and reserved in value
                 for reserved in (broker.token, credential)

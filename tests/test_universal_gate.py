@@ -381,6 +381,28 @@ def _authenticated_client(app, broker):
     return client
 
 
+def _supervisor_prerequisites(
+    client, target_url, provider, *, provider_mode="ollama", launcher=None
+):
+    checked = client.post("/api/v1/supervisor/check-target", json={
+        "target_url": target_url,
+        "authorized_scope": True,
+    })
+    tested = client.post("/api/v1/supervisor/test-provider", json={
+        **provider,
+        "target_url": target_url,
+        "provider_mode": provider_mode,
+        "launcher": launcher,
+    })
+    assert checked.status_code == 200 and checked.json()["ok"] is True, checked.text
+    assert tested.status_code == 200 and tested.json()["ok"] is True, tested.text
+    return {
+        "target_verification": checked.json()["verification_id"],
+        "provider_verification": tested.json()["verification_id"],
+        "provider_mode": provider_mode,
+        "launcher": launcher,
+    }
+
 
 class TestUniversalExecution:
     def test_tool_manifest_and_cli_runner_validate_arguments(self, tmp_path):
@@ -2183,6 +2205,11 @@ class TestLauncherAndUX:
             'id="api-key" type="password"',
             'id="api-key" type="password" maxlength="4096" autocomplete="off"',
             'id="check-target"', 'id="target-reachability"',
+            'id="notification-center"', "item.className='notification'",
+            'id="start-prerequisites"', 'verification_id',
+            "['model','provider-url','api-key']",
+            "['llm-executable','llm-model','llm-port','llm-context-size']",
+            "$('authorized-scope').addEventListener('change',updateStartTargetLabel)",
             'id="max-steps" type="range" min="1" max="64"',
             ".status[data-tone=error]", 'id="docker-engine-status"',
             "Download Report (JSON)", "history.replaceState",
@@ -2288,10 +2315,97 @@ class TestLauncherAndUX:
             })
         assert denied.status_code == 400
         assert checked.status_code == 200
-        assert checked.json() == {
-            "ok": True, "http_status": 204, "message": None,
-        }
+        assert checked.json()["ok"] is True
+        assert checked.json()["http_status"] == 204
+        assert checked.json()["message"] is None
+        assert isinstance(checked.json()["verification_id"], str)
         assert calls == [("http://127.0.0.1:3000/", "HEAD")]
+
+    @pytest.mark.parametrize(
+        ("change", "expected_code"),
+        [
+            ("target_url", "TARGET_REACHABILITY_REQUIRED"),
+            ("model", "PROVIDER_CONNECTION_REQUIRED"),
+            ("base_url", "PROVIDER_CONNECTION_REQUIRED"),
+            ("api_key", "PROVIDER_CONNECTION_REQUIRED"),
+            ("provider_mode", "PROVIDER_CONNECTION_REQUIRED"),
+            ("port", "PROVIDER_CONNECTION_REQUIRED"),
+            ("context_size", "PROVIDER_CONNECTION_REQUIRED"),
+        ],
+    )
+    def test_supervisor_start_rejects_stale_prerequisite_checks(
+        self, tmp_path, monkeypatch, change, expected_code
+    ):
+        from sentinelgate import supervised_workspace as workspace
+        from sentinelgate.connected_ui import ConnectedJobs, mount_connected_jobs
+
+        monkeypatch.setattr(
+            "execution.http_client.HTTPClient.send_request",
+            lambda self, target_url, *, method: {"status_code": 204},
+        )
+        provider_client = SimpleNamespace(
+            models=SimpleNamespace(list=Mock()),
+            close=Mock(),
+        )
+        monkeypatch.setattr(
+            workspace,
+            "build_configured_provider",
+            lambda *args, **kwargs: SimpleNamespace(client=provider_client),
+        )
+        broker = ConnectedJobs(
+            workspace=tmp_path,
+            provider_path=None,
+            env_file=None,
+            port=8000,
+            profiles=lambda: {},
+        )
+        app = FastAPI()
+        mount_connected_jobs(app, broker, supervised_headers=True)
+        target_url = "http://127.0.0.1:3000/"
+        provider = {
+            "kind": "openai_compatible",
+            "model": "fixture",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "api_key": "provider-secret",
+        }
+        launcher = {
+            "executable_path": "C:\\llama\\llama-server.exe",
+            "model_path": "C:\\models\\fixture.gguf",
+            "port": 1235,
+            "context_size": 20480,
+        }
+        with _authenticated_client(app, broker) as client:
+            prerequisites = _supervisor_prerequisites(
+                client,
+                target_url,
+                provider,
+                provider_mode="local-compatible",
+                launcher=launcher,
+            )
+            body = {
+                "target_url": target_url,
+                "authorized_scope": True,
+                "policy_mode": "balanced",
+                "provider": dict(provider),
+                "prerequisites": dict(prerequisites),
+                "max_steps": 1,
+            }
+            if change == "target_url":
+                body["target_url"] = "http://127.0.0.1:3000/other"
+            elif change == "provider_mode":
+                body["prerequisites"]["provider_mode"] = "cloud"
+            elif change in {"port", "context_size"}:
+                body["prerequisites"]["launcher"] = dict(launcher)
+                body["prerequisites"]["launcher"][change] += 1
+            else:
+                body["provider"][change] = {
+                    "model": "different-model",
+                    "base_url": "http://127.0.0.1:8081/v1",
+                    "api_key": "different-secret",
+                }[change]
+            response = client.post("/api/v1/supervisor/start", json=body)
+        assert response.status_code == 400
+        assert response.json()["detail"]["code"] == expected_code
 
     def test_cloud_api_key_post_is_runtime_only_and_never_appears_in_get(
         self, tmp_path, monkeypatch
@@ -2363,12 +2477,19 @@ class TestLauncherAndUX:
             workspace=tmp_path, provider_path=None, env_file=env_file, port=8000,
             profiles=lambda: {profile.target_id: profile},
         )
+        monkeypatch.setattr(
+            "execution.http_client.HTTPClient.send_request",
+            lambda self, target_url, *, method: {"status_code": 204},
+        )
         secret = "secret-used-only-by-the-supervisor"
         created_providers = []
 
         def build_provider(config, *, profile, credential=None):
             provider = SimpleNamespace(
-                client=SimpleNamespace(close=Mock()),
+                client=SimpleNamespace(
+                    close=Mock(),
+                    models=SimpleNamespace(list=Mock()),
+                ),
                 api_key=credential,
                 api_key_is_placeholder=False,
                 max_output_tokens=384,
@@ -2397,16 +2518,22 @@ class TestLauncherAndUX:
         mount_connected_jobs(app, broker, supervised_headers=True)
 
         with _authenticated_client(app, broker) as client:
+            provider_config = {
+                "kind": "openai_compatible",
+                "model": "fixture",
+                "base_url": "https://provider.example.test/v1",
+                "api_key": secret,
+            }
+            prerequisites = _supervisor_prerequisites(
+                client, "http://127.0.0.1:3000/", provider_config,
+                provider_mode="cloud",
+            )
             started = client.post("/api/v1/supervisor/start", json={
                 "target_url": "http://127.0.0.1:3000/",
                 "authorized_scope": True,
                 "policy_mode": "balanced",
-                "provider": {
-                    "kind": "openai_compatible",
-                    "model": "fixture",
-                    "base_url": "https://provider.example.test/v1",
-                    "api_key": secret,
-                },
+                "provider": provider_config,
+                "prerequisites": prerequisites,
                 "max_steps": 1,
             })
             assert started.status_code == 200, started.text
@@ -2569,6 +2696,9 @@ class TestBrowserSupervisorIntegration:
         provider = DeterministicMockLLMProvider(
             [proposal, None], profile=profile
         )
+        provider.client = SimpleNamespace(
+            close=Mock(), models=SimpleNamespace(list=Mock())
+        )
         monkeypatch.setattr(
             workspace,
             "build_configured_provider",
@@ -2585,13 +2715,22 @@ class TestBrowserSupervisorIntegration:
         mount_connected_jobs(app, broker, supervised_headers=True)
 
         with _authenticated_client(app, broker) as client:
+            provider_config = {
+                "kind": "ollama",
+                "model": "fixture",
+                "base_url": "http://127.0.0.1:11434/v1",
+            }
+            prerequisites = _supervisor_prerequisites(
+                client, target_url, provider_config
+            )
             started = client.post(
                 "/api/v1/supervisor/start",
                 json={
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": policy_mode,
-                    "provider": {"kind": "mock"},
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
                     "max_steps": 1 if decision == "partial" else 4,
                 },
             )
@@ -2602,7 +2741,8 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": policy_mode,
-                    "provider": {"kind": "mock"},
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
                     "max_steps": 4,
                 },
             )
@@ -2836,10 +2976,15 @@ class TestBrowserSupervisorIntegration:
             DeterministicMockLLMProvider([proposal, None], profile=profile),
             DeterministicMockLLMProvider([None, None], profile=profile),
         ]
+        for provider in providers:
+            provider.client = SimpleNamespace(
+                close=Mock(), models=SimpleNamespace(list=Mock())
+            )
+        provider_builds = iter([providers[0], providers[0], providers[1], providers[1]])
         monkeypatch.setattr(
             workspace,
             "build_configured_provider",
-            lambda config, *, profile, credential=None: providers.pop(0),
+            lambda config, *, profile, credential=None: next(provider_builds),
         )
         tools_dir = tmp_path / "tools"
         tools_dir.mkdir()
@@ -2861,13 +3006,22 @@ class TestBrowserSupervisorIntegration:
         mount_connected_jobs(app, broker, supervised_headers=True)
 
         with _authenticated_client(app, broker) as client:
+            provider_config = {
+                "kind": "ollama",
+                "model": "fixture",
+                "base_url": "http://127.0.0.1:11434/v1",
+            }
+            prerequisites = _supervisor_prerequisites(
+                client, target_url, provider_config
+            )
             started = client.post(
                 "/api/v1/supervisor/start",
                 json={
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
-                    "provider": {"kind": "mock"},
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
                     "max_steps": 2,
                     "tool_manifests": [{
                         "name": "inline_probe",
@@ -3000,13 +3154,17 @@ class TestBrowserSupervisorIntegration:
             assert withdrawn["finding_history"][0]["evidence_ids"] == [evidence_id]
             assert withdrawn["finding_history"][-1]["event"] == "FINDING_WITHDRAWN"
             assert client.get(base + "report?format=sarif").json()["runs"][0]["results"] == []
+            prerequisites = _supervisor_prerequisites(
+                client, target_url, provider_config
+            )
             second_started = client.post(
                 "/api/v1/supervisor/start",
                 json={
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
-                    "provider": {"kind": "mock"},
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
                     "max_steps": 2,
                 },
             )
@@ -3071,6 +3229,9 @@ class TestBrowserSupervisorIntegration:
         )
         profile, _ = workspace._browser_supervisor_profile(target_url)
         provider = DeterministicMockLLMProvider([None, None], profile=profile)
+        provider.client = SimpleNamespace(
+            close=Mock(), models=SimpleNamespace(list=Mock())
+        )
         monkeypatch.setattr(
             workspace,
             "build_configured_provider",
@@ -3087,13 +3248,22 @@ class TestBrowserSupervisorIntegration:
         mount_connected_jobs(app, broker, supervised_headers=True)
 
         with _authenticated_client(app, broker) as client:
+            provider_config = {
+                "kind": "ollama",
+                "model": "fixture",
+                "base_url": "http://127.0.0.1:11434/v1",
+            }
+            prerequisites = _supervisor_prerequisites(
+                client, target_url, provider_config
+            )
             accepted = client.post(
                 "/api/v1/supervisor/start",
                 json={
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
-                    "provider": {"kind": "mock"},
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
                     "max_steps": 64,
                 },
             )
@@ -3104,7 +3274,8 @@ class TestBrowserSupervisorIntegration:
                     "target_url": target_url,
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
-                    "provider": {"kind": "mock"},
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
                     "max_steps": 65,
                 },
             )
@@ -3156,6 +3327,12 @@ class TestBrowserSupervisorIntegration:
                     "authorized_scope": True,
                     "policy_mode": "double_check_all",
                     "provider": {"kind": "mock"},
+                    "prerequisites": {
+                        "target_verification": "unused",
+                        "provider_verification": "unused",
+                        "provider_mode": "ollama",
+                        "launcher": None,
+                    },
                     "max_steps": 1,
                 },
             )

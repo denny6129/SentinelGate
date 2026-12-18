@@ -327,8 +327,30 @@ def test_governed_archive_and_next_session(tmp_path, monkeypatch):
     monkeypatch.setattr(SupervisedAssessmentRunner, "run", fixture_run)
     origin = "http://127.0.0.1:8000"
     base = "/api/v1/supervisor"
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    fake_provider = SimpleNamespace(
+        max_output_tokens=0,
+        client=SimpleNamespace(
+            close=Mock(), models=SimpleNamespace(list=Mock())
+        ),
+        model_identity=lambda: "fixture",
+    )
+    monkeypatch.setattr(
+        workspace, "build_configured_provider",
+        lambda *args, **kwargs: fake_provider,
+    )
+    monkeypatch.setattr(
+        "execution.http_client.HTTPClient.send_request",
+        lambda self, target_url, *, method: {"status_code": 204},
+    )
+    provider_config = {
+        "kind": "ollama",
+        "model": "fixture",
+        "base_url": "http://127.0.0.1:11434/v1",
+    }
     setup = dict(target_url=profile.base_url + "/", authorized_scope=True, policy_mode="double_check_all",
-                 provider={"kind": "mock"}, max_steps=1)
+                 provider=provider_config, max_steps=1)
 
     def stopped(client):
         deadline = time.monotonic() + 10
@@ -342,6 +364,20 @@ def test_governed_archive_and_next_session(tmp_path, monkeypatch):
     with TestClient(app, base_url=origin) as client:
         assert client.post(base + "/stage", json={}).status_code == 403
         client.headers.update({"Origin": origin, "X-SG-Operator-Token": broker.token})
+        checked = client.post(base + "/check-target", json={
+            "target_url": setup["target_url"], "authorized_scope": True,
+        })
+        tested = client.post(base + "/test-provider", json={
+            **provider_config, "target_url": setup["target_url"],
+            "provider_mode": "ollama", "launcher": None,
+        })
+        assert checked.json()["ok"] is True and tested.json()["ok"] is True
+        setup["prerequisites"] = {
+            "target_verification": checked.json()["verification_id"],
+            "provider_verification": tested.json()["verification_id"],
+            "provider_mode": "ollama",
+            "launcher": None,
+        }
         try:
             assert client.post(base + "/start", json=setup).status_code == 200
             assert ready.wait(5)
