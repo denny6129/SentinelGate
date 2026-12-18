@@ -310,7 +310,7 @@
       <a id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer" data-i18n="openRegisteredTarget">Open registered website in a new tab</a>
     </div>
 
-    <form id="start-form">
+    <form id="start-form" autocomplete="off">
     <section id="setup" class="workflow-block" aria-labelledby="target-heading">
       <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Authorization</p>
       <div class="heading-row"><h2 id="target-heading" data-i18n="targetHeading">Choose the page to review</h2>
@@ -321,7 +321,7 @@
         <label for="target-url"><span data-i18n="targetLabel">Target URL</span>
           <span class="help-wrap"><button class="help-button" type="button" data-help="targetHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetHelp"></span></span>
         </label>
-        <input id="target-url" type="url" required maxlength="2048" placeholder="http://127.0.0.1:3000">
+        <input id="target-url" type="url" required maxlength="2048" autocomplete="off" placeholder="http://127.0.0.1:3000">
         <p class="small target-note" data-i18n="targetNote">The resolved IP/CIDR and exact origin are pinned for this run. Link-local and cloud metadata addresses are always blocked.</p>
         <label class="mode-card" for="authorized-scope">
           <input id="authorized-scope" type="checkbox" required>
@@ -368,7 +368,7 @@
             <div>
               <label for="llm-executable" data-i18n="llmExecutableLabel">llama-server executable</label>
               <div class="runtime-path">
-                <input id="llm-executable" type="text" list="llm-binaries" placeholder="llama-server" spellcheck="false">
+                <input id="llm-executable" type="text" list="llm-binaries" placeholder="llama-server" spellcheck="false" autocomplete="off">
                 <button id="browse-llm-binary" type="button" class="secondary" aria-controls="llm-executable" aria-label="Browse… (llama-server)" data-i18n="llmBrowse" data-i18n-aria="browseExecutable">Browse…</button>
               </div>
               <datalist id="llm-binaries"></datalist>
@@ -376,18 +376,18 @@
             <div>
               <label for="llm-model" data-i18n="llmModelLabel">GGUF model</label>
               <div class="runtime-path">
-                <input id="llm-model" type="text" list="llm-models" placeholder="model.gguf" spellcheck="false">
+                <input id="llm-model" type="text" list="llm-models" placeholder="model.gguf" spellcheck="false" autocomplete="off">
                 <button id="browse-llm-model" type="button" class="secondary" aria-controls="llm-model" aria-label="Browse… (GGUF)" data-i18n="llmBrowse" data-i18n-aria="browseModel">Browse…</button>
               </div>
               <datalist id="llm-models"></datalist>
             </div>
             <div>
               <label for="llm-port" data-i18n="llmPortLabel">Port</label>
-              <input id="llm-port" type="number" min="1024" max="65535" value="1235" required>
+              <input id="llm-port" type="number" min="1024" max="65535" autocomplete="off" required>
             </div>
             <div>
               <label for="llm-context-size" data-i18n="llmContextLabel">Context size</label>
-              <input id="llm-context-size" type="number" min="2048" max="65536" value="20480" required>
+              <input id="llm-context-size" type="number" min="2048" max="65536" autocomplete="off" required>
             </div>
           </div>
           <p id="llm-message" class="status" role="status" aria-live="polite" data-tone="info"></p>
@@ -416,11 +416,11 @@
         <div class="grid">
           <div>
             <label for="model" data-i18n="modelLabel">Model name</label>
-            <input id="model" type="text" maxlength="256" value="qwen3.5:9b" required>
+            <input id="model" type="text" maxlength="256" autocomplete="off" required>
           </div>
           <div id="provider-url-wrap">
             <label for="provider-url" data-i18n="providerUrlLabel">Provider URL</label>
-            <input id="provider-url" type="url" value="http://127.0.0.1:11434/v1" maxlength="2048" required>
+            <input id="provider-url" type="url" maxlength="2048" autocomplete="off" required>
           </div>
         </div>
         <label for="api-key" data-i18n="apiKeyLabel">API key (cloud providers)</label>
@@ -469,7 +469,7 @@
         <input id="max-steps" type="range" min="1" max="64" value="4">
         <p class="small muted" data-i18n="maxStepsNote">This limits AI recommendation steps to at most 64. Network observations remain limited to the authorized scope.</p>
         <label for="operator-focus-setup" data-i18n="operatorFocusLabel">Operator Focus / Assessment Instructions</label>
-        <textarea id="operator-focus-setup" maxlength="2000" rows="3" data-i18n-placeholder="operatorFocusPlaceholder" placeholder="Prioritize specific in-scope endpoints or continue reconnaissance."></textarea>
+        <textarea id="operator-focus-setup" maxlength="2000" rows="3" autocomplete="off" data-i18n-placeholder="operatorFocusPlaceholder" placeholder="Prioritize specific in-scope endpoints or continue reconnaissance."></textarea>
         <p class="small muted" data-i18n="operatorFocusNote">Focus is limited to 2,000 input characters, sanitized and bounded to 1,200 characters, and its changes are recorded. It cannot change target scope, methods, or the five filters: SyntacticSanityFilter, NetworkScopeBoundaryFilter, DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter, VulnerabilityStrategyFilter.</p>
         <details class="compact-details">
           <summary data-i18n="rolesToolsHeading">Roles &amp; Tools (optional)</summary>
@@ -822,7 +822,7 @@ const I18N={
     themeHelp:'Switch between a bright and a dim color scheme. Your choice is saved on this device.',logout:'Lock / Log Out',logoutHelp:'Lock the dashboard now. This clears credentials from the page and returns to sign-in.',
     tagline:'A careful, human-led review of one registered page at a time.',loginTitle:'Unlock workspace',locked:'Locked',
     loginDescription:'Enter the session token printed in the terminal when SentinelGate started.',
-    loginPrivacy:'This page keeps the token in memory only. Lock the workspace before leaving your device.',
+    loginPrivacy:'After unlock, this page uses a protected server-managed session cookie. Lock the workspace before leaving your device.',
     loginError:'Error',loginDetails:'Technical details',
     loginMissingTitle:'Session token required',loginMissing:'Paste the token from the terminal into the field above.',
     loginInvalidTitle:'Token not recognized',loginFailedTitle:'Workspace unavailable',
@@ -1058,7 +1058,7 @@ const I18N={
     tagline:'Una revisione prudente, guidata da una persona, di una pagina registrata alla volta.',
     loginTitle:'Sblocca workspace',locked:'Bloccato',
     loginDescription:'Inserisci il token di sessione mostrato nel terminale all’avvio di SentinelGate.',
-    loginPrivacy:'Questa pagina conserva il token solo in memoria. Blocca il workspace prima di allontanarti dal dispositivo.',
+    loginPrivacy:'Dopo lo sblocco, questa pagina usa un cookie di sessione protetto gestito dal server. Blocca il workspace prima di allontanarti dal dispositivo.',
     loginError:'Errore',loginDetails:'Dettagli tecnici',
     loginMissingTitle:'Token di sessione obbligatorio',loginMissing:'Incolla il token del terminale nel campo qui sopra.',
     loginInvalidTitle:'Token non riconosciuto',loginFailedTitle:'Workspace non disponibile',
@@ -1282,13 +1282,12 @@ const I18N={
 };
 let language=localStorage.getItem('sg_lang')==='it'?'it':'en';
 let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
-let token='',setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama',continuationRequestId=null;
+let token='',authenticated=false,setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama',continuationRequestId=null;
 let sessionStartInProgress=false,newAssessmentActionActive=false;
 let runtimeRefreshFlight=null,runtimeRefreshEpoch=0,runtimePollTimer=null;
 let pendingEditorActionId=null,historicalReports=null;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 let configuredLlmEndpoint='';
-let runtimeTargetAutofilled='';
 let returningToSetup=false;
 let lastNotifiedActionId=null;
 let targetVerificationId='',providerVerificationId='';
@@ -1377,7 +1376,7 @@ function setStatus(message,tone='info'){
   // Workspace messages must never appear on the lock screen.
   $('workspace-status').textContent=message;
   $('workspace-status').dataset.tone=tone;
-  if(!token||tone==='info')return;
+  if(!authenticated||tone==='info')return;
   notify(message,tone);
 }
 function notify(message,tone='info'){
@@ -1471,12 +1470,6 @@ function renderDockerStatus(result,action){
 }
 function renderRuntimeStatus(result){
   const docker=result.docker;
-  if(docker.target_app==='healthy'&&docker.target_url&&
-      (!$('target-url').value.trim()||$('target-url').value===runtimeTargetAutofilled)){
-    $('target-url').value=docker.target_url;
-    runtimeTargetAutofilled=docker.target_url;
-    updateStartTargetLabel();
-  }
   const stateKey=docker.target_app==='healthy'?'targetReady':
     docker.target_app==='stopped'?'targetStopped':
     docker.target_app==='running'?'targetRunning':'targetUnavailable';
@@ -1492,13 +1485,11 @@ function renderRuntimeStatus(result){
   $('docker-message').dataset.tone=docker.error?'error':
     docker.target_app==='healthy'?'success':stateTone;
   renderLocalLlmStatus(result.llm_server);
-  populateRuntimeOptions($('llm-executable'),result.discovered_binaries||result.llama_server_executables,
-    result.default_binary);
-  populateRuntimeOptions($('llm-model'),result.discovered_models||result.models,result.default_model);
+  populateRuntimeOptions($('llm-executable'),result.discovered_binaries||result.llama_server_executables);
+  populateRuntimeOptions($('llm-model'),result.discovered_models||result.models);
 }
-function populateRuntimeOptions(input,values,preferred){
+function populateRuntimeOptions(input,values){
   input.list.replaceChildren(...values.map(value=>new Option(value,value)));
-  if(!input.value)input.value=preferred||values[0]||'';
 }
 async function browseLocalFile(kind,input){
   if(busy)return;
@@ -1528,12 +1519,7 @@ function renderLocalLlmStatus(server){
   if(server.status==='ready'){
     const servedModelId=server.served_model_id||server.model;
     const endpoint=server.endpoint_url+'|'+servedModelId;
-    if(endpoint!==configuredLlmEndpoint){
-      selectProvider(server.model_path||server.port!==11434?'local-compatible':'ollama');
-      $('provider-url').value=server.endpoint_url;
-      $('model').value=servedModelId;
-      configuredLlmEndpoint=endpoint;
-    }
+    if(endpoint!==configuredLlmEndpoint)configuredLlmEndpoint='';
   }else if(configuredLlmEndpoint&&configuredLlmEndpoint===
       $('provider-url').value.trim()+'|'+$('model').value.trim()){
     invalidateProviderVerification();
@@ -1546,13 +1532,13 @@ async function refreshRuntime(){
     return refreshRuntime();
   }
   const epoch=runtimeRefreshEpoch;
-  const credential=token;
+  const credential=authenticated;
   const controller=new AbortController();
   const timeout=setTimeout(()=>controller.abort(),5000);
   const flight={epoch,controller,promise:null};
   flight.promise=(async()=>{
     const result=await api('/api/v1/runtime/status',undefined,'GET',controller.signal);
-    if(epoch!==runtimeRefreshEpoch||credential!==token||document.hidden)return;
+    if(epoch!==runtimeRefreshEpoch||credential!==authenticated||document.hidden)return;
     renderRuntimeStatus(result);
   })().finally(()=>{
     clearTimeout(timeout);
@@ -1675,8 +1661,9 @@ function friendlyError(error){
   return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
 }
 async function api(path,body,method=body?'POST':'GET',signal=null){
-  const headers={'X-SG-Operator-Token':token,'Accept':'application/json'};
-  const options={method,headers,cache:'no-store',signal};
+  const headers={'Accept':'application/json'};
+  if(token)headers['X-SG-Operator-Token']=token;
+  const options={method,headers,cache:'no-store',credentials:'include',signal};
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
@@ -1693,9 +1680,9 @@ function setBusy(value){
   for(const id of ['start','recommend','approve','edit-approve','reject','pause','resume','stop','docker-check','docker-start','docker-stop','check-target','start-local-model','stop-local-model','new-assessment','new-assessment-reports'])
     if($(id))$(id).disabled=value;
   updatePrerequisiteControls();
-  $('test-provider').disabled=value||!token;
-  $('browse-llm-binary').disabled=value||!token;
-  $('browse-llm-model').disabled=value||!token;
+  $('test-provider').disabled=value||!authenticated;
+  $('browse-llm-binary').disabled=value||!authenticated;
+  $('browse-llm-model').disabled=value||!authenticated;
 }
 function providerPrerequisiteContext(){
   const managed=providerChoice==='local-compatible'&&configuredLlmEndpoint===
@@ -1732,7 +1719,7 @@ function prerequisiteMessage(){
   return t('prerequisitesReady');
 }
 function updatePrerequisiteControls(){
-  const ready=!!token&&$('authorized-scope').checked&&
+  const ready=authenticated&&$('authorized-scope').checked&&
     !!targetVerificationId&&!!providerVerificationId;
   const message=prerequisiteMessage();
   $('start-prerequisites').textContent=message;
@@ -1751,9 +1738,6 @@ function selectProvider(kind){
   $('provider-kind').disabled=local||localCompatible;
   $('provider-kind').value='openai_compatible';
   $('provider-url-wrap').hidden=false;
-  $('provider-url').value=local?'http://127.0.0.1:11434/v1':
-    localCompatible?'http://127.0.0.1:1235/v1':'https://api.openai.com/v1';
-  $('model').value=local?'qwen3.5:9b':localCompatible?'local-model':'gpt-4o-mini';
   $('api-key').disabled=local||localCompatible;
   $('api-key').value='';
   $('api-key').placeholder=t(local||localCompatible?'localKeyPlaceholder':'apiKeyPlaceholder');
@@ -2519,9 +2503,9 @@ function renderPublication(runner){
     runner?.publication_status==='PUBLISHED'?t('publishedReport')+' '+runner.published_revision:'';
 }
 async function refreshSnapshot(epoch){
-  const credential=token;
+  const credential=authenticated;
   const snapshot=await api('/api/v1/supervisor');
-  if(epoch!==refreshEpoch||credential!==token)return;
+  if(epoch!==refreshEpoch||credential!==authenticated)return;
   if(runState?.run_id===snapshot.runner?.run_id&&
     runState?.journal_revision>snapshot.runner?.journal_revision)return;
   runState=snapshot.runner;
@@ -2547,7 +2531,7 @@ async function refreshSnapshot(epoch){
   const revision=[runState?.run_id,runState?.report_revision_id,runState?.publication_status,runState?.current_stage,terminal].join('/');
   if(historicalReports===null||catalogRevision!==revision){
     await loadHistoricalReports(epoch);
-    if(epoch!==refreshEpoch||credential!==token)return;
+    if(epoch!==refreshEpoch||credential!==authenticated)return;
     catalogRevision=revision;
   }
   if(!started&&historicalReports?.length)$('reports').hidden=false;
@@ -2727,7 +2711,7 @@ async function unlockWorkspace(candidate){
   loginFeedback('loginChecking');
   const response=await fetch('/api/v1/supervisor/auth/login',{
     method:'POST',headers:{'Accept':'application/json','Content-Type':'application/json'},
-    cache:'no-store',body:JSON.stringify({token:candidate})
+    cache:'no-store',credentials:'include',body:JSON.stringify({token:candidate})
   });
   if(!response.ok){
     const key=response.status===401?'loginInvalid':response.status===403?'loginDenied':'loginFailed';
@@ -2739,7 +2723,8 @@ async function unlockWorkspace(candidate){
     loginFeedback('loginFailed','INVALID_LOGIN_RESPONSE');
     return;
   }
-  token=candidate;
+  token='';
+  authenticated=true;
   setupData={};
   await refresh();
   await refreshRuntime();
@@ -2763,8 +2748,9 @@ $('login').addEventListener('submit',async event=>{
   try{
     await unlockWorkspace(candidate);
   }catch(error){
-    const diagnostic=token?'WORKSPACE_LOAD_FAILED':error instanceof SyntaxError?'INVALID_LOGIN_RESPONSE':'LOGIN_UNAVAILABLE';
+    const diagnostic=authenticated?'WORKSPACE_LOAD_FAILED':error instanceof SyntaxError?'INVALID_LOGIN_RESPONSE':'LOGIN_UNAVAILABLE';
     token='';
+    authenticated=false;
     loginFeedback('loginFailed',diagnostic);
   }finally{
     $('token').readOnly=false;
@@ -2779,10 +2765,24 @@ $('show-token').onclick=()=>{
   $('token').type=visible?'text':'password';
   $('show-token').textContent=t(visible?'hide':'show');
 };
+function resetSetupInputs(){
+  for(const id of [
+    'target-url','llm-executable','llm-model','llm-port','llm-context-size',
+    'model','provider-url','api-key','operator-focus-setup','roles-json',
+    'tool-manifests-json'
+  ])$(id).value='';
+  $('authorized-scope').checked=false;
+  $('max-steps').value='4';
+  $('steps-value').value='4';
+  document.querySelector('input[name="policy-mode"][value="double_check_all"]').checked=true;
+  selectProvider('ollama');
+}
 $('logout').onclick=()=>{
-  $('roles-json').value='';
+  api('/api/v1/supervisor/auth/logout',{}).catch(()=>{});
+  resetSetupInputs();
   cancelRuntimeRefresh();
-  token='';setupData=null;queueState=null;runState=null;
+  refreshEpoch++;
+  token='';authenticated=false;setupData=null;queueState=null;runState=null;
   targetVerificationId='';providerVerificationId='';
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
@@ -2876,22 +2876,19 @@ $('provider-kind').onchange=()=>{
   invalidateProviderVerification();
   if($('provider-kind').value==='groq'){
     $('provider-url-wrap').hidden=true;
-    $('provider-url').value='https://api.groq.com/openai/v1';
-    $('model').value='openai/gpt-oss-120b';
   }else{
     $('provider-url-wrap').hidden=false;
-    $('provider-url').value='https://api.openai.com/v1';
-    $('model').value='gpt-4o-mini';
   }
+  $('provider-url').value='';
+  $('model').value='';
 };
 $('target-url').addEventListener('input',updateStartTargetLabel);
 $('authorized-scope').addEventListener('change',updateStartTargetLabel);
 $('target-url').addEventListener('input',()=>{
-  if($('target-url').value!==runtimeTargetAutofilled)runtimeTargetAutofilled='';
   invalidateTargetVerification();
 });
 $('authorized-scope').addEventListener('change',()=>{
-  $('check-target').disabled=!token||!$('authorized-scope').checked;
+  $('check-target').disabled=!authenticated||!$('authorized-scope').checked;
   invalidateTargetVerification();
 });
 for(const id of ['model','provider-url','api-key']){
@@ -2934,29 +2931,6 @@ $('history').addEventListener('click',event=>{
   $('verify-dialog').showModal();
 });
 $('verify-cancel').onclick=()=>$('verify-dialog').close();
-// Reloads and cross-document navigations can also fire pagehide.
-let pendingNavigation=null;
-window.navigation?.addEventListener('navigate',event=>{
-  pendingNavigation=event.destination.sameDocument||event.downloadRequest!=null?null:event;
-});
-window.addEventListener('pagehide',event=>{
-  $('token').value='';
-  $('api-key').value='';
-  $('roles-json').value='';
-  if(event.persisted){$('logout').onclick();return;}
-  if(!token||event.persisted||busy||sessionStartInProgress||newAssessmentActionActive)return;
-  if(pendingNavigation&&!pendingNavigation.defaultPrevented&&!pendingNavigation.signal.aborted)return;
-  const body=JSON.stringify({token,shutdown_server:true});
-  if(navigator.sendBeacon&&navigator.sendBeacon(
-    '/api/v1/runtime/cleanup',
-    new Blob([body],{type:'application/json'})
-  ))return;
-  fetch('/api/v1/runtime/cleanup',{
-    method:'POST',
-    headers:{'Content-Type':'application/json','X-SG-Operator-Token':token},
-    body,cache:'no-store',credentials:'same-origin',keepalive:true
-  }).catch(()=>console.warn('Managed runtime cleanup request failed.'));
-});
 $('verify-form').addEventListener('submit',async event=>{
   event.preventDefault();
   if(busy)return;
@@ -3020,9 +2994,8 @@ async function downloadReport(format,runId=null){
     const path=runId
       ?'/api/v1/supervisor/reports/'+encodeURIComponent(runId)+'?format='+format
       :reviewDocument?reviewPath()+'&format='+format:'/api/v1/supervisor/report?format='+format;
-    const response=await fetch(path,{
-      headers:{'X-SG-Operator-Token':token},cache:'no-store'
-    });
+    const headers=token?{'X-SG-Operator-Token':token}:{};
+    const response=await fetch(path,{headers,cache:'no-store',credentials:'include'});
     if(!response.ok)throw Error('REPORT_NOT_READY');
     const blob=await response.blob();
     const link=document.createElement('a');
@@ -3088,7 +3061,7 @@ document.addEventListener('keydown',event=>{
 async function pollVisibleWorkspace(){
   clearTimeout(runtimePollTimer);
   if(document.hidden){cancelRuntimeRefresh();return;}
-  if(token&&!busy){
+  if(authenticated&&!busy){
     if(!$('live').hidden){
       refresh().catch(()=>setStatus(t('couldNotRefresh'),'error'));
     }
@@ -3102,6 +3075,9 @@ async function pollVisibleWorkspace(){
 }
 document.addEventListener('visibilitychange',pollVisibleWorkspace);
 runtimePollTimer=setTimeout(pollVisibleWorkspace,3000);
+window.addEventListener('pageshow',event=>{
+  if(event.persisted)resetSetupInputs();
+});
 {
   const fragmentToken=new URLSearchParams(location.hash.slice(1)).get('token');
   if(fragmentToken){
@@ -3113,6 +3089,15 @@ applyTranslations();
 selectProvider('ollama');
 // Remove the legacy tab credential without reading it.
 try{sessionStorage.removeItem('sg_workspace_token');}catch{}
+api('/api/v1/workspace/session',undefined,'GET').then(async()=>{
+  authenticated=true;
+  $('login-view').hidden=true;
+  $('workspace').hidden=false;
+  $('logout-wrap').hidden=false;
+  setupData={};
+  await refresh();
+  await refreshRuntime();
+}).catch(()=>{});
 </script>
 </body>
 </html>

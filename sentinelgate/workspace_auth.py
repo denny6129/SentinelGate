@@ -2,6 +2,8 @@
 
 import hmac
 import json
+import secrets
+import threading
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -20,7 +22,12 @@ def workspace_guard(guard, origin, *, required=False):
     from fastapi import HTTPException
 
     def authorize(request):
-        guard(request)
+        cookie_authenticated = (
+            getattr(request.state, "workspace_session_authenticated", False)
+            is True
+        )
+        if not cookie_authenticated:
+            guard(request)
         if request.method not in {"GET", "HEAD", "OPTIONS"} and not valid_workspace_origin(
                 request.headers, origin, required=required or "sec-fetch-site" in request.headers):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
@@ -41,11 +48,12 @@ def runtime_cleanup_token(payload):
 class WorkspaceAuthentication:
     """Protect the API, not merely the visibility of the browser controls."""
 
-    def __init__(self, app, *, port, token):
+    def __init__(self, app, *, port, token, session_manager):
         self.app = app
         self.host = f"127.0.0.1:{port}"
         self.origin = "http://" + self.host
         self.token = token
+        self.session_manager = session_manager
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -57,17 +65,38 @@ class WorkspaceAuthentication:
             protected = (path == "/ready" or path.startswith("/api/")) and path not in (
                 "/api/v1/workspace/capability", "/api/v1/connected/capability")
             if protected and not login_request:
-                headers = Request(scope).headers
+                request = Request(scope)
+                headers = request.headers
                 values = (
                     headers.getlist("x-sg-operator-token")
                     + headers.getlist("x-sg-connected-token")
                 )
-                allowed = (len(values) == 1 and values[0].isascii()
-                           and hmac.compare_digest(values[0], self.token)
-                           and headers.getlist("host") == [self.host]
-                           and valid_workspace_origin(headers, self.origin, required=(
-                               scope["method"] not in {"GET", "HEAD", "OPTIONS"}
-                               and "sec-fetch-site" in headers)))
+                state_changing = scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+                header_allowed = (
+                    len(values) == 1
+                    and values[0].isascii()
+                    and hmac.compare_digest(values[0], self.token)
+                    and headers.getlist("host") == [self.host]
+                    and valid_workspace_origin(
+                        headers,
+                        self.origin,
+                        required=state_changing and "sec-fetch-site" in headers,
+                    )
+                )
+                cookie_allowed = (
+                    self.session_manager.is_authenticated(
+                        request.cookies.get(self.session_manager.cookie_name)
+                    )
+                    and headers.getlist("host") == [self.host]
+                    and valid_workspace_origin(
+                        headers, self.origin, required=state_changing
+                    )
+                )
+                allowed = header_allowed or cookie_allowed
+                if cookie_allowed:
+                    scope.setdefault("state", {})[
+                        "workspace_session_authenticated"
+                    ] = True
                 downstream_receive = receive
                 cleanup_request = (
                     path == "/api/v1/runtime/cleanup"
@@ -133,9 +162,44 @@ class WorkspaceAuthentication:
         await self.app(scope, receive, send)
 
 
+class WorkspaceSessionManager:
+    """Issue loopback sessions that disappear when this server instance exits."""
+
+    cookie_name = "sg_workspace_session"
+
+    def __init__(self):
+        self._sessions = set()
+        self._lock = threading.Lock()
+
+    def issue(self):
+        value = secrets.token_urlsafe(32)
+        with self._lock:
+            self._sessions.add(value)
+        return value
+
+    def is_authenticated(self, value):
+        if type(value) is not str or len(value) > 256:
+            return False
+        with self._lock:
+            return value in self._sessions
+
+    def revoke(self, value):
+        if type(value) is not str:
+            return
+        with self._lock:
+            self._sessions.discard(value)
+
+
 def mount_workspace_login(app, *, port, token):
     app.state.operator_review_enabled = True
-    app.add_middleware(WorkspaceAuthentication, port=port, token=token)
+    session_manager = WorkspaceSessionManager()
+    app.state.workspace_session_manager = session_manager
+    app.add_middleware(
+        WorkspaceAuthentication,
+        port=port,
+        token=token,
+        session_manager=session_manager,
+    )
 
     @app.get("/api/v1/workspace/capability")
     def capability():

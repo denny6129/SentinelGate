@@ -17,7 +17,9 @@ from sentinelgate.workspace_auth import mount_workspace_login
 from sentinelgate import supervised_workspace as workspace
 
 
-def _supervisor_prerequisites(client, target_url, provider):
+def _supervisor_prerequisites(
+    client, target_url, provider, *, provider_mode="ollama", launcher=None
+):
     checked = client.post("/api/v1/supervisor/check-target", json={
         "target_url": target_url,
         "authorized_scope": True,
@@ -25,16 +27,16 @@ def _supervisor_prerequisites(client, target_url, provider):
     tested = client.post("/api/v1/supervisor/test-provider", json={
         **provider,
         "target_url": target_url,
-        "provider_mode": "ollama",
-        "launcher": None,
+        "provider_mode": provider_mode,
+        "launcher": launcher,
     })
     assert checked.status_code == 200 and checked.json()["ok"] is True, checked.text
     assert tested.status_code == 200 and tested.json()["ok"] is True, tested.text
     return {
         "target_verification": checked.json()["verification_id"],
         "provider_verification": tested.json()["verification_id"],
-        "provider_mode": "ollama",
-        "launcher": None,
+        "provider_mode": provider_mode,
+        "launcher": launcher,
     }
 
 
@@ -1297,6 +1299,271 @@ def test_runtime_endpoints_require_operator_session(tmp_path, monkeypatch):
         assert client.get("/api/v1/runtime/status").status_code == 403
 
 
+def test_workspace_cookie_persists_unlock_and_is_revoked(tmp_path, monkeypatch):
+    app, broker = _runtime_test_app(tmp_path)
+    origin = "http://127.0.0.1:8000"
+    monkeypatch.setattr(workspace, "_discover_local_llm_files", lambda: ([], []))
+
+    with TestClient(app, base_url=origin) as client:
+        assert client.get("/api/v1/workspace/session").status_code == 403
+        logged_in = client.post(
+            "/api/v1/supervisor/auth/login", json={"token": broker.token}
+        )
+        assert logged_in.status_code == 200
+        cookie_header = logged_in.headers["set-cookie"]
+        assert "HttpOnly" in cookie_header
+        assert "SameSite=strict" in cookie_header
+        session_cookie = client.cookies.get("sg_workspace_session")
+        assert session_cookie and session_cookie != broker.token
+        assert client.get("/api/v1/workspace/session").status_code == 200
+        assert client.get("/api/v1/runtime/status").status_code == 200
+        assert client.post(
+            "/api/v1/runtime/llm/stop", headers={"Origin": origin}
+        ).status_code == 200
+        assert client.post("/api/v1/runtime/llm/stop").status_code == 403
+        assert client.post(
+            "/api/v1/runtime/llm/stop",
+            headers={"Origin": "https://outside.invalid"},
+        ).status_code == 403
+        logged_out = client.post(
+            "/api/v1/supervisor/auth/logout", headers={"Origin": origin}
+        )
+        assert logged_out.status_code == 200
+        assert "Max-Age=0" in logged_out.headers["set-cookie"]
+        assert client.get("/api/v1/workspace/session").status_code == 403
+
+    restarted_app, _ = _runtime_test_app(tmp_path)
+    with TestClient(restarted_app, base_url=origin) as restarted:
+        restarted.cookies.set("sg_workspace_session", session_cookie)
+        assert restarted.get("/api/v1/workspace/session").status_code == 403
+
+
+def test_dashboard_setup_fields_are_blank_on_initial_load_and_refresh(
+    tmp_path, monkeypatch
+):
+    from html.parser import HTMLParser
+
+    class Fields(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.values = {}
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            field_id = attributes.get("id")
+            if field_id:
+                self.values[field_id] = attributes
+
+    app, broker = _runtime_test_app(tmp_path)
+    monkeypatch.setattr(
+        workspace,
+        "discover_local_llm_paths",
+        lambda: {
+            "binaries": ["/discovered/llama-server"],
+            "models": ["/discovered/model.gguf"],
+            "default_binary": "",
+            "default_model": "",
+        },
+    )
+    field_ids = {
+        "target-url", "llm-executable", "llm-model", "llm-port",
+        "llm-context-size", "model", "provider-url", "api-key",
+        "operator-focus-setup",
+    }
+    origin = "http://127.0.0.1:8000"
+    with TestClient(app, base_url=origin) as client:
+        pages = [client.get("/supervised"), client.get("/supervised")]
+        for page in pages:
+            parser = Fields()
+            parser.feed(page.text)
+            for field_id in field_ids:
+                assert parser.values[field_id].get("value", "") == ""
+            assert "checked" not in parser.values["authorized-scope"]
+            assert "history.replaceState" in page.text
+            assert "localStorage.setItem('sg_workspace_token'" not in page.text
+            assert "sessionStorage.setItem" not in page.text
+        logged_in = client.post(
+            "/api/v1/supervisor/auth/login", json={"token": broker.token}
+        )
+        assert logged_in.status_code == 200
+        runtime = client.get("/api/v1/runtime/status")
+        assert runtime.status_code == 200
+        assert runtime.json()["default_binary"] == ""
+        assert runtime.json()["default_model"] == ""
+
+
+def test_supervisor_start_accepts_keyless_local_model_alias(tmp_path, monkeypatch):
+    from reporting.assessment_report import (
+        build_verified_findings_report, persist_verified_findings_report,
+    )
+
+    app, broker = _runtime_test_app(tmp_path)
+    profile = load_target_profile(
+        Path(__file__).resolve().parents[1]
+        / "docs/examples/supervised/profile.json"
+    )
+    monkeypatch.setattr(
+        workspace,
+        "_browser_supervisor_profile",
+        lambda _: (profile, profile.base_url + "/"),
+    )
+    monkeypatch.setattr(
+        "execution.http_client.HTTPClient.send_request",
+        lambda self, target_url, *, method: {"status_code": 204},
+    )
+    credentials = []
+    provider = SimpleNamespace(
+        max_output_tokens=0,
+        client=SimpleNamespace(
+            close=Mock(), models=SimpleNamespace(list=Mock())
+        ),
+        model_identity=lambda: "local-chat",
+    )
+
+    def build_provider(config, *, profile, credential=None):
+        credentials.append(credential)
+        return provider
+
+    monkeypatch.setattr(workspace, "build_configured_provider", build_provider)
+    finish = threading.Event()
+
+    class LocalRunner:
+        def __init__(self, *args, report_out, **kwargs):
+            self.report_out = report_out
+            self.status = "running"
+            self.turns = []
+
+        def run(self):
+            assert finish.wait(10)
+            self.status = "provider_complete"
+            persist_verified_findings_report(
+                build_verified_findings_report(
+                    [], [], target_id=profile.target_id
+                ),
+                self.report_out,
+            )
+            return {"status": self.status, "turns": []}
+
+    monkeypatch.setattr(
+        "sentinelgate.autonomous_runner.SupervisedAssessmentRunner", LocalRunner
+    )
+    target_url = profile.base_url + "/"
+    provider_config = {
+        "kind": "openai_compatible",
+        "model": "local-chat",
+        "base_url": "http://127.0.0.1:8080/v1",
+    }
+    with pytest.raises(ValueError, match="Invalid provider credential"):
+        workspace._browser_provider_credential(
+            provider_config, "local", broker, ("local-chat",)
+        )
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    with TestClient(
+        app, base_url="http://127.0.0.1:8000", headers=headers
+    ) as client:
+        prerequisites = _supervisor_prerequisites(
+            client,
+            target_url,
+            provider_config,
+            provider_mode="local-compatible",
+        )
+        try:
+            started = client.post(
+                "/api/v1/supervisor/start",
+                json={
+                    "target_url": target_url,
+                    "authorized_scope": True,
+                    "policy_mode": "double_check_all",
+                    "provider": provider_config,
+                    "prerequisites": prerequisites,
+                    "max_steps": 1,
+                },
+            )
+            assert started.status_code == 200, started.text
+            assert credentials == ["local", "local"]
+        finally:
+            finish.set()
+
+
+def test_supervisor_start_failure_log_is_classified_and_redacted(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+
+    app, broker = _runtime_test_app(tmp_path)
+    profile = load_target_profile(
+        Path(__file__).resolve().parents[1]
+        / "docs/examples/supervised/profile.json"
+    )
+    monkeypatch.setattr(
+        workspace,
+        "_browser_supervisor_profile",
+        lambda _: (profile, profile.base_url + "/"),
+    )
+    monkeypatch.setattr(
+        "execution.http_client.HTTPClient.send_request",
+        lambda self, target_url, *, method: {"status_code": 204},
+    )
+    calls = 0
+    secret = "provider-secret-must-not-be-logged"
+    provider = SimpleNamespace(
+        max_output_tokens=0,
+        client=SimpleNamespace(
+            close=Mock(), models=SimpleNamespace(list=Mock())
+        ),
+        model_identity=lambda: "local-chat",
+    )
+
+    def build_provider(config, *, profile, credential=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("credential=" + secret)
+        return provider
+
+    monkeypatch.setattr(workspace, "build_configured_provider", build_provider)
+    target_url = profile.base_url + "/"
+    provider_config = {
+        "kind": "openai_compatible",
+        "model": "local-chat",
+        "base_url": "http://127.0.0.1:8080/v1",
+    }
+    headers = {
+        "X-SG-Operator-Token": broker.token,
+        "Origin": "http://127.0.0.1:8000",
+    }
+    caplog.set_level(logging.ERROR, logger="sentinelgate.supervised_workspace")
+    with TestClient(
+        app, base_url="http://127.0.0.1:8000", headers=headers
+    ) as client:
+        prerequisites = _supervisor_prerequisites(
+            client,
+            target_url,
+            provider_config,
+            provider_mode="local-compatible",
+        )
+        failed = client.post(
+            "/api/v1/supervisor/start",
+            json={
+                "target_url": target_url,
+                "authorized_scope": True,
+                "policy_mode": "double_check_all",
+                "provider": provider_config,
+                "prerequisites": prerequisites,
+                "max_steps": 1,
+            },
+        )
+    assert failed.status_code == 400
+    assert failed.json()["detail"]["code"] == "SUPERVISOR_START_FAILED"
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "RuntimeError" in messages
+    assert "Assessment stopped because of RuntimeError." in messages
+    assert secret not in messages
+
+
 def test_runtime_docker_runs_only_local_target_commands(tmp_path, monkeypatch):
     import subprocess
 
@@ -1904,8 +2171,13 @@ def test_dashboard_credential_storage():
         if "localStorage.setItem" in line:
             assert "'sg_theme'" in line or "'sg_lang'" in line
     logout = page.split("$('logout').onclick=()=>{")[1].split("};\n")[0]
-    for field in ("api-key", "roles-json", "token"):
-        assert f"$('{field}').value=''" in logout
+    assert "resetSetupInputs()" in logout
+    assert "api('/api/v1/supervisor/auth/logout',{})" in logout
+    assert "'token'" not in [
+        match for match in __import__("re").findall(
+            r"localStorage\.(?:setItem|getItem)\(([^)]*)\)", page
+        )
+    ]
 
 
 def test_private_workspace_responses_are_not_cacheable():
@@ -2037,20 +2309,23 @@ def test_drive_discovery_and_priority(tmp_path, monkeypatch):
     result = workspace.discover_local_llm_paths(tmp_path)
     assert result["binaries"] == [binary, other]
     assert set(result["models"]) == {model, cached}
-    assert result["default_binary"] == binary
+    assert result["default_binary"] == ""
+    assert result["default_model"] == ""
     assert [call.args[0] for call in which.call_args_list] == ["llama-server", "llama-server.exe"]
     which.return_value = binary
     environment.update(SENTINELGATE_LLAMA_BIN=other, SENTINELGATE_LLAMA_MODEL=model)
-    workspace.save_runtime_prefs(tmp_path / workspace.PREFS_PATH, {"binary": binary, "model": cached})
+    workspace.save_runtime_prefs(tmp_path / workspace.PREFS_PATH, {"binary": other, "model": cached})
     result = workspace.discover_local_llm_paths(tmp_path)
-    assert result["default_binary"] == binary
-    assert result["default_model"] == cached
+    assert result["default_binary"] == ""
+    assert result["default_model"] == ""
+    assert set(result["binaries"]) == {binary, other}
+    assert set(result["models"]) == {model, cached}
     assert result["binaries"].count(binary) == 1
     Path(binary).unlink()
     Path(cached).unlink()
     result = workspace.discover_local_llm_paths(tmp_path)
-    assert result["default_binary"] == other
-    assert result["default_model"] == model
+    assert result["default_binary"] == ""
+    assert result["default_model"] == ""
 
 
 def test_atomic_preferences(tmp_path, monkeypatch):
@@ -2094,7 +2369,7 @@ def test_browse_file(tmp_path, monkeypatch):
             assert response.json() == {"path": selection, "cancelled": not selection}
     assert root.destroy.call_count == 3
     assert dialog.askopenfilename.call_args.kwargs["filetypes"][0][1] == "*.gguf"
-    assert workspace.load_runtime_prefs(workspace.PREFS_PATH) == {"binary": binary, "model": model}
+    assert workspace.load_runtime_prefs(workspace.PREFS_PATH) == {}
 
 
 def test_missing_tk(monkeypatch):

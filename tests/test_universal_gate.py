@@ -977,7 +977,8 @@ class TestFeatureSecurity:
             assert valid.status_code == 200
             assert valid.json() == {"authenticated": True}
             assert valid.headers["cache-control"] == "no-store"
-            assert client.get("/api/v1/supervisor").status_code == 403
+            assert "sg_workspace_session" in valid.headers["set-cookie"]
+            assert client.get("/api/v1/supervisor").status_code == 200
     def test_supervisor_pause_and_kill_stop_mediator_turns(self):
         from unittest.mock import Mock
 

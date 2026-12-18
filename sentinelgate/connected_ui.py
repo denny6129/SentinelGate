@@ -283,10 +283,16 @@ def mount_connected_jobs(app, broker, *, supervised_headers=False):
             + request.headers.getlist("x-sg-connected-token")
         )
         supplied = supplied_tokens[0] if len(supplied_tokens) == 1 else ""
+        header_authenticated = (
+            supplied.isascii() and hmac.compare_digest(supplied, broker.token)
+        )
+        cookie_authenticated = getattr(
+            request.state, "workspace_session_authenticated", False
+        ) is True
         if (request.headers.get("host") != f"127.0.0.1:{broker.port}"
                 or request.headers.get("origin", origin) != origin
                 or request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none")
-                or not supplied.isascii() or not hmac.compare_digest(supplied, broker.token)):
+                or not (header_authenticated or cookie_authenticated)):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
 
     shutdown_headers = None

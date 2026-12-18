@@ -178,9 +178,6 @@ def _discover_local_llm_files(*, windows=None, base_dir=None):
                     add(Path(root) / name, binaries)
 
     if native:
-        prefs = load_runtime_prefs((base_dir or Path.cwd()) / PREFS_PATH)
-        add(prefs.get("binary"), binaries)
-        add(prefs.get("model"), models)
         add(os.getenv("SENTINELGATE_LLAMA_BIN"), binaries)
         add(os.getenv("SENTINELGATE_LLAMA_MODEL"), models)
         for name in ("llama-server", "llama-server.exe"):
@@ -220,8 +217,8 @@ def discover_local_llm_paths(base_dir: Path | None = None) -> dict:
     return {
         "binaries": binaries,
         "models": models,
-        "default_binary": binaries[0] if binaries else "",
-        "default_model": models[0] if models else "",
+        "default_binary": "",
+        "default_model": "",
     }
 
 
@@ -899,6 +896,14 @@ def _persist_browser_provider_key(env_file, name, key):
             temporary.unlink(missing_ok=True)
 
 
+class _LocalProviderCredential(str):
+    """Internal marker for a keyless loopback provider."""
+
+
+def _is_local_provider_placeholder(credential):
+    return type(credential) is _LocalProviderCredential
+
+
 def _browser_provider_credential(config, submitted_key, broker, sensitive_values=()):
     if submitted_key is not None and type(submitted_key) is not str:
         raise ValueError("Invalid provider credential")
@@ -929,7 +934,7 @@ def _browser_provider_credential(config, submitted_key, broker, sensitive_values
         kind in {"openai_compatible", "api"}
         and _browser_provider_is_loopback(config)
     ):
-        return "local"
+        return _LocalProviderCredential("local")
 
     references = [config.get("credential_env", config.get("api_key_env"))]
     if kind != "groq" and not references[0]:
@@ -1211,9 +1216,16 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             + request.headers.getlist("x-sg-connected-token")
         )
         supplied = tokens[0] if len(tokens) == 1 else ""
+        header_authenticated = (
+            supplied.isascii()
+            and hmac.compare_digest(supplied, broker.token)
+        )
+        cookie_authenticated = (
+            getattr(request.state, "workspace_session_authenticated", False)
+            is True
+        )
         if (
-            not supplied.isascii()
-            or not hmac.compare_digest(supplied, broker.token)
+            not (header_authenticated or cookie_authenticated)
             or request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
             or not valid_workspace_origin(request.headers, origin)
         ):
@@ -1511,10 +1523,39 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 status_code=401,
                 headers={"Cache-Control": "no-store"},
             )
-        return JSONResponse(
+        response = JSONResponse(
             {"authenticated": True},
             headers={"Cache-Control": "no-store"},
         )
+        session_manager = getattr(app.state, "workspace_session_manager", None)
+        if session_manager is not None:
+            response.set_cookie(
+                session_manager.cookie_name,
+                session_manager.issue(),
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+        return response
+
+    @app.post("/api/v1/supervisor/auth/logout")
+    def workspace_logout(request: Request):
+        session_manager = getattr(app.state, "workspace_session_manager", None)
+        response = JSONResponse(
+            {"authenticated": False},
+            headers={"Cache-Control": "no-store"},
+        )
+        if session_manager is not None:
+            session_manager.revoke(
+                request.cookies.get(session_manager.cookie_name)
+            )
+            response.delete_cookie(
+                session_manager.cookie_name,
+                path="/",
+                httponly=True,
+                samesite="strict",
+            )
+        return response
 
     @app.get("/api/v1/runtime/status")
     def runtime_status(request: Request):
@@ -1529,8 +1570,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_REQUEST"})
         kind = body["kind"]
         path = await browse_local_file(kind)
-        if path:
-            save_runtime_prefs(PREFS_PATH, {kind: path})
         return JSONResponse(
             {"path": path, "cancelled": not bool(path)},
             headers={"Cache-Control": "no-store"},
@@ -1843,10 +1882,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if not llm_atexit_registered:
                 atexit.register(stop_managed_llm_at_exit)
                 llm_atexit_registered = True
-            try:
-                save_runtime_prefs(PREFS_PATH, {"binary": str(executable), "model": str(model)})
-            except OSError:
-                _LOGGER.warning("Could not save local runtime preferences.")
         return JSONResponse(
             {"llm_server": managed_llm_snapshot()},
             headers={"Cache-Control": "no-store"},
@@ -2376,12 +2411,16 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if provider_config == {"kind": "mock"} and submitted_key:
                 raise ValueError("Mock providers do not accept credentials")
             if any(
-                reserved and reserved in value
-                for reserved in (broker.token, credential)
+                broker.token and broker.token in value
                 for value in auth_vault.secret_values()
             ):
                 raise ValueError("Invalid role credentials")
-            if credential and any(
+            if not _is_local_provider_placeholder(credential) and any(
+                credential and credential in value
+                for value in auth_vault.secret_values()
+            ):
+                raise ValueError("Invalid role credentials")
+            if credential and not _is_local_provider_placeholder(credential) and any(
                 credential in value
                 for value in (
                     target_url,
@@ -2489,7 +2528,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             restricted_provider.configuration_source = "SUPERVISED_WORKSPACE"
             repository.set_secret_provider(lambda: tuple(
                 value for value in (broker.token, *mediator._auth_secret_values(),
-                                    credential if credential != "local" else None)
+                                    None if _is_local_provider_placeholder(credential)
+                                    else credential)
                 if value
             ))
             mediator.llm_provider = restricted_provider
@@ -2659,6 +2699,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 )
                 supervisor_thread.start()
         except (OSError, ValueError, RuntimeError, TypeError, UnicodeError) as exc:
+            failure_reason = _redacted_failure_reason(exc)
+            _LOGGER.error(
+                "Supervisor start failed: %s: %s",
+                type(exc).__name__,
+                failure_reason,
+            )
             if target_client is not None:
                 close = getattr(getattr(target_client, "_session", None), "close", None)
                 if callable(close):
@@ -2671,9 +2717,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_runtime["started"] = False
                 supervisor_runtime["status"] = "failed"
                 supervisor_runtime["error"] = type(exc).__name__
-                supervisor_runtime["failure_reason"] = (
-                    _redacted_failure_reason(exc)
-                )
+                supervisor_runtime["failure_reason"] = failure_reason
                 if supervisor_run_dir is not None and supervisor_archive_metadata is not None:
                     supervisor.record_event(
                         "OPERATIONAL_ERROR",
