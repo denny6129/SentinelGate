@@ -12,19 +12,21 @@
       --ai:var(--sem-info);--muted:var(--sem-neutral)
     }
     :root[data-theme="dark"]{
-      color-scheme:dark;--page:#0B1220;--surface:#121A2B;--surface-raised:#1a2539;
-      --text:#E6EBF5;--line:#2f3d55;--control-line:#7A87A3;--brand:#5B8CFF;
-      --sem-success:#62e1ac;--sem-warning:#ffce70;--sem-danger:#ff929e;
-      --sem-info:#7dceff;--sem-neutral:#7A87A3;
-      --brand-ink:#0B1220;--start:var(--sem-success);--start-ink:#062d20;
+      color-scheme:dark;--page:#0B1220;--surface:#121A2B;--surface-raised:#172238;
+      --text:#E6EBF5;--line:#25334D;--control-line:#64748B;--brand:#5B8CFF;
+      --ok:#22C55E;--ok-text:#4ADE80;--warn:#F59E0B;--warn-text:#FBBF24;--err:#EF4444;--err-text:#F87171;
+      --sem-success:#4ADE80;--sem-warning:#FBBF24;--sem-danger:#F87171;
+      --sem-info:#93B4FF;--sem-neutral:#8E9CB5;
+      --brand-ink:#0B1220;--start:var(--ok);--start-ink:#062d20;
       --ai-ink:#082943;--warn-ink:#3a2a05;--danger-ink:#3b1014;
       --export:#bfb5ff;--export-ink:#251d4b;
-      --warn-bg:#49381e;--good-bg:#153a32;--danger-bg:#40212e;
+      --accent-soft:rgba(91,140,255,.14);--warn-bg:rgba(245,158,11,.14);--good-bg:rgba(34,197,94,.14);--danger-bg:rgba(239,68,68,.14);
       --input:#0B1220;--shadow:#0005;--sg-ink:#E6EBF5;--sg-accent:#5B8CFF
     }
     :root[data-theme="light"]{
-      color-scheme:light;--page:#fff;--surface:#F6F8FC;--surface-raised:#e9eef8;
-      --text:#0B1220;--line:#d4dce9;--control-line:#697892;--brand:#2A56D6;
+      color-scheme:light;--page:#F6F8FC;--surface:#FFFFFF;--surface-raised:#F6F8FC;
+      --text:#0B1220;--line:#D4DCEB;--control-line:#697892;--brand:#2A56D6;
+      --ok:#22C55E;--ok-text:#166534;--warn:#F59E0B;--warn-text:#804c00;--err:#EF4444;--err-text:#ac1d38;
       --sem-success:#046544;--sem-warning:#804c00;--sem-danger:#ac1d38;
       --sem-info:#0d54b1;--sem-neutral:#59677f;
       --brand-ink:#fff;--start:var(--sem-success);--start-ink:#fff;
@@ -65,9 +67,7 @@
     #run-state[data-state=COMPLETED]{color:var(--good);font-weight:800}
     section,.card{background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:1.25rem;margin:1rem 0;box-shadow:0 6px 24px var(--shadow)}
     .workflow-block{border:2px solid var(--line);margin:2rem 0;padding:clamp(1rem,3vw,1.6rem);box-shadow:0 10px 30px var(--shadow)}
-    #setup.workflow-block{border-color:var(--brand)}
-    #ai-setup.workflow-block{border-color:var(--ai)}
-    #governance.workflow-block{border-color:var(--start)}
+    #setup.workflow-block,#ai-setup.workflow-block,#governance.workflow-block{border-color:var(--line)}
     #live.workflow-block{border-color:var(--warn)}
     #reports.workflow-block{border-color:var(--export)}
     .block-description{margin:.45rem 0 1.15rem;color:var(--muted)}
@@ -94,16 +94,16 @@
     input[type=range]{width:100%;accent-color:var(--brand)}textarea{min-height:5rem}
     button{border:1px solid transparent;border-radius:.55rem;background:var(--brand);color:var(--brand-ink);padding:.65rem .95rem;font-weight:750;cursor:pointer}
     button.secondary{background:var(--surface-raised);color:var(--text);border-color:var(--line)}
-    button.danger{background:var(--danger);color:var(--danger-ink)}
+    button.danger{background:var(--err);color:var(--danger-ink)}
     #start,#approve,#verify-form button[type=submit],.login-submit{background:var(--start);color:var(--start-ink)}
     #docker-start{background:var(--start);color:var(--start-ink)}
     #recommend,#edit-approve,#test-provider,.promote-finding{background:var(--ai);color:var(--ai-ink)}
     #pause,#resume{background:var(--warn);color:var(--warn-ink)}
-    #stop,#reject{background:var(--danger);color:var(--danger-ink)}
+    #stop,#reject{background:var(--err);color:var(--danger-ink)}
     #download-html,#download-json{background:var(--export);color:var(--export-ink)}
     .danger-outline{background:transparent!important;color:var(--danger)!important;border-color:var(--danger)!important}
     button.chip{background:var(--surface-raised);color:var(--text);border-color:var(--line);font-size:.9rem}
-    button:disabled{opacity:.5;cursor:not-allowed}
+    button:disabled{opacity:1;cursor:not-allowed;background:#162033!important;border-color:#283650!important;color:#64748B!important}
     #proposal-heading:focus,summary:focus-visible,.timeline:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
     .mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.75rem}
     .mode-card{display:block;border:1px solid var(--line);border-radius:.8rem;padding:1rem;cursor:pointer;background:var(--surface-raised)}
@@ -210,6 +210,16 @@
     .report-block>h3,.report-block>.heading-row h3{margin:0;color:var(--export)}
     .report-block .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.5rem;margin-top:1rem}
     .report-block .metric{display:flex;align-items:center;justify-content:space-between;gap:.5rem;font-size:.9rem}
+    .report-block .metric [data-i18n=scope]{white-space:nowrap}
+    .catalog-warning{border:1px solid rgba(251,191,36,.38);background:var(--warn-bg);color:var(--warn);border-radius:.6rem;padding:.65rem .8rem}
+    .report-state-badges{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.35rem}
+    .report-state-badges .pill[data-tone=success]{background:var(--good-bg);border-color:rgba(74,222,128,.38)}
+    .report-state-badges .pill[data-tone=warning]{background:var(--warn-bg);border-color:rgba(251,191,36,.38)}
+    .report-state-badges .pill[data-tone=error]{background:var(--danger-bg);border-color:rgba(248,113,113,.38)}
+    .reports-toggle{background:transparent;border-color:var(--line);color:var(--text);font-weight:700}
+    .credential-opt-in{display:flex;gap:.65rem;align-items:flex-start;border:1px solid var(--line);border-radius:.7rem;padding:.75rem;margin:.8rem 0;background:var(--surface-raised)}
+    .credential-opt-in input{margin-top:.3rem;accent-color:var(--brand)}
+    .credential-opt-in strong,.credential-opt-in small{display:block}
     .report-block .metric strong{font-variant-numeric:tabular-nums}
     .report-block .timeline:not(#history){max-height:23rem;overflow:auto}
     .report-block summary{cursor:pointer;font-weight:650}
@@ -259,6 +269,7 @@
         </ol>
       </nav>
       <div class="header-actions">
+        <button type="button" class="reports-toggle" data-reports-toggle hidden data-i18n="reportsSavedRuns">Reports &amp; Saved Runs</button>
         <span class="action-help"><button id="theme-toggle" class="secondary" type="button" data-i18n="themeLight">Light theme</button>
           <span class="help-wrap"><button class="help-button" type="button" data-help="themeHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="themeHelp"></span></span>
         </span>
@@ -321,7 +332,7 @@
       <button type="button" id="review-approval" data-i18n="reviewApproval">Review Approval</button>
     </div>
     <div id="notification-center" role="region" aria-label="Notifications" aria-live="assertive" aria-atomic="false"></div>
-    <p id="workspace-status" class="status" role="status" aria-live="polite" data-i18n="dashboardReady">Workspace unlocked.</p>
+    <p id="workspace-status" class="status" aria-live="off" data-i18n="dashboardReady">Workspace unlocked.</p>
     <div id="registered-target-actions" class="target-note" hidden>
       <p data-i18n="registeredTargetHint">Website registered. Open it in a separate tab to view it while keeping SentinelGate open.</p>
       <a id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer" data-i18n="openRegisteredTarget">Open registered website in a new tab</a>
@@ -443,6 +454,10 @@
         <label for="api-key" data-i18n="apiKeyLabel">API key (cloud providers)</label>
         <input id="api-key" type="password" maxlength="4096" autocomplete="off" placeholder="Paste API key or leave blank to use configured credentials" disabled>
         <p class="small muted" data-i18n="providerCredentialsNote">Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.</p>
+        <label class="credential-opt-in">
+          <input type="checkbox" data-persist-credentials>
+          <span><strong data-i18n="persistCredentialsLabel">Persist provider and role credentials</strong><small data-i18n="persistCredentialsNote">Off by default. Opt in only for one trusted operator: credentials may be stored in the configured SentinelGate workspace credential file. Remove them there or clear the saved provider configuration and restart SentinelGate.</small></span>
+        </label>
         <div class="actions">
           <span id="brain-status" role="status" class="pill" data-tone="warning" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
           <span class="action-help"><button id="test-provider" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
@@ -795,6 +810,10 @@
             <section id="historical-reports" class="inner-section" aria-labelledby="historical-reports-heading">
               <h4 id="historical-reports-heading" data-i18n="historicalReportsHeading">Previous session reports</h4>
               <p id="historical-reports-status" class="status" role="status" data-i18n="historicalReportsLoading">Loading saved session records…</p>
+              <p class="catalog-warning" data-catalog-warning hidden></p>
+              <div class="actions" data-catalog-pagination hidden>
+                <button type="button" class="secondary" data-catalog-more data-i18n="loadMoreReports">Load more saved runs</button>
+              </div>
               <p id="delete-error" class="status" role="alert" data-tone="error" hidden></p>
               <ol id="historical-report-list" class="timeline"></ol>
             </section>
@@ -876,6 +895,30 @@ for(const name of VULN_CLASSES){
 }
 const I18N={
   en:{
+    reportsSavedRuns:'Reports & Saved Runs',loadMoreReports:'Load more saved runs',
+    persistCredentialsLabel:'Persist provider and role credentials',
+    persistCredentialsNote:'Off by default. Opt in only for one trusted operator: credentials may be stored in the configured SentinelGate workspace credential file. Remove them there or clear the saved provider configuration and restart SentinelGate.',
+    sessionExpired:'Your browser session expired. Unlock the workspace again; saved and active session records are retained.',loginExpired:'Your browser session expired. Unlock again to continue. Saved and active session records are retained.',loginExpiredTitle:'Session expired',
+    reportsSavedCount:'Reports & Saved Runs ({count})',historyMissing:'History is missing: {copy}/{expected} copies available.',
+    historyPartial:'History is partial: {copy}/{expected} copies available.',historyUnavailable:'Report history is unavailable.',
+    snapshotVerified:'Snapshot verified',snapshotPending:'Snapshot verification pending',snapshotUnavailable:'Snapshot unavailable',
+    freshReport:'Fresh publication',unpublishedReport:'UNPUBLISHED',failedReport:'FAILED',
+    unavailableReport:'UNAVAILABLE',readOnlyRevision:'Read-only revision',currentSnapshot:'Current snapshot',
+    activeReportLabel:'Active run',savedRun:'Saved run',unknown:'Unknown',reviewStateLabel:'Review',completenessLabel:'Completeness',
+    budgetLabel:'Budget',integrityDeferred:'Integrity checks are deferred for older saved runs.',
+    recoveryWarning:'{notice}',noComparison:'No comparison',archiveExactConfirm:'Archive session {session} at source revision {revision}? It cannot be edited, continued or deleted afterward.',
+    noChangeEvidence:'No change in evidence count.',noChangeEvaluations:'No change in evaluation count.',
+    selectObservation:'Select an observation or enter a scoped asset for an operator record.',
+    unspecifiedRole:'Unspecified role',untrustedExcerpt:'Untrusted excerpt',revisionPrefix:'Revision',sessionPrefix:'Session',
+    requestedModel:'Requested',reportedModel:'Reported',observations:'observations',evaluations:'evaluations',verifiedFindings:'verified findings',
+    noEvidence:'No recorded evidence.',noEvaluations:'No recorded WSTG evaluations.',readOnlyMessage:'Read-only revision.',
+    noMatchingRecords:'No matching records.',modelLabel:'Model label',unverifiedModelSummary:'Unverified model summary',
+    directStatus:'Direct',partialStatus:'Partial',mixedResults:'Mixed results',allStatuses:'All statuses',
+    selectStatus:'Select status',selectControl:'Select control',noObservation:'No observation',none:'None',
+    historicalSummary:'Historical summary',originalLength:'Original',retainedLength:'Retained',excerptLength:'Excerpt',
+    retentionClipped:'Retention clipped',excerptClipped:'Excerpt clipped',evaluationSaved:'Evaluation saved in a new report revision.',
+    recordEvaluationConfirm:'Record {status} for {control} on {route}?',
+    retryReport:'Retry publication',publicationFailed:'Publication failed',publicationStale:'Publication is stale',
     assessmentSteps:'Assessment steps',browseExecutable:'Browse for llama-server executable',browseModel:'Browse for GGUF model',
     reviewSavedEvidence:'Review saved evidence',reportRevision:'Report revision',compareWith:'Compare with',
     evidenceControlReview:'Evidence and control review',persistedObservation:'Persisted observation',
@@ -899,7 +942,7 @@ const I18N={
     themeHelp:'Switch between a bright and a dim color scheme. Your choice is saved on this device.',logout:'Lock / Log Out',logoutHelp:'Lock the dashboard now. This clears credentials from the page and returns to sign-in.',
     tagline:'A careful, human-led review of one registered page at a time.',loginTitle:'Unlock workspace',locked:'Locked',
     loginDescription:'Enter the session token printed in the terminal when SentinelGate started.',
-    loginPrivacy:'After unlock, this page uses a protected server-managed session cookie. Lock the workspace before leaving your device.',
+    loginPrivacy:'After unlock, this page uses a protected server-managed session cookie. Closing this tab keeps the browser logged in until the server TTL expires; lock or log out explicitly to end the session.',
     loginError:'Error',loginDetails:'Technical details',
     loginMissingTitle:'Session token required',loginMissing:'Paste the token from the terminal into the field above.',
     loginInvalidTitle:'Token not recognized',loginFailedTitle:'Workspace unavailable',
@@ -993,8 +1036,8 @@ const I18N={
     operatorFocusPlaceholder:'Prioritize specific in-scope endpoints or continue reconnaissance.',
     operatorFocusNote:'Focus is limited to 2,000 input characters, sanitized and bounded to 1,200 characters, and its changes are recorded. It cannot change target scope, methods, or the five filters: SyntacticSanityFilter, NetworkScopeBoundaryFilter, DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter, VulnerabilityStrategyFilter.',
     saveOperatorFocus:'Apply Focus',continueAssessment:'Continue (+8 Steps)',
-    rolesToolsHeading:'Roles & Tools (optional)',rolesToolsNote:'Role credentials are kept in memory for this session. Tool manifests are loaded from the workspace tools folder.',
-    rolesToolsHelp:'Provide role names mapped to headers, cookies, or tokens as JSON. Secrets are not written to disk; tool manifests are catalogued but do not grant execution permission.',
+    rolesToolsHeading:'Roles & Tools (optional)',rolesToolsNote:'Role credentials are temporary by default for this session. Use the explicit persistence opt-in only for one trusted operator. Tool manifests are loaded from the workspace tools folder.',
+    rolesToolsHelp:'Provide role names mapped to headers, cookies, or tokens as JSON. Secrets remain temporary unless you explicitly opt in to persistence; tool manifests are catalogued but do not grant execution permission.',
     rolesJsonLabel:'Role credentials (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
     invalidRolesJson:'Role credentials must be a JSON object.',
     toolManifestsJsonLabel:'Tool manifests (JSON)',toolManifestsJsonPlaceholder:'[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]',
@@ -1162,6 +1205,30 @@ const I18N={
     taskError_SUPERVISOR_NOT_STARTED:'Start a session first.'
   },
   it:{
+    reportsSavedRuns:'Report e sessioni salvate',loadMoreReports:'Carica altre sessioni salvate',
+    persistCredentialsLabel:'Mantieni credenziali provider e ruoli',
+    persistCredentialsNote:'Disattivato per impostazione predefinita. Attivalo solo per un unico operatore fidato: le credenziali possono essere salvate nel file credenziali configurato nel workspace SentinelGate. Rimuovile lì oppure cancella la configurazione provider salvata e riavvia SentinelGate.',
+    sessionExpired:'La sessione del browser è scaduta. Sblocca di nuovo il workspace; le sessioni salvate e attive restano disponibili.',loginExpired:'La sessione del browser è scaduta. Sblocca di nuovo il workspace per continuare; le sessioni salvate e attive restano disponibili.',loginExpiredTitle:'Sessione scaduta',
+    reportsSavedCount:'Report e sessioni salvate ({count})',historyMissing:'Cronologia mancante: {copy}/{expected} copie disponibili.',
+    historyPartial:'Cronologia parziale: {copy}/{expected} copie disponibili.',historyUnavailable:'Cronologia del report non disponibile.',
+    snapshotVerified:'Snapshot verificato',snapshotPending:'Verifica snapshot in sospeso',snapshotUnavailable:'Snapshot non disponibile',
+    freshReport:'Pubblicazione aggiornata',unpublishedReport:'NON PUBBLICATO',failedReport:'NON RIUSCITO',
+    unavailableReport:'NON DISPONIBILE',readOnlyRevision:'Revisione di sola lettura',currentSnapshot:'Snapshot corrente',
+    activeReportLabel:'Sessione attiva',savedRun:'Sessione salvata',unknown:'Sconosciuto',reviewStateLabel:'Revisione',completenessLabel:'Completezza',
+    budgetLabel:'Budget',integrityDeferred:'I controlli di integrità sono rinviati per le sessioni più vecchie.',
+    recoveryWarning:'{notice}',noComparison:'Nessun confronto',archiveExactConfirm:'Archiviare la sessione {session} alla revisione sorgente {revision}? Non potrà più essere modificata, continuata o eliminata.',
+    noChangeEvidence:'Nessuna variazione nel numero di evidenze.',noChangeEvaluations:'Nessuna variazione nel numero di valutazioni.',
+    selectObservation:'Seleziona un’osservazione o inserisci una risorsa nell’ambito per un record operatore.',
+    unspecifiedRole:'Ruolo non specificato',untrustedExcerpt:'Estratto non attendibile',revisionPrefix:'Revisione',sessionPrefix:'Sessione',
+    requestedModel:'Richiesto',reportedModel:'Dichiarato',observations:'osservazioni',evaluations:'valutazioni',verifiedFindings:'rilievi verificati',
+    noEvidence:'Nessuna evidenza registrata.',noEvaluations:'Nessuna valutazione WSTG registrata.',readOnlyMessage:'Revisione di sola lettura.',
+    noMatchingRecords:'Nessun record corrispondente.',modelLabel:'Etichetta modello',unverifiedModelSummary:'Riepilogo modello non verificato',
+    directStatus:'Diretto',partialStatus:'Parziale',mixedResults:'Risultati misti',allStatuses:'Tutti gli stati',
+    selectStatus:'Seleziona stato',selectControl:'Seleziona controllo',noObservation:'Nessuna osservazione',none:'Nessuno',
+    historicalSummary:'Riepilogo storico',originalLength:'Originale',retainedLength:'Conservato',excerptLength:'Estratto',
+    retentionClipped:'Conservazione troncata',excerptClipped:'Estratto troncato',evaluationSaved:'Valutazione salvata in una nuova revisione del report.',
+    recordEvaluationConfirm:'Registrare {status} per {control} su {route}?',
+    retryReport:'Riprova pubblicazione',publicationFailed:'Pubblicazione non riuscita',publicationStale:'Pubblicazione non aggiornata',
     assessmentSteps:'Passaggi di valutazione',browseExecutable:'Cerca eseguibile llama-server',browseModel:'Cerca modello GGUF',
     reviewSavedEvidence:'Rivedi le evidenze salvate',reportRevision:'Revisione rapporto',compareWith:'Confronta con',
     evidenceControlReview:'Revisione di evidenze e controlli',persistedObservation:'Osservazione persistita',
@@ -1187,7 +1254,7 @@ const I18N={
     tagline:'Una revisione prudente, guidata da una persona, di una pagina registrata alla volta.',
     loginTitle:'Sblocca workspace',locked:'Bloccato',
     loginDescription:'Inserisci il token di sessione mostrato nel terminale all’avvio di SentinelGate.',
-    loginPrivacy:'Dopo lo sblocco, questa pagina usa un cookie di sessione protetto gestito dal server. Blocca il workspace prima di allontanarti dal dispositivo.',
+    loginPrivacy:'Dopo lo sblocco, questa pagina usa un cookie di sessione protetto gestito dal server. La chiusura di questa scheda mantiene il browser autenticato fino alla scadenza server; blocca o esci esplicitamente per terminare la sessione.',
     loginError:'Errore',loginDetails:'Dettagli tecnici',
     loginMissingTitle:'Token di sessione obbligatorio',loginMissing:'Incolla il token del terminale nel campo qui sopra.',
     loginInvalidTitle:'Token non riconosciuto',loginFailedTitle:'Workspace non disponibile',
@@ -1285,8 +1352,8 @@ const I18N={
     operatorFocusPlaceholder:'Dai priorità a endpoint nell’ambito autorizzato o continua la ricognizione.',
     operatorFocusNote:'Le indicazioni sono limitate a 2.000 caratteri, sanificate e ridotte a 1.200; le modifiche sono registrate. Non possono ampliare l’ambito, i metodi o i cinque filtri: SyntacticSanityFilter, NetworkScopeBoundaryFilter, DuplicateActionSuppressionFilter, EvidenceCitationIntegrityFilter, VulnerabilityStrategyFilter.',
     saveOperatorFocus:'Applica priorità',continueAssessment:'Continua (+8 passaggi)',
-    rolesToolsHeading:'Ruoli e strumenti (facoltativo)',rolesToolsNote:'Le credenziali dei ruoli restano in memoria per questa sessione. I manifest degli strumenti vengono caricati dalla cartella tools del workspace.',
-    rolesToolsHelp:'Inserisci in JSON i nomi dei ruoli associati a intestazioni, cookie o token. I segreti non vengono salvati su disco; i manifest sono catalogati ma non autorizzano l’esecuzione.',
+    rolesToolsHeading:'Ruoli e strumenti (facoltativo)',rolesToolsNote:'Le credenziali dei ruoli sono temporanee per questa sessione per impostazione predefinita. Usa l’attivazione esplicita della persistenza solo per un unico operatore fidato. I manifest vengono caricati dalla cartella tools del workspace.',
+    rolesToolsHelp:'Inserisci in JSON i nomi dei ruoli associati a intestazioni, cookie o token. I segreti restano temporanei salvo attivazione esplicita della persistenza; i manifest sono catalogati ma non autorizzano l’esecuzione.',
     rolesJsonLabel:'Credenziali dei ruoli (JSON)',rolesJsonPlaceholder:'{"user":{"cookies":{"sessionid":"..."}}}',
     invalidRolesJson:'Le credenziali dei ruoli devono essere un oggetto JSON.',
     toolManifestsJsonLabel:'Manifest degli strumenti (JSON)',toolManifestsJsonPlaceholder:'[{"name":"read_probe","manifest_id":"read_probe","kind":"cli","argument_schema":{"type":"object","properties":{}}}]',
@@ -1466,12 +1533,17 @@ let theme=localStorage.getItem('sg_theme')==='light'?'light':'dark';
 let token='',authenticated=false,setupData=null,queueState=null,runState=null,busy=false,providerChoice='ollama',continuationRequestId=null;
 let sessionStartInProgress=false,newAssessmentActionActive=false;
 let runtimeRefreshFlight=null,runtimeRefreshEpoch=0,runtimePollTimer=null;
-let pendingEditorActionId=null,historicalReports=null;
+let pendingEditorActionId=null,historicalReports=null,catalogCursor=null,catalogTotal=0,catalogActiveReport=null,catalogPageSize=50;
+let catalogIntegrityDeferred=false,catalogUnreadableCount=0,catalogRecoveryNotice='';
+let reportsExplicitlyVisible=false;
 let dockerState=null,dockerActionName='check',brainStatusKey='brainNotChecked',brainTone='warning';
 let configuredLlmEndpoint='';
 let returningToSetup=false;
 let lastNotifiedActionId=null;
 let targetVerificationId='',providerVerificationId='';
+let comparisonSequence=0,evidenceSequence=0;
+let heartbeatTimer=null,heartbeatEnabled=true,heartbeatRunning=false;
+const reportsToggle=document.querySelector('[data-reports-toggle]');
 // Keep the approval controls first in the live view and its keyboard navigation.
 $('run-state').before($('pending-card'),$('empty'));
 const revealedSteps=new Set();
@@ -1485,11 +1557,26 @@ for(const button of document.querySelectorAll('[data-progress-step]')){
   const id=stepIds[Number(button.dataset.progressStep)-1];
   button.setAttribute('aria-controls',id);
   button.onclick=()=>{
+    if(id==='reports'){
+      reportsExplicitlyVisible=true;
+    }else if(!runState?.started&&(id==='live')){
+      return;
+    }
     revealedSteps.add(id);
     $(id).hidden=false;
     $(id).scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
   };
 }
+reportsToggle.onclick=()=>{
+  reportsExplicitlyVisible=$('reports').hidden;
+  $('reports').hidden=!reportsExplicitlyVisible;
+  if(reportsExplicitlyVisible){
+    if(historicalReports===null&&authenticated)loadHistoricalReports(refreshEpoch).catch(()=>{});
+    const drawer=$('reports').querySelector('[aria-labelledby="historical-reports-heading"]');
+    drawer?.scrollIntoView({block:'start',behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
+  }
+  updateReportsToggle();
+};
 function updateTitle(){
   document.title=lastNotifiedActionId!==null?'[Approval Pending] SentinelGate':
     language==='it'?'SentinelGate · Sblocca workspace':'SentinelGate · Unlock Workspace';
@@ -1541,6 +1628,7 @@ function applyTranslations(){
   $('theme-toggle').textContent=t(theme==='dark'?'themeLight':'themeDark');
   $('show-token').textContent=t($('token').type==='password'?'show':'hide');
   $('api-key').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
+  updateReportsToggle();
   updateStartTargetLabel();
   document.documentElement.dataset.theme=theme;
   $('mode-status').textContent=t('safetyPrefix')+t({
@@ -1552,6 +1640,72 @@ function applyTranslations(){
   updatePrerequisiteControls();
   if(dockerState)renderDockerStatus(dockerState,dockerActionName);
   if(queueState)renderQueue();
+  if(historicalReports)renderHistoricalReports();
+}
+function storedTabValue(key){
+  try{return sessionStorage.getItem(key)||'';}catch{return '';}
+}
+function storeTabValue(key,value){
+  try{value?sessionStorage.setItem(key,value):sessionStorage.removeItem(key);}catch{}
+}
+function clientId(){
+  let value=storedTabValue('sg_client_id');
+  if(!value){
+    value=crypto.randomUUID?crypto.randomUUID():
+      Array.from(crypto.getRandomValues(new Uint8Array(16)),item=>item.toString(16).padStart(2,'0')).join('');
+    storeTabValue('sg_client_id',value);
+  }
+  return value;
+}
+function clearLogoutExitState(){
+  storeTabValue('sg_exit_token','');
+  storeTabValue('sg_logged_out','');
+}
+function stopHeartbeat(){
+  clearInterval(heartbeatTimer);
+  heartbeatTimer=null;
+  heartbeatRunning=false;
+}
+async function heartbeat(){
+  if(heartbeatRunning||!authenticated||!heartbeatEnabled)return;
+  heartbeatRunning=true;
+  try{
+    const response=await fetch('/api/v1/supervisor/client-heartbeat',{
+      method:'POST',headers:{'Accept':'application/json','Content-Type':'application/json'},
+      credentials:'same-origin',cache:'no-store',
+      body:JSON.stringify({client_id:clientId(),logged_out:storedTabValue('sg_logged_out')==='true'})
+    });
+    if(response.status===404||!response.ok){
+      if(response.status===404)heartbeatEnabled=false;
+      if(response.status===401)showLockedWorkspace('SESSION_EXPIRED');
+      return;
+    }
+    const data=await response.json();
+    if(data.enabled!==true)heartbeatEnabled=false;
+  }catch{}finally{
+    heartbeatRunning=false;
+    if(!heartbeatEnabled)stopHeartbeat();
+  }
+}
+function startHeartbeat(){
+  stopHeartbeat();
+  heartbeatEnabled=true;
+  heartbeat();
+  heartbeatTimer=setInterval(heartbeat,5000);
+}
+function showLockedWorkspace(message=''){
+  authenticated=false;
+  stopHeartbeat();
+  cancelRuntimeRefresh();
+  refreshEpoch++;
+  comparisonSequence++;evidenceSequence++;
+  clearApprovalNotice();
+  $('workspace').hidden=true;
+  $('login-view').hidden=false;
+  $('logout-wrap').hidden=true;
+  if(message)loginFeedback('loginExpired',message);
+  else loginFeedback();
+  $('token').focus();
 }
 function setStatus(message,tone='info'){
   // Workspace messages must never appear on the lock screen.
@@ -1589,6 +1743,12 @@ function updateProgress(activeStep){
     else item.removeAttribute('aria-current');
   });
 }
+function updateReportsToggle(){
+  const count=Number.isSafeInteger(catalogTotal)?catalogTotal:(historicalReports?.length||0);
+  reportsToggle.hidden=!authenticated;
+  reportsToggle.textContent=count>0?t('reportsSavedCount').replace('{count}',String(count)):t('reportsSavedRuns');
+  reportsToggle.setAttribute('aria-expanded',String(!$('reports').hidden));
+}
 function returnToSetup(){
   if(busy)return;
   returningToSetup=true;
@@ -1597,6 +1757,7 @@ function returnToSetup(){
   for(const id of ['setup','ai-setup','governance'])$(id).hidden=false;
   $('live').hidden=true;
   $('reports').hidden=true;
+  reportsExplicitlyVisible=false;
   $('registered-target-actions').hidden=true;
   updateProgress(1);
   $('target-url').focus();
@@ -1853,11 +2014,15 @@ function friendlyError(error){
 async function api(path,body,method=body?'POST':'GET',signal=null){
   const headers={'Accept':'application/json'};
   if(token)headers['X-SG-Operator-Token']=token;
-  const options={method,headers,cache:'no-store',credentials:'include',signal};
+  const options={method,headers,cache:'no-store',credentials:'same-origin',signal};
   if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
   if(!response.ok){
+    if(response.status===401&&authenticated&&!path.includes('/auth/login')){
+      showLockedWorkspace('SESSION_EXPIRED');
+      throw Error('SESSION_EXPIRED');
+    }
     const error=Error(data.detail?.message||data.detail?.code||data.docker?.error||data.llm_server?.error||'Request failed ('+response.status+').');
     if(data.detail?.code==='SUPERVISOR_START_FAILED'&&typeof data.detail.failure_reason==='string')
       error.failureReason=data.detail.failure_reason;
@@ -1948,24 +2113,33 @@ function providerConfig(){
   return config;
 }
 let reviewRun=null,reviewDocument=null,lastPublished=null,reviewSequence=0;
-function confirmReview(message){
+function confirmReview(message,stillValid=()=>true){
   const dialog=$('confirm-review');
   $('confirm-message').textContent=message;
   dialog.returnValue='cancel';
   return new Promise(resolve=>{
-    dialog.addEventListener('close',()=>resolve(dialog.returnValue==='confirm'),{once:true});
+    dialog.addEventListener('close',()=>resolve(dialog.returnValue==='confirm'&&stillValid()),{once:true});
     dialog.showModal();
+    dialog.querySelector('[value="cancel"]').focus();
   });
 }
 function canReview(){
-  return runState?.current_stage!=='SIGNED_OFF_AND_ARCHIVED'&&!!reviewDocument?.session_id&&runState?.report_available&&!runState.report_stale&&reviewRun?.run_id===runState.run_id&&
-    reviewDocument.report_revision_id===runState.report_revision_id;
+  const selected=$('revision-select').selectedOptions[0]?.dataset;
+  const current=reviewRun?.current_snapshot;
+  const matchesCurrent=!!selected&&(
+    (current?.immutable_id&&selected.immutableId===current.immutable_id)||
+    (current?.report_revision_id&&selected.reportRevisionId===current.report_revision_id)||
+    (!current?.immutable_id&&!current?.report_revision_id&&selected.sourceRevision===String(current?.source_revision))
+  );
+  return runState?.current_stage!=='SIGNED_OFF_AND_ARCHIVED'&&!!reviewDocument?.session_id&&
+    runState?.report_available&&!runState.report_stale&&reviewRun?.run_id===runState.run_id&&
+    reviewDocument.report_revision_id===runState.report_revision_id&&matchesCurrent;
 }
 function reviewStatus(message,error=false){
   $('review-status').textContent=message;
   $('review-status').dataset.tone=error?'error':'info';
 }
-function renderReviewList(id,lines,empty='No matching records.'){
+function renderReviewList(id,lines,empty=t('noMatchingRecords')){
   const list=$(id);
   list.replaceChildren();
   for(const text of lines.length?lines:[empty]){
@@ -2031,6 +2205,7 @@ function renderReportSummary(){
 }
 function clearReview(){
   reviewSequence++;
+  comparisonSequence++;evidenceSequence++;
   reviewDocument=null;
   reviewRun=null;
   $('review-content').hidden=true;
@@ -2046,8 +2221,8 @@ function filterAudit(){
   renderReviewList('audit-events',(events||[]).filter(event=>
     (!filter||filter==='HUMAN'||event.event.startsWith(filter))&&
     JSON.stringify(event).toLowerCase().includes(query)
-  ).map(event=>[event.revision,event.timestamp,event.event,event.proposal_id?'Model label '+event.proposal_id:'',
-    event.operation_status,event.reason,event.model_summary?'Unverified model summary '+event.model_summary:'',event.evidence_id,event.occurrence_id,event.decision_id,event.approval_id,
+  ).map(event=>[event.revision,event.timestamp,event.event,event.proposal_id?t('modelLabel')+' '+event.proposal_id:'',
+    event.operation_status,event.reason,event.model_summary?t('unverifiedModelSummary')+' '+event.model_summary:'',event.evidence_id,event.occurrence_id,event.decision_id,event.approval_id,
     event.evaluation_id,event.event_id].filter(Boolean).join(' · ')));
 }
 function filterCoverage(){
@@ -2057,35 +2232,38 @@ function filterCoverage(){
   ).map(row=>{
     const reviews=(row.evaluations||[]).map(entry=>[
       'r'+entry.revision,entry.asset_identity?.route||entry.asset_identity,
-      entry.asset_identity?.auth_role||'Unspecified role',entry.status,entry.reason,entry.reviewer_id,
+      entry.asset_identity?.auth_role||t('unspecifiedRole'),entry.status,entry.reason,entry.reviewer_id,
       entry.timestamp,entry.evaluation_id].join(' · '));
-    return [row.control_id,row.title,row.status,row.aggregate?'Direct '+row.direct_status:'',
-      row.partial?'Partial':'',row.conflicting_results?'Mixed results':'',
+    return [row.control_id,row.title,row.status,row.aggregate?t('directStatus')+' '+row.direct_status:'',
+      row.partial?t('partialStatus'):'',row.conflicting_results?t('mixedResults'):'',
       (row.evidence_ids||[]).join(', '),...reviews].filter(Boolean).join(' · ');
   }));
 }
 function reviewPath(){
-  return '/api/v1/supervisor/reports/'+encodeURIComponent(reviewRun.run_id)+'?revision='+$('revision-select').value;
+  const revision=$('revision-select').value;
+  return '/api/v1/supervisor/reports/'+encodeURIComponent(reviewRun.run_id)+(revision?'?revision='+revision:'');
 }
 async function compareRevisions(){
+  const sequence=++comparisonSequence;
   const base=$('revision-base').value;
   $('revision-delta').textContent='';
   if(!base)return;
   const path=reviewPath();
   try{
-    const diff=await api(path+'&compare_to='+base);
-    if(!reviewRun||path!==reviewPath()||base!==$('revision-base').value)return;
+    const diff=await api(path+(path.includes('?')?'&':'?')+'compare_to='+base);
+    if(sequence!==comparisonSequence||!reviewRun||path!==reviewPath()||base!==$('revision-base').value)return;
     const changes=Object.entries(diff.changes).filter(([,n])=>n)
       .map(([key,n])=>key.replaceAll('_',' ')+' '+(n>0?'+':'')+n);
     const controls=diff.controls.map(row=>row.control_id+' '+row.from+' → '+row.to);
     const evidence=(diff.evidence||[]).filter(row=>row.status!=='UNCHANGED')
       .map(row=>row.evidence_id+' '+row.status+' '+JSON.stringify([row.before,row.after]));
     $('revision-delta').textContent=[...evidence,diff.lifecycle.join(' → '),...changes,...controls,
-      !diff.changes.persisted_observations?'No change in evidence count.':'',
-      !diff.changes.wstg_control_evaluations?'No change in evaluation count.':''].filter(Boolean).join(' · ');
-  }catch(error){reviewStatus(friendlyError(error),true);}
+      !diff.changes.persisted_observations?t('noChangeEvidence'):'',
+      !diff.changes.wstg_control_evaluations?t('noChangeEvaluations'):''].filter(Boolean).join(' · ');
+  }catch(error){if(sequence===comparisonSequence)reviewStatus(friendlyError(error),true);}
 }
 async function showEvidence(){
+  const sequence=++evidenceSequence;
   const doc=reviewDocument;
   const key=$('review-evidence').value;
   const row=doc?.evidence_inventory?.observations?.find(item=>item.evidence_id===key);
@@ -2095,28 +2273,30 @@ async function showEvidence(){
   const detail=$('evidence-detail');
   const actionLabels=$('evidence-action-labels');
   actionLabels.hidden=!row;
-  detail.textContent='Select an observation or enter a scoped asset for an operator record.';
+  detail.textContent=t('selectObservation');
   if(!row)return;
   renderActionLabels(actionLabels,row.action_type,row.assessment_stage);
-  detail.textContent=[key,row.asset_identity,row.auth_role||'Unspecified role',row.timestamp,
-    'Original '+(row.original_length??'unknown'),'Retained '+(row.retained_length??'unknown'),
-    'Excerpt '+(row.displayed_excerpt_length??'unknown'),row.retained_truncated?'Retention clipped':'',
-    row.excerpt_truncated?'Excerpt clipped':'',row.retained_content_sha256].filter(Boolean).join(' · ');
+  detail.textContent=[key,row.asset_identity,row.auth_role||t('unspecifiedRole'),row.timestamp,
+    t('originalLength')+' '+(row.original_length??t('unknown')),t('retainedLength')+' '+(row.retained_length??t('unknown')),
+    t('excerptLength')+' '+(row.displayed_excerpt_length??t('unknown')),row.retained_truncated?t('retentionClipped'):'',
+    row.excerpt_truncated?t('excerptClipped'):'',row.retained_content_sha256].filter(Boolean).join(' · ');
   if(!canReview())return;
   try{
     const result=await api('/api/v1/supervisor/evidence/'+encodeURIComponent(key)+'?session_id='+encodeURIComponent(doc.session_id));
-    if(doc===reviewDocument&&key===$('review-evidence').value)
-      detail.textContent+='\nUntrusted excerpt · '+result.excerpt;
-  }catch(error){reviewStatus(friendlyError(error),true);}
+    if(sequence===evidenceSequence&&doc===reviewDocument&&key===$('review-evidence').value)
+      detail.textContent+='\n'+t('untrustedExcerpt')+' · '+result.excerpt;
+  }catch(error){if(sequence===evidenceSequence)reviewStatus(friendlyError(error),true);}
 }
 async function loadRevision(){
   const sequence=++reviewSequence;
+  comparisonSequence++;evidenceSequence++;
   reviewDocument=null;
   $('review-form').hidden=true;
   $('complete-review').hidden=true;
   $('review-empty').hidden=true;
   $('review-content').hidden=true;
   $('download-sarif').disabled=$('download-html').disabled=$('download-json').disabled=true;
+  $('archive-review').disabled=true;
   $('audit-events').replaceChildren();
   reviewStatus(t('loadReport'));
   try{
@@ -2126,29 +2306,35 @@ async function loadRevision(){
     const counts=doc.progress_accounting||doc.session_accounting||{};
     const matrix=doc.wstg_coverage_matrix||{};
     const identity=doc.provider_model_metadata||{};
-    $('revision-heading').textContent='Session '+reviewRun.run_id+' · Revision '+$('revision-select').value;
-    $('revision-summary').textContent=[doc.lifecycle,doc.review_state,doc.assessment_completeness,reviewRun.archive_integrity,
+    $('revision-heading').textContent=t('sessionPrefix')+' '+reviewRun.run_id+' · '+t('revisionPrefix')+' '+$('revision-select').selectedOptions[0]?.textContent;
+    const snapshotLabel=reviewRun.snapshot_status==='VALIDATED'?t('snapshotVerified'):
+      reviewRun.snapshot_status==='UNAVAILABLE'?t('snapshotUnavailable'):t('snapshotPending');
+    const freshnessLabel=reviewRun.publication_status==='PUBLISHED'&&!reviewRun.report_stale?t('freshReport'):
+      reviewRun.publication_status==='FAILED'?t('failedReport'):
+      reviewRun.publication_status==='STALE'||reviewRun.report_stale?t('publicationStale'):
+      t('unpublishedReport');
+    $('revision-summary').textContent=[snapshotLabel,freshnessLabel,doc.lifecycle,doc.review_state,doc.assessment_completeness,reviewRun.archive_integrity,
       reviewRun.archive_integrity==='LEGACY_VERIFIED'&&'LEGACY_TOP_LEVEL_JSON',
       reviewRun.archive_coverage,doc.termination_explanation,
-      (counts.persisted_observations||0)+' observations',(counts.wstg_control_evaluations||0)+' evaluations',
-      (doc.finding_count||0)+' verified findings'].filter(Boolean).join(' · ');
-    $('provider-attribution').textContent=[identity.provider,'Requested '+(identity.requested_model||'unknown'),
-      'Reported '+(identity.reported_model||'unavailable'),identity.identity_verification_status,
+      (counts.persisted_observations||0)+' '+t('observations'),(counts.wstg_control_evaluations||0)+' '+t('evaluations'),
+      (doc.finding_count||0)+' '+t('verifiedFindings')].filter(Boolean).join(' · ');
+    $('provider-attribution').textContent=[identity.provider,t('requestedModel')+' '+(identity.requested_model||t('unspecified')),
+      t('reportedModel')+' '+(identity.reported_model||t('unavailableReport')),identity.identity_verification_status,
       identity.diagnostic_classification].filter(Boolean).join(' · ');
     $('coverage-description').textContent=(counts.coverage_percent??'—')+'% · '+(counts.evaluated_wstg_controls??'—')+
-      ' / '+(counts.wstg_total??'—')+' · '+(matrix.denominator||'Historical summary');
+      ' / '+(counts.wstg_total??'—')+' · '+(matrix.denominator||t('historicalSummary'));
     $('coverage-progress').value=counts.coverage_percent||0;
     const statuses=Object.keys(doc.coverage_counts||{});
-    $('coverage-filter').replaceChildren(new Option('All statuses',''),...statuses.map(v=>new Option(v,v)));
-    $('review-outcome').replaceChildren(new Option('Select status',''),...statuses.map(v=>new Option(v,v)));
+    $('coverage-filter').replaceChildren(new Option(t('allStatuses'),''),...statuses.map(v=>new Option(v,v)));
+    $('review-outcome').replaceChildren(new Option(t('selectStatus'),''),...statuses.map(v=>new Option(v,v)));
     $('review-outcome').required=true;
-    $('review-control').replaceChildren(new Option('Select control',''),...(doc.coverage_ledger||[]).map(row=>new Option([row.control_id,row.title].filter(Boolean).join(' '),row.control_id)));
-    $('review-evidence').replaceChildren(new Option('No observation',''),...(doc.evidence_inventory?.observations||[])
+    $('review-control').replaceChildren(new Option(t('selectControl'),''),...(doc.coverage_ledger||[]).map(row=>new Option([row.control_id,row.title].filter(Boolean).join(' '),row.control_id)));
+    $('review-evidence').replaceChildren(new Option(t('noObservation'),''),...(doc.evidence_inventory?.observations||[])
       .map(row=>new Option([(row.action_type?row.action_type:t('actionTypeUnlabeled')),
         row.evidence_id,row.asset_identity,row.auth_role].filter(Boolean).join(' · '),row.evidence_id)));
     const decisions=(doc.deterministic_decision_history||[]).map(row=>new Option(
       [row.event,row.asset_identity,row.auth_role,row.decision_id||row.event_id].filter(Boolean).join(' · '),row.decision_id||row.event_id));
-    $('review-decision').replaceChildren(new Option('None',''),...decisions,...(doc.findings||[]).map(row=>
+    $('review-decision').replaceChildren(new Option(t('none'),''),...decisions,...(doc.findings||[]).map(row=>
       new Option(row.wstg_category+' · '+row.finding_id,row.finding_id)));
     $('review-reason').value='';
     $('review-form').hidden=!canReview();
@@ -2165,11 +2351,12 @@ async function loadRevision(){
       engagement:doc.engagement,findings:doc.finding_history,remediation:doc.remediation_history,context:identity.context_diagnostics
     },null,2);
     $('review-content').hidden=false;
+    $('archive-review').disabled=busy||!archiveSelectionMatches();
     renderReportSummary();
     filterAudit();filterCoverage();showEvidence();
-    reviewStatus([!counts.persisted_observations?'No recorded evidence.':'',
-      !counts.wstg_control_evaluations?'No recorded WSTG evaluations.':'',
-      !canReview()?'Read-only revision.':''].filter(Boolean).join(' '));
+    reviewStatus([!counts.persisted_observations?t('noEvidence'):'',
+      !counts.wstg_control_evaluations?t('noEvaluations'):'',
+      !canReview()?t('readOnlyMessage'):''].filter(Boolean).join(' '));
     await compareRevisions();
   }catch(error){
     if(sequence!==reviewSequence)return;
@@ -2185,13 +2372,35 @@ async function openReview(report,navigate=true){
     $('review-panel').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
   }
   reviewRun=report;
-  const numbers=Array.from({length:report.revision_count||1},(_,i)=>i+1).reverse();
-  $('revision-select').replaceChildren(...numbers.map(i=>new Option('Revision '+i,i)));
-  $('revision-base').replaceChildren(new Option('No comparison',''),...numbers.map(i=>new Option('Revision '+i,i)));
-  if(numbers.length>1)$('revision-base').value=String(numbers[1]);
+  const history=Array.isArray(report.report_history)?report.report_history:[];
+  const current=report.current_snapshot||{};
+  const entries=history.map((row,index)=>({...row,index:index+1}));
+  const sorted=[...entries].sort((a,b)=>b.index-a.index);
+  const optionFor=row=>{
+    const option=new Option(t('revisionPrefix')+' '+(row.source_revision??row.index),row.index);
+    option.dataset.immutableId=row.immutable_id||'';
+    option.dataset.reportRevisionId=row.report_revision_id||'';
+    option.dataset.sourceRevision=String(row.source_revision??'');
+    return option;
+  };
+  const currentOption=new Option(t('currentSnapshot')+' · '+t('revisionPrefix')+' '+(current.source_revision??report.revision_count??'1'),'');
+  currentOption.dataset.immutableId=current.immutable_id||'';
+  currentOption.dataset.reportRevisionId=current.report_revision_id||'';
+  currentOption.dataset.sourceRevision=String(current.source_revision??'');
+  $('revision-select').replaceChildren(currentOption,...sorted.map(optionFor));
+  $('revision-base').replaceChildren(new Option(t('noComparison'),''));
+  for(const row of sorted)$('revision-base').append(optionFor(row));
+  $('revision-select').value='';
+  if(sorted.length)$('revision-base').value=String(sorted[0].index);
+  reportsExplicitlyVisible=true;
+  $('reports').hidden=false;
   await loadRevision();
 }
-$('revision-select').onchange=loadRevision;
+$('revision-select').onchange=()=>{
+  comparisonSequence++;evidenceSequence++;
+  $('archive-review').disabled=true;
+  loadRevision();
+};
 $('revision-base').onchange=compareRevisions;
 $('audit-search').oninput=$('audit-filter').onchange=filterAudit;
 $('coverage-search').oninput=$('coverage-filter').onchange=filterCoverage;
@@ -2248,12 +2457,12 @@ $('review-form').onsubmit=async event=>{
     status,reason,asset_identity:{route:$('review-route').value.trim(),auth_role:$('review-role').value.trim()||null},
     evidence_ids:[$('review-evidence').value].filter(Boolean),decision_ids:[$('review-decision').value].filter(Boolean)};
   if(status==='NOT_APPLICABLE')body.applicability_justification=reason;
-  if(!await confirmReview('Record '+status+' for '+control+' on '+body.asset_identity.route+'?')||doc!==reviewDocument)return;
+  if(!await confirmReview(t('recordEvaluationConfirm').replace('{status}',status).replace('{control}',control).replace('{route}',body.asset_identity.route))||doc!==reviewDocument)return;
   setBusy(true);
   try{
     await api('/api/v1/supervisor/evaluations',body);
     await refresh();
-    reviewStatus('Evaluation saved in a new report revision.');
+    reviewStatus(t('evaluationSaved'));
   }catch(error){reviewStatus(friendlyError(error),true);}
   finally{setBusy(false);renderQueue();}
 };
@@ -2277,25 +2486,54 @@ async function deleteHistoricalReport(report){
   }
 }
 function renderHistoricalReports(){
-  $('saved-badge').textContent=t('savedCount')+' '+(historicalReports?.length??'–');
+  $('saved-badge').textContent=t('savedCount')+' '+(Number.isSafeInteger(catalogTotal)?catalogTotal:'–');
+  updateReportsToggle();
   const list=$('historical-report-list');
   if(list.contains(document.activeElement))return;
   list.replaceChildren();
   if(!historicalReports)return;
-  if(!historicalReports.length){
+  if(!historicalReports.length&&!catalogActiveReport){
     $('historical-reports-status').textContent=t('historicalReportsEmpty');
     return;
   }
-  $('historical-reports-status').textContent='';
-  for(const report of historicalReports){
+  $('historical-reports-status').textContent=historicalReports.length+' / '+String(catalogTotal)+' '+t('savedRun');
+  const warning=document.querySelector('[data-catalog-warning]');
+  const warningParts=[];
+  if(catalogUnreadableCount>0&&catalogRecoveryNotice)warningParts.push(t('recoveryWarning').replace('{notice}',catalogRecoveryNotice));
+  if(catalogIntegrityDeferred)warningParts.push(t('integrityDeferred'));
+  warning.hidden=!warningParts.length;
+  warning.textContent=warningParts.join(' ');
+  const reports=[...historicalReports];
+  const activeOutside=!reports.some(report=>report.run_id===catalogActiveReport?.run_id);
+  if(activeOutside&&catalogActiveReport)reports.unshift({...catalogActiveReport,_activeReport:true});
+  for(const report of reports){
     const item=document.createElement('li');
     item.className='historical-report';
     const summary=document.createElement('span');
-    summary.textContent=t('historicalReportRun')+' '+report.run_id+' · '+(incompleteWarning(report.status)||report.status)+
-      ' · '+report.turn_count+' '+t('historicalReportTurns')+
-      ' · '+report.observation_count+' '+t('historicalReportObservations');
-    if(report.archive_integrity)summary.textContent+=' / '+report.archive_integrity;
-    if(report.report_stale)summary.textContent+=' / '+t('staleReport');
+    const summaryLine=document.createElement('span');
+    summaryLine.textContent=t('historicalReportRun')+' '+report.run_id+' · '+(incompleteWarning(report.status)||report.status)+
+      ' · '+report.turn_count+' '+t('historicalReportTurns')+' · '+report.observation_count+' '+t('historicalReportObservations')+
+      ' · '+t('reviewStateLabel')+' '+(report.review_state||'UNKNOWN')+
+      ' · '+t('completenessLabel')+' '+(report.assessment_completeness||'INCOMPLETE');
+    const badges=document.createElement('span');
+    badges.className='report-state-badges';
+    const badge=(text,tone='info')=>{
+      const node=document.createElement('span');node.className='pill';node.dataset.tone=tone;node.textContent=text;badges.append(node);
+    };
+    if(report._activeReport||report.run_id===runState?.run_id)badge(t('activeReportLabel'));
+    if(report.snapshot_status==='VALIDATED')badge(t('snapshotVerified'),'success');
+    else if(report.snapshot_status==='UNAVAILABLE')badge(t('snapshotUnavailable'),'error');
+    else badge(t('snapshotPending'),'warning');
+    if(report.history_status!=='COMPLETE'){
+      const key=report.history_status==='PARTIAL'?'historyPartial':report.history_status==='UNAVAILABLE'?'historyUnavailable':'historyMissing';
+      badge(t(key).replace('{copy}',String(report.history_copy_count??0)).replace('{expected}',String(report.history_expected_count??0)),'warning');
+    }
+    if(report.publication_status==='PUBLISHED'&&!report.report_stale)badge(t('freshReport'),'success');
+    else if(report.publication_status==='FAILED')badge(t('failedReport'),'error');
+    else if(report.report_stale||report.publication_status==='STALE')badge(t('publicationStale'),'warning');
+    else if(report.publication_status==='UNPUBLISHED')badge(t('unpublishedReport'),'warning');
+    if(report.snapshot_status==='UNAVAILABLE'||!report.report_available)badge(t('unavailableReport'),'error');
+    summary.append(summaryLine,badges);
     item.append(summary);
     const actions=document.createElement('span');
     actions.className='historical-report-actions';
@@ -2305,16 +2543,25 @@ function renderHistoricalReports(){
       inspect.type='button';
       inspect.onclick=()=>openReview(report);
       actions.append(inspect);
-      for(const format of ['json','html']){
+      for(const format of ['json','html','sarif']){
         const button=document.createElement('button');
         button.type='button';
         button.className='secondary';
         button.dataset.reportId=report.run_id;
         button.dataset.reportFormat=format;
-        button.textContent=t(format==='json'
+        button.dataset.sourceRevision=String(report.current_snapshot?.source_revision??'unknown');
+        button.textContent=format==='sarif'?'SARIF 2.1.0':t(format==='json'
           ?'historicalReportDownloadJson':'historicalReportDownloadHtml');
         actions.append(button);
       }
+    }
+    if(report.publication_retry_eligible){
+      const retry=document.createElement('button');
+      retry.type='button';
+      retry.className='secondary';
+      retry.textContent=t('retryReport');
+      retry.onclick=()=>retryPublication(report);
+      actions.append(retry);
     }
     const remove=document.createElement('button');
     remove.type='button';
@@ -2327,12 +2574,30 @@ function renderHistoricalReports(){
     item.append(actions);
     list.append(item);
   }
+  const pagination=document.querySelector('[data-catalog-pagination]');
+  pagination.hidden=!catalogCursor;
+  document.querySelector('[data-catalog-more]').disabled=busy;
 }
-async function loadHistoricalReports(epoch=refreshEpoch){
+async function retryPublication(report){
+  if(busy)return;
+  setBusy(true);
   try{
-    const result=await api('/api/v1/supervisor/reports');
+    await api('/api/v1/supervisor/report/regenerate',{
+      session_id:report.session_id||report.run_id,
+      revision:report.current_snapshot?.source_revision||report.source_revision||report.accounting?.revision
+    });
+    historicalReports=null;catalogRevision=null;
+    await refresh();
+  }catch(error){setStatus(friendlyError(error),'error');}
+  finally{setBusy(false);}
+}
+async function loadHistoricalReports(epoch=refreshEpoch,append=false){
+  try{
+    const query=new URLSearchParams({page_size:String(catalogPageSize)});
+    if(append&&catalogCursor)query.set('cursor',catalogCursor);
+    const result=await api('/api/v1/supervisor/reports?'+query);
     if(epoch!==refreshEpoch)return;
-    if(!Array.isArray(result.reports)||result.reports.length>100||
+    if(!Array.isArray(result.reports)||result.reports.length>50||
       !result.reports.every(report=>report&&/^[0-9a-f]{32}$/.test(report.run_id)&&
         ['CREATED','READY','RUNNING','AWAITING_APPROVAL','PAUSED','INTERRUPTED',
           'FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(report.status)&&
@@ -2340,7 +2605,16 @@ async function loadHistoricalReports(epoch=refreshEpoch){
         Number.isSafeInteger(report.observation_count)&&report.observation_count>=0&&
         typeof report.report_available==='boolean'))
       throw Error('Invalid saved report catalog');
-    historicalReports=result.reports;
+    historicalReports=append?[...(historicalReports||[]),...result.reports]:result.reports;
+    const ids=new Set();
+    historicalReports=historicalReports.filter(report=>!ids.has(report.run_id)&&ids.add(report.run_id));
+    catalogCursor=typeof result.cursor==='string'?result.cursor:null;
+    if(Number.isSafeInteger(result.page_size)&&result.page_size>0)catalogPageSize=result.page_size;
+    catalogTotal=Number.isSafeInteger(result.total_count)?result.total_count:historicalReports.length;
+    catalogIntegrityDeferred=result.integrity_deferred===true;
+    catalogUnreadableCount=Number.isSafeInteger(result.unreadable_count)?result.unreadable_count:0;
+    catalogRecoveryNotice=typeof result.recovery_notice==='string'?result.recovery_notice:'';
+    catalogActiveReport=result.active_report||null;
     renderHistoricalReports();
   }catch(error){
     if(epoch!==refreshEpoch)return;
@@ -2405,8 +2679,9 @@ function renderQueue(){
     CREATED:'stateCreated',READY:'stateReady'
   }[displayState]||'stateNotStarted';
   $('persistent-state').hidden=!runState?.started;
-  $('persistent-state').textContent=t(stateKey)+' · Review '+(runState?.assessment_completeness||'INCOMPLETE')+
-    ' · Budget '+(runState?.steps_completed||0)+' / '+(runState?.max_turns||0)+(runState?.suspension?.reason?' - '+runState.suspension.reason:'');
+  $('persistent-state').textContent=t(stateKey)+' · '+t('reviewStateLabel')+' '+(runState?.review_state||t('unknown'))+
+    ' · '+t('completenessLabel')+' '+(runState?.assessment_completeness||'INCOMPLETE')+
+    ' · '+t('budgetLabel')+' '+(runState?.steps_completed||0)+' / '+(runState?.max_turns||0)+(runState?.suspension?.reason?' - '+runState.suspension.reason:'');
   $('run-state').dataset.state=displayState;
   $('run-state').dataset.tone=displayState==='FAILED'?'error':incompleteWarning(displayState)?'warning':'info';
   const warning=incompleteWarning(displayState);
@@ -2535,7 +2810,7 @@ function renderQueue(){
     }));
   }
   $('archive-review').hidden=!runState?.stage_readiness?.can_archive;
-  $('archive-review').disabled=busy;
+  $('archive-review').disabled=busy||!archiveSelectionMatches();
   const canContinue=terminal&&stage!=='SIGNED_OFF_AND_ARCHIVED'&&
     ['max_turns','provider_complete','completed'].includes(runState?.status)&&
     Number.isSafeInteger(runState?.max_turns)&&runState.max_turns<=248;
@@ -2701,11 +2976,23 @@ async function refresh(){
   return promise;
 }
 function renderPublication(runner){
-  $('republish').hidden=runner?.current_stage==='SIGNED_OFF_AND_ARCHIVED'||!runner?.report_stale||!runner?.session_id;
+  const retryable=runner?.publication_retry_eligible===true;
+  $('republish').hidden=runner?.current_stage==='SIGNED_OFF_AND_ARCHIVED'||!retryable||!runner?.session_id;
+  $('republish').textContent=t('retryReport');
   const publication=$('publication-state');
-  publication.dataset.tone=runner?.report_stale?'warning':'info';
-  publication.textContent=runner?.report_stale?t('staleReport'):
-    runner?.publication_status==='PUBLISHED'?t('publishedReport')+' '+runner.published_revision:'';
+  const status=runner?.publication_status;
+  const tone=runner?.snapshot_status==='UNAVAILABLE'||status==='FAILED'?'error':
+    status==='UNPUBLISHED'||status==='STALE'?'warning':status==='PUBLISHED'?'success':'info';
+  publication.dataset.tone=tone;
+  publication.textContent=runner?.snapshot_status==='UNAVAILABLE'?t('snapshotUnavailable'):
+    status==='FAILED'?t('failedReport'):
+    status==='UNPUBLISHED'?t('unpublishedReport'):
+    status==='STALE'||runner?.report_stale?t('publicationStale'):
+    status==='PUBLISHED'?t('publishedReport')+' '+(runner.published_revision??''):'';
+}
+function archiveSelectionMatches(){
+  if(!reviewRun||!reviewDocument)return true;
+  return reviewRun.run_id===runState?.run_id&&canReview();
 }
 async function refreshSnapshot(epoch){
   const credential=authenticated;
@@ -2714,6 +3001,13 @@ async function refreshSnapshot(epoch){
   if(runState?.run_id===snapshot.runner?.run_id&&
     runState?.journal_revision>snapshot.runner?.journal_revision)return;
   runState=snapshot.runner;
+  const archiveDialog=$('confirm-review');
+  if(archiveDialog.open&&archiveDialog.dataset.sessionId&&(
+    archiveDialog.dataset.sessionId!==runState?.session_id||
+    archiveDialog.dataset.sourceRevision!==String(runState?.source_revision??runState?.published_revision??runState?.journal_revision)||
+    archiveDialog.dataset.reportRevision!==String(runState?.report_revision_id||''))){
+    archiveDialog.close('cancel');
+  }
   renderPublication(runState);
   const terminal=['max_turns','provider_complete','killed','failed','terminated'].includes(runState?.status)||
     ['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
@@ -2727,8 +3021,17 @@ async function refreshSnapshot(epoch){
   for(const id of ['setup','ai-setup','governance'])
     $(id).hidden=started&&!returningToSetup;
   $('live').hidden=!started||returningToSetup;
-  $('reports').hidden=(!started&&!historicalReports?.length)||returningToSetup;
-  for(const id of revealedSteps)$(id).hidden=false;
+  if(terminal)reportsExplicitlyVisible=true;
+  $('reports').hidden=(!reportsExplicitlyVisible)||returningToSetup;
+  for(const id of revealedSteps){
+    if(id==='reports'&&(!started||reportsExplicitlyVisible))$(id).hidden=false;
+    else if(id!=='reports'&&id!=='live'&&started&&!returningToSetup)$(id).hidden=false;
+  }
+  $('new-assessment').closest('.recovery-actions').hidden=!started||!terminal;
+  $('new-assessment-reports').closest('.recovery-actions').hidden=!started||!terminal;
+  document.querySelector('[data-progress-step="4"]').hidden=!started;
+  document.querySelector('[data-progress-step="5"]').hidden=!reportsExplicitlyVisible&&!terminal;
+  updateReportsToggle();
   $('start').disabled=busy||(started&&!returningToSetup);
   updatePrerequisiteControls();
   updateProgress(started&&!returningToSetup?(terminal?5:4):1);
@@ -2739,7 +3042,7 @@ async function refreshSnapshot(epoch){
     if(epoch!==refreshEpoch||credential!==authenticated)return;
     catalogRevision=revision;
   }
-  if(!started&&historicalReports?.length)$('reports').hidden=false;
+  if(!started&&!reportsExplicitlyVisible)$('reports').hidden=true;
   if(reviewDocument&&!canReview()){
     $('manifest-form').hidden=$('resolution-form').hidden=true;
     $('review-form').hidden=true;
@@ -2754,10 +3057,22 @@ async function refreshSnapshot(epoch){
   }
 }
 $('archive-review').onclick=async()=>{
-  if(busy||!runState?.stage_readiness?.can_archive)return;
-  const request={session_id:runState.session_id,revision:runState.journal_revision,
+  if(busy||!runState?.stage_readiness?.can_archive||!archiveSelectionMatches())return;
+  const sessionId=runState.session_id;
+  const sourceRevision=runState.source_revision??runState.published_revision??runState.journal_revision;
+  const reportRevision=runState.report_revision_id;
+  $('confirm-review').dataset.sessionId=sessionId;
+  $('confirm-review').dataset.sourceRevision=String(sourceRevision);
+  $('confirm-review').dataset.reportRevision=String(reportRevision||'');
+  const request={session_id:sessionId,revision:runState.journal_revision,
     stage:'SIGNED_OFF_AND_ARCHIVED',confirm:true};
-  if(!await confirmReview(t('confirmArchive')))return;
+  const message=t('archiveExactConfirm').replace('{session}',sessionId).replace('{revision}',String(sourceRevision));
+  if(!await confirmReview(message,()=>{
+    const currentRevision=runState?.report_revision_id;
+    return runState?.session_id===sessionId&&
+      String(runState?.source_revision??runState?.published_revision??runState?.journal_revision)===String(sourceRevision)&&
+      String(currentRevision||'')===String(reportRevision||'')&&archiveSelectionMatches();
+  }))return;
   setBusy(true);
   try{
     await api('/api/v1/supervisor/stage',request);
@@ -2919,7 +3234,7 @@ async function unlockWorkspace(candidate){
   loginFeedback('loginChecking');
   const response=await fetch('/api/v1/supervisor/auth/login',{
     method:'POST',headers:{'Accept':'application/json','Content-Type':'application/json'},
-    cache:'no-store',credentials:'include',body:JSON.stringify({token:candidate})
+    cache:'no-store',credentials:'same-origin',body:JSON.stringify({token:candidate})
   });
   if(!response.ok){
     const key=response.status===401?'loginInvalid':response.status===403?'loginDenied':'loginFailed';
@@ -2933,12 +3248,14 @@ async function unlockWorkspace(candidate){
   }
   token='';
   authenticated=true;
+  clearLogoutExitState();
   setupData={};
   await refresh();
   await refreshRuntime();
   $('login-view').hidden=true;
   $('workspace').hidden=false;
   $('logout-wrap').hidden=false;
+  startHeartbeat();
   setStatus(t('connected'),'success');
 }
 $('login').addEventListener('submit',async event=>{
@@ -2980,20 +3297,34 @@ function resetSetupInputs(){
     'tool-manifests-json'
   ])$(id).value='';
   $('authorized-scope').checked=false;
+  document.querySelector('[data-persist-credentials]').checked=false;
   $('max-steps').value='4';
   $('steps-value').value='4';
   document.querySelector('input[name="policy-mode"][value="double_check_all"]').checked=true;
   selectProvider('ollama');
 }
-$('logout').onclick=()=>{
-  api('/api/v1/supervisor/auth/logout',{}).catch(()=>{});
+$('logout').onclick=async()=>{
+  if(!authenticated||busy)return;
+  let logoutResult;
+  try{
+    logoutResult=await api('/api/v1/supervisor/auth/logout',{});
+  }catch(error){
+    setStatus(friendlyError(error),'error');
+    return;
+  }
+  storeTabValue('sg_logged_out','true');
+  storeTabValue('sg_exit_token',typeof logoutResult?.exit_token==='string'?logoutResult.exit_token:'');
   resetSetupInputs();
   cancelRuntimeRefresh();
+  stopHeartbeat();
   refreshEpoch++;
+  comparisonSequence++;evidenceSequence++;
   token='';authenticated=false;setupData=null;queueState=null;runState=null;
   targetVerificationId='';providerVerificationId='';
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
+  catalogCursor=null;catalogTotal=0;catalogActiveReport=null;
+  reportsExplicitlyVisible=false;
   revealedSteps.clear();
   clearApprovalNotice();
   for(const drawer of document.querySelectorAll('.clean-drawer,.report-drawer'))drawer.open=false;
@@ -3036,7 +3367,8 @@ $('start-form').addEventListener('submit',async event=>{
         ...providerPrerequisiteContext()
       },
       operator_focus:$('operator-focus-setup').value,
-      driver_mode:document.querySelector('input[name="driver-mode"]:checked').value
+      driver_mode:document.querySelector('input[name="driver-mode"]:checked').value,
+      persist_credentials:document.querySelector('[data-persist-credentials]').checked
     };
     const rolesText=$('roles-json').value.trim();
     if(rolesText){
@@ -3383,20 +3715,25 @@ $('edit-approve').onclick=async()=>{
   delete editedProposal.action_id;
   await command('edit_approve',{edited_proposal:editedProposal});
 };
-async function downloadReport(format,runId=null){
+async function downloadReport(format,runId=null,sourceRevision=null){
   if(busy)return;
   setBusy(true);
   try{
     const path=runId
       ?'/api/v1/supervisor/reports/'+encodeURIComponent(runId)+'?format='+format
-      :reviewDocument?reviewPath()+'&format='+format:'/api/v1/supervisor/report?format='+format;
+      :reviewDocument?reviewPath()+(reviewPath().includes('?')?'&':'?')+'format='+format:'/api/v1/supervisor/report?format='+format;
     const headers=token?{'X-SG-Operator-Token':token}:{};
-    const response=await fetch(path,{headers,cache:'no-store',credentials:'include'});
+    const response=await fetch(path,{headers,cache:'no-store',credentials:'same-origin'});
     if(!response.ok)throw Error('REPORT_NOT_READY');
     const blob=await response.blob();
     const link=document.createElement('a');
     link.href=URL.createObjectURL(blob);
-    link.download='sentinelgate-wstg-report.'+format;
+    const revision=sourceRevision??(reviewDocument&&(!runId||reviewDocument.run_id===runId)
+      ?reviewDocument.source_revision??reviewDocument.progress_accounting?.revision
+      :runState&&(!runId||runState.run_id===runId)
+        ?runState.source_revision??runState.published_revision??runState.journal_revision:'unknown');
+    const selectedId=runId||reviewRun?.run_id||runState?.run_id||'current';
+    link.download='sentinelgate-wstg-report-'+selectedId+'-r'+(revision??'unknown')+'.'+format;
     link.click();
     setTimeout(()=>URL.revokeObjectURL(link.href),1000);
   }catch(error){setStatus(t('reportFailed'),'error')}
@@ -3407,8 +3744,11 @@ $('download-sarif').onclick=()=>downloadReport('sarif');
 $('download-json').onclick=()=>downloadReport('json');
 $('historical-report-list').addEventListener('click',event=>{
   const button=event.target.closest('[data-report-id][data-report-format]');
-  if(button)downloadReport(button.dataset.reportFormat,button.dataset.reportId);
+  if(button)downloadReport(button.dataset.reportFormat,button.dataset.reportId,button.dataset.sourceRevision);
 });
+document.querySelector('[data-catalog-more]').onclick=()=>{
+  if(!busy&&catalogCursor)loadHistoricalReports(refreshEpoch,true);
+};
 $('theme-toggle').onclick=()=>{
   theme=theme==='dark'?'light':'dark';localStorage.setItem('sg_theme',theme);applyTranslations();
 };
@@ -3472,7 +3812,17 @@ async function pollVisibleWorkspace(){
 document.addEventListener('visibilitychange',pollVisibleWorkspace);
 runtimePollTimer=setTimeout(pollVisibleWorkspace,3000);
 window.addEventListener('pageshow',event=>{
-  if(event.persisted)resetSetupInputs();
+  if(event.persisted&&authenticated)startHeartbeat();
+});
+window.addEventListener('pagehide',()=>{
+  const exitToken=storedTabValue('sg_exit_token');
+  if(storedTabValue('sg_logged_out')==='true'&&exitToken){
+    fetch('/api/v1/supervisor/client-disconnect',{
+      method:'POST',keepalive:true,credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({client_id:clientId(),logged_out:true,exit_token:exitToken})
+    }).catch(()=>{});
+  }
 });
 {
   const fragmentToken=new URLSearchParams(location.hash.slice(1)).get('token');
@@ -3487,12 +3837,14 @@ selectProvider('ollama');
 try{sessionStorage.removeItem('sg_workspace_token');}catch{}
 api('/api/v1/workspace/session',undefined,'GET').then(async()=>{
   authenticated=true;
+  clearLogoutExitState();
   $('login-view').hidden=true;
   $('workspace').hidden=false;
   $('logout-wrap').hidden=false;
   setupData={};
   await refresh();
   await refreshRuntime();
+  startHeartbeat();
 }).catch(()=>{});
 </script>
 </body>

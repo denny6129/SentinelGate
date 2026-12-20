@@ -413,6 +413,18 @@ def test_dashboard_action_badges_and_evidence_payload():
     assert "min-height:100dvh;margin:0;padding:0;background:var(--page)" in html
     assert "min-height:100dvh" in html
 
+    # New operator-facing labels must be dictionary lookups, not runtime literals.
+    runtime_js = html.split("const I18N={", 1)[1].split("\n};", 1)[1]
+    operator_labels = (
+        "Reports & Saved Runs", "Persist provider and role credentials",
+        "Session expired", "Current snapshot", "Snapshot verified",
+        "Publication is stale",
+        "Read-only revision", "Integrity checks are deferred for older saved runs.",
+    )
+    for label in operator_labels:
+        assert f"'{label}'" not in runtime_js
+        assert f'"{label}"' not in runtime_js
+
     record = EvidenceRecord(
         evidence_id="ev-001", endpoint="/", http_method="GET", parameter="",
         payload_sent="", status_code=200, response_snippet="observed",
