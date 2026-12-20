@@ -1411,7 +1411,162 @@ def test_workspace_cookie_persists_unlock_and_is_revoked(tmp_path, monkeypatch):
     restarted_app, _ = _runtime_test_app(tmp_path)
     with TestClient(restarted_app, base_url=origin) as restarted:
         restarted.cookies.set("sg_workspace_session", session_cookie)
-        assert restarted.get("/api/v1/workspace/session").status_code == 403
+        assert restarted.get("/api/v1/workspace/session").status_code == 401
+
+
+def test_timed_cross_tab_session_slides_and_expires(tmp_path, monkeypatch):
+    from sentinelgate import workspace_auth
+
+    now = [1000.0]
+    monkeypatch.setattr(workspace_auth.time, "time", lambda: now[0])
+    monkeypatch.setenv("SENTINELGATE_SESSION_TTL_SECONDS", "10")
+    app, broker = _runtime_test_app(tmp_path)
+    origin = "http://127.0.0.1:8000"
+    with TestClient(app, base_url=origin) as first:
+        response = first.post(
+            "/api/v1/supervisor/auth/login", json={"token": broker.token}
+        )
+        assert "Max-Age=10" in response.headers["set-cookie"]
+        session_cookie = first.cookies.get("sg_workspace_session")
+
+    with TestClient(app, base_url=origin) as second:
+        second.cookies.set("sg_workspace_session", session_cookie)
+        assert second.get("/api/v1/workspace/session").status_code == 200
+        now[0] += 9
+        heartbeat = second.post(
+            "/api/v1/supervisor/client-heartbeat",
+            headers={"Origin": origin},
+            json={"client_id": "second-tab", "logged_out": False},
+        )
+        assert heartbeat.status_code == 200
+        assert heartbeat.json()["session_ttl_seconds"] == 10
+        now[0] += 9
+        assert second.get("/api/v1/workspace/session").status_code == 200
+        now[0] += 11
+        expired = second.get("/api/v1/workspace/session")
+        assert expired.status_code == 401
+        assert expired.json()["detail"]["code"] == "WORKSPACE_SESSION_EXPIRED"
+
+
+def test_logout_close_shutdown_is_opt_in_and_relogin_disarms(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SENTINELGATE_EXIT_ON_CLOSE", "0")
+    disabled, broker = _runtime_test_app(tmp_path)
+    origin = "http://127.0.0.1:8000"
+    called = threading.Event()
+    disabled.state.workspace_shutdown_callback = called.set
+    with TestClient(disabled, base_url=origin) as client:
+        client.post(
+            "/api/v1/supervisor/auth/login", json={"token": broker.token}
+        )
+        heartbeat = client.post(
+            "/api/v1/supervisor/client-heartbeat",
+            headers={"Origin": origin},
+            json={"client_id": "disabled", "logged_out": False},
+        )
+        assert heartbeat.json()["enabled"] is False
+        logout = client.post(
+            "/api/v1/supervisor/auth/logout", headers={"Origin": origin}
+        )
+        assert "exit_token" not in logout.json()
+        assert client.post(
+            "/api/v1/supervisor/client-disconnect",
+            headers={"Origin": origin},
+            json={"client_id": "disabled", "logged_out": True, "exit_token": "x"},
+        ).status_code == 403
+    assert not called.is_set()
+
+    monkeypatch.setenv("SENTINELGATE_EXIT_ON_CLOSE", "1")
+    enabled_workspace = tmp_path / "enabled"
+    enabled_workspace.mkdir()
+    enabled, enabled_broker = _runtime_test_app(enabled_workspace)
+    with TestClient(enabled, base_url=origin) as client:
+        client.post(
+            "/api/v1/supervisor/auth/login", json={"token": enabled_broker.token}
+        )
+        logout = client.post(
+            "/api/v1/supervisor/auth/logout", headers={"Origin": origin}
+        ).json()
+        coordinator = enabled.state.workspace_logout_shutdown
+        assert coordinator.shutdown_armed is True
+        client.post(
+            "/api/v1/supervisor/auth/login",
+            json={"token": enabled_broker.token},
+        )
+        assert coordinator.shutdown_armed is False
+        assert client.post(
+            "/api/v1/supervisor/client-disconnect",
+            headers={"Origin": origin},
+            json={
+                "client_id": "enabled", "logged_out": True,
+                "exit_token": logout["exit_token"],
+            },
+        ).status_code == 403
+
+
+def test_logout_close_disconnect_grace_and_validation(
+    tmp_path, monkeypatch
+):
+    import time
+
+    monkeypatch.setenv("SENTINELGATE_EXIT_ON_CLOSE", "1")
+    app, broker = _runtime_test_app(tmp_path)
+    coordinator = app.state.workspace_logout_shutdown
+    coordinator.grace_seconds = 0.05
+    callback = Mock()
+    app.state.workspace_shutdown_callback = callback
+    origin = "http://127.0.0.1:8000"
+    with TestClient(app, base_url=origin) as client:
+        client.post(
+            "/api/v1/supervisor/auth/login", json={"token": broker.token}
+        )
+        token = client.post(
+            "/api/v1/supervisor/auth/logout", headers={"Origin": origin}
+        ).json()["exit_token"]
+        assert client.post(
+            "/api/v1/supervisor/client-disconnect",
+            headers={"Origin": origin},
+            json={"client_id": "invalid", "logged_out": True},
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/supervisor/client-disconnect",
+            headers={"Origin": origin},
+            json={
+                "client_id": "invalid", "logged_out": True,
+                "exit_token": "not-the-token",
+            },
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/supervisor/client-disconnect",
+            headers={"Origin": origin},
+            json={
+                "client_id": "valid", "logged_out": True,
+                "exit_token": token,
+            },
+        ).status_code == 200
+        client.post(
+            "/api/v1/supervisor/auth/login", json={"token": broker.token}
+        )
+        time.sleep(0.1)
+        assert not callback.called
+
+        token = client.post(
+            "/api/v1/supervisor/auth/logout", headers={"Origin": origin}
+        ).json()["exit_token"]
+        assert client.post(
+            "/api/v1/supervisor/client-disconnect",
+            headers={"Origin": origin},
+            json={
+                "client_id": "final", "logged_out": True,
+                "exit_token": token,
+            },
+        ).status_code == 200
+        for _ in range(100):
+            if callback.called:
+                break
+            time.sleep(0.01)
+        assert callback.call_count == 1
 
 
 def test_dashboard_setup_fields_are_blank_on_initial_load_and_refresh(
@@ -1457,7 +1612,7 @@ def test_dashboard_setup_fields_are_blank_on_initial_load_and_refresh(
             assert "checked" not in parser.values["authorized-scope"]
             assert "history.replaceState" in page.text
             assert "localStorage.setItem('sg_workspace_token'" not in page.text
-            assert "sessionStorage.setItem" not in page.text
+            assert "sessionStorage.setItem('sg_workspace_token'" not in page.text
         logged_in = client.post(
             "/api/v1/supervisor/auth/login", json={"token": broker.token}
         )
@@ -2297,13 +2452,13 @@ def test_vault_replacement_and_redaction():
 def test_dashboard_credential_storage():
     page = (Path(__file__).resolve().parents[1] /
             "sentinelgate/assets/supervised.html").read_text(encoding="utf-8")
-    assert "sessionStorage.setItem" not in page
-    assert "sessionStorage.getItem" not in page
+    assert "sessionStorage.setItem('sg_workspace_token'" not in page
+    assert "sessionStorage.getItem('sg_workspace_token'" not in page
     assert "sessionStorage.removeItem('sg_workspace_token')" in page
     for line in page.splitlines():
         if "localStorage.setItem" in line:
             assert "'sg_theme'" in line or "'sg_lang'" in line
-    logout = page.split("$('logout').onclick=()=>{")[1].split("};\n")[0]
+    logout = page.split("$('logout').onclick=async()=>{")[1].split("};\n")[0]
     assert "resetSetupInputs()" in logout
     assert "api('/api/v1/supervisor/auth/logout',{})" in logout
     assert "'token'" not in [
@@ -2311,6 +2466,74 @@ def test_dashboard_credential_storage():
             r"localStorage\.(?:setItem|getItem)\(([^)]*)\)", page
         )
     ]
+
+
+def test_dashboard_credentials_are_session_only_without_opt_in(
+    tmp_path, monkeypatch
+):
+    env_file = tmp_path / ".env"
+    env_file.write_text("OTHER='kept'\n", encoding="utf-8")
+    broker = SimpleNamespace(token="operator", env_file=env_file)
+    config = {"kind": "groq", "credential_env": "SG_TEST_KEY"}
+    monkeypatch.delenv("SG_TEST_KEY", raising=False)
+
+    assert workspace._browser_provider_credential(
+        config, "session-secret", broker
+    ) == "session-secret"
+    assert env_file.read_text(encoding="utf-8") == "OTHER='kept'\n"
+    assert os.environ["SG_TEST_KEY"] == "session-secret"
+
+    assert workspace._browser_provider_credential(
+        config, "persisted-secret", broker, persist_credentials=True
+    ) == "persisted-secret"
+    assert "SG_TEST_KEY='persisted-secret'" in env_file.read_text(
+        encoding="utf-8"
+    )
+    assert workspace._remove_browser_provider_key(env_file, "SG_TEST_KEY")
+    assert "SG_TEST_KEY" not in env_file.read_text(encoding="utf-8")
+    assert "SG_TEST_KEY" not in os.environ
+
+
+def test_review_publication_does_not_hold_lock_during_slow_write():
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = threading.RLock()
+    writer_entered = threading.Event()
+    writer_release = threading.Event()
+    revision = [7]
+    captured = [{"revision": 7, "nested": ["immutable"]}]
+    expected = json.loads(json.dumps(captured[0]))
+
+    def capture():
+        return json.loads(json.dumps(captured[0])), revision[0]
+
+    def delayed_writer(snapshot):
+        writer_entered.set()
+        assert writer_release.wait(2)
+        assert snapshot == expected
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        publishing = pool.submit(
+            workspace._publish_revision_snapshot,
+            lock, capture, delayed_writer, lambda: revision[0],
+        )
+        assert writer_entered.wait(1)
+        started = time.perf_counter()
+        with lock:
+            read_latency = time.perf_counter() - started
+        captured[0]["nested"].append("changed after capture")
+        writer_release.set()
+        assert publishing.result(timeout=2) == 7
+    assert read_latency < 0.1
+
+    with pytest.raises(workspace._PublicationRevisionChanged):
+        workspace._publish_revision_snapshot(
+            lock,
+            lambda: ({"revision": 7}, 7),
+            lambda snapshot: revision.__setitem__(0, 8),
+            lambda: revision[0],
+        )
 
 
 def test_private_workspace_responses_are_not_cacheable():
@@ -2353,6 +2576,12 @@ def test_dashboard_context_and_private_reasoning(tmp_path, monkeypatch):
     assert _dashboard_context(runner, provider) == {
         "profile": "compact_local", "max_context_chars": 1000,
         "max_snippet_chars": 150, "truncated": True,
+        "configured_capacity": 32768,
+        "configured_capacity_is_ceiling": True,
+        "capacity_estimation_method": "UTF8_BYTES",
+        "sdk_attempts": None,
+        "confirmed_responses": None,
+        "provider_diagnostic": None,
     }
     runner._record_activity("<THINK>private text</THINK>Public summary")
     runner._record_activity("<think>private text")

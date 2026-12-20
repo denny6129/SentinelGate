@@ -3072,7 +3072,8 @@ def test_sg_workbench_profile_validation_is_not_registration(tmp_path, monkeypat
     assert 'data-theme="dark"' in STYLE
     assert SCRIPT.count('localStorage.setItem(') == 1
     assert 'localStorage.setItem(selectionKey,JSON.stringify(next))' in SCRIPT
-    assert 'sessionStorage' not in SCRIPT
+    assert "sessionStorage.setItem('sg_workspace_token'" not in SCRIPT
+    assert "sessionStorage.getItem('sg_workspace_token'" not in SCRIPT
     assert client.post("/api/v1/evaluate-and-execute", json={}).status_code == 404
 
 
@@ -7579,7 +7580,8 @@ def test_sg_workspace_login_protects_api_and_clears_public_metadata(tmp_path):
         assert page.text.count('id="connected-token"') == 1
         assert page.text.count('localStorage.setItem(') == 1
         assert 'localStorage.setItem(selectionKey,JSON.stringify(next))' in page.text
-        assert 'sessionStorage' not in page.text
+        assert "sessionStorage.setItem('sg_workspace_token'" not in page.text
+        assert "sessionStorage.getItem('sg_workspace_token'" not in page.text
         assert client.get('/health').status_code == 200
         assert client.get('/api/v1/workspace/capability').json() == {'login_required': True}
         assert client.get('/api/v1/connected/capability').status_code == 404

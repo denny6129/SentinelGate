@@ -6,6 +6,23 @@ Use one service process, one trusted local operator and private local storage. T
 identifies the authenticated workspace operator. It cannot distinguish people sharing a token.
 Keep model credentials, the workspace token and the integrity key out of review notes and exports.
 Only configured secret values can be reliably redacted. Inspect older files before sharing them.
+Credential retention is session-only by default: browser-submitted provider keys remain only in the
+service process. A key is written to the configured provider environment file (the desktop launcher
+prints this path; commonly the checkout's `.env`) only when the operator explicitly selects
+**Persist provider and role credentials**. This mode assumes one trusted local operator with exclusive
+access to the workspace. Remove a saved provider key with
+`DELETE /api/v1/supervisor/provider-credentials` and a JSON body containing `credential_env`, or edit
+the printed environment file directly, then restart SentinelGate. Role credentials are always
+session-only and are discarded when the service stops.
+
+Authenticated browser sessions use an `HttpOnly; SameSite=Strict` cookie. The default lifetime is
+1800 seconds (30 minutes), slides on authenticated activity, and is shared by browser tabs. Closing a
+tab alone does not stop the service or end the session. Set `SENTINELGATE_SESSION_TTL_SECONDS` to a
+positive integer (maximum 86400) to change the lifetime. `SENTINELGATE_EXIT_ON_CLOSE=1` enables the
+logout-close exit path and is set only by the interactive local dashboard launcher. The API, headless
+CLI, and tests remain disabled unless they explicitly opt in. With it enabled, explicit logout arms a
+short grace period; logout then page close may stop the service, while a quick re-login or authenticated
+heartbeat cancels shutdown. A tab close without logout never arms shutdown.
 
 ## State transitions
 
@@ -153,12 +170,15 @@ The timeout counter covers final timeout failures surfaced by the SDK. It cannot
 individual timeouts hidden by successful SDK retries. Attempt latency includes adapter time.
 
 Set SG_PROVIDER_CONTEXT_TOKENS to a positive integer matching the deployment. The default 32768
-is a local ceiling, not a model capability claim. The adapter reserves the requested maximum
+is a local token ceiling, not a model capability claim. The adapter reserves the requested maximum
 output and counts serialized messages including fixed instructions. It uses an attached
 tokenizer when provided and otherwise estimates with UTF-8 bytes. Provider-specific chat
 templates may add overhead. The user-context character limit still bounds optional history
 and snippets. If retained structured context or the complete request exceeds the configured
-budget, generation fails before HTTP dispatch. Diagnostics retain counts, not prompt content.
+budget, generation fails before HTTP dispatch. Runtime and report diagnostics expose the configured
+ceiling, estimation method, SDK dispatch attempts, confirmed responses and exact stop reason. Stop
+reasons distinguish invalid configuration, provider timeout, no progress and budget exhaustion.
+Diagnostics retain counts, not prompt content.
 
 ## Windows verification
 

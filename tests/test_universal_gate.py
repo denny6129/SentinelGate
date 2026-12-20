@@ -2492,7 +2492,7 @@ class TestLauncherAndUX:
         assert credentials == [secret]
         assert os.environ["LLM_API_KEY"] == secret
         assert "EXISTING_SETTING=keep" in env_file.read_text(encoding="utf-8")
-        assert secret in env_file.read_text(encoding="utf-8")
+        assert secret not in env_file.read_text(encoding="utf-8")
         assert secret not in response.text
         assert secret not in status.text
         assert secret not in snapshot.text
@@ -2583,7 +2583,7 @@ class TestLauncherAndUX:
             job = client.get("/api/v1/connected/job")
         assert created_providers[0].api_key == secret
         assert os.environ["LLM_API_KEY"] == secret
-        assert secret in env_file.read_text(encoding="utf-8")
+        assert secret not in env_file.read_text(encoding="utf-8")
         assert secret in FakeRunner.repository._secret_values()
         assert secret not in started.text
         assert secret not in snapshot.text

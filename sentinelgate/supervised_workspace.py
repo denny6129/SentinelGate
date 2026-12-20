@@ -19,6 +19,7 @@ import string
 import subprocess
 import threading
 import tempfile
+import inspect
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +73,102 @@ _LOCAL_LLM_MODEL_DIRS = (
     Path(r"C:\LLM\models"),
     Path(r"E:\LLM"),
 )
+
+
+class _LogoutShutdownCoordinator:
+    """Coordinate one explicit logout-close request without tracking tabs."""
+
+    def __init__(self, *, grace_seconds=6.0, enabled=None):
+        self.enabled = (
+            os.getenv("SENTINELGATE_EXIT_ON_CLOSE") == "1"
+            if enabled is None else enabled is True
+        )
+        self.grace_seconds = grace_seconds
+        self.shutdown_armed = False
+        self._exit_token = None
+        self._timer = None
+        self._generation = 0
+        self._lock = threading.Lock()
+
+    def login(self):
+        with self._lock:
+            self._generation += 1
+            timer = self._timer
+            self._timer = None
+            self.shutdown_armed = False
+            self._exit_token = None
+        if timer is not None:
+            timer.cancel()
+
+    def heartbeat(self):
+        self.login()
+
+    def logout(self):
+        with self._lock:
+            self._generation += 1
+            timer = self._timer
+            self._timer = None
+            self.shutdown_armed = self.enabled
+            self._exit_token = secrets.token_urlsafe(32) if self.enabled else None
+            token = self._exit_token
+        if timer is not None:
+            timer.cancel()
+        return token
+
+    def disconnect(self, token, callback):
+        supplied = token if type(token) is str and token.isascii() else ""
+        with self._lock:
+            current = self._exit_token
+            if (
+                not self.enabled
+                or not self.shutdown_armed
+                or type(current) is not str
+                or not hmac.compare_digest(supplied, current)
+            ):
+                return False
+            self._exit_token = None
+            self._generation += 1
+            generation = self._generation
+            timer = threading.Timer(
+                self.grace_seconds, self._after_grace, (generation, callback)
+            )
+            timer.daemon = True
+            self._timer = timer
+        timer.start()
+        return True
+
+    def _after_grace(self, generation, callback):
+        with self._lock:
+            if (
+                generation != self._generation
+                or not self.enabled
+                or not self.shutdown_armed
+            ):
+                return
+            self.shutdown_armed = False
+            self._timer = None
+        try:
+            result = callback()
+            if inspect.isawaitable(result):
+                asyncio.run(result)
+        except Exception as exc:
+            _LOGGER.error("Logout-close shutdown failed (%s)", type(exc).__name__)
+
+
+class _PublicationRevisionChanged(RuntimeError):
+    pass
+
+
+def _publish_revision_snapshot(lock, capture, writer, current_revision):
+    """Keep revision capture atomic while allowing publication I/O outside the lock."""
+    with lock:
+        snapshot, revision = capture()
+    writer(snapshot)
+    with lock:
+        published_revision = current_revision()
+        if published_revision != revision:
+            raise _PublicationRevisionChanged
+    return revision
 
 
 def _supervisor_ui_response():
@@ -898,6 +995,53 @@ def _persist_browser_provider_key(env_file, name, key):
             temporary.unlink(missing_ok=True)
 
 
+def _remove_browser_provider_key(env_file, name):
+    """Remove one explicitly selected credential from the configured env file."""
+    if (
+        type(name) is not str
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", name) is None
+    ):
+        raise ValueError("Invalid credential environment variable")
+    if env_file is None:
+        os.environ.pop(name, None)
+        return False
+    from io import StringIO
+    from dotenv.parser import parse_stream
+
+    path = Path(env_file)
+    if path.is_symlink() or not path.is_file() or path.resolve(strict=True) != path:
+        raise OSError("Unsafe provider environment file")
+    previous = path.read_bytes()
+    if len(previous) > 65536:
+        raise ValueError("Provider environment file exceeds limit")
+    mappings = list(parse_stream(StringIO(previous.decode("utf-8-sig"))))
+    if any(mapping.error for mapping in mappings):
+        raise ValueError("Invalid provider environment file")
+    retained = [
+        mapping.original.string for mapping in mappings if mapping.key != name
+    ]
+    removed = len(retained) != len(mappings)
+    if removed:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=".env.",
+                suffix=".tmp", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                os.chmod(temporary, 0o600)
+                stream.write("".join(retained))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    os.environ.pop(name, None)
+    return removed
+
+
 class _LocalProviderCredential(str):
     """Internal marker for a keyless loopback provider."""
 
@@ -906,7 +1050,11 @@ def _is_local_provider_placeholder(credential):
     return type(credential) is _LocalProviderCredential
 
 
-def _browser_provider_credential(config, submitted_key, broker, sensitive_values=()):
+def _browser_provider_credential(
+    config, submitted_key, broker, sensitive_values=(), *, persist_credentials=False
+):
+    if type(persist_credentials) is not bool:
+        raise ValueError("persist_credentials must be a boolean")
     if submitted_key is not None and type(submitted_key) is not str:
         raise ValueError("Invalid provider credential")
     key = submitted_key.strip() if submitted_key else ""
@@ -928,7 +1076,8 @@ def _browser_provider_credential(config, submitted_key, broker, sensitive_values
         name = config.get("credential_env", config.get("api_key_env"))
         if not name:
             name = "GROQ_API_KEY" if kind == "groq" else "LLM_API_KEY"
-        _persist_browser_provider_key(broker.env_file, name, key)
+        if persist_credentials:
+            _persist_browser_provider_key(broker.env_file, name, key)
         os.environ[name] = key
         return key
 
@@ -1061,6 +1210,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     supervisor_worker = None
     invalid_archive_metadata_logged = set()
     origin = f"http://127.0.0.1:{broker.port}"
+    logout_shutdown = _LogoutShutdownCoordinator()
+    app.state.workspace_logout_shutdown = logout_shutdown
 
     from sentinelgate.workspace_auth import valid_workspace_origin, workspace_guard
     guard_change = workspace_guard(guard, origin, required=True)
@@ -1389,6 +1540,16 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 runtime["initial_observation"] = copy.deepcopy(
                     getattr(supervisor_runner, "initial_observation", None)
                 )
+            outcome = next(
+                (
+                    event for event in reversed(base["history"])
+                    if event.get("event") == "EXECUTION_OUTCOME"
+                ),
+                None,
+            )
+            runtime["stop_reason"] = (
+                outcome.get("termination_reason") if outcome is not None else None
+            )
             if (
                 supervisor_thread is not None
                 and supervisor_thread.is_alive()
@@ -1457,6 +1618,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                             runtime[field] = saved.get(field)
                         if not running:
                             runtime["session_state"] = saved["lifecycle"]
+                    runtime["stop_reason"] = saved.get("termination_reason")
             except (OSError, ValueError):
                 runtime["report_available"] = False
                 report_unavailable = True
@@ -1550,20 +1712,26 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         )
         session_manager = getattr(app.state, "workspace_session_manager", None)
         if session_manager is not None:
+            logout_shutdown.login()
+            issued = session_manager.issue()
             response.set_cookie(
                 session_manager.cookie_name,
-                session_manager.issue(),
+                issued,
                 httponly=True,
                 samesite="strict",
                 path="/",
+                max_age=session_manager.ttl_seconds,
             )
         return response
 
     @app.post("/api/v1/supervisor/auth/logout")
     def workspace_logout(request: Request):
         session_manager = getattr(app.state, "workspace_session_manager", None)
+        exit_token = logout_shutdown.logout()
         response = JSONResponse(
-            {"authenticated": False},
+            {"authenticated": False, **(
+                {"exit_token": exit_token} if exit_token is not None else {}
+            )},
             headers={"Cache-Control": "no-store"},
         )
         if session_manager is not None:
@@ -1577,6 +1745,101 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 samesite="strict",
             )
         return response
+
+    @app.post("/api/v1/supervisor/client-heartbeat")
+    def workspace_client_heartbeat(request: Request, body: object = Body(...)):
+        guard(request)
+        if (
+            type(body) is not dict
+            or set(body) != {"client_id", "logged_out"}
+            or type(body["client_id"]) is not str
+            or not body["client_id"].isascii()
+            or not 1 <= len(body["client_id"]) <= 128
+            or type(body["logged_out"]) is not bool
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_CLIENT_HEARTBEAT"})
+        session_manager = getattr(app.state, "workspace_session_manager", None)
+        cookie = request.cookies.get(
+            session_manager.cookie_name
+        ) if session_manager is not None else None
+        expires_at = (
+            session_manager.expires_at(cookie)
+            if session_manager is not None else None
+        )
+        if expires_at is not None:
+            logout_shutdown.heartbeat()
+        return JSONResponse(
+            {
+                "enabled": logout_shutdown.enabled,
+                "session_expires_at": expires_at,
+                "session_ttl_seconds": (
+                    session_manager.ttl_seconds
+                    if session_manager is not None else None
+                ),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/v1/supervisor/client-disconnect")
+    def workspace_client_disconnect(request: Request, body: object = Body(...)):
+        if (
+            request.headers.getlist("host") != [f"127.0.0.1:{broker.port}"]
+            or not valid_workspace_origin(request.headers, origin, required=True)
+            or type(body) is not dict
+            or set(body) != {"client_id", "logged_out", "exit_token"}
+            or type(body["client_id"]) is not str
+            or not body["client_id"].isascii()
+            or not 1 <= len(body["client_id"]) <= 128
+            or body["logged_out"] is not True
+            or type(body.get("exit_token")) is not str
+        ):
+            raise HTTPException(
+                403, detail={"code": "CLIENT_DISCONNECT_REJECTED"}
+            )
+        server_shutdown = getattr(request.state, "shutdown_desktop_server", None)
+
+        def close_after_logout():
+            shutdown()
+            callback = (
+                getattr(app.state, "workspace_shutdown_callback", None)
+                or server_shutdown
+            )
+            if callback is not None:
+                result = callback()
+                if inspect.isawaitable(result):
+                    return result
+
+        if not logout_shutdown.disconnect(
+            body["exit_token"], close_after_logout
+        ):
+            raise HTTPException(
+                403, detail={"code": "CLIENT_DISCONNECT_REJECTED"}
+            )
+        return JSONResponse(
+            {"accepted": True, "grace_seconds": logout_shutdown.grace_seconds},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.delete("/api/v1/supervisor/provider-credentials")
+    def remove_provider_credential(
+        request: Request, body: object = Body(...)
+    ):
+        guard_change(request)
+        if type(body) is not dict or set(body) != {"credential_env"}:
+            raise HTTPException(
+                400, detail={"code": "INVALID_CREDENTIAL_REMOVAL"}
+            )
+        try:
+            removed = _remove_browser_provider_key(
+                getattr(broker, "env_file", None), body["credential_env"]
+            )
+        except (OSError, ValueError, TypeError, UnicodeError):
+            raise HTTPException(
+                400, detail={"code": "INVALID_CREDENTIAL_REMOVAL"}
+            ) from None
+        return JSONResponse(
+            {"removed": removed}, headers={"Cache-Control": "no-store"}
+        )
 
     @app.get("/api/v1/runtime/status")
     def runtime_status(request: Request):
@@ -2297,9 +2560,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if (
             type(body) is not dict
             or not required.issubset(body)
-            or set(body) - required - {"roles", "tool_manifests", "operator_focus", "driver_mode"}
+            or set(body) - required - {
+                "roles", "tool_manifests", "operator_focus", "driver_mode",
+                "persist_credentials",
+            }
         ):
             raise HTTPException(400, detail={"code": "INVALID_SUPERVISOR_START"})
+        persist_credentials = body.get("persist_credentials", False)
+        if type(persist_credentials) is not bool:
+            raise HTTPException(400, detail={"code": "INVALID_CREDENTIAL_RETENTION"})
         driver_mode = body.get("driver_mode", "human_driven")
         if type(driver_mode) is not str or driver_mode not in {"human_driven", "autonomous"}:
             raise HTTPException(400, detail={"code": "INVALID_DRIVER_MODE"})
@@ -2391,6 +2660,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     provider_config, submitted_key, broker,
                     (target_url, provider_config.get("model", ""),
                      provider_config.get("base_url", "")),
+                    persist_credentials=persist_credentials,
                 )
             except (ValueError, OSError, TypeError, UnicodeError):
                 raise HTTPException(
@@ -2948,17 +3218,65 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         raise HTTPException(404, detail={"code": "EVIDENCE_NOT_FOUND"})
 
     def export_review():
+        nonlocal supervisor_archive_dirty
+        with supervisor_lock:
+            runner = supervisor_runner
+            repository = supervisor_repository
+            if runner is None or repository is None:
+                raise HTTPException(
+                    503, detail={"code": "REVIEW_SAVED_REPORT_UNAVAILABLE"}
+                )
+
+        def capture():
+            report = runner._prepare_report()
+            return report, repository.get_session_accounting()["revision"]
+
         try:
-            supervisor_runner._export_report()
-            save_archive_metadata()
-        except (OSError, ValueError):
+            _publish_revision_snapshot(
+                supervisor_lock,
+                capture,
+                runner._publish_report,
+                lambda: (
+                    repository.get_session_accounting()["revision"]
+                    if supervisor_runner is runner
+                    and supervisor_repository is repository
+                    else None
+                ),
+            )
+        except _PublicationRevisionChanged:
+            raise HTTPException(
+                409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"}
+            ) from None
+        except ValueError:
             raise HTTPException(503, detail={"code": "REVIEW_SAVED_REPORT_UNAVAILABLE"}) from None
+        except OSError:
+            raise HTTPException(
+                503, detail={"code": "REVIEW_SAVED_REPORT_UNAVAILABLE"}
+            ) from None
+        with supervisor_lock:
+            if supervisor_runner is not runner or supervisor_repository is not repository:
+                raise HTTPException(
+                    409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"}
+                )
+            current = repository.get_session_accounting()
+            if supervisor_archive_metadata is not None:
+                supervisor_archive_metadata["accounting"] = copy.deepcopy(current)
+                if "persisted_observations" in current:
+                    supervisor_archive_metadata["observation_count"] = (
+                        current["persisted_observations"]
+                    )
+                supervisor_archive_dirty = True
+        flush_archive_metadata()
 
     def publish_review():
-        if supervisor.snapshot()["review_state"] == "SIGNED_OFF":
-            supervisor.record_event("REVIEW_REOPENED", target_id=supervisor_profile.target_id,
-                                    reviewer_id="authenticated-supervisor-operator",
-                                    reason="Review records changed")
+        with supervisor_lock:
+            if supervisor.snapshot()["review_state"] == "SIGNED_OFF":
+                supervisor.record_event(
+                    "REVIEW_REOPENED",
+                    target_id=supervisor_profile.target_id,
+                    reviewer_id="authenticated-supervisor-operator",
+                    reason="Review records changed",
+                )
         export_review()
 
     def require_review_revision(body):
@@ -3044,8 +3362,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             require_review_revision(body)
             if set(body) != {"session_id", "revision"}:
                 raise HTTPException(400, detail={"code": "INVALID_REPORT_REQUEST"})
-            export_review()
-            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        export_review()
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/inventory")
     def inventory(request: Request, body: object = Body(...)):
@@ -3085,8 +3403,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 target_id=supervisor_profile.target_id, inventory_type="route_manifest",
                 asset_identity={"source": source, "auth_role": role}, content=manifest, redacted=True,
                 context_status=status, reason=manifest["reason"] or "Operator supplied route manifest")
-            publish_review()
-            return JSONResponse({"inventory_id": entry["inventory_id"]}, headers={"Cache-Control": "no-store"})
+        publish_review()
+        return JSONResponse({"inventory_id": entry["inventory_id"]}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/review/complete")
     @app.post("/api/v1/supervisor/review/reopen")
@@ -3109,8 +3427,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                                     target_id=supervisor_profile.target_id,
                                     reason=supervisor_repository.redact(reason.strip()),
                                     reviewer_id="authenticated-supervisor-operator")
-            export_review()
-            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        export_review()
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/evaluations")
     def review_control(request: Request, body: object = Body(...)):
@@ -3147,8 +3465,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             except ValueError as exc:
                 raise HTTPException(400, detail={"code": "INVALID_CONTROL_REVIEW",
                                                 "message": "Invalid control evaluation"}) from None
-            publish_review()
-            return JSONResponse(entry, headers={"Cache-Control": "no-store"})
+        publish_review()
+        return JSONResponse(entry, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/findings/remediation")
     def review_remediation(request: Request, body: object = Body(...)):
@@ -3169,8 +3487,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             supervisor.record_event(event, subject_id=body["finding_id"], target_id=supervisor_profile.target_id,
                                     resolution=body["resolution"], reviewer_id="authenticated-supervisor-operator",
                                     reason=supervisor_repository.redact(body["reason"].strip()))
-            publish_review()
-            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        publish_review()
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/supervisor/findings/verify")
     def verify_supervisor_finding(request: Request, body: object = Body(...)):
@@ -3282,7 +3600,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 reason=finding["justification"],
                 reviewer_id="authenticated-supervisor-operator",
             )
-            publish_review()
+        publish_review()
 
         return JSONResponse(
             {
@@ -3808,10 +4126,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if worker and worker.is_alive():
             if supervisor.lock.acquire(timeout=0.5):
                 try:
-                    idle = (supervisor.state == "RUNNING" and supervisor.driver_mode == "human_driven"
-                            and supervisor.active_task is None)
-                    if (supervisor.state in {"PAUSED", "AWAITING_APPROVAL"} or idle) \
-                            and supervisor._decision_owner is None:
+                    if (
+                        supervisor.state not in {"KILLED", "INTERRUPTED"}
+                        and supervisor._decision_owner is None
+                    ):
                         supervisor._interrupt()
                 finally:
                     supervisor.lock.release()
@@ -3834,4 +4152,5 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             _LOGGER.error("Header resources still busy at shutdown")
         if provider:
             cleanup(provider.client.close)
+    app.state.supervised_workspace_shutdown = shutdown
     return shutdown

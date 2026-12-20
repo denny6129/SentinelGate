@@ -23,7 +23,23 @@ def _dashboard_context(runner, provider):
             any(diagnostics.values())
             or getattr(provider, "last_prompt_truncated", False) is True
         )
-    return {**budget.to_dict(), "truncated": truncated}
+    adapter = getattr(provider, "_provider", provider)
+    capacity = getattr(adapter, "last_capacity", None)
+    return {
+        **budget.to_dict(),
+        "truncated": truncated,
+        "configured_capacity": getattr(adapter, "context_capacity", 32768),
+        "configured_capacity_is_ceiling": (
+            getattr(adapter, "context_capacity", 32768) == 32768
+        ),
+        "capacity_estimation_method": (
+            capacity.get("estimator") if isinstance(capacity, dict)
+            else "UTF8_BYTES"
+        ),
+        "sdk_attempts": getattr(adapter, "transport_attempts", None),
+        "confirmed_responses": getattr(adapter, "confirmed_responses", None),
+        "provider_diagnostic": getattr(runner, "provider_diagnostic", None),
+    }
 
 
 def _supervised_observation_count(initial_observation, turns):

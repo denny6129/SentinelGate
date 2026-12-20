@@ -1,6 +1,7 @@
 """Launch the authenticated SentinelGate dashboard."""
 
 import argparse
+import os
 import socket
 import subprocess
 import sys
@@ -72,6 +73,7 @@ def main(argv=None):
         return result.returncode
 
     from sentinelgate.service import launch_desktop
+    os.environ["SENTINELGATE_EXIT_ON_CLOSE"] = "1"
 
     port = args.port
     if port is None:

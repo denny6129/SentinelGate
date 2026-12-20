@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinelgate"
-version = "0.1.0rc6"
+version = "0.1.0rc7"
 description = "Offline policy evaluation, human-supervised review and evidence-based reporting"
 readme = "README.md"
 requires-python = ">=3.11"

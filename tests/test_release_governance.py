@@ -1,6 +1,7 @@
 """Offline release acceptance. No provider, network or signing key configuration required."""
 
 import importlib
+import hashlib
 import json
 import os
 
@@ -382,13 +383,14 @@ def test_canary_in_review_and_publication(tmp_path, monkeypatch):
 
 
 def test_dashboard_refresh_and_neutral_focus():
+    import re
     from pathlib import Path
     html = (Path(__file__).parents[1] / "sentinelgate/assets/supervised.html").read_text(encoding="utf-8")
     assert "$('approve').focus" not in html and "$('proposal-heading').focus" in html
     assert "refreshFlight.epoch===refreshEpoch" in html
     assert "runState?.journal_revision>snapshot.runner?.journal_revision" in html
     for label in ("staleReport", "publishedReport", "republish", "reviewRevisions"):
-        assert html.count(label + ":'") == 2
+        assert len(re.findall(rf"(?<![A-Za-z]){label}:'", html)) == 2
 
 
 def test_dashboard_action_badges_and_evidence_payload():
@@ -791,13 +793,98 @@ def test_release_smoke_uses_target_launchers(tmp_path, monkeypatch, directory):
 
 def test_source_allowlist(tmp_path):
     path = tmp_path / "source.zip"
-    artifacts.source_zip(Path(__file__).parents[1], path, "0.1.0rc6")
-    rows = artifacts.inventory(path, "0.1.0rc6")
+    artifacts.source_zip(Path(__file__).parents[1], path, "0.1.0rc7")
+    rows = artifacts.inventory(path, "0.1.0rc7")
+    assert len(artifacts.SOURCE) == 99
     assert len(rows) == len(artifacts.SOURCE)
     assert all(len(row["sha256"]) == 64 for row in rows)
     assert {"Dockerfile", "docker-compose.yml", ".dockerignore", "tests/test_standard_chain.py",
             "tests/schemas/sarif-schema-2.1.0.json"} <= artifacts.SOURCE
     assert "COPY . ." not in (Path(__file__).parents[1] / "Dockerfile").read_text()
+
+
+def test_release_runtime_equivalence_rejects_modified_member(tmp_path):
+    root = Path(__file__).parents[1]
+    source = tmp_path / "source.zip"
+    wheel = tmp_path / "sentinelgate-0.1.0rc7-py3-none-any.whl"
+    artifacts.source_zip(root, source, "0.1.0rc7")
+    with ZipFile(wheel, "x") as archive:
+        for name in sorted(artifacts.RUNTIME):
+            archive.writestr(name, (root / name).read_bytes())
+        metadata = "sentinelgate-0.1.0rc7.dist-info/"
+        for name in artifacts.METADATA:
+            archive.writestr(metadata + name, b"release-test")
+    result = artifacts.compare_runtime_members(
+        {"source": source, "wheel": wheel}, "0.1.0rc7"
+    )
+    assert result["comparisons"][0]["members_compared"] == len(artifacts.RUNTIME)
+
+    wheel.unlink()
+    with ZipFile(wheel, "x") as archive:
+        for name in sorted(artifacts.RUNTIME):
+            content = b"modified" if name == "sentinelgate/cli.py" else (root / name).read_bytes()
+            archive.writestr(name, content)
+        metadata = "sentinelgate-0.1.0rc7.dist-info/"
+        for name in artifacts.METADATA:
+            archive.writestr(metadata + name, b"release-test")
+    with pytest.raises(ValueError, match="Modified runtime member"):
+        artifacts.compare_runtime_members(
+            {"source": source, "wheel": wheel}, "0.1.0rc7"
+        )
+
+
+def test_release_runtime_receipt_records_exact_dependencies_and_digest(tmp_path):
+    from demos import release_smoke
+
+    root = Path(__file__).parents[1]
+    dependencies = release_smoke.dependency_set(root)
+    assert dependencies["build_requires"] == ["setuptools>=70.1"]
+    wheel = tmp_path / "sentinelgate-1.2.3rc4-py3-none-any.whl"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr("sentinelgate-1.2.3rc4.dist-info/METADATA",
+                         "Metadata-Version: 2.1\nName: sentinelgate\nVersion: 1.2.3rc4\n\n")
+    expected = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    assert expected == release_smoke.digest(wheel)
+    with pytest.raises(RuntimeError, match="Wheel SHA256 mismatch"):
+        release_smoke.exercise(
+            wheel, tmp_path / "out", expected_version="1.2.3rc4",
+            expected_wheel_sha256="0" * 64,
+        )
+    receipt = json.loads((tmp_path / "out" / "release-smoke.json").read_bytes())
+    assert receipt["failed_stage"] == "wheel_metadata"
+    assert receipt["expected_wheel_sha256"] == "0" * 64
+    assert receipt["wheel_sha256"] == expected
+
+
+def test_launcher_diagnostics_are_independent(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+    from demos import release_smoke
+
+    installed = tmp_path / "installed"
+    scripts = installed / ("Scripts" if os.name == "nt" else "bin")
+    scripts.mkdir(parents=True)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command[1])
+        stdout = "sentinelgate 1.2.3rc4\n" if command[1] == "--version" else "--workspace"
+        return CompletedProcess(command, 0, stdout)
+
+    monkeypatch.setattr(release_smoke.subprocess, "run", run)
+    release_smoke.check_launcher(
+        installed, tmp_path, {}, "1.2.3rc4", "sentinelgate", "--version",
+        target_install=True,
+    )
+    assert calls == ["--version"]
+    monkeypatch.setattr(
+        release_smoke.subprocess, "run",
+        lambda command, **kwargs: CompletedProcess(command, 0, "not help"),
+    )
+    with pytest.raises(RuntimeError, match="sentinelgate-api --help"):
+        release_smoke.check_launcher(
+            installed, tmp_path, {}, "1.2.3rc4", "sentinelgate-api", "--help",
+            target_install=True,
+        )
 
 
 @pytest.mark.parametrize("extra", [

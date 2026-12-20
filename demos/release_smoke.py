@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -16,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import uuid
 from email.parser import BytesParser
 from pathlib import Path
@@ -42,6 +44,7 @@ FILES = {
 }
 SOURCE = {(Path(folder) / name).as_posix()
           for folder, names in FILES.items() for name in names.split()}
+REVIEWED_SOURCE_FILE_COUNT = 99
 RUNTIME = {name for name in SOURCE if name == "main.py" or
            ("/" in name and not name.startswith(("tests/", "docs/", "demos/")))}
 METADATA = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"}
@@ -52,6 +55,8 @@ SDIST_INFO = {"PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.t
 def source_zip(root, destination, version):
     """Create an allowlisted source archive without reading excluded inputs."""
     root = Path(root).resolve(strict=True)
+    if len(SOURCE) != REVIEWED_SOURCE_FILE_COUNT:
+        raise ValueError("Reviewed source inventory changed")
     paths = [(name, root / name) for name in sorted(SOURCE)]
     for _, path in paths:
         if path.resolve(strict=True) != path or not path.is_file():
@@ -105,6 +110,44 @@ def inventory(path, version):
         return result
 
 
+def runtime_inventory(path, version):
+    """Return runtime members keyed by paths relative to the installation root."""
+    path = Path(path)
+    base = f"sentinelgate-{version}"
+    result = {}
+    for row in inventory(path, version):
+        name = row["filename"]
+        if path.suffix == ".whl":
+            if name.startswith(f"{base}.dist-info/"):
+                continue
+            relative = name
+        else:
+            prefix = base + "/"
+            require(name.startswith(prefix), "Invalid archive member root")
+            relative = name[len(prefix):]
+        if relative in RUNTIME:
+            require(relative not in result, "Duplicate runtime member")
+            result[relative] = row["sha256"]
+    return result
+
+
+def compare_runtime_members(artifacts, version):
+    """Compare each overlapping runtime member in all supplied release artifacts."""
+    members = {name: runtime_inventory(path, version) for name, path in artifacts.items()}
+    pairs = []
+    for left_index, (left_name, left) in enumerate(members.items()):
+        for right_name, right in list(members.items())[left_index + 1:]:
+            overlap = sorted(left.keys() & right.keys())
+            require(overlap, f"No overlapping runtime members: {left_name}/{right_name}")
+            modified = [name for name in overlap if left[name] != right[name]]
+            if modified:
+                raise ValueError("Modified runtime member in "
+                                 f"{left_name}/{right_name}: {', '.join(modified)}")
+            pairs.append({"left": left_name, "right": right_name, "members_compared": len(overlap)})
+    return {"member_counts": {name: len(value) for name, value in members.items()},
+            "comparisons": pairs}
+
+
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
@@ -117,6 +160,73 @@ def digest(path):
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2)
+
+
+def dependency_set(root):
+    """Return the frozen build and runtime dependency declarations."""
+    with (Path(root) / "pyproject.toml").open("rb") as stream:
+        project = tomllib.load(stream)
+    return {
+        "build_requires": sorted(project["build-system"]["requires"]),
+        "runtime": sorted(project["project"].get("dependencies", [])),
+        "optional": {name: sorted(values)
+                     for name, values in sorted(project["project"].get("optional-dependencies", {}).items())},
+    }
+
+
+def frozen_revision(root):
+    """Record the checkout revision without treating a dirty worktree as clean."""
+    root = Path(root).resolve(strict=True)
+    command = ["git", "-C", str(root), "rev-parse", "HEAD"]
+    process = subprocess.run(command, env=private_env(), capture_output=True,
+                             encoding="utf-8", timeout=30, check=True)
+    revision = process.stdout.strip()
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "Invalid source revision")
+    return revision
+
+
+def frozen_build(root, output, version):
+    """Build a source ZIP, sdist, and wheel from one immutable extracted source tree."""
+    root = Path(root).resolve(strict=True)
+    revision = frozen_revision(root)
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    source = output / f"sentinelgate-{version}-source.zip"
+    source_zip(root, source, version)
+    extracted = output / "source"
+    extracted.mkdir()
+    with ZipFile(source) as archive:
+        members = archive.namelist()
+        require(all(name.startswith(f"sentinelgate-{version}/") for name in members),
+                "Invalid frozen source prefix")
+        archive.extractall(extracted)
+    frozen_source = extracted / f"sentinelgate-{version}"
+    dist = output / "dist"
+    env = {**private_env(), "PYTHONNOUSERSITE": "1",
+           "SOURCE_DATE_EPOCH": str(946684800)}
+    subprocess.run([sys.executable, "-I", "-m", "build", "--no-isolation", "--sdist",
+                    "--wheel", "--outdir", str(dist), str(frozen_source)],
+                   cwd=extracted, env=env, check=True, timeout=300, capture_output=True)
+    sdists = sorted(dist.glob(f"sentinelgate-{version}.tar.gz"))
+    wheels = sorted(dist.glob(f"sentinelgate-{version}-*.whl"))
+    require(len(sdists) == 1 and len(wheels) == 1, "Expected one sdist and one wheel")
+    require(wheel_version(wheels[0], version) == version, "Unexpected built wheel version")
+    artifacts = {"source": source, "sdist": sdists[0], "wheel": wheels[0]}
+    inventory_paths = {}
+    for name, path in artifacts.items():
+        inventory_paths[name] = output / f"{name}-inventory.json"
+        with inventory_paths[name].open("x", encoding="utf-8") as stream:
+            json.dump(inventory(path, version), stream, indent=2)
+    manifest = {
+        "status": "PASSED", "version": version, "source_revision": revision,
+        "dependency_set": dependency_set(frozen_source),
+        "artifacts": {name: {"path": str(path), "sha256": digest(path)}
+                      for name, path in artifacts.items()},
+        "runtime_equivalence": compare_runtime_members(artifacts, version),
+    }
+    write_json(output / "release-manifest.json", manifest)
+    shutil.rmtree(extracted)
+    return manifest
 
 
 def private_env():
@@ -167,17 +277,92 @@ def wheel_version(wheel, expected_version=None):
     return versions[0]
 
 
-def check_launchers(installed, work, env, expected_version):
+def check_launcher(
+    installed, work, env, expected_version, name, flag, *,
+    target_install=False, raise_on_failure=True,
+):
+    """Diagnose one installed console launcher without conflating it with another."""
     scripts = installed / "bin" if (installed / "bin").is_dir() else installed / "Scripts"
-    launcher_env = {**env, "PYTHONPATH": str(installed), "PYTHONNOUSERSITE": "1"}
-    for name, flag in (("sentinelgate", "--version"), ("sentinelgate-api", "--help")):
-        script = scripts / (name + ".exe" if os.name == "nt" else name)
-        process = subprocess.run([str(script), flag], cwd=work, env=launcher_env, check=True,
-                                 capture_output=True, encoding="utf-8", timeout=60)
-        if flag == "--version":
-            require(process.stdout.strip() == f"sentinelgate {expected_version}", "Launcher version mismatch")
-        else:
-            require("--workspace" in process.stdout, "Missing API help")
+    launcher_env = {**env, "PYTHONNOUSERSITE": "1"}
+    if target_install:
+        launcher_env["PYTHONPATH"] = str(installed)
+    script = scripts / (name + ".exe" if os.name == "nt" else name)
+    command = [str(script), flag]
+    diagnostic = {
+        "os": sys.platform,
+        "python_version": sys.version.split()[0],
+        "command": [Path(command[0]).name, command[1]],
+        "exit_code": None,
+        "errno": None,
+        "error": None,
+        "passed": False,
+    }
+    try:
+        process = subprocess.run(
+            command, cwd=work, env=launcher_env, check=True,
+            capture_output=True, encoding="utf-8", timeout=60,
+        )
+        diagnostic["exit_code"] = process.returncode
+        if process.returncode == 0:
+            if flag == "--version":
+                diagnostic["passed"] = (
+                    process.stdout.strip() == f"sentinelgate {expected_version}"
+                )
+            else:
+                diagnostic["passed"] = "--workspace" in process.stdout
+        diagnostic["error"] = (
+            None if diagnostic["passed"] else "LAUNCHER_VALIDATION_FAILED"
+        )
+    except subprocess.TimeoutExpired:
+        diagnostic["error"] = "TIMEOUT"
+    except subprocess.CalledProcessError as exc:
+        diagnostic["exit_code"] = exc.returncode
+        diagnostic["error"] = "LAUNCHER_EXITED_NONZERO"
+    except OSError as exc:
+        diagnostic["errno"] = exc.errno
+        diagnostic["error"] = "OSERROR_" + type(exc).__name__.upper()
+    if not diagnostic["passed"] and raise_on_failure:
+        raise RuntimeError(f"{name} {flag} diagnostic failed")
+    return diagnostic
+
+
+def check_launchers(installed, work, env, expected_version):
+    records = (
+        check_launcher(
+            installed, work, env, expected_version, "sentinelgate",
+            "--version", target_install=True,
+        ),
+        check_launcher(
+            installed, work, env, expected_version, "sentinelgate-api",
+            "--help", target_install=True,
+        ),
+    )
+    require(all(row["passed"] for row in records), "Console launcher diagnostic failed")
+    return records
+
+
+def check_clean_venv_launchers(wheel, work, env, expected_version, expected_sha256):
+    """Test each console entry point independently in a fresh external venv."""
+    require(digest(wheel) == expected_sha256, "Wheel digest changed before venv install")
+    venv = work / "diagnostic-venv"
+    subprocess.run([sys.executable, "-I", "-m", "venv", str(venv)],
+                   cwd=work, env=env, check=True, timeout=120, capture_output=True)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run([str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
+                    "--no-cache-dir", "--no-compile", "--disable-pip-version-check", str(wheel)],
+                   cwd=work, env={**env, "PYTHONNOUSERSITE": "1"}, check=True, timeout=120,
+                   capture_output=True)
+    require(digest(wheel) == expected_sha256, "Wheel digest changed after venv install")
+    records = (
+        check_launcher(
+            venv, work, env, expected_version, "sentinelgate", "--version"
+        ),
+        check_launcher(
+            venv, work, env, expected_version, "sentinelgate-api", "--help"
+        ),
+    )
+    require(all(row["passed"] for row in records), "Console launcher diagnostic failed")
+    return records
 
 
 def _receipt(output, result):
@@ -192,7 +377,7 @@ def _receipt(output, result):
         temp.unlink(missing_ok=True)
 
 
-def exercise(wheel, output, recorded=(), *, expected_version=None):
+def exercise(wheel, output, recorded=(), *, expected_version=None, expected_wheel_sha256=None):
     result = dict(status="INCOMPLETE", failed_stage="output_setup",
                   python_version=sys.version.split()[0], model_requests=0,
                   target_requests_by_runner=0, interactive_browser_tested=False,
@@ -206,11 +391,16 @@ def exercise(wheel, output, recorded=(), *, expected_version=None):
         result["failed_stage"] = "wheel_metadata"
         wheel = wheel.resolve()
         version = wheel_version(wheel, expected_version)
-        result.update(version=version, expected_version=expected_version, wheel_sha256=digest(wheel))
+        wheel_sha256 = digest(wheel)
+        result.update(version=version, expected_version=expected_version,
+                      expected_wheel_sha256=expected_wheel_sha256 or wheel_sha256,
+                      wheel_sha256=wheel_sha256)
+        require(expected_wheel_sha256 is None or wheel_sha256 == expected_wheel_sha256,
+                "Wheel SHA256 mismatch")
         result["failed_stage"] = "setup"
         temporary = tempfile.TemporaryDirectory(prefix="sg-release-smoke-")
         work = Path(temporary.name).resolve()
-        _exercise(wheel, output, recorded, work, version, result)
+        _exercise(wheel, output, recorded, work, version, result, wheel_sha256)
     except BaseException as exc:
         failure = exc
         result.update(status="FAILED" if isinstance(exc, Exception) else "INTERRUPTED",
@@ -242,7 +432,7 @@ def exercise(wheel, output, recorded=(), *, expected_version=None):
         raise failure
 
 
-def _exercise(wheel, output, recorded, work, expected_version, result):
+def _exercise(wheel, output, recorded, work, expected_version, result, expected_wheel_sha256):
     env = private_env()
     installed = work / "installed"
     workspace = work / "workspace"
@@ -252,6 +442,37 @@ def _exercise(wheel, output, recorded, work, expected_version, result):
                     "--no-deps", "--no-cache-dir", "--no-compile", "--disable-pip-version-check",
                     "--target", str(installed), str(wheel)], cwd=work, env=env,
                    check=True, timeout=120, capture_output=True)
+    require(digest(wheel) == expected_wheel_sha256, "Wheel digest changed during target install")
+    diagnostics = result.setdefault("launcher_diagnostics", {})
+    for label, name, flag, location in (
+        ("target_cli_version", "sentinelgate", "--version", installed),
+        ("target_api_help", "sentinelgate-api", "--help", installed),
+        ("venv_cli_version", "sentinelgate", "--version", work / "diagnostic-venv"),
+        ("venv_api_help", "sentinelgate-api", "--help", work / "diagnostic-venv"),
+    ):
+        if label == "venv_cli_version":
+            result["failed_stage"] = "venv_setup"
+            require(digest(wheel) == expected_wheel_sha256,
+                    "Wheel digest changed before venv install")
+            venv = location
+            subprocess.run([sys.executable, "-I", "-m", "venv", str(venv)],
+                           cwd=work, env=env, check=True, timeout=120, capture_output=True)
+            python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            subprocess.run([str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
+                            "--no-cache-dir", "--no-compile", "--disable-pip-version-check",
+                            str(wheel)], cwd=work, env={**env, "PYTHONNOUSERSITE": "1"},
+                           check=True, timeout=120, capture_output=True)
+            require(digest(wheel) == expected_wheel_sha256,
+                    "Wheel digest changed during venv install")
+        result["failed_stage"] = label
+        diagnostic = check_launcher(
+            location, work, env, expected_version, name, flag,
+            target_install=location == installed, raise_on_failure=False,
+        )
+        diagnostics[label] = diagnostic
+        require(diagnostic["passed"], f"{label} launcher diagnostic failed")
+    result["console_scripts_tested"] = True
+    result["windows_console_launcher_tested"] = os.name == "nt"
 
     def command(module, args, standalone=False):
         return [sys.executable, "-I", *(["-S"] if standalone else []), "-c", _BOOTSTRAP,
@@ -415,12 +636,6 @@ def _exercise(wheel, output, recorded, work, expected_version, result):
                 if primary is None:
                     raise
         # The private startup log stays in the disposable installation.
-    result["failed_stage"] = "console_scripts"
-    check_launchers(installed, work, env, expected_version)
-    result["console_scripts_tested"] = True
-    result["windows_console_launcher_tested"] = os.name == "nt"
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
@@ -431,7 +646,21 @@ def main():
                         help="Create a new allowlisted source ZIP before inspection")
     parser.add_argument("--out", type=Path,
                         help="Write an artifact inventory instead of smoke-testing a wheel")
+    parser.add_argument("--wheel-sha256",
+                        help="Require this exact wheel digest before and after installation")
+    parser.add_argument("--build-release", action="store_true",
+                        help="Build a frozen source ZIP, sdist, and wheel from one source tree")
     args = parser.parse_args()
+    if args.build_release:
+        if args.out is not None or args.source or args.recorded_response:
+            parser.error("--build-release does not accept --out, --source, or recorded responses")
+        if args.output is None:
+            parser.error("--build-release requires an output directory")
+        try:
+            frozen_build(args.artifact, args.output, args.expected_version)
+        except BaseException:
+            raise SystemExit(1) from None
+        return
     if args.out is not None:
         if args.output is not None:
             parser.error("Output directory is not valid for inventory mode")
@@ -449,7 +678,8 @@ def main():
         parser.error("--source is only valid with --out")
     try:
         exercise(args.artifact, args.output, args.recorded_response,
-                 expected_version=args.expected_version)
+                 expected_version=args.expected_version,
+                 expected_wheel_sha256=args.wheel_sha256)
     except BaseException:
         raise SystemExit(1) from None
 

@@ -2,8 +2,11 @@
 
 import hmac
 import json
+import os
 import secrets
 import threading
+import time
+from datetime import datetime, timezone
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -58,12 +61,17 @@ class WorkspaceAuthentication:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
+            session_value = None
+            cookie_allowed = False
             login_request = (
                 path == "/api/v1/supervisor/auth/login"
                 and scope["method"] == "POST"
             )
             protected = (path == "/ready" or path.startswith("/api/")) and path not in (
-                "/api/v1/workspace/capability", "/api/v1/connected/capability")
+                "/api/v1/workspace/capability",
+                "/api/v1/connected/capability",
+                "/api/v1/supervisor/client-disconnect",
+            )
             if protected and not login_request:
                 request = Request(scope)
                 headers = request.headers
@@ -83,10 +91,12 @@ class WorkspaceAuthentication:
                         required=state_changing and "sec-fetch-site" in headers,
                     )
                 )
+                session_value = request.cookies.get(self.session_manager.cookie_name)
+                session_authenticated = self.session_manager.is_authenticated(
+                    session_value
+                )
                 cookie_allowed = (
-                    self.session_manager.is_authenticated(
-                        request.cookies.get(self.session_manager.cookie_name)
-                    )
+                    session_authenticated
                     and headers.getlist("host") == [self.host]
                     and valid_workspace_origin(
                         headers, self.origin, required=state_changing
@@ -146,15 +156,36 @@ class WorkspaceAuthentication:
                         downstream_receive = replay_body
                     allowed = allowed or body_allowed
                 if not allowed:
-                    response = JSONResponse({"detail": {"code": "WORKSPACE_ACCESS_DENIED"}},
-                                            status_code=403, headers={"Cache-Control": "no-store"})
+                    expired_session = (
+                        session_value is not None and not session_authenticated
+                    )
+                    response = JSONResponse(
+                        {"detail": {"code": (
+                            "WORKSPACE_SESSION_EXPIRED"
+                            if expired_session else "WORKSPACE_ACCESS_DENIED"
+                        )}},
+                        status_code=401 if expired_session else 403,
+                        headers={"Cache-Control": "no-store"},
+                    )
                     await response(scope, receive, send)
                     return
                 receive = downstream_receive
             if protected:
                 async def send_private(message):
                     if message["type"] == "http.response.start":
-                        MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                        headers = MutableHeaders(scope=message)
+                        headers["Cache-Control"] = "no-store"
+                        if (
+                            not login_request
+                            and path != "/api/v1/supervisor/auth/logout"
+                            and cookie_allowed
+                        ):
+                            headers.append(
+                                "set-cookie",
+                                f"{self.session_manager.cookie_name}={session_value}; "
+                                f"Max-Age={self.session_manager.ttl_seconds}; "
+                                "Path=/; HttpOnly; SameSite=strict",
+                            )
                     await send(message)
 
                 await self.app(scope, receive, send_private)
@@ -163,31 +194,55 @@ class WorkspaceAuthentication:
 
 
 class WorkspaceSessionManager:
-    """Issue loopback sessions that disappear when this server instance exits."""
+    """Issue sliding loopback sessions that disappear with this server instance."""
 
     cookie_name = "sg_workspace_session"
 
-    def __init__(self):
-        self._sessions = set()
+    def __init__(self, ttl_seconds=None):
+        configured = os.getenv("SENTINELGATE_SESSION_TTL_SECONDS", "1800")
+        try:
+            self.ttl_seconds = int(configured if ttl_seconds is None else ttl_seconds)
+        except (TypeError, ValueError):
+            raise ValueError("SENTINELGATE_SESSION_TTL_SECONDS must be a positive integer") from None
+        if not 1 <= self.ttl_seconds <= 86400:
+            raise ValueError("SENTINELGATE_SESSION_TTL_SECONDS must be between 1 and 86400")
+        self._sessions = {}
         self._lock = threading.Lock()
 
     def issue(self):
         value = secrets.token_urlsafe(32)
         with self._lock:
-            self._sessions.add(value)
+            self._sessions[value] = time.time() + self.ttl_seconds
         return value
 
     def is_authenticated(self, value):
         if type(value) is not str or len(value) > 256:
             return False
         with self._lock:
-            return value in self._sessions
+            expiry = self._sessions.get(value)
+            if expiry is None:
+                return False
+            now = time.time()
+            if expiry <= now:
+                del self._sessions[value]
+                return False
+            self._sessions[value] = now + self.ttl_seconds
+            return True
+
+    def expires_at(self, value):
+        if type(value) is not str or len(value) > 256:
+            return None
+        with self._lock:
+            expiry = self._sessions.get(value)
+            if expiry is None or expiry <= time.time():
+                return None
+            return datetime.fromtimestamp(expiry, timezone.utc).isoformat()
 
     def revoke(self, value):
         if type(value) is not str:
             return
         with self._lock:
-            self._sessions.discard(value)
+            self._sessions.pop(value, None)
 
 
 def mount_workspace_login(app, *, port, token):
@@ -207,4 +262,7 @@ def mount_workspace_login(app, *, port, token):
 
     @app.get("/api/v1/workspace/session")
     def session():
-        return JSONResponse({"authenticated": True}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {"authenticated": True},
+            headers={"Cache-Control": "no-store"},
+        )

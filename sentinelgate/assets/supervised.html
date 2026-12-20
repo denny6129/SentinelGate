@@ -456,7 +456,7 @@
         <p class="small muted" data-i18n="providerCredentialsNote">Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.</p>
         <label class="credential-opt-in">
           <input type="checkbox" data-persist-credentials>
-          <span><strong data-i18n="persistCredentialsLabel">Persist provider and role credentials</strong><small data-i18n="persistCredentialsNote">Off by default. Opt in only for one trusted operator: credentials may be stored in the configured SentinelGate workspace credential file. Remove them there or clear the saved provider configuration and restart SentinelGate.</small></span>
+          <span><strong data-i18n="persistCredentialsLabel">Persist provider credentials</strong><small data-i18n="persistCredentialsNote">Off by default. Opt in only for one trusted operator: provider credentials may be stored in the configured SentinelGate environment file. Role credentials always remain session-only. Remove saved credentials there and restart SentinelGate.</small></span>
         </label>
         <div class="actions">
           <span id="brain-status" role="status" class="pill" data-tone="warning" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
@@ -896,8 +896,8 @@ for(const name of VULN_CLASSES){
 const I18N={
   en:{
     reportsSavedRuns:'Reports & Saved Runs',loadMoreReports:'Load more saved runs',
-    persistCredentialsLabel:'Persist provider and role credentials',
-    persistCredentialsNote:'Off by default. Opt in only for one trusted operator: credentials may be stored in the configured SentinelGate workspace credential file. Remove them there or clear the saved provider configuration and restart SentinelGate.',
+    persistCredentialsLabel:'Persist provider credentials',
+    persistCredentialsNote:'Off by default. Opt in only for one trusted operator: provider credentials may be stored in the configured SentinelGate environment file. Role credentials always remain session-only. Remove saved credentials there and restart SentinelGate.',
     sessionExpired:'Your browser session expired. Unlock the workspace again; saved and active session records are retained.',loginExpired:'Your browser session expired. Unlock again to continue. Saved and active session records are retained.',loginExpiredTitle:'Session expired',
     reportsSavedCount:'Reports & Saved Runs ({count})',historyMissing:'History is missing: {copy}/{expected} copies available.',
     historyPartial:'History is partial: {copy}/{expected} copies available.',historyUnavailable:'Report history is unavailable.',
@@ -1206,8 +1206,8 @@ const I18N={
   },
   it:{
     reportsSavedRuns:'Report e sessioni salvate',loadMoreReports:'Carica altre sessioni salvate',
-    persistCredentialsLabel:'Mantieni credenziali provider e ruoli',
-    persistCredentialsNote:'Disattivato per impostazione predefinita. Attivalo solo per un unico operatore fidato: le credenziali possono essere salvate nel file credenziali configurato nel workspace SentinelGate. Rimuovile lì oppure cancella la configurazione provider salvata e riavvia SentinelGate.',
+    persistCredentialsLabel:'Mantieni credenziali provider',
+    persistCredentialsNote:'Disattivato per impostazione predefinita. Attivalo solo per un unico operatore fidato: le credenziali provider possono essere salvate nel file ambiente configurato di SentinelGate. Le credenziali dei ruoli restano sempre solo nella sessione. Rimuovi le credenziali salvate e riavvia SentinelGate.',
     sessionExpired:'La sessione del browser è scaduta. Sblocca di nuovo il workspace; le sessioni salvate e attive restano disponibili.',loginExpired:'La sessione del browser è scaduta. Sblocca di nuovo il workspace per continuare; le sessioni salvate e attive restano disponibili.',loginExpiredTitle:'Sessione scaduta',
     reportsSavedCount:'Report e sessioni salvate ({count})',historyMissing:'Cronologia mancante: {copy}/{expected} copie disponibili.',
     historyPartial:'Cronologia parziale: {copy}/{expected} copie disponibili.',historyUnavailable:'Cronologia del report non disponibile.',

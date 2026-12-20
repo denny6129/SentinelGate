@@ -1,5 +1,6 @@
 """Human-supervised multi-turn assessment orchestration."""
 
+import copy
 import hashlib
 import json
 import os
@@ -514,13 +515,33 @@ class SupervisedAssessmentRunner:
     def _export_report(self) -> Optional[Dict[str, Any]]:
         if self.report_out is None:
             return None
+        prepare = getattr(self, "_prepare_report", None)
+        publish = getattr(self, "_publish_report", None)
+        report = (
+            prepare()
+            if prepare is not None
+            else SupervisedAssessmentRunner._prepare_report(self)
+        )
+        if publish is not None:
+            publish(report)
+        else:
+            SupervisedAssessmentRunner._publish_report(self, report)
+        return report
 
+    def _prepare_report(self) -> Dict[str, Any]:
+        """Capture one immutable, revisioned report snapshot without publication I/O."""
+        if self.report_out is None:
+            raise ValueError("Report output is not configured")
+        return copy.deepcopy(self._report_snapshot())
+
+    def _publish_report(self, report) -> None:
+        """Serialize a previously captured report snapshot."""
+        if self.report_out is None:
+            return
         from reporting.publication import archive_lock, publication_event
         self.publication_error = None
         try:
-            report = self._report_snapshot()
             persist_verified_findings_report(report, self.report_out)
-            return report
         except (OSError, ValueError) as exc:
             self.publication_error = "STORAGE_ERROR" if isinstance(exc, OSError) else "INVALID_REPORT"
             try:
@@ -1081,15 +1102,33 @@ class SupervisedAssessmentRunner:
             completion += " Last AI decision: " + (
                 last_decision or "No proposal reached human approval."
             )
+        diagnostic = getattr(self, "provider_diagnostic", None)
+        stop_reason = {
+            "max_turns": "BUDGET_EXHAUSTED", "killed": "OPERATOR_STOPPED",
+            "stopped": "OPERATOR_STOPPED", "interrupted": "INTERRUPTED",
+            "provider_complete": "INCOMPLETE_REVIEW", "completed": "COMPLETED_REVIEW",
+            "failed": (
+                "POLICY_RESTRICTION"
+                if (self.initial_observation or {}).get("result") == "rejected"
+                else "INTERNAL_ERROR"
+            ),
+        }.get(status)
+        if diagnostic == "CONTEXT_CAPACITY_EXCEEDED":
+            stop_reason = "INVALID_CONFIG"
+        elif diagnostic == "PROVIDER_TIMEOUT":
+            stop_reason = "PROVIDER_TIMEOUT"
+        elif (
+            any(
+                row.get("event") == "PROGRESS_SUSPENDED"
+                for row in self.supervisor.snapshot()["history"]
+            )
+            and status in {"killed", "stopped"}
+        ):
+            stop_reason = "NO_PROGRESS"
         self.supervisor.record_event(
             "EXECUTION_OUTCOME",
             status=status, lifecycle=self.lifecycle_state,
-            termination_reason={
-                "max_turns": "BUDGET_EXHAUSTED", "killed": "OPERATOR_STOPPED",
-                "stopped": "OPERATOR_STOPPED", "interrupted": "INTERRUPTED",
-                "provider_complete": "INCOMPLETE_REVIEW", "completed": "COMPLETED_REVIEW",
-                "failed": "POLICY_RESTRICTION" if (self.initial_observation or {}).get("result") == "rejected" else "INTERNAL_ERROR",
-            }.get(status),
+            termination_reason=stop_reason,
             steps_completed=self.steps_completed, max_steps=self.max_turns,
             target_id=self.mediator.profile.target_id,
         )

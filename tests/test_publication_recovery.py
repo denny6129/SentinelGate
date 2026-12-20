@@ -120,7 +120,12 @@ def test_deep_stage_path(tmp_path):
     path = tmp_path.joinpath(*(["directory"] * 27), REPORT)
     stage = _stage_path(path, "a" * 32)
     assert len(str(stage)) > 260 and len(stage.name) == 47
-    stage.parent.mkdir(parents=True)
+    try:
+        stage.parent.mkdir(parents=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 206:
+            pytest.skip("Windows MAX_PATH is unavailable for the deep fixture")
+        raise
     stage.write_bytes(b"test")
     assert stage.read_bytes() == b"test"
 

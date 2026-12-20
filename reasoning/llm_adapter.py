@@ -1992,6 +1992,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
         self.base_url = _validate_provider_endpoint(self.base_url, self.profile)
         self.transport_attempts = 0
         self.transport_timeouts = 0
+        self.confirmed_responses = 0
         try:
             self.context_capacity = int(os.getenv("SG_PROVIDER_CONTEXT_TOKENS", "32768"))
         except ValueError:
@@ -2194,6 +2195,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
                     self.transport_timeouts = getattr(self, "transport_timeouts", 0) + 1
                 raise failure from None
 
+        self.confirmed_responses = getattr(self, "confirmed_responses", 0) + 1
         identity = self.model_identity(getattr(response, "model", None))
         completion_reason = None
 

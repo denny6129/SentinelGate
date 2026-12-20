@@ -693,6 +693,8 @@ def provider_details(provider, budget, diagnostic=None):
     if identity.get("reported_model_source") != "PROVIDER_RESPONSE":
         reported = None
     requested = identity.get("requested_model")
+    capacity = getattr(adapter, "last_capacity", None)
+    configured_capacity = getattr(adapter, "context_capacity", 32768)
     return {
         "provider": getattr(provider, "provider_kind", None) or type(adapter).__name__,
         "runtime_type": type(adapter).__name__,
@@ -709,9 +711,22 @@ def provider_details(provider, budget, diagnostic=None):
         "effective_context_limits": budget.to_dict(),
         "context_unit": "characters",
         "provider_token_limit": "UNKNOWN",
+        "configured_capacity": configured_capacity,
+        "configured_capacity_is_ceiling": configured_capacity == 32768,
+        "capacity_estimation_method": (
+            capacity.get("estimator") if isinstance(capacity, dict)
+            else "UTF8_BYTES"
+        ),
+        "capacity_units": "approximate_tokens",
+        "capacity_estimation_units": (
+            "tokens" if getattr(adapter, "tokenizer", None) is not None
+            else "utf8_bytes"
+        ),
+        "sdk_attempts": getattr(adapter, "transport_attempts", None),
+        "confirmed_responses": getattr(adapter, "confirmed_responses", None),
         "transport_attempts": getattr(adapter, "transport_attempts", None),
         "timeout_failures": getattr(adapter, "transport_timeouts", None),
-        "context_reservation": getattr(adapter, "last_capacity", None),
+        "context_reservation": capacity,
         "adapter_type": type(adapter).__name__,
         "diagnostic_classification": diagnostic or "NO_RECORDED_FAILURE",
         "compatibility": "NOT_INDEPENDENTLY_VERIFIED",
