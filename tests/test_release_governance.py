@@ -182,6 +182,83 @@ def test_distinct_policy_streak():
     assert result["consecutive_policy_rejections"] == 1
 
 
+def test_live_session_state_and_publication_freshness_are_shared(tmp_path):
+    from sentinelgate import archive_service as service
+
+    for stored in ("RUNNING", "PAUSED", "AWAITING_APPROVAL"):
+        assert service._supervisor_session_state(
+            stored, running=True, paused=True
+        ) == "PAUSED"
+        assert service._supervisor_session_state(
+            stored, running=True, paused=False, awaiting_approval=True
+        ) == "AWAITING_APPROVAL"
+        assert service._supervisor_session_state(stored) == "INTERRUPTED"
+
+    saved = {"source_revision": 4}
+    published = service.publication_status(
+        saved, {"revision": 5, "archived_source_revision": 4},
+        session_state="STOPPED",
+    )
+    assert published["publication_status"] == "PUBLISHED"
+    assert not published["report_stale"]
+    failed = service.publication_status(
+        saved, {"revision": 6},
+        receipt={"event": "REPORT_PUBLICATION_FAILED", "source_revision": 6},
+        session_state="STOPPED",
+    )
+    assert failed["publication_status"] == "FAILED"
+    assert failed["publication_retry_eligible"]
+    unavailable = service.publication_status(
+        saved, {"revision": 6}, invalid=True, session_state="STOPPED"
+    )
+    assert unavailable["publication_status"] == "UNAVAILABLE"
+    assert not unavailable["report_stale"]
+
+
+def test_report_catalog_pages_timestamp_ties_before_reading_reports(tmp_path):
+    from sentinelgate import archive_service as service
+
+    created_at = "2026-12-20T00:00:00+00:00"
+    folders = {}
+    for value in range(102):
+        run_id = f"{value:032x}"
+        folder = tmp_path / ("sg-" + run_id)
+        folder.mkdir()
+        (folder / "supervisor-session.json").write_text(
+            json.dumps({
+                "version": 1,
+                "run_id": run_id,
+                "status": "completed",
+                "created_at": created_at,
+            }),
+            encoding="utf-8",
+        )
+        folders[run_id] = folder
+
+    first = service.supervisor_report_catalog(
+        tmp_path, folders["00000000000000000000000000000000"],
+        False, "IDLE", set(), set(), page_size=100,
+    )
+    assert first["total_count"] == 102
+    assert len(first["reports"]) == 100 and first["integrity_deferred"]
+    assert first["active_report"]["run_id"] == (
+        "00000000000000000000000000000000"
+    )
+    assert first["reports"][0]["run_id"] == "00000000000000000000000000000065"
+    assert first["reports"][-1]["run_id"] == "00000000000000000000000000000002"
+
+    second = service.supervisor_report_catalog(
+        tmp_path, None, False, None, set(), set(),
+        cursor=first["cursor"], page_size=100,
+    )
+    assert second["total_count"] == 102
+    assert [row["run_id"] for row in second["reports"]] == [
+        "00000000000000000000000000000001",
+        "00000000000000000000000000000000",
+    ]
+    assert second["cursor"] is None
+
+
 @pytest.mark.parametrize("event", ["CONTROL_EVALUATION", "FINDING_WITHDRAWN", "REMEDIATION_REVIEWED"])
 def test_review_digest_replay(tmp_path, event):
     from evidence_store.repository import EvidenceRepository

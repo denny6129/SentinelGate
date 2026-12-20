@@ -18,6 +18,10 @@ from uuid import uuid4
 from contracts.schemas import REPORT_ACTION_TYPES, EvidenceRecord, validate_proposal_report_metadata
 from gate.taxonomy import classify_weakness, owasp_top10_2025
 from reporting.control_catalog import REVISION, control_metadata
+from sentinelgate.branding import (
+    DARK_LOGO_SVG, DARK_PALETTE, LIGHT_LOGO_SVG, LIGHT_PALETTE,
+    TAGLINE, wordmark_html,
+)
 from sentinelgate.governance import HUMAN_REJECTIONS, engagement
 
 _MAX_ROWS = 100
@@ -1223,6 +1227,13 @@ def _readable_section(section, value):
             if all(isinstance(v, str) for v in item):
                 return escape(", ".join(item))
             return "<ol>" + "".join(f"<li>{render(v)}</li>" for v in item) + "</ol>"
+        if item in {"VERIFIED", "OBSERVED", "NOT_OBSERVED", "COMPLETE", "SIGNED_OFF", "PASS"}:
+            return "<span class='semantic-status pass'>" + escape(str(item)) + "</span>"
+        if item in {"REVIEW_REQUIRED", "INCONCLUSIVE", "NOT_ASSESSED",
+                    "NOT_APPLICABLE", "INCOMPLETE", "PARTIAL", "WARNING"}:
+            return "<span class='semantic-status warning'>" + escape(str(item)) + "</span>"
+        if item in {"FAILED", "BLOCKED_BY_POLICY", "FAIL", "ERROR"}:
+            return "<span class='semantic-status fail'>" + escape(str(item)) + "</span>"
         return escape(str(item))
 
     if section == "executive_summary" and isinstance(value, dict):
@@ -1331,23 +1342,50 @@ def render_assessment_html(report, *, package=None):
                 + f"<details><summary>Source data</summary><pre data-report-section='{section}'>"
                 f"{escape(serialized)}</pre></details></section>"
             )
+        brand_header = (
+            "<header class='report-brand'>"
+            "<div class='brand-theme brand-light'>"
+            + LIGHT_LOGO_SVG
+            + wordmark_html("light", include_tagline=True)
+            + "</div><div class='brand-theme brand-dark'>"
+            + DARK_LOGO_SVG
+            + wordmark_html("dark", include_tagline=True)
+            + "</div><p class='tagline'>"
+            + escape(TAGLINE)
+            + "</p><h1>SentinelGate assessment report</h1></header>"
+        )
         return (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
             "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
             "<title>SentinelGate assessment report</title>"
-            "<style>body{font:15px/1.5 system-ui,sans-serif;margin:0 auto;padding:1rem;max-width:76rem;color:#14283a}"
-            "h1{font-size:1.8rem}h2{border-top:2px solid #087770;padding-top:.7rem}"
+            "<style>:root{color-scheme:light;--page:"
+            f"{LIGHT_PALETTE['bg']};--surface:{LIGHT_PALETTE['surface']};--ink:{LIGHT_PALETTE['ink']};"
+            f"--accent:{LIGHT_PALETTE['accent']};--muted:{LIGHT_PALETTE['muted']};--line:#c8dce2;"
+            "--good:#237A3B;--warning:#A15C00;--fail:#B42318}"
+            "@media(prefers-color-scheme:dark){:root{color-scheme:dark;--page:"
+            f"{DARK_PALETTE['bg']};--surface:{DARK_PALETTE['surface']};--ink:{DARK_PALETTE['ink']};"
+            f"--accent:{DARK_PALETTE['accent']};--muted:{DARK_PALETTE['muted']};--line:#35435d;"
+            "--good:#5FCB80;--warning:#F2B84B;--fail:#FF7B72}.brand-light{display:none}.brand-dark{display:flex}}"
+            "body{font:15px/1.5 system-ui,sans-serif;margin:0 auto;padding:1rem;max-width:76rem;"
+            "background:var(--page);color:var(--ink)}.report-brand{margin-bottom:1.5rem}"
+            ".brand-theme{align-items:center;gap:.8rem}.brand-dark{display:none}.sg-wordmark{font-size:1.45rem;"
+            "font-weight:700;display:inline-flex;gap:0}.sg-brand-tagline{display:block;font-size:.78rem;margin-left:.75rem;"
+            "font-weight:500}.tagline{color:var(--muted);margin:.3rem 0 0}.brand-theme svg{flex:none}"
+            "h1{font-size:1.8rem}h2{border-top:2px solid var(--accent);padding-top:.7rem}"
             "section{margin:1.5rem 0;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:32% 1fr}"
-            "dt,dd,li,th,td{margin:0;padding:.4rem;border-bottom:1px solid #c8dce2;vertical-align:top}"
-            "dt,th{background:#edf4f6;font-weight:600}dd{min-width:0}table{width:100%;border-collapse:collapse;"
+            "dt,dd,li,th,td{margin:0;padding:.4rem;border-bottom:1px solid var(--line);vertical-align:top}"
+            "dt,th{background:var(--surface);font-weight:600}dd{min-width:0}table{width:100%;border-collapse:collapse;"
             "table-layout:fixed;text-align:left}.severity-badge{display:inline-block;border:1px solid currentColor;"
-            "border-radius:.3rem;padding:.1rem .35rem}summary{cursor:pointer;color:#075b62}pre{white-space:pre-wrap;"
-            "overflow-wrap:anywhere;background:#f3f6f7;padding:1rem;border-radius:.4rem}"
+            "border-radius:.3rem;padding:.1rem .35rem}.semantic-status.pass{color:var(--good);font-weight:700}"
+            ".semantic-status.warning{color:var(--warning);font-weight:700}.semantic-status.fail{color:var(--fail);"
+            "font-weight:700}summary{cursor:pointer;color:var(--accent)}pre{white-space:pre-wrap;"
+            "overflow-wrap:anywhere;background:var(--surface);padding:1rem;border-radius:.4rem}"
             "@media(max-width:40rem){body{padding:.75rem}pre{font-size:.82rem;padding:.65rem}}"
             "@media print{body{max-width:none;padding:0;color:#000}details:not([open])>summary{display:none}tr,li{break-inside:avoid}pre{"
-            "background:#fff;border:1px solid #bbb}a{color:#000}}</style></head><body>"
-            "<h1>SentinelGate assessment report</h1>"
+            "background:#fff;border:1px solid #bbb}a{color:#000}.brand-dark{display:none!important}"
+            ".brand-light{display:flex!important}}</style></head><body>"
+            + brand_header +
             f"<p>OWASP WSTG {escape(str(report.get('wstg_version', WSTG_VERSION)))}. "
             "Hashes and recorded evaluations do not establish capture authenticity.</p>"
             + "".join(rendered_sections)
@@ -1443,15 +1481,38 @@ def render_assessment_html(report, *, package=None):
                         + table(("Other snapshot records (not associated)", "Count"), review["other_record_counts"].items())
                         + "<h2>Findings and limitations</h2><p>No confirmed findings are established by this report.</p><ul>"
                         + "".join("<li>" + escape(item) + "</li>" for item in package["limitations"]) + "</ul>")
+    brand_header = (
+        "<header class='report-brand'><div class='brand-theme brand-light'>"
+        + LIGHT_LOGO_SVG
+        + wordmark_html("light", include_tagline=True)
+        + "</div><div class='brand-theme brand-dark'>"
+        + DARK_LOGO_SVG
+        + wordmark_html("dark", include_tagline=True)
+        + "</div><p class='tagline'>"
+        + escape(TAGLINE)
+        + "</p><h1>SentinelGate assessment report</h1></header>"
+    )
     return ("<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
             "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
             "<title>SentinelGate assessment report</title>"
-            "<style>body{font:15px/1.5 system-ui,sans-serif;margin:2rem;color:#14283a}"
+            "<style>:root{color-scheme:light;--page:"
+            f"{LIGHT_PALETTE['bg']};--ink:{LIGHT_PALETTE['ink']};--accent:{LIGHT_PALETTE['accent']};"
+            f"--muted:{LIGHT_PALETTE['muted']};--surface:{LIGHT_PALETTE['surface']}"
+            "@media(prefers-color-scheme:dark){:root{color-scheme:dark;--page:"
+            f"{DARK_PALETTE['bg']};--ink:{DARK_PALETTE['ink']};--accent:{DARK_PALETTE['accent']};"
+            f"--muted:{DARK_PALETTE['muted']};--surface:{DARK_PALETTE['surface']}"
+            ".brand-light{display:none}.brand-dark{display:flex}}"
+            "body{font:15px/1.5 system-ui,sans-serif;margin:2rem;background:var(--page);color:var(--ink)}"
+            ".brand-theme{align-items:center;gap:.8rem}.brand-dark{display:none}.sg-wordmark{font-size:1.45rem;"
+            "font-weight:700;display:inline-flex;gap:0}.sg-brand-tagline{display:block;font-size:.78rem;margin-left:.75rem;"
+            "font-weight:500}.tagline{color:var(--muted);margin:.3rem 0 0}"
             "table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid #ccc;"
-            "padding:.5rem;text-align:left;overflow-wrap:anywhere;max-width:16rem}th{background:#edf2f7}"
-            "code{overflow-wrap:anywhere}.scroll{overflow:auto}</style></head><body>"
-            "<h1>SentinelGate assessment report</h1><p>Decision-only journal. "
+            "padding:.5rem;text-align:left;overflow-wrap:anywhere;max-width:16rem}th{background:var(--surface)}"
+            "code{overflow-wrap:anywhere}.scroll{overflow:auto}@media print{.brand-dark{display:none!important}"
+            ".brand-light{display:flex!important}body{background:#fff;color:#000}}</style></head><body>"
+            + brand_header +
+            "<p>Decision-only journal. "
             "ALLOW is not execution permission. No HTTP observations or confirmed findings are established.</p>"
             f"<p>Run: <code>{escape(report['run_id'])}</code><br>Target: {escape(report['target_id'])}"
             f"<br>Context: <code>{escape(report.get('context_digest') or 'Unavailable')}</code>"

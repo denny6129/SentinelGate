@@ -911,6 +911,8 @@ def test_corrupt_supervisor_archive_metadata_is_skipped_once(
             response = client.get("/api/v1/supervisor/reports")
             assert response.status_code == 200
             assert response.json()["reports"] == []
+            assert response.json()["unreadable_count"] == 2
+            assert "safely omitted" in response.json()["recovery_notice"]
 
     warnings = [
         record for record in caplog.records

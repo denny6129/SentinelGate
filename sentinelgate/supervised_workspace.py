@@ -46,7 +46,9 @@ from sentinelgate.supervisor_presenter import (
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
-from sentinelgate.archive_service import _supervisor_session_state, supervisor_archive_reports
+from sentinelgate.archive_service import (
+    _supervisor_session_state, publication_status, supervisor_archive_reports,
+)
 from reporting.assessment_report import (
     audit_report_dir, check_report_path, is_report_link,
 )
@@ -1401,8 +1403,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             runtime["accounting"] = accounting
             runtime["journal_revision"] = accounting.get("revision")
             runtime["publication_error"] = getattr(supervisor_runner, "publication_error", None)
-            runtime["publication_status"] = "FAILED" if runtime["publication_error"] else "UNPUBLISHED"
-            runtime["report_stale"] = bool(runtime["publication_error"])
             if supervisor_repository is not None:
                 runtime.update(supervisor_repository.review_projection())
                 runtime["session_id"] = supervisor_repository.session_id
@@ -1438,6 +1438,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             )
         runtime["report_available"] = bool(available and (folder / "sentinelgate-wstg-report.json").is_file())
         saved = {}
+        report_unavailable = False
         if runtime["report_available"]:
             try:
                 saved = load_assessment_report_snapshot(
@@ -1446,18 +1447,31 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 if saved.get("report_revision_id"):
                     source = saved.get("source_revision", saved["progress_accounting"]["revision"])
                     runtime["published_revision"] = source
-                    runtime["report_stale"] |= source != accounting.get("archived_source_revision", accounting.get("revision"))
-                    if not runtime["report_stale"]:
-                        runtime["publication_status"] = "PUBLISHED"
+                    if (
+                        source == accounting.get(
+                            "archived_source_revision", accounting.get("revision")
+                        )
+                    ):
                         for field in ("assessment_completeness", "termination_reason",
                                       "termination_explanation", "report_revision_id", "provider_model_metadata"):
                             runtime[field] = saved.get(field)
-                        runtime["session_state"] = saved["lifecycle"]
-                    elif not runtime["publication_error"]:
-                        runtime["publication_status"] = "STALE"
+                        if not running:
+                            runtime["session_state"] = saved["lifecycle"]
             except (OSError, ValueError):
-                runtime.update(report_available=False, report_stale=True,
-                               publication_status="UNAVAILABLE")
+                runtime["report_available"] = False
+                report_unavailable = True
+        receipt = None
+        if runtime["publication_error"]:
+            receipt = {
+                "event": "REPORT_PUBLICATION_FAILED",
+                "source_revision": accounting.get("revision"),
+                "error": runtime["publication_error"],
+            }
+        runtime.update(publication_status(
+            saved, accounting, report_unavailable, receipt,
+            session_state=runtime["session_state"],
+            editable=runtime["current_stage"] != AssessmentStage.SIGNED_OFF_AND_ARCHIVED.value,
+        ))
         if runtime["report_available"]:
             try:
                 runtime["audit_report_dir"] = str(audit_report_dir(folder))
@@ -2997,6 +3011,17 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if archive:
                 if not runtime["stage_readiness"]["can_archive"]:
                     raise HTTPException(409, detail={"code": "REVIEW_NOT_READY"})
+                if (
+                    runtime.get("publication_status") != "PUBLISHED"
+                    or runtime.get("report_stale") is True
+                    or runtime.get("published_revision") != (
+                        runtime.get("accounting") or {}
+                    ).get("archived_source_revision", body["revision"])
+                    or not runtime["session_id"] == body["session_id"]
+                ):
+                    raise HTTPException(
+                        409, detail={"code": "SIGNED_SOURCE_REVISION_REQUIRED"}
+                    ) from None
                 supervisor.record_event(
                     "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
                     from_stage=current, to_stage=body["stage"],
@@ -3272,24 +3297,38 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         )
 
     @app.get("/api/v1/supervisor/reports")
-    def supervisor_reports(request: Request):
+    def supervisor_reports(
+        request: Request, cursor: str | None = None, page_size: int = 100,
+    ):
         guard(request)
+        if not 1 <= page_size <= 100:
+            raise HTTPException(
+                400, detail={"code": "INVALID_REPORT_PAGE"}
+            )
         try:
             with supervisor_lock:
                 current_dir = supervisor_run_dir
                 running = bool(supervisor_thread and supervisor_thread.is_alive())
                 current_state = supervisor.snapshot()["state"]
-            reports = supervisor_archive_reports(broker.root, current_dir, running, current_state,
-                                                 recovery_errors, invalid_archive_metadata_logged)
+            from sentinelgate.archive_service import supervisor_report_catalog
+            catalog = supervisor_report_catalog(
+                broker.root, current_dir, running, current_state,
+                recovery_errors, invalid_archive_metadata_logged,
+                cursor=cursor, page_size=page_size,
+            )
             from evidence_store.repository import redact_values
-            reports = redact_values(reports, (getattr(broker, "token", None),))
-        except (OSError, ValueError, RecursionError):
+            catalog = redact_values(catalog, (getattr(broker, "token", None),))
+        except ValueError:
+            raise HTTPException(
+                400, detail={"code": "INVALID_REPORT_CURSOR"}
+            ) from None
+        except (OSError, RecursionError):
             _LOGGER.error("Could not list supervised assessment reports")
             raise HTTPException(
                 503, detail={"code": "SUPERVISOR_REPORT_CATALOG_UNAVAILABLE"}
             ) from None
         return JSONResponse(
-            {"reports": reports},
+            catalog,
             headers={"Cache-Control": "no-store"},
         )
 
@@ -3386,6 +3425,14 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             snapshot = supervisor_repository.redact(snapshot)
         return redact_values(snapshot, (getattr(broker, "token", None),))
 
+    def report_download_name(run_id, report, format):
+        source_revision = report.get(
+            "source_revision",
+            (report.get("progress_accounting") or {}).get("revision"),
+        )
+        revision = str(source_revision) if type(source_revision) is int else "unknown"
+        return f'sentinelgate-wstg-report-{run_id}-r{revision}.{format}'
+
     @app.get("/api/v1/supervisor/reports/{run_id}")
     def historical_supervisor_report(
         request: Request, run_id: str, format: str = "json",
@@ -3442,8 +3489,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": (
-                'attachment; filename="sentinelgate-wstg-report.'
-                + format + '"'
+                'attachment; filename="' + report_download_name(
+                    run_id, report_data, format
+                ) + '"'
             ),
         }
         if format == "sarif":
@@ -3453,7 +3501,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             except (KeyError, ValueError, TypeError):
                 raise HTTPException(503, detail={"code": "INVALID_REPORT_FINDINGS"}) from None
             return JSONResponse(output, headers={
-                **headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.sarif"'})
+                **headers,
+                "Content-Disposition": 'attachment; filename="' + report_download_name(
+                    run_id, report_data, "sarif"
+                ) + '"',
+            })
         if format == "json":
             return JSONResponse(report_data, headers=headers)
         from reporting.assessment_report import render_assessment_html
@@ -3476,6 +3528,18 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 supervisor_run_dir / "sentinelgate-wstg-report.json"
                 if supervisor_run_dir is not None else None
             )
+            accounting = (
+                supervisor_repository.get_session_accounting()
+                if supervisor_repository is not None else {}
+            )
+            session_id = (
+                supervisor_repository.session_id
+                if supervisor_repository is not None else None
+            )
+            runtime_state = supervisor_runtime.get("status")
+            publication_error = getattr(
+                supervisor_runner, "publication_error", None
+            )
         if report_path is None or report_path.is_symlink() or not report_path.is_file():
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
 
@@ -3484,12 +3548,39 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
 
         try:
             report_data = read_export(report_path)
+            publication = publication_status(
+                report_data, accounting,
+                receipt=(
+                    {
+                        "event": "REPORT_PUBLICATION_FAILED",
+                        "source_revision": accounting.get("revision"),
+                        "error": publication_error,
+                    }
+                    if publication_error else None
+                ),
+                session_state=_supervisor_session_state(
+                    runtime_state, running=False,
+                ),
+                editable=True,
+            )
         except (OSError, ValueError, RecursionError):
             _LOGGER.error("Could not read current supervisor report")
             raise HTTPException(
                 503, detail={"code": "REPORT_UNAVAILABLE"}
             ) from None
-        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if (
+            publication["publication_status"] != "PUBLISHED"
+            or publication["report_stale"] is True
+            or report_data.get("session_id") != session_id
+        ):
+            raise HTTPException(
+                409, detail={"code": "REPORT_NOT_FRESH"}
+            )
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Report-Fresh": "true",
+        }
         headers["X-Artifact-Mode"] = "rendered" if format != "json" else "stored-json-projection"
         if format == "sarif":
             from reporting.sarif import render_sarif
@@ -3498,20 +3589,28 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             except (KeyError, ValueError, TypeError):
                 raise HTTPException(503, detail={"code": "INVALID_REPORT_FINDINGS"}) from None
             return JSONResponse(output, headers={
-                **headers, "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.sarif"'})
+                **headers,
+                "Content-Disposition": 'attachment; filename="' + report_download_name(
+                    report_path.parent.name.removeprefix("sg-"), report_data, "sarif"
+                ) + '"',
+            })
         if format == "json":
             return JSONResponse(
                 report_data,
                 headers={
                     **headers,
-                    "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.json"',
+                    "Content-Disposition": 'attachment; filename="' + report_download_name(
+                        report_path.parent.name.removeprefix("sg-"), report_data, "json"
+                    ) + '"',
                 },
             )
         return HTMLResponse(
             render_assessment_html(report_data),
             headers={
                 **headers,
-                "Content-Disposition": 'attachment; filename="sentinelgate-wstg-report.html"',
+                "Content-Disposition": 'attachment; filename="' + report_download_name(
+                    report_path.parent.name.removeprefix("sg-"), report_data, "html"
+                ) + '"',
             },
         )
 

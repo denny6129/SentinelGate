@@ -64,16 +64,29 @@ def _read_snapshot(report_path):
             or report.get("verified_findings", findings) != findings
             or report.get("execution_authorized") is not False):
         raise ValueError("Malformed assessment report")
-    from reporting.assessment_report import WSTG_CONTROLS, WSTG_COVERAGE_STATUSES
+    from reporting.assessment_report import (
+        WSTG_CHILD_CONTROLS, WSTG_CONTROLS, WSTG_COVERAGE_STATUSES,
+        WSTG_PARENT_CONTROLS, coverage_summary, latest_reviews,
+        combine_statuses,
+    )
 
     controls = report["coverage_ledger"]
     if (any(type(row.get("control_id")) is not str or row["control_id"] not in WSTG_CONTROLS
             or type(row.get("status")) is not str or row["status"] not in WSTG_COVERAGE_STATUSES
             or type(row.get("evaluations", [])) is not list for row in controls)
             or len({row["control_id"] for row in controls}) != len(controls)
+            or {row["control_id"] for row in controls} != set(WSTG_CONTROLS)
             or any(report.get(key) is not None and type(report[key]) is not dict for key in
                    ("progress_accounting", "session_accounting", "evidence_inventory", "wstg_coverage_matrix"))):
         raise ValueError("Malformed assessment control ledger")
+    for row in controls:
+        for evaluation in row.get("evaluations", []):
+            if (type(evaluation) is not dict
+                    or evaluation.get("control_id") != row["control_id"]
+                    or evaluation.get("status") not in WSTG_COVERAGE_STATUSES
+                    or type(evaluation.get("evidence_ids")) is not list
+                    or any(type(key) is not str for key in evaluation["evidence_ids"])):
+                raise ValueError("Malformed control evaluation")
     revision = report.get("report_revision_id")
     history = report.get("report_revision_history")
     if revision or history:
@@ -100,6 +113,11 @@ def _read_snapshot(report_path):
             refs = row.get("evidence_ids", [])
             if type(refs) is not list or any(type(key) is not str or key not in ids for key in refs):
                 raise ValueError("Missing evidence reference")
+        for row in controls:
+            for evaluation in row.get("evaluations", []):
+                refs = evaluation.get("evidence_ids", [])
+                if any(key not in ids for key in refs):
+                    raise ValueError("Missing evaluation evidence reference")
         if any(not finding.get("evidence_ids") or not isinstance(finding.get("finding_id"), str)
                for finding in findings):
             raise ValueError("Malformed verified finding")
@@ -107,25 +125,117 @@ def _read_snapshot(report_path):
                 or report.get("session_accounting") not in (None, accounting)
                 or len({row["finding_id"] for row in findings}) != len(findings)):
             raise ValueError("Inconsistent report accounting")
-    from reporting.assessment_report import WSTG_CHILD_CONTROLS
-    counts = dict.fromkeys(WSTG_COVERAGE_STATUSES, 0)
+    evaluations = [
+        evaluation
+        for row in controls
+        for evaluation in row.get("evaluations", [])
+    ]
+    current = latest_reviews(evaluations)
+    direct = {}
+    verified_controls = {
+        finding.get("wstg_category")
+        for finding in findings
+        if isinstance(finding.get("wstg_category"), str)
+    }
+    for control in WSTG_CONTROLS:
+        stored = next(row for row in controls if row["control_id"] == control)
+        values = {
+            evaluation.get("status")
+            for evaluation in current
+            if evaluation.get("control_id") == control
+        }
+        if control in verified_controls:
+            values.add("VERIFIED")
+        if values:
+            if (stored.get("direct_status") is not None
+                    and stored["direct_status"] != combine_statuses(values)):
+                raise ValueError("Inconsistent direct coverage resolution")
+            direct[control] = values
+        else:
+            stored_status = stored.get(
+                "direct_status", stored.get("status", "NOT_ASSESSED")
+            )
+            if stored_status not in WSTG_COVERAGE_STATUSES:
+                raise ValueError("Invalid direct coverage status")
+            direct[control] = {stored_status}
+
+    expected_counts = dict.fromkeys(sorted(WSTG_COVERAGE_STATUSES), 0)
+    for control in WSTG_CONTROLS:
+        children = WSTG_PARENT_CONTROLS.get(control, ())
+        values = set().union(*(direct[key] for key in (control, *children)))
+        active = values - {"NOT_ASSESSED"}
+        expected_status = combine_statuses(values)
+        partial = bool(children and direct[control] == {"NOT_ASSESSED"}
+                       and active and any(direct[key] == {"NOT_ASSESSED"} for key in children))
+        if partial and expected_status in {"NOT_APPLICABLE", "NOT_OBSERVED"}:
+            expected_status = "INCONCLUSIVE"
+        expected = next(row for row in controls if row["control_id"] == control)
+        if (expected.get("status") != expected_status
+                or expected.get("direct_status") not in (None, combine_statuses(direct[control]))
+                or expected.get("partial") not in (None, partial)):
+            raise ValueError("Inconsistent coverage resolution")
+        if ("current_statuses" in expected
+                and expected["current_statuses"] != sorted(values - {"NOT_ASSESSED"})):
+            raise ValueError("Inconsistent coverage resolution")
+        if control not in WSTG_CHILD_CONTROLS:
+            expected_counts[expected_status] += 1
+
     for row in controls:
-        if row["control_id"] not in WSTG_CHILD_CONTROLS:
-            counts[row["status"]] += 1
+        if ("counted_in_summary" in row
+                and row["counted_in_summary"] is not (row["control_id"] not in WSTG_CHILD_CONTROLS)):
+            raise ValueError("Inconsistent coverage resolution")
     matrix = report.get("wstg_coverage_matrix") or {}
     if (matrix.get("controls", controls) != controls
-            or matrix.get("counts", counts) != counts
-            or report.get("coverage_counts", counts) != counts):
+            or matrix.get("counts", expected_counts) != expected_counts
+            or report.get("coverage_counts", expected_counts) != expected_counts):
         raise ValueError("Inconsistent coverage aggregates")
-    summary = matrix.get("summary", {})
-    if not isinstance(summary, dict):
+    expected_summary = coverage_summary(evaluations)
+    expected_aliases = {
+        "wstg_control_evaluations": expected_summary["wstg_control_evaluations"],
+        "evaluated_controls": expected_summary["evaluated_controls"],
+        "evaluated_wstg_controls": expected_summary["evaluated_wstg_controls"],
+        "wstg_total": expected_summary["wstg_total"],
+        "coverage_percent": expected_summary["coverage_percent"],
+        "coverage_resolved": expected_summary["coverage_resolved"],
+    }
+    summary = matrix.get("summary")
+    if summary is not None and not isinstance(summary, dict):
         raise ValueError("Invalid coverage summary")
-    for field in ("wstg_total", "evaluated_controls", "evaluated_wstg_controls", "coverage_percent"):
-        values = [part[field] for part in (summary, report.get("progress_accounting"),
-                  report.get("executive_summary")) if isinstance(part, dict) and field in part]
-        if values and any(value != values[0] for value in values):
-            raise ValueError("Inconsistent coverage summary")
+    for field, expected in expected_aliases.items():
+        for part in (summary, report.get("progress_accounting"),
+                     report.get("executive_summary")):
+            if isinstance(part, dict) and field in part and part[field] != expected:
+                raise ValueError("Inconsistent coverage summary")
     return report
+
+
+def assessment_snapshot_status(path):
+    """Describe immutable-copy completeness without publishing a new report."""
+    report_path = Path(path)
+    snapshot = load_assessment_report_snapshot(report_path)
+    directory = report_path.parent / (report_path.stem + "_history")
+    history = snapshot.get("report_revision_history") or []
+    expected = len(history)
+    copies = []
+    if directory.is_dir() and not directory.is_symlink():
+        copies = assessment_revisions(report_path)
+        copies = [item for item in copies if item != report_path]
+    paired = (
+        report_path.with_suffix(".html").is_file()
+        and all(item.with_suffix(".html").is_file() for item in copies)
+    )
+    current_shape = (
+        all("direct_status" in row and "partial" in row
+            for row in snapshot.get("coverage_ledger", []))
+        and isinstance(
+            (snapshot.get("wstg_coverage_matrix") or {}).get("summary"), dict
+        )
+    )
+    if expected and len(copies) == expected and paired and current_shape:
+        return "VALIDATED", expected, expected
+    if copies or history:
+        return "LEGACY_INCOMPLETE", expected, len(copies)
+    return "LEGACY_UNVERSIONED", 0, 0
 
 
 def assessment_revisions(path):

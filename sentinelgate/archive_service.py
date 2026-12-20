@@ -5,9 +5,10 @@ import logging
 import os
 from pathlib import Path
 import re
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 
 from reporting.assessment_report import _publish, check_report_path, audit_report_dir, mirror_supervisor_session
-from reporting.integrity_manifest import MANIFEST_NAME
+from reporting.integrity_manifest import MANIFEST_NAME, verify_audit_directory
 from reporting.publication import (REPORT, PENDING, pending_delete, sync_directory, archive_lock, recover_publication,
                                    publication_event, _digest)
 from reporting.session_catalog import (load_assessment_report_snapshot, OFFLINE_EVENT_MAX_BYTES,
@@ -17,12 +18,18 @@ from sentinelgate.supervisor import session_outcome
 _LOGGER = logging.getLogger(__name__)
 
 
-def publication_status(saved, accounting, invalid=False, receipt=None):
+def publication_status(
+    saved, accounting, invalid=False, receipt=None, *, session_state=None,
+    editable=True,
+):
+    """Resolve publication truth once for live and catalog consumers."""
     revision = accounting.get("revision")
     source = saved.get("source_revision", (saved.get("progress_accounting") or {}).get("revision"))
-    stale = invalid or bool(revision and source != accounting.get("archived_source_revision", revision))
-    status = ("UNAVAILABLE" if invalid else "STALE" if stale else
-              "PUBLISHED" if saved else "UNPUBLISHED")
+    expected = accounting.get("archived_source_revision", revision)
+    stale = not invalid and bool(source and revision and source != expected)
+    status = "UNAVAILABLE" if invalid else "STALE" if stale else (
+        "PUBLISHED" if saved else "UNPUBLISHED"
+    )
     error = None
     if receipt and not invalid and receipt.get("event") == "REPORT_PUBLICATION_FAILED":
         failed_at = receipt.get("source_revision")
@@ -33,8 +40,19 @@ def publication_status(saved, accounting, invalid=False, receipt=None):
             error = classification if classification in (
                 "INVALID_REPORT", "STORAGE_ERROR", "INTERRUPTED_PREPARATION",
                 "INTERRUPTED_GENERATION") else "PUBLICATION_ERROR"
-    return dict(publication_status=status, journal_revision=revision, published_revision=source,
-                publication_error=error, report_stale=stale)
+    retryable = session_state not in {
+        None, "RUNNING", "PAUSED", "AWAITING_APPROVAL", "READY",
+    } and editable
+    return dict(
+        publication_status=status,
+        journal_revision=revision,
+        published_revision=source,
+        publication_error=error,
+        report_stale=stale,
+        publication_retry_eligible=bool(
+            retryable and status in {"UNPUBLISHED", "FAILED", "STALE"}
+        ),
+    )
 
 
 def _records(path, *, receipts=False):
@@ -260,8 +278,16 @@ def _supervisor_session_state(
     status, *, running=False, report_available=False, awaiting_approval=False,
     paused=False,
 ):
+    if running:
+        if paused:
+            return "PAUSED"
+        if awaiting_approval:
+            return "AWAITING_APPROVAL"
+        return "RUNNING"
+    if status in {"RUNNING", "PAUSED", "AWAITING_APPROVAL", "running", "paused", "starting"}:
+        return "INTERRUPTED"
     if status in {
-        "CREATED", "READY", "RUNNING", "AWAITING_APPROVAL", "PAUSED",
+        "CREATED", "READY",
         "BUDGET_EXHAUSTED", "COMPLETED", "FAILED", "INTERRUPTED", "STOPPED",
     }:
         return status
@@ -275,12 +301,6 @@ def _supervisor_session_state(
         return "BUDGET_EXHAUSTED"
     if status in {"provider_complete", "completed"}:
         return "COMPLETED"
-    if paused or status == "paused":
-        return "PAUSED"
-    if awaiting_approval:
-        return "AWAITING_APPROVAL"
-    if running:
-        return "RUNNING"
     if status in {"idle", "created"}:
         return "CREATED"
     if status in {"starting", "ready"}:
@@ -288,163 +308,316 @@ def _supervisor_session_state(
     return "INTERRUPTED"
 
 
-def supervisor_archive_reports(root, current_dir, running, state, recovery_errors,
-                               invalid_archive_metadata_logged):
-    root = Path(root)
-    if root.is_symlink() or not root.is_dir() or root.resolve() != root:
-        raise OSError("Unsafe supervisor archive directory")
-    reports = []
+def _decode_catalog_cursor(cursor):
+    if cursor is None or cursor == "":
+        return None
+    try:
+        encoded = cursor.encode("ascii")
+        payload = json.loads(
+            urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4)).decode("utf-8")
+        )
+    except (UnicodeError, ValueError):
+        raise ValueError("Invalid report cursor") from None
+    if (type(payload) is not dict or set(payload) != {"created_at", "run_id"}
+            or not isinstance(payload["created_at"], str)
+            or not isinstance(payload["run_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", payload["run_id"])):
+        raise ValueError("Invalid report cursor")
+    return payload["created_at"], payload["run_id"]
+
+
+def _encode_catalog_cursor(created_at, run_id):
+    payload = json.dumps(
+        {"created_at": created_at or "", "run_id": run_id},
+        separators=(",", ":"), sort_keys=True,
+    ).encode("utf-8")
+    return urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _safe_catalog_candidates(root, recovery_errors, logged):
+    candidates = []
+    unreadable = 0
     for run_dir in root.iterdir():
         match = re.fullmatch(r"sg-([0-9a-f]{32})", run_dir.name)
         if not match or run_dir.is_symlink() or not run_dir.is_dir():
             continue
         run_id = match.group(1)
         metadata_path = run_dir / "supervisor-session.json"
-        report_path = run_dir / "sentinelgate-wstg-report.json"
-        if metadata_path.is_symlink() or report_path.is_symlink():
-            _LOGGER.error("Unsafe supervisor archive file for run %s", run_id)
-            reports.append({
-                "run_id": run_id,
-                "status": "FAILED",
-                "turn_count": 0,
-                "observation_count": 0,
-                "report_available": False,
-            })
-            continue
-        report_available = report_path.is_file() and run_dir.name not in recovery_errors
+        report_path = run_dir / REPORT
+        unsafe = (
+            metadata_path.is_symlink()
+            or report_path.is_symlink()
+            or run_dir.name in recovery_errors
+        )
         metadata = {}
-        if metadata_path.is_file():
+        if metadata_path.is_file() and not unsafe:
             try:
                 check_report_path(metadata_path)
                 metadata = _read_metadata(metadata_path)
                 _validate_metadata(run_dir, metadata)
+                if metadata.get("version") != 1 or metadata.get("run_id") != run_id:
+                    raise ValueError("Invalid supervisor metadata identity")
             except (OSError, ValueError, RecursionError):
+                unsafe = True
+        if unsafe:
+            unreadable += 1
+            if run_id not in logged:
+                logged.add(run_id)
+                _LOGGER.warning(
+                    "Skipping unreadable supervisor archive metadata for run %s",
+                    run_id,
+                )
+            continue
+        if not metadata and not report_path.is_file():
+            continue
+        created_at = metadata.get("created_at")
+        if not isinstance(created_at, str):
+            created_at = ""
+        candidates.append((created_at, run_id, run_dir, metadata))
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return candidates, unreadable
+
+
+def _supervisor_archive_entry(
+    run_dir, metadata, current_dir, running, state, recovery_errors,
+):
+    run_id = run_dir.name.removeprefix("sg-")
+    report_path = run_dir / REPORT
+    report_available = report_path.is_file() and run_dir.name not in recovery_errors
+    target_id = metadata.get("target_id")
+    observation_count = metadata.get("observation_count", 0)
+    turn_count = metadata.get("turn_count", 0)
+    if type(observation_count) is not int or observation_count < 0:
+        observation_count = 0
+    if type(turn_count) is not int or turn_count < 0:
+        turn_count = 0
+    review = {}
+    evidence_dir = run_dir / "evidence"
+    accounting = {}
+    saved = {}
+    revision_count = 0
+    snapshot_status = "LEGACY_UNVERSIONED"
+    report_history = []
+    current_immutable_id = None
+    history_expected_count = 0
+    history_copy_count = 0
+    report_unreadable = False
+    if report_available:
+        try:
+            from reporting.session_catalog import assessment_snapshot_status
+            saved = load_assessment_report_snapshot(report_path)
+            snapshot_status, history_expected_count, history_copy_count = (
+                assessment_snapshot_status(report_path)
+            )
+            history_paths = assessment_revisions(report_path)
+            report_history = [
+                {
+                    "immutable_id": path.stem.removeprefix(
+                        report_path.stem + "-"
+                    ),
+                    "report_revision_id": item.get("report_revision_id"),
+                    "source_revision": item.get(
+                        "source_revision",
+                        (item.get("progress_accounting") or {}).get("revision"),
+                    ),
+                }
+                for path in history_paths
+                if path.parent.name.endswith("_history")
+                for item in (load_assessment_report_snapshot(path),)
+            ]
+            revision_count = len(report_history)
+            if report_history and snapshot_status == "VALIDATED":
+                current_immutable_id = report_history[-1]["immutable_id"]
+        except (OSError, ValueError):
+            saved = {}
+            report_available = False
+            snapshot_status = "UNAVAILABLE"
+            report_history = []
+            report_unreadable = True
+    if evidence_dir.is_dir() and not evidence_dir.is_symlink() and run_dir.name not in recovery_errors:
+        from evidence_store.repository import EvidenceRepository
+
+        repository = EvidenceRepository(storage_dir=str(evidence_dir), rebuild_projection=False)
+        accounting = repository.get_session_accounting()
+        if accounting["revision"]:
+            review = repository.review_projection()
+        if accounting["revision"]:
+            observation_count = accounting["persisted_observations"]
+        else:
+            observation_count = len(repository.get_evidence_records(
+                target_id=target_id if isinstance(target_id, str) else None
+            ))
+    status = metadata.get("session_state") or metadata.get("status", "")
+    is_current_run = current_dir == run_dir
+    current_thread = is_current_run and running
+    session_state = _supervisor_session_state(
+        status,
+        running=bool(current_thread),
+        report_available=report_available,
+        awaiting_approval=bool(is_current_run and state == "AWAITING_APPROVAL"),
+        paused=bool(is_current_run and state == "PAUSED"),
+    )
+    if not current_thread:
+        current_snapshot = saved.get("progress_accounting")
+        if (saved.get("report_revision_id") and isinstance(current_snapshot, dict)
+                and type(current_snapshot.get("persisted_observations")) is int
+                and current_snapshot.get("revision") == accounting.get(
+                    "archived_source_revision", accounting.get("revision"))
+                and saved.get("lifecycle") in {
+                    "BUDGET_EXHAUSTED", "FAILED", "STOPPED", "INTERRUPTED", "COMPLETED",
+                }):
+            observation_count = accounting["persisted_observations"]
+            session_state = saved["lifecycle"]
+    archive = None
+    if report_available:
+        try:
+            mirror = audit_report_dir(run_dir)
+            if mirror.is_dir():
+                archive = str(mirror)
+        except (OSError, ValueError):
+            pass
+    integrity = verify_audit_directory(run_dir)
+    receipt = None
+    invalid = run_dir.name in recovery_errors
+    if not invalid and not current_thread:
+        try:
+            for record in _records(run_dir / "publication-events.jsonl", receipts=True):
+                receipt = record
+        except (OSError, ValueError, RecursionError):
+            invalid = True
+    engagement = saved.get("engagement")
+    current_stage = review.get(
+        "current_stage",
+        engagement.get("stage") if isinstance(engagement, dict) else None,
+    )
+    review_state = review.get("review_state", saved.get("review_state", "UNKNOWN"))
+    publication = publication_status(
+        saved, accounting, invalid or report_unreadable, receipt,
+        session_state=session_state,
+        editable=current_stage != "SIGNED_OFF_AND_ARCHIVED",
+    )
+    history_status = (
+        "UNAVAILABLE" if report_unreadable
+        else "COMPLETE" if snapshot_status == "VALIDATED"
+        else "NONE" if not history_expected_count and not history_copy_count
+        else "PARTIAL" if history_copy_count
+        else "MISSING"
+    )
+    return {
+        "run_id": run_id,
+        "current_snapshot": {
+            "immutable_id": current_immutable_id,
+            "report_revision_id": saved.get("report_revision_id"),
+            "source_revision": saved.get(
+                "source_revision",
+                (saved.get("progress_accounting") or {}).get("revision"),
+            ),
+        } if saved else None,
+        "snapshot_status": snapshot_status,
+        "history_status": history_status,
+        "history_expected_count": history_expected_count,
+        "history_copy_count": history_copy_count,
+        "report_history": report_history,
+        "current_stage": current_stage,
+        "review_state": review_state,
+        "archive_integrity": ("LEGACY_VERIFIED" if integrity["state"] == "VERIFIED"
+                              and integrity.get("coverage") == "LEGACY_TOP_LEVEL_JSON"
+                              else integrity["state"]),
+        "archive_coverage": integrity.get("coverage"),
+        "integrity_deferred": False,
+        **publication,
+        "report_covered": report_path.name in integrity.get("covered_files", []),
+        "audit_report_dir": archive,
+        "revision_count": revision_count,
+        "termination_reason": saved.get("termination_reason")
+            if session_state == saved.get("lifecycle")
+            else session_outcome([], session_state)["termination_reason"],
+        "assessment_completeness": (saved.get("assessment_completeness") or "INCOMPLETE")
+            if session_state == "COMPLETED" and not publication["report_stale"] else "INCOMPLETE",
+        "target_id": target_id if isinstance(target_id, str) else None,
+        "status": session_state,
+        "turn_count": turn_count,
+        "observation_count": observation_count,
+        "accounting": accounting,
+        "metadata_pending": any(os.path.lexists(run_dir / name)
+                                for name in (ARCHIVE_PENDING, MIRROR_PENDING)),
+        "report_available": report_available,
+        "created_at": metadata.get("created_at"),
+    }
+
+
+def supervisor_report_catalog(
+    root, current_dir, running, state, recovery_errors,
+    invalid_archive_metadata_logged, *, cursor=None, page_size=100,
+):
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir() or root.resolve() != root:
+        raise OSError("Unsafe supervisor archive directory")
+    if type(page_size) is not int or not 1 <= page_size <= 100:
+        raise ValueError("Invalid report page size")
+    all_candidates, unreadable = _safe_catalog_candidates(
+        root, recovery_errors, invalid_archive_metadata_logged
+    )
+    candidates = list(all_candidates)
+    after = _decode_catalog_cursor(cursor)
+    if after is not None:
+        candidates = [row for row in candidates if (row[0], row[1]) < after]
+    page = candidates[:page_size]
+    reports = []
+    for _, _, run_dir, metadata in page:
+        try:
+            reports.append(_supervisor_archive_entry(
+                run_dir, metadata, current_dir, running, state, recovery_errors
+            ))
+        except (OSError, ValueError, RecursionError):
+            unreadable += 1
+            run_id = run_dir.name.removeprefix("sg-")
+            if run_id not in invalid_archive_metadata_logged:
+                invalid_archive_metadata_logged.add(run_id)
+                _LOGGER.warning(
+                    "Skipping unreadable supervisor archive metadata for run %s",
+                    run_id,
+                )
+    next_cursor = None
+    if len(candidates) > page_size:
+        created_at, run_id, _, _ = page[-1]
+        next_cursor = _encode_catalog_cursor(created_at, run_id)
+    active = None
+    active_path = Path(current_dir) if current_dir is not None else None
+    if active_path is not None and all(row[2] != active_path for row in page):
+        selected = next((row for row in all_candidates if row[2] == active_path), None)
+        if selected is not None:
+            try:
+                active = _supervisor_archive_entry(
+                    active_path, selected[3], current_dir, running, state,
+                    recovery_errors,
+                )
+            except (OSError, ValueError, RecursionError):
+                unreadable += 1
+                run_id = active_path.name.removeprefix("sg-")
                 if run_id not in invalid_archive_metadata_logged:
                     invalid_archive_metadata_logged.add(run_id)
                     _LOGGER.warning(
                         "Skipping unreadable supervisor archive metadata for run %s",
                         run_id,
                     )
-                continue
-            if (
-                type(metadata) is not dict
-                or metadata.get("version") != 1
-                or metadata.get("run_id") != run_id
-            ):
-                if run_id not in invalid_archive_metadata_logged:
-                    invalid_archive_metadata_logged.add(run_id)
-                    _LOGGER.warning(
-                        "Skipping invalid supervisor archive metadata for run %s",
-                        run_id,
-                    )
-                continue
-        if not metadata and not report_available and run_dir.name not in recovery_errors:
-            continue
-        target_id = metadata.get("target_id")
-        observation_count = metadata.get("observation_count", 0)
-        turn_count = metadata.get("turn_count", 0)
-        if type(observation_count) is not int or observation_count < 0:
-            observation_count = 0
-        if type(turn_count) is not int or turn_count < 0:
-            turn_count = 0
-        review = {}
-        evidence_dir = run_dir / "evidence"
-        accounting = {}
-        saved = {}
-        revision_count = 0
-        if report_available:
-            try:
-                saved = load_assessment_report_snapshot(report_path)
-                revision_count = len(assessment_revisions(report_path))
-            except (OSError, ValueError):
-                saved = {}
-                report_available = False
-        if evidence_dir.is_dir() and not evidence_dir.is_symlink() and run_dir.name not in recovery_errors:
-            from evidence_store.repository import EvidenceRepository
+    return {
+        "reports": reports,
+        "total_count": len(all_candidates),
+        "cursor": next_cursor,
+        "integrity_deferred": len(all_candidates) > len(page),
+        "unreadable_count": unreadable,
+        "recovery_notice": (
+            f"{unreadable} unreadable supervisor archive folder(s) were safely omitted."
+            if unreadable else None
+        ),
+        "active_report": active,
+    }
 
-            repository = EvidenceRepository(storage_dir=str(evidence_dir), rebuild_projection=False)
-            accounting = repository.get_session_accounting()
-            if accounting["revision"]:
-                review = repository.review_projection()
-            if accounting["revision"]:
-                observation_count = accounting["persisted_observations"]
-            else:
-                observation_count = len(repository.get_evidence_records(
-                    target_id=target_id if isinstance(target_id, str) else None
-                ))
-        status = metadata.get("session_state") or metadata.get("status", "")
-        is_current_run = current_dir == run_dir
-        current_thread = is_current_run and running
-        session_state = _supervisor_session_state(
-            status,
-            running=bool(current_thread),
-            report_available=report_available,
-            awaiting_approval=bool(
-                is_current_run
-                and state == "AWAITING_APPROVAL"
-            ),
-            paused=bool(
-                is_current_run and state == "PAUSED"
-            ),
-        )
-        if not current_thread:
-            current_snapshot = saved.get("progress_accounting")
-            if (saved.get("report_revision_id") and isinstance(current_snapshot, dict)
-                    and type(current_snapshot.get("persisted_observations")) is int
-                    and current_snapshot.get("revision") == accounting.get("archived_source_revision", accounting.get("revision"))
-                    and saved.get("lifecycle") in {"BUDGET_EXHAUSTED", "FAILED", "STOPPED",
-                                                   "INTERRUPTED", "COMPLETED"}):
-                observation_count = accounting["persisted_observations"]
-                session_state = saved["lifecycle"]
-            elif status in {"RUNNING", "PAUSED", "AWAITING_APPROVAL", "running", "starting"}:
-                session_state = "INTERRUPTED"
-        archive = None
-        if report_available:
-            try:
-                mirror = audit_report_dir(run_dir)
-                if mirror.is_dir():
-                    archive = str(mirror)
-            except (OSError, ValueError):
-                pass
-        from reporting.integrity_manifest import verify_audit_directory
-        integrity = verify_audit_directory(run_dir)
-        receipt = None
-        invalid = run_dir.name in recovery_errors
-        if not invalid and not current_thread:
-            try:
-                for record in _records(run_dir / "publication-events.jsonl", receipts=True):
-                    receipt = record
-            except (OSError, ValueError, RecursionError):
-                invalid = True
-        publication = publication_status(saved, accounting, invalid, receipt)
-        reports.append({
-            "run_id": run_id,
-            "current_stage": review.get("current_stage"),
-            "review_state": review.get("review_state", saved.get("review_state", "UNKNOWN")),
-            "archive_integrity": ("LEGACY_VERIFIED" if integrity["state"] == "VERIFIED"
-                                  and integrity.get("coverage") == "LEGACY_TOP_LEVEL_JSON"
-                                  else integrity["state"]),
-            "archive_coverage": integrity.get("coverage"),
-            **publication,
-            "report_covered": report_path.name in integrity.get("covered_files", []),
-            "audit_report_dir": archive,
-            "revision_count": revision_count,
-            "termination_reason": saved.get("termination_reason") if session_state == saved.get("lifecycle")
-                                  else session_outcome([], session_state)["termination_reason"],
-            "assessment_completeness": (saved.get("assessment_completeness") or "INCOMPLETE")
-                                       if session_state == "COMPLETED" and not publication["report_stale"] else "INCOMPLETE",
-            "target_id": target_id if isinstance(target_id, str) else None,
-            "status": session_state,
-            "turn_count": turn_count,
-            "observation_count": observation_count,
-            "accounting": accounting,
-            "metadata_pending": any(os.path.lexists(run_dir / name)
-                                    for name in (ARCHIVE_PENDING, MIRROR_PENDING)),
-            "report_available": report_available,
-            "created_at": metadata.get("created_at"),
-        })
-    return sorted(
-        reports,
-        key=lambda item: item.get("created_at") or "",
-        reverse=True,
-    )[:100]
+
+def supervisor_archive_reports(root, current_dir, running, state, recovery_errors,
+                               invalid_archive_metadata_logged):
+    return supervisor_report_catalog(
+        root, current_dir, running, state, recovery_errors,
+        invalid_archive_metadata_logged,
+    )["reports"]

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from copy import deepcopy
 
 import pytest
 
@@ -12,7 +13,10 @@ import os
 from evidence_store.repository import EvidenceRepository, JournalWriteError
 from reporting import assessment_report as reports
 from reporting import publication as pub
-from reporting.session_catalog import assessment_revisions, load_assessment_report_snapshot
+from reporting.session_catalog import (
+    assessment_revisions, assessment_snapshot_status,
+    load_assessment_report_snapshot,
+)
 from sentinelgate import archive_service as service
 from sentinelgate.supervisor import SupervisorSession
 
@@ -277,6 +281,11 @@ def test_invalid_archive_metadata_is_retained(tmp_path, contents):
 
     assert service.supervisor_archive_reports(tmp_path, None, False, None, set(), logged) == []
     assert service.supervisor_archive_reports(tmp_path, None, False, None, set(), logged) == []
+    catalog = service.supervisor_report_catalog(
+        tmp_path, None, False, None, set(), logged
+    )
+    assert catalog["reports"] == [] and catalog["unreadable_count"] == 1
+    assert "safely omitted" in catalog["recovery_notice"]
     assert path.read_bytes() == contents
     assert logged == {"a" * 32}
 
@@ -300,6 +309,129 @@ def test_order_and_aggregates(tmp_path):
     path.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="aggregates"):
         load_assessment_report_snapshot(path)
+
+
+def test_snapshot_recomputes_family_summary_and_rejects_fabricated_completion(tmp_path):
+    from contracts.schemas import EvidenceRecord
+    from reporting.assessment_report import WSTG_CHILD_CONTROLS, WSTG_CONTROLS
+
+    base = reports.build_verified_findings_report([], [])
+    tampered = deepcopy(base)
+    fabricated = {
+        "wstg_control_evaluations": 97,
+        "evaluated_controls": 97,
+        "evaluated_wstg_controls": 97,
+        "wstg_total": 97,
+        "coverage_percent": 100.0,
+        "coverage_resolved": True,
+    }
+    tampered["wstg_coverage_matrix"]["summary"].update(fabricated)
+    tampered["executive_summary"].update(fabricated)
+    path = tmp_path / "tampered.json"
+    path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="coverage summary"):
+        load_assessment_report_snapshot(path)
+
+    empty = deepcopy(base)
+    empty["coverage_ledger"] = []
+    empty["wstg_coverage_matrix"]["controls"] = []
+    empty["coverage_counts"] = {key: 0 for key in empty["coverage_counts"]}
+    path.write_text(json.dumps(empty), encoding="utf-8")
+    with pytest.raises(ValueError, match="control ledger"):
+        load_assessment_report_snapshot(path)
+
+    evaluations = []
+    records = []
+    for index, control in enumerate(sorted(WSTG_CHILD_CONTROLS)):
+        evidence_id = f"ev-{index:03d}"
+        records.append(EvidenceRecord(
+            evidence_id=evidence_id,
+            endpoint=f"/fixture/{index}",
+            route_template=f"/fixture/{index}",
+            http_method="GET",
+            parameter="",
+            payload_sent="",
+            status_code=200,
+            response_snippet="observed",
+            target_id="fixture",
+            content_sha256="a" * 64,
+            retained_content_sha256="a" * 64,
+        ))
+        evaluations.append({
+            "target_id": "fixture",
+            "control_id": control,
+            "status": "NOT_OBSERVED",
+            "evidence_ids": [evidence_id],
+            "decision_ids": [],
+            "asset_identity": {"route": f"/fixture/{index}", "auth_role": None},
+        })
+    partial = reports.build_verified_findings_report(
+        [], records, target_id="fixture", control_evaluations=evaluations
+    )
+    path.write_text(json.dumps(partial), encoding="utf-8")
+    loaded = load_assessment_report_snapshot(path)
+    assert loaded["wstg_coverage_matrix"]["summary"]["wstg_total"] == (
+        len(WSTG_CONTROLS) - len(WSTG_CHILD_CONTROLS)
+    ) == 97
+    assert loaded["wstg_coverage_matrix"]["summary"]["evaluated_controls"] == 2
+    assert loaded["assessment_completeness"] in (None, "INCOMPLETE")
+
+
+def test_snapshot_reports_missing_partial_and_full_history(tmp_path):
+    path = tmp_path / REPORT
+    history_dir = tmp_path / "sentinelgate-wstg-report_history"
+    legacy = reports.build_verified_findings_report([], [], target_id="legacy")
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert assessment_snapshot_status(path)[0] == "LEGACY_UNVERSIONED"
+    older_schema = deepcopy(legacy)
+    for row in older_schema["coverage_ledger"]:
+        row.pop("direct_status", None)
+        row.pop("partial", None)
+        row.pop("current_statuses", None)
+    older_schema["wstg_coverage_matrix"]["controls"] = older_schema["coverage_ledger"]
+    path.write_text(json.dumps(older_schema), encoding="utf-8")
+    assert load_assessment_report_snapshot(path) == older_schema
+
+    first = deepcopy(legacy)
+    first.update(
+        session_id="session",
+        source_revision=1,
+        report_revision_id="event-1",
+        report_revision_history=[{
+            "event_id": "event-1",
+            "report_revision_id": "event-1",
+            "session_revision": 1,
+        }],
+        progress_accounting={"revision": 1},
+        evidence_inventory={"observations": []},
+    )
+    current = deepcopy(first)
+    current.update(source_revision=2, report_revision_id="event-2")
+    current["report_revision_history"].append({
+        "event_id": "event-2",
+        "report_revision_id": "event-2",
+        "session_revision": 2,
+    })
+    current["progress_accounting"]["revision"] = 2
+    path.write_text(json.dumps(current), encoding="utf-8")
+    assert assessment_snapshot_status(path)[0] == "LEGACY_INCOMPLETE"
+
+    history_dir.mkdir()
+    (history_dir / "sentinelgate-wstg-report-one.json").write_text(
+        json.dumps(first), encoding="utf-8"
+    )
+    (history_dir / "sentinelgate-wstg-report-one.html").write_text(
+        "<html></html>", encoding="utf-8"
+    )
+    assert assessment_snapshot_status(path)[0] == "LEGACY_INCOMPLETE"
+    (history_dir / "sentinelgate-wstg-report-two.json").write_text(
+        json.dumps(current), encoding="utf-8"
+    )
+    (history_dir / "sentinelgate-wstg-report-two.html").write_text(
+        "<html></html>", encoding="utf-8"
+    )
+    path.with_suffix(".html").write_text("<html></html>", encoding="utf-8")
+    assert assessment_snapshot_status(path)[0] == "VALIDATED"
 
 
 def test_delete_protected_and_partial(tmp_path, monkeypatch):
