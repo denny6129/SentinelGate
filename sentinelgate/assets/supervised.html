@@ -12,26 +12,26 @@
       --ai:var(--sem-info);--muted:var(--sem-neutral)
     }
     :root[data-theme="dark"]{
-      color-scheme:dark;--page:#0d1521;--surface:#152131;--surface-raised:#1f3044;
-      --text:#f2f7ff;--line:#374c65;--control-line:#7189a2;--brand:#72e4db;
+      color-scheme:dark;--page:#0B1220;--surface:#121A2B;--surface-raised:#1a2539;
+      --text:#E6EBF5;--line:#2f3d55;--control-line:#7A87A3;--brand:#5B8CFF;
       --sem-success:#62e1ac;--sem-warning:#ffce70;--sem-danger:#ff929e;
-      --sem-info:#7dceff;--sem-neutral:#b6c6d9;
-      --brand-ink:#092b31;--start:var(--sem-success);--start-ink:#062d20;
+      --sem-info:#7dceff;--sem-neutral:#7A87A3;
+      --brand-ink:#0B1220;--start:var(--sem-success);--start-ink:#062d20;
       --ai-ink:#082943;--warn-ink:#3a2a05;--danger-ink:#3b1014;
       --export:#bfb5ff;--export-ink:#251d4b;
       --warn-bg:#49381e;--good-bg:#153a32;--danger-bg:#40212e;
-      --input:#0e1928;--shadow:#0004
+      --input:#0B1220;--shadow:#0005;--sg-ink:#E6EBF5;--sg-accent:#5B8CFF
     }
     :root[data-theme="light"]{
-      color-scheme:light;--page:#f3f6fb;--surface:#fff;--surface-raised:#edf3fa;
-      --text:#152a42;--line:#c9d6e5;--control-line:#72849a;--brand:#066963;
+      color-scheme:light;--page:#fff;--surface:#F6F8FC;--surface-raised:#e9eef8;
+      --text:#0B1220;--line:#d4dce9;--control-line:#697892;--brand:#2A56D6;
       --sem-success:#046544;--sem-warning:#804c00;--sem-danger:#ac1d38;
-      --sem-info:#0d54b1;--sem-neutral:#485e76;
+      --sem-info:#0d54b1;--sem-neutral:#59677f;
       --brand-ink:#fff;--start:var(--sem-success);--start-ink:#fff;
       --ai-ink:#fff;--warn-ink:#fff;--danger-ink:#fff;
       --export:#5145a6;--export-ink:#fff;
       --warn-bg:#fff1cd;--good-bg:#def6eb;--danger-bg:#fff0f2;
-      --input:#fff;--shadow:#153d4c12
+      --input:#fff;--shadow:#0B122015;--sg-ink:#0B1220;--sg-accent:#2A56D6
     }
     *{box-sizing:border-box}
     html{container-type:inline-size;min-height:100%;scroll-padding-top:var(--header-offset,6rem);background:var(--page)}
@@ -41,8 +41,8 @@
     p{margin:.5rem 0}.muted{color:var(--muted)}.shell{max-width:100%}
     header{position:sticky;top:0;z-index:2;background:color-mix(in srgb,var(--page) 94%,transparent);backdrop-filter:blur(8px);margin-inline:calc(50% - 50cqw);padding:.75rem max(1.25rem,50cqw - 45rem);border-bottom:1px solid var(--line);box-shadow:0 4px 18px var(--shadow)}
     .topbar,.statusbar,.actions,.chips,.heading-row,.brand,.header-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem}
-    .topbar{justify-content:space-between}.brand{gap:.65rem}.brand-name{font-size:1.35rem;font-weight:800}
-    .sg-brand-mark{color:var(--brand);flex:none}.header-actions{position:relative;justify-content:flex-end}
+    .topbar{justify-content:space-between}.brand{gap:.65rem}.brand-copy{display:grid;line-height:1.05}.brand-name{font-size:1.35rem;font-weight:800}.brand-name .gate{color:var(--brand)}.brand-tagline{margin-top:.3rem;color:var(--muted);font-size:.7rem;letter-spacing:.01em}
+    .sg-brand-mark{color:var(--text);flex:none}.header-actions{position:relative;justify-content:flex-end}
     .progress-nav{flex:1;min-width:min(100%,32rem);margin:0 1rem}
     .progress-list{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.3rem;list-style:none;padding:0;margin:0}
     .progress-item{width:100%;padding:.3rem 0;background:transparent;display:flex;align-items:center;gap:.35rem;color:var(--muted);font-size:.76rem;font-weight:750}
@@ -191,6 +191,7 @@
     .verify-button{padding:.35rem .65rem;font-size:.88rem}
     .target-link{display:inline-block;margin-top:.25rem;padding:.65rem .95rem;border:1px solid var(--line);border-radius:.55rem;background:var(--surface-raised);color:var(--text);font-weight:750;text-decoration:none}
     .target-link:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+    @media(max-width:900px){.brand-tagline{display:none}}
     @media(max-width:700px){.progress-nav{order:3;flex-basis:100%;margin:.5rem 0 0}.progress-item{justify-content:center;flex-direction:column;text-align:center;font-size:.66rem}.progress-item .progress-label{max-width:4.5rem}}
     @media(max-width:600px){main{padding:.4rem .65rem .65rem}.statusbar{align-items:flex-start}.actions .action-help{flex:1}.actions .action-help>button:first-child{flex:1}.tooltip{left:auto;right:0;transform:none;max-width:calc(100vw - 1.5rem)}}
     @media(max-height:520px){header{position:static}}
@@ -217,10 +218,10 @@
     .clean-drawer>summary,.report-drawer>summary{cursor:pointer;font-weight:750;color:var(--export)}
     .report-drawer>summary .pill{margin-inline-start:.6rem;font-size:.8rem;color:var(--text)}
     .report-drawer[open]>summary{margin-bottom:1rem}
-    #approval-toast{position:fixed;z-index:3;bottom:1rem;right:1rem;display:flex;align-items:center;gap:1rem;width:min(32rem,100% - 2rem);padding:1rem;border:2px solid #ffcf52;border-radius:.9rem;background:#122538;color:white;box-shadow:0 6px 24px #0004}
+    #approval-toast{position:fixed;z-index:3;bottom:1rem;right:1rem;display:flex;align-items:center;gap:1rem;width:min(32rem,100% - 2rem);padding:1rem;border:2px solid #ffcf52;border-radius:.9rem;background:var(--surface);color:var(--text);box-shadow:0 6px 24px #0004}
     #approval-toast>div{flex:1;min-width:0}
     #approval-target{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.9rem}
-    #review-approval{background:#ffcf52;color:#122538;max-width:50%}
+    #review-approval{background:#ffcf52;color:#0B1220;max-width:50%}
     #review-approval:focus-visible{outline-color:white}
     #workspace:has(#approval-toast:not([hidden])){padding-bottom:8rem}
     #notification-center{position:fixed;z-index:5;top:calc(var(--header-offset,6rem) + .25rem);right:1rem;display:grid;gap:.65rem;width:min(28rem,calc(100% - 2rem));pointer-events:none}
@@ -247,7 +248,7 @@
 <body>
   <header>
     <div class="topbar">
-      <div class="brand">__SG_LOGO__<span class="brand-name">SentinelGate</span></div>
+      <div class="brand">__SG_LOGO__<span class="brand-copy"><span class="brand-name">Sentinel<span class="gate">Gate</span></span><span class="brand-tagline">Rules decide. Humans overrule.</span></span></div>
       <nav class="progress-nav" aria-label="Assessment steps" data-i18n-aria="assessmentSteps">
         <ol class="progress-list">
           <li><button type="button" class="progress-item" data-progress-step="1" aria-current="step"><span class="progress-number">1</span><span class="progress-label" data-i18n="progress1">Target</span></button></li>
@@ -274,7 +275,7 @@
 
   <section id="login-view" class="card login-view" aria-labelledby="login-title">
     <div class="login-heading">
-      <div class="login-logo" aria-hidden="true">__SG_LOGO__</div>
+      <div class="brand-copy"><div class="login-logo" aria-hidden="true">__SG_LOGO__</div><span class="brand-tagline">Rules decide. Humans overrule.</span></div>
       <span class="login-locked">
         <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/>
