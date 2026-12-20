@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>SentinelGate · Unlock Workspace</title>
+  __SG_FAVICON__
   <style>
     :root{
       font:16px/1.5 system-ui,sans-serif;
@@ -166,6 +167,13 @@
     .login-alert .badge{background:var(--sem-danger);color:var(--danger-ink);font-size:.8rem}
     .login-alert summary{font-weight:650;cursor:pointer}
     .login-alert code{display:block;margin-top:.4rem;font-size:.9rem}
+    .error-explainer{margin:.8rem 0;padding:.85rem 1rem;border:1px solid var(--danger);border-inline-start-width:4px;border-radius:.65rem;background:var(--danger-bg);overflow-wrap:anywhere}
+    .error-explainer strong{display:block;color:var(--danger)}
+    .error-explainer p{margin:.35rem 0}
+    .error-explainer code{display:block;margin-top:.45rem;color:var(--muted);font-size:.78rem;letter-spacing:.02em}
+    .recovery-delete{margin:.7rem 0 0;border:1px solid var(--warn);background:var(--warn-bg);padding:.8rem;border-radius:.65rem}
+    .recovery-delete .error-explainer{margin:.6rem 0 0}
+    .delete-blocked{background:var(--surface-raised)!important;color:var(--warn)!important;border-color:var(--warn)!important}
     .login-privacy{border-top:1px solid var(--line);padding-top:1rem;margin:1.25rem 0 0;font-size:.9rem}
     .action-help{display:inline-flex;align-items:center;gap:.35rem}
     .help-wrap{position:relative;display:inline-flex;align-items:center}
@@ -333,6 +341,7 @@
     </div>
     <div id="notification-center" role="region" aria-label="Notifications" aria-live="assertive" aria-atomic="false"></div>
     <p id="workspace-status" class="status" aria-live="off" data-i18n="dashboardReady">Workspace unlocked.</p>
+    <div id="workspace-error" class="error-explainer" role="alert" aria-live="assertive" hidden></div>
     <div id="registered-target-actions" class="target-note" hidden>
       <p data-i18n="registeredTargetHint">Website registered. Open it in a separate tab to view it while keeping SentinelGate open.</p>
       <a id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer" data-i18n="openRegisteredTarget">Open registered website in a new tab</a>
@@ -559,6 +568,7 @@
       <p id="publication-state" role="status" aria-atomic="true"></p>
       <button id="republish" data-i18n="republish" class="secondary" hidden>Regenerate report</button>
       <p id="run-state" class="status" role="status"></p>
+      <div id="run-state-explainer" class="error-explainer" role="status" hidden></div>
       <p id="session-context" class="status" role="status"></p>
       <p id="session-decision" role="status"></p>
       <p id="run-failure-reason" class="failure-reason" role="status" hidden></p>
@@ -877,6 +887,7 @@
 </dialog>
 <script>
 const $=id=>document.getElementById(id);
+const ERROR_EXPLAINERS=__SG_ERROR_EXPLAINERS__;
 const VULN_CLASSES=[
   'SQLI','XSS','IDOR','PATH_TRAVERSAL','OPEN_REDIRECT','NOSQL_INJECTION',
   'COMMAND_INJECTION','LDAP_INJECTION','XPATH_INJECTION','SSTI','XXE','CSRF',
@@ -902,8 +913,10 @@ const I18N={
     reportsSavedCount:'Reports & Saved Runs ({count})',historyMissing:'History is missing: {copy}/{expected} copies available.',
     historyPartial:'History is partial: {copy}/{expected} copies available.',historyUnavailable:'Report history is unavailable.',
     snapshotVerified:'Snapshot verified',snapshotPending:'Snapshot verification pending',snapshotUnavailable:'Snapshot unavailable',
-    freshReport:'Fresh publication',unpublishedReport:'UNPUBLISHED',failedReport:'FAILED',
-    unavailableReport:'UNAVAILABLE',readOnlyRevision:'Read-only revision',currentSnapshot:'Current snapshot',
+    freshReport:'Fresh publication',unpublishedReport:'Publication not available',failedReport:'Publication failed',
+    unavailableReport:'Publication unavailable',historyUnavailableBadge:'Report history unavailable',
+    readOnlyRevision:'Read-only revision',currentSnapshot:'Current snapshot',
+    deleteBlocked:'Deletion blocked',whatHappened:'What happened',whatToDo:'What to do',technicalCode:'Technical code',
     activeReportLabel:'Active run',savedRun:'Saved run',unknown:'Unknown',reviewStateLabel:'Review',completenessLabel:'Completeness',
     budgetLabel:'Budget',integrityDeferred:'Integrity checks are deferred for older saved runs.',
     recoveryWarning:'{notice}',noComparison:'No comparison',archiveExactConfirm:'Archive session {session} at source revision {revision}? It cannot be edited, continued or deleted afterward.',
@@ -1212,8 +1225,10 @@ const I18N={
     reportsSavedCount:'Report e sessioni salvate ({count})',historyMissing:'Cronologia mancante: {copy}/{expected} copie disponibili.',
     historyPartial:'Cronologia parziale: {copy}/{expected} copie disponibili.',historyUnavailable:'Cronologia del report non disponibile.',
     snapshotVerified:'Snapshot verificato',snapshotPending:'Verifica snapshot in sospeso',snapshotUnavailable:'Snapshot non disponibile',
-    freshReport:'Pubblicazione aggiornata',unpublishedReport:'NON PUBBLICATO',failedReport:'NON RIUSCITO',
-    unavailableReport:'NON DISPONIBILE',readOnlyRevision:'Revisione di sola lettura',currentSnapshot:'Snapshot corrente',
+    freshReport:'Pubblicazione aggiornata',unpublishedReport:'Pubblicazione non disponibile',failedReport:'Pubblicazione non riuscita',
+    unavailableReport:'Pubblicazione non disponibile',historyUnavailableBadge:'Cronologia report non disponibile',
+    readOnlyRevision:'Revisione di sola lettura',currentSnapshot:'Snapshot corrente',
+    deleteBlocked:'Eliminazione bloccata',whatHappened:'Cosa è successo',whatToDo:'Cosa fare',technicalCode:'Codice tecnico',
     activeReportLabel:'Sessione attiva',savedRun:'Sessione salvata',unknown:'Sconosciuto',reviewStateLabel:'Revisione',completenessLabel:'Completezza',
     budgetLabel:'Budget',integrityDeferred:'I controlli di integrità sono rinviati per le sessioni più vecchie.',
     recoveryWarning:'{notice}',noComparison:'Nessun confronto',archiveExactConfirm:'Archiviare la sessione {session} alla revisione sorgente {revision}? Non potrà più essere modificata, continuata o eliminata.',
@@ -1592,6 +1607,35 @@ $('review-approval').onclick=()=>{
   $('proposal-heading').focus({preventScroll:true});
 };
 function t(key){return I18N[language][key]||I18N.en[key]||key;}
+function errorExplainerCopy(error){
+  const code=error?.code||error?.message;
+  const localized=ERROR_EXPLAINERS[code]?.[language]||ERROR_EXPLAINERS[code]?.en;
+  return {code,headline:localized?.headline||t('requestFailed'),action:localized?.action||t('browserError')};
+}
+function renderErrorExplainer(container,error,runId=''){
+  const copy=errorExplainerCopy(error);
+  container.replaceChildren();
+  const headline=document.createElement('strong');
+  const happened=document.createElement('span');
+  happened.textContent=t('whatHappened')+': ';
+  headline.append(happened,copy.headline);
+  const action=document.createElement('p');
+  action.textContent=t('whatToDo')+': '+copy.action+
+    (runId?' '+(language==='it'?'Sessione: ':'Run ID: ')+runId+'.':'');
+  const raw=document.createElement('code');
+  raw.textContent=t('technicalCode')+': '+copy.code;
+  container.append(headline,action,raw);
+  container.hidden=false;
+  return container;
+}
+function showWorkspaceError(error){
+  if(typeof error?.code==='string'&&error.code)
+    renderErrorExplainer($('workspace-error'),error);
+}
+function clearWorkspaceError(){
+  $('workspace-error').hidden=true;
+  $('workspace-error').replaceChildren();
+}
 function updateStartTargetLabel(){
   let origin='';
   if($('authorized-scope').checked){
@@ -1990,7 +2034,8 @@ const TASK_ERROR_CODES=[
   'INVALID_OPERATOR_TASK','INVALID_DRIVER_MODE','SUPERVISOR_NOT_RUNNING','SUPERVISOR_NOT_STARTED'
 ];
 function friendlyError(error){
-  if(error.message==='SUPERVISOR_START_FAILED'&&error.failureReason){
+  const code=error.code||error.message;
+  if(code==='SUPERVISOR_START_FAILED'&&error.failureReason){
     return t('supervisorStartFailed')+' (SUPERVISOR_START_FAILED): '+error.failureReason;
   }
   const messages={
@@ -2008,8 +2053,9 @@ function friendlyError(error){
     SUPERVISOR_START_FAILED:'supervisorStartFailed',
     INVALID_DOCKER_ACTION:'dockerCheckFailed'
   };
-  if(TASK_ERROR_CODES.includes(error.message))return t('taskError_'+error.message);
-  return messages[error.message]?t(messages[error.message]):error.message.replaceAll('_',' ').toLowerCase();
+  if(TASK_ERROR_CODES.includes(code))return t('taskError_'+code);
+  if(ERROR_EXPLAINERS[code])return errorExplainerCopy(error).headline;
+  return messages[code]?t(messages[code]):String(code||t('requestFailed')).replaceAll('_',' ').toLowerCase();
 }
 async function api(path,body,method=body?'POST':'GET',signal=null){
   const headers={'Accept':'application/json'};
@@ -2023,11 +2069,15 @@ async function api(path,body,method=body?'POST':'GET',signal=null){
       showLockedWorkspace('SESSION_EXPIRED');
       throw Error('SESSION_EXPIRED');
     }
-    const error=Error(data.detail?.message||data.detail?.code||data.docker?.error||data.llm_server?.error||'Request failed ('+response.status+').');
+    const code=data.detail?.code;
+    const error=Error(data.detail?.message||code||data.docker?.error||data.llm_server?.error||'Request failed ('+response.status+').');
+    if(typeof code==='string')error.code=code;
     if(data.detail?.code==='SUPERVISOR_START_FAILED'&&typeof data.detail.failure_reason==='string')
       error.failureReason=data.detail.failure_reason;
+    if(code)showWorkspaceError(error);
     throw error;
   }
+  clearWorkspaceError();
   return data;
 }
 function setBusy(value){
@@ -2467,6 +2517,7 @@ $('review-form').onsubmit=async event=>{
   finally{setBusy(false);renderQueue();}
 };
 async function deleteHistoricalReport(report){
+  if(report.archive_recovery_required)return;
   if(busy||!await confirmReview(t('deleteConfirm').replace('{id}',report.run_id)))return;
   setBusy(true);
   try{
@@ -2478,8 +2529,8 @@ async function deleteHistoricalReport(report){
     $('historical-report-list').replaceChildren();
     await refresh();
   }catch(error){
-    $('delete-error').textContent=friendlyError(error);
-    $('delete-error').hidden=false;
+    $('delete-error').className='error-explainer';
+    renderErrorExplainer($('delete-error'),error,report.run_id);
   }finally{
     setBusy(false);
     if(queueState)renderQueue();
@@ -2509,6 +2560,9 @@ function renderHistoricalReports(){
   for(const report of reports){
     const item=document.createElement('li');
     item.className='historical-report';
+    const recoveryRequired=report.archive_recovery_required===true||
+      report.snapshot_status==='UNAVAILABLE'||report.history_status==='UNAVAILABLE';
+    item.dataset.archiveRecoveryRequired=String(recoveryRequired);
     const summary=document.createElement('span');
     const summaryLine=document.createElement('span');
     summaryLine.textContent=t('historicalReportRun')+' '+report.run_id+' · '+(incompleteWarning(report.status)||report.status)+
@@ -2518,14 +2572,17 @@ function renderHistoricalReports(){
     const badges=document.createElement('span');
     badges.className='report-state-badges';
     const badge=(text,tone='info')=>{
-      const node=document.createElement('span');node.className='pill';node.dataset.tone=tone;node.textContent=text;badges.append(node);
+      const node=document.createElement('span');
+      node.className='pill';node.dataset.tone=tone;
+      node.textContent=String(text).replace(/[.:]+$/,'');
+      badges.append(node);
     };
     if(report._activeReport||report.run_id===runState?.run_id)badge(t('activeReportLabel'));
     if(report.snapshot_status==='VALIDATED')badge(t('snapshotVerified'),'success');
     else if(report.snapshot_status==='UNAVAILABLE')badge(t('snapshotUnavailable'),'error');
     else badge(t('snapshotPending'),'warning');
     if(report.history_status!=='COMPLETE'){
-      const key=report.history_status==='PARTIAL'?'historyPartial':report.history_status==='UNAVAILABLE'?'historyUnavailable':'historyMissing';
+      const key=report.history_status==='PARTIAL'?'historyPartial':report.history_status==='UNAVAILABLE'?'historyUnavailableBadge':'historyMissing';
       badge(t(key).replace('{copy}',String(report.history_copy_count??0)).replace('{expected}',String(report.history_expected_count??0)),'warning');
     }
     if(report.publication_status==='PUBLISHED'&&!report.report_stale)badge(t('freshReport'),'success');
@@ -2535,6 +2592,19 @@ function renderHistoricalReports(){
     if(report.snapshot_status==='UNAVAILABLE'||!report.report_available)badge(t('unavailableReport'),'error');
     summary.append(summaryLine,badges);
     item.append(summary);
+    if(recoveryRequired){
+      const recovery=document.createElement('div');
+      recovery.className='recovery-delete';
+      const blocked=document.createElement('strong');
+      blocked.textContent=t('deleteBlocked');
+      const explainer=document.createElement('div');
+      explainer.className='error-explainer';
+      const error=Error('ARCHIVE_RECOVERY_REQUIRED');
+      error.code='ARCHIVE_RECOVERY_REQUIRED';
+      renderErrorExplainer(explainer,error,report.run_id);
+      recovery.append(blocked,explainer);
+      item.append(recovery);
+    }
     const actions=document.createElement('span');
     actions.className='historical-report-actions';
     if(report.report_available){
@@ -2565,10 +2635,11 @@ function renderHistoricalReports(){
     }
     const remove=document.createElement('button');
     remove.type='button';
-    remove.className='secondary danger-outline';
-    remove.textContent=t('deleteReport');
+    remove.className=recoveryRequired?'secondary danger-outline delete-blocked':'secondary danger-outline';
+    remove.textContent=t(recoveryRequired?'deleteBlocked':'deleteReport');
     remove.setAttribute('aria-label',t('deleteReport')+' '+report.run_id);
-    remove.disabled=report.run_id===runState?.run_id&&['starting','running'].includes(runState.status);
+    remove.disabled=recoveryRequired||
+      (report.run_id===runState?.run_id&&['starting','running'].includes(runState.status));
     remove.onclick=()=>deleteHistoricalReport(report);
     if(report.current_stage!=='SIGNED_OFF_AND_ARCHIVED')actions.append(remove);
     item.append(actions);
@@ -2686,6 +2757,13 @@ function renderQueue(){
   $('run-state').dataset.tone=displayState==='FAILED'?'error':incompleteWarning(displayState)?'warning':'info';
   const warning=incompleteWarning(displayState);
   $('run-state').textContent=t('statePrefix')+(warning||t(stateKey));
+  if(displayState==='BUDGET_EXHAUSTED'){
+    const error=Error('BUDGET_EXHAUSTED');
+    error.code='BUDGET_EXHAUSTED';
+    renderErrorExplainer($('run-state-explainer'),error,runState?.run_id||'');
+  }else{
+    $('run-state-explainer').hidden=true;
+  }
   $('report-warning').hidden=!warning&&!runState?.termination_explanation;
   $('report-warning').textContent=runState?.termination_explanation||warning;
   const failureReason=runState?.failure_reason;
@@ -3724,7 +3802,15 @@ async function downloadReport(format,runId=null,sourceRevision=null){
       :reviewDocument?reviewPath()+(reviewPath().includes('?')?'&':'?')+'format='+format:'/api/v1/supervisor/report?format='+format;
     const headers=token?{'X-SG-Operator-Token':token}:{};
     const response=await fetch(path,{headers,cache:'no-store',credentials:'same-origin'});
-    if(!response.ok)throw Error('REPORT_NOT_READY');
+    if(!response.ok){
+      const data=await response.json().catch(()=>null);
+      const error=Error(data?.detail?.code||'REPORT_NOT_READY');
+      if(typeof data?.detail?.code==='string'){
+        error.code=data.detail.code;
+        showWorkspaceError(error);
+      }
+      throw error;
+    }
     const blob=await response.blob();
     const link=document.createElement('a');
     link.href=URL.createObjectURL(blob);

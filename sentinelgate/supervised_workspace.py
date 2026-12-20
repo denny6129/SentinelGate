@@ -30,7 +30,7 @@ from fastapi import Body, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
-from sentinelgate.branding import LOGO_SVG
+from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
 from contracts.schemas import ActionType, AssessmentStage, TargetProfile
 from sentinelgate.governance import (
     OPERATOR_ROLE,
@@ -43,6 +43,7 @@ from reasoning.llm_adapter import (
 )
 from sentinelgate.supervisor_presenter import (
     _dashboard_context, _redacted_failure_reason, _supervised_observation_count,
+    serializable_error_explainers,
 )
 from sentinelgate.connect import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
@@ -175,7 +176,12 @@ def _supervisor_ui_response():
     return HTMLResponse(
         (Path(__file__).parent / "assets" / "supervised.html").read_text(
             encoding="utf-8"
-        ).replace("__SG_LOGO__", LOGO_SVG),
+        )
+        .replace("__SG_LOGO__", LOGO_SVG)
+        .replace("__SG_FAVICON__", FAVICON_LINK)
+        .replace("__SG_ERROR_EXPLAINERS__", json.dumps(
+            serializable_error_explainers(), ensure_ascii=False, sort_keys=True
+        )),
         headers={
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
@@ -183,7 +189,7 @@ def _supervisor_ui_response():
             "X-Frame-Options": "DENY",
             "Content-Security-Policy": (
                 "default-src 'none'; script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; connect-src 'self'; "
+                "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
                 "base-uri 'none'; frame-ancestors 'none'"
             ),
         },

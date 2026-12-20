@@ -241,6 +241,117 @@ def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
     assert "Object.prototype.hasOwnProperty.call(lifecycleTitles,eventName)" in source
 
 
+def test_supervisor_dashboard_has_localized_deterministic_error_explainers():
+    import ast
+
+    from sentinelgate.supervisor_presenter import (
+        API_ERROR_CODES, serializable_error_explainers,
+    )
+
+    sources = (
+        "sentinelgate/supervised_workspace.py",
+        "sentinelgate/connected_ui.py",
+        "sentinelgate/workbench.py",
+    )
+    codes = set()
+    for source in sources:
+        tree = ast.parse(
+            (Path(__file__).resolve().parents[1] / source).read_text(
+                encoding="utf-8"
+            )
+        )
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "HTTPException"
+            ):
+                continue
+            for keyword in node.keywords:
+                if (
+                    keyword.arg == "detail"
+                    and isinstance(keyword.value, ast.Dict)
+                ):
+                    values = dict(
+                        zip(keyword.value.keys, keyword.value.values)
+                    )
+                    code = next(
+                        (
+                            value.value
+                            for key, value in values.items()
+                            if isinstance(key, ast.Constant)
+                            and key.value == "code"
+                            and isinstance(value, ast.Constant)
+                            and isinstance(value.value, str)
+                        ),
+                        None,
+                    )
+                    if code:
+                        codes.add(code)
+
+    explainers = serializable_error_explainers()
+    assert codes <= API_ERROR_CODES == explainers.keys()
+    required = {
+        "ARCHIVE_RECOVERY_REQUIRED",
+        "BUDGET_EXHAUSTED",
+        "SNAPSHOT_UNAVAILABLE",
+        "REPORT_HISTORY_UNAVAILABLE",
+        "REPORT_DELETE_INCOMPLETE",
+        "REPORT_DELETE_FAILED",
+        "REPORT_NOT_FOUND",
+        "SESSION_ACTIVE",
+        "SESSION_ARCHIVED",
+        "SESSION_CHANGED",
+    }
+    assert required <= explainers.keys()
+    for code, copy in explainers.items():
+        assert set(copy) == {"en", "it"}
+        for language in ("en", "it"):
+            assert copy[language]["headline"].strip()
+            assert copy[language]["action"].strip()
+    assert "SESSION-RECOVERY.md" in (
+        explainers["ARCHIVE_RECOVERY_REQUIRED"]["en"]["action"]
+    )
+    assert "file nascosti" in (
+        explainers["ARCHIVE_RECOVERY_REQUIRED"]["it"]["action"]
+    )
+
+
+def test_saved_run_recovery_card_and_shared_brand_contract():
+    import main
+    from sentinelgate.branding import FAVICON_LINK, FAVICON_SVG, LOGO_SVG
+    from sentinelgate.supervised_workspace import _supervisor_ui_response
+    from sentinelgate.workbench import serve_workbench
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "sentinelgate"
+        / "assets"
+        / "supervised.html"
+    ).read_text(encoding="utf-8")
+    assert "archiveRecoveryRequired" in source
+    assert "delete-blocked" in source
+    assert "remove.disabled=recoveryRequired" in source
+    assert "renderErrorExplainer(explainer,error,report.run_id)" in source
+    assert "unavailableReport:'Publication unavailable'" in source
+    assert "unavailableReport:'Pubblicazione non disponibile'" in source
+    assert "badge(t(key)" in source
+    assert "text:UNAVAILABLE" not in source
+
+    pages = (
+        _supervisor_ui_response().body.decode("utf-8"),
+        serve_workbench().body.decode("utf-8"),
+        main.serve_gui_dashboard(),
+    )
+    for page in pages:
+        assert LOGO_SVG in page
+        assert FAVICON_LINK in page
+        assert "__SG_LOGO__" not in page
+        assert "__SG_FAVICON__" not in page
+        assert "__SG_ERROR_EXPLAINERS__" not in page
+    assert 'viewBox="0 0 64 64"' in FAVICON_SVG
+
+
 def test_supervised_runner_records_live_activity_and_gate_rejections(
     tmp_path, monkeypatch
 ):

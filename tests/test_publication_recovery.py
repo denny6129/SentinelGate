@@ -462,7 +462,11 @@ def test_delete_protected_and_partial(tmp_path, monkeypatch):
                            (folder, "supervisor-session.json")):
             marker = root / name
             marker.write_bytes(b"{")
-            assert client.delete(url).status_code == 409
+            rejected = client.delete(url)
+            assert rejected.status_code == 409
+            assert rejected.json()["detail"]["code"] in {
+                "ARCHIVE_RECOVERY_REQUIRED", "SESSION_ARCHIVED"
+            }
             assert folder.exists() and mirror.exists()
             marker.unlink()
         original = shutil.rmtree
@@ -501,9 +505,69 @@ def test_partial_archive_deletion_is_retained(tmp_path, monkeypatch, removed):
     headers = {"X-SG-Operator-Token": broker.token, "Origin": origin}
 
     with TestClient(app, base_url=origin, headers=headers) as client:
-        assert client.delete("/api/v1/supervisor/reports/" + run_id).status_code == 409
+        rejected = client.delete(
+            "/api/v1/supervisor/reports/" + run_id
+        )
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["code"] == "ARCHIVE_RECOVERY_REQUIRED"
 
     assert not removed_path.exists() and retained_path.exists() and marker.exists()
+
+
+def test_recovery_required_catalog_entry_remains_visible_and_protected(
+    tmp_path, monkeypatch
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from reporting.publication import REPORT, pending_delete
+    from sentinelgate.connected_ui import ConnectedJobs
+    from sentinelgate.supervised_workspace import mount_supervised_workspace
+
+    monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))
+    broker = ConnectedJobs(
+        workspace=tmp_path,
+        provider_path=None,
+        env_file=None,
+        port=8000,
+        profiles=lambda: {},
+    )
+    run_id = "c" * 32
+    run_dir = broker.root / ("sg-" + run_id)
+    run_dir.mkdir()
+    (run_dir / "supervisor-session.json").write_text(
+        json.dumps({
+            "version": 1,
+            "run_id": run_id,
+            "status": "INTERRUPTED",
+            "turn_count": 1,
+            "observation_count": 0,
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / REPORT).write_text("{}", encoding="utf-8")
+    marker = pending_delete(run_dir)
+    marker.touch()
+    app = FastAPI()
+    mount_supervised_workspace(app, broker, lambda request: None)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        report = client.get("/api/v1/supervisor/reports").json()["reports"][0]
+        assert report["run_id"] == run_id
+        assert report["archive_recovery_required"] is True
+        assert report["snapshot_status"] == report["history_status"] == "UNAVAILABLE"
+        rejected = client.delete(
+            "/api/v1/supervisor/reports/" + run_id,
+            headers={
+                "Origin": "http://127.0.0.1:8000",
+                "X-SG-Operator-Token": broker.token,
+            },
+        )
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["code"] == "ARCHIVE_RECOVERY_REQUIRED"
+
+    assert run_dir.exists() and marker.exists()
 
 
 def test_completion_requires_resolved_coverage():

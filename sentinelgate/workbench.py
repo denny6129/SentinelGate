@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse
 
 from contracts.schemas import load_target_profile
 from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
+from sentinelgate.supervisor_presenter import serializable_error_explainers
 
 
 def describe_profile(profile):
@@ -104,7 +105,12 @@ def serve_workbench():
 def serve_supervised_workspace():
     page = _ASSETS.joinpath("supervised.html").read_text(
         encoding="utf-8"
-    ).replace("__SG_LOGO__", LOGO_SVG)
+    ).replace("__SG_LOGO__", LOGO_SVG).replace(
+        "__SG_FAVICON__", FAVICON_LINK
+    ).replace(
+        "__SG_ERROR_EXPLAINERS__",
+        json.dumps(serializable_error_explainers(), ensure_ascii=False, sort_keys=True),
+    )
     return HTMLResponse(page, headers={
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
@@ -112,7 +118,7 @@ def serve_supervised_workspace():
         "X-Frame-Options": "DENY",
         "Content-Security-Policy": (
             "default-src 'none'; script-src 'unsafe-inline'; "
-            "style-src 'unsafe-inline'; connect-src 'self'; "
+            "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
             "base-uri 'none'; frame-ancestors 'none'"
         ),
     })

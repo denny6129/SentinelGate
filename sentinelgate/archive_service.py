@@ -347,7 +347,8 @@ def _safe_catalog_candidates(root, recovery_errors, logged):
         unsafe = (
             metadata_path.is_symlink()
             or report_path.is_symlink()
-            or run_dir.name in recovery_errors
+            or run_dir.is_symlink()
+            or not run_dir.is_dir()
         )
         metadata = {}
         if metadata_path.is_file() and not unsafe:
@@ -402,6 +403,12 @@ def _supervisor_archive_entry(
     history_expected_count = 0
     history_copy_count = 0
     report_unreadable = False
+    invalid = run_dir.name in recovery_errors
+    if invalid:
+        snapshot_status = "UNAVAILABLE"
+        history_status_override = "UNAVAILABLE"
+    else:
+        history_status_override = None
     if report_available:
         try:
             from reporting.session_catalog import assessment_snapshot_status
@@ -478,7 +485,6 @@ def _supervisor_archive_entry(
             pass
     integrity = verify_audit_directory(run_dir)
     receipt = None
-    invalid = run_dir.name in recovery_errors
     if not invalid and not current_thread:
         try:
             for record in _records(run_dir / "publication-events.jsonl", receipts=True):
@@ -496,7 +502,7 @@ def _supervisor_archive_entry(
         session_state=session_state,
         editable=current_stage != "SIGNED_OFF_AND_ARCHIVED",
     )
-    history_status = (
+    history_status = history_status_override or (
         "UNAVAILABLE" if report_unreadable
         else "COMPLETE" if snapshot_status == "VALIDATED"
         else "NONE" if not history_expected_count and not history_copy_count
@@ -523,6 +529,12 @@ def _supervisor_archive_entry(
         "archive_integrity": ("LEGACY_VERIFIED" if integrity["state"] == "VERIFIED"
                               and integrity.get("coverage") == "LEGACY_TOP_LEVEL_JSON"
                               else integrity["state"]),
+        "archive_recovery_required": bool(
+            invalid
+            or run_dir.name in recovery_errors
+            or any(os.path.lexists(run_dir / name)
+                   for name in (ARCHIVE_PENDING, MIRROR_PENDING))
+        ),
         "archive_coverage": integrity.get("coverage"),
         "integrity_deferred": False,
         **publication,

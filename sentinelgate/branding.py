@@ -35,6 +35,20 @@ def _logo_svg(ink: str, accent: str) -> str:
     )
 
 
+def _favicon_svg() -> str:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        '<rect width="64" height="64" rx="14" fill="#0B1220"/>'
+        '<path d="M14 51V27a18 18 0 0 1 36 0v24" fill="none" '
+        'stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<circle cx="32" cy="34" r="6" fill="#0B1220" stroke="#76A0FF" '
+        'stroke-width="4"/>'
+        '<path d="M8 51h48" fill="none" stroke="#FFFFFF" stroke-width="5" '
+        'stroke-linecap="round"/>'
+        '</svg>'
+    )
+
+
 DARK_LOGO_SVG = _logo_svg(DARK_PALETTE["ink"], DARK_PALETTE["accent"])
 LIGHT_LOGO_SVG = _logo_svg(LIGHT_PALETTE["ink"], LIGHT_PALETTE["accent"])
 
@@ -74,9 +88,12 @@ LOGO_SVG = _logo_svg(
     "var(--sg-ink,light-dark(#0B1220,#E6EBF5))",
     "var(--sg-accent,light-dark(#2A56D6,#5B8CFF))",
 )
+FAVICON_SVG = _favicon_svg()
 FAVICON_LINK = (
     '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,'
-    + b64encode(DARK_LOGO_SVG.encode("ascii")).decode("ascii") + '">'
+    + b64encode(FAVICON_SVG.encode("ascii")).decode("ascii") + '">'
+    + '<link rel="apple-touch-icon" type="image/svg+xml" href="data:image/svg+xml;base64,'
+    + b64encode(FAVICON_SVG.encode("ascii")).decode("ascii") + '">'
 )
 
 __all__ = [
@@ -88,5 +105,6 @@ __all__ = [
     "WORDMARK_HTML",
     "wordmark_html",
     "LOGO_SVG",
+    "FAVICON_SVG",
     "FAVICON_LINK",
 ]

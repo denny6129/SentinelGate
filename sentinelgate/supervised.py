@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from contracts.schemas import _read_contract_json, load_target_profile
 from execution.http_client import _ScopedHTTPAdapter, _capture_passive_headers
 from reasoning.llm_adapter import _load_model_json
+from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
 
 
 def exact_request(profile, url):
@@ -250,7 +251,12 @@ def application(run, token, port):
 
     @app.get("/", response_class=HTMLResponse)
     def home():
-        return (Path(__file__).parent / "assets/supervised_legacy.html").read_text(encoding="utf-8")
+        return (
+            (Path(__file__).parent / "assets/supervised_legacy.html")
+            .read_text(encoding="utf-8")
+            .replace("__SG_LOGO__", LOGO_SVG)
+            .replace("__SG_FAVICON__", FAVICON_LINK)
+        )
 
     @app.get("/state")
     def state():
