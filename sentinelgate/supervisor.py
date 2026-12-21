@@ -30,6 +30,7 @@ class PendingAction:
     gate_reason: str
     occurrence_id: str = field(default_factory=lambda: secrets.token_hex(16))
     policy_decision_id: Optional[str] = None
+    proposal_id: str = ""
     proposal_revision: str = ""
     status: str = "AWAITING_APPROVAL"
     created_at: str = field(
@@ -50,7 +51,8 @@ def _proposal_revision(proposal: Dict[str, Any]) -> str:
 
 TERMINATION_REASONS = {
     "BUDGET_EXHAUSTED": "The step budget was used up. Assessment remains incomplete.",
-    "OPERATOR_STOPPED": "The operator stopped the session or declined the initial observation.",
+    "OPERATOR_STOPPED": "The operator stopped the session.",
+    "INITIAL_OBSERVATION_DECLINED": "The operator declined the initial target observation before assessment began.",
     "INTERRUPTED": "The session ended without a reconciled outcome. No operation was retried.",
     "PROVIDER_UNAVAILABLE": "The provider could not complete the request.",
     "INVALID_MODEL_OUTPUT": "The model output failed validation.",
@@ -87,11 +89,24 @@ def session_outcome(events, lifecycle=None, *, accounting=None):
     if lifecycle == "COMPLETED" and signed_off is not None:
         reason = "COMPLETED_REVIEW" if signed_off else "INCOMPLETE_REVIEW"
     if reason not in TERMINATION_REASONS:
-        reason = {
-            "STOPPED": "OPERATOR_STOPPED", "INTERRUPTED": "INTERRUPTED",
-            "BUDGET_EXHAUSTED": "BUDGET_EXHAUSTED", "FAILED": "INTERNAL_ERROR",
-            "COMPLETED": "INCOMPLETE_REVIEW",
-        }.get(lifecycle)
+        if lifecycle == "STOPPED":
+            initial_declined = any(
+                (event.get("event") in {"REJECTED", "SUPERVISOR_REJECTED"})
+                and (event.get("proposal_id") == "initial-target-observation"
+                     or event.get("action_id") == "initial-target-observation")
+                for event in events
+            )
+            has_executed = any(
+                event.get("event") == "EXECUTED" or event.get("status") == "EXECUTED"
+                for event in events
+            )
+            reason = "INITIAL_OBSERVATION_DECLINED" if (initial_declined and not has_executed) else "OPERATOR_STOPPED"
+        else:
+            reason = {
+                "INTERRUPTED": "INTERRUPTED",
+                "BUDGET_EXHAUSTED": "BUDGET_EXHAUSTED", "FAILED": "INTERNAL_ERROR",
+                "COMPLETED": "INCOMPLETE_REVIEW",
+            }.get(lifecycle)
     from sentinelgate.governance import assessment_completeness
     outcome = {
         "lifecycle": lifecycle,
@@ -312,7 +327,7 @@ class SupervisorSession:
         action_id: str,
         proposal: Dict[str, Any],
         gate_reason: str = "",
-        *, occurrence_id=None, policy_decision_id=None,
+        *, occurrence_id=None, policy_decision_id=None, proposal_id=None,
     ) -> PendingAction:
         if type(action_id) is not str or not action_id.strip():
             raise ValueError("Invalid action ID")
@@ -329,18 +344,26 @@ class SupervisorSession:
             proposal_copy = json.loads(json.dumps(
                 proposal, ensure_ascii=False, allow_nan=False
             ))
+            resolved_proposal_id = (
+                proposal_id
+                if isinstance(proposal_id, str) and proposal_id.strip()
+                else (proposal_copy.get("proposal_id") if isinstance(proposal_copy.get("proposal_id"), str) and proposal_copy.get("proposal_id").strip() else action_id)
+            )
+            revision_hash = _proposal_revision(proposal_copy)
             item = PendingAction(
                 action_id=action_id,
                 proposal=proposal_copy,
                 occurrence_id=occurrence_id or secrets.token_hex(16),
                 policy_decision_id=policy_decision_id,
+                proposal_id=resolved_proposal_id,
                 gate_reason=gate_reason,
-                proposal_revision=_proposal_revision(proposal_copy),
+                proposal_revision=revision_hash,
             )
             self.pending[action_id] = item
             self.state = "AWAITING_APPROVAL"
             self.revision = secrets.token_urlsafe(32)
             self._record("AWAITING_APPROVAL", action_id=action_id,
+                         proposal_id=item.proposal_id,
                          target_id=proposal_copy.get("target_id"),
                          proposal=proposal_copy, reason=gate_reason,
                          proposal_revision=item.proposal_revision,
@@ -380,6 +403,7 @@ class SupervisorSession:
                 "pending": [
                     {
                         "action_id": item.action_id,
+                        "proposal_id": item.proposal_id or item.proposal.get("proposal_id") or item.action_id,
                         "proposal": deepcopy(item.proposal),
                         "occurrence_id": item.occurrence_id,
                         "proposal_revision": item.proposal_revision,
@@ -468,7 +492,9 @@ class SupervisorSession:
                 edited_proposal if decision == "edit_approve" else item.proposal
             )
             binding = {
-                "action_id": action_id, "occurrence_id": item.occurrence_id,
+                "action_id": action_id,
+                "proposal_id": item.proposal_id or item.proposal.get("proposal_id") or action_id,
+                "occurrence_id": item.occurrence_id,
                 "policy_decision_id": item.policy_decision_id,
                 "approval_id": secrets.token_hex(16),
                 "request_revision_sha256": hashlib.sha256(revision.encode()).hexdigest(),

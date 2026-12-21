@@ -721,6 +721,17 @@ class SessionAuthVault:
 
 
 
+def _safe_content_type(response):
+    from contracts.schemas import sanitize_content_type
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Content-Type")
+    if raw is None:
+        raw = headers.get("content-type")
+    return sanitize_content_type(raw)
+
+
 def _capture_passive_headers(response):
     """Capture bounded summaries, never arbitrary response header values."""
     unavailable = {
@@ -1143,6 +1154,7 @@ class HTTPClient:
 
             return {
                 "status_code": response.status_code,
+                "content_type": _safe_content_type(response),
                 "response_data": retained_content,
                 "response_length": len(body),
                 "original_response_length": len(body),
@@ -1162,6 +1174,7 @@ class HTTPClient:
         except requests.exceptions.RequestException as exc:
             return {
                 "status_code": 500,
+                "content_type": None,
                 "error": self.auth_vault.redact(str(exc)),
                 "response_data": "",
                 "response_length": 0,

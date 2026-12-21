@@ -551,6 +551,7 @@ def build_repository_report_context(
                 "classification", "consecutive_unsuccessful", "last_progress", "model_attempts",
                 "persisted_observations", "wstg_control_evaluations", "reviewer_id",
                 "finding_id", "lifecycle", "termination_reason", "turn", "failed_stage",
+                "action_type", "summary", "evidence_refs", "signal_id",
             )},
             "evaluation_id": (data.get("evaluation") or {}).get("evaluation_id")
                              if isinstance(data.get("evaluation"), dict) else None,
@@ -614,6 +615,7 @@ def build_repository_report_context(
         if event["data"].get("status") == "EXECUTED"
         and isinstance(event["data"].get("evidence_id"), str)
     }
+    from evidence_store.repository import sanitize_response_preview
     evidence_rows = [
         {
             "evidence_id": record.evidence_id,
@@ -625,13 +627,16 @@ def build_repository_report_context(
                 )
             ) in REPORT_ACTION_TYPES else {}),
             **{key: sources.get(record.evidence_id, {}).get(key) for key in (
-                "occurrence_id", "policy_decision_id", "approval_id", "revalidation_id",
+                "occurrence_id", "proposal_id", "policy_decision_id", "approval_id", "revalidation_id",
                 "retained_truncated", "excerpt_truncated",
             )},
             "target_id": record.target_id,
             "asset_identity": record.route_template or record.endpoint,
             "auth_role": record.auth_role,
             "http_method": record.http_method,
+            "status_code": record.status_code,
+            "content_type": record.content_type,
+            "response_preview": sanitize_response_preview(record.response_snippet, max_chars=500),
             "evidence_provenance": record.evidence_provenance,
             "timestamp": record.timestamp,
             "original_length": record.original_response_length,
@@ -695,6 +700,18 @@ def provider_details(provider, budget, diagnostic=None):
     requested = identity.get("requested_model")
     capacity = getattr(adapter, "last_capacity", None)
     configured_capacity = getattr(adapter, "context_capacity", 32768)
+    has_tokenizer = getattr(adapter, "tokenizer", None) is not None
+    estimation_method = (
+        capacity.get("estimator")
+        if isinstance(capacity, dict) and isinstance(capacity.get("estimator"), str)
+        else ("TOKENIZER" if has_tokenizer else "UTF8_BYTES")
+    )
+    estimation_units = {
+        "TOKENIZER": "tokens",
+        "TIKTOKEN": "tokens",
+        "APPROX_TOKENS": "approximate_tokens",
+        "UTF8_BYTES": "utf8_bytes",
+    }.get(estimation_method.upper(), "utf8_bytes")
     return {
         "provider": getattr(provider, "provider_kind", None) or type(adapter).__name__,
         "runtime_type": type(adapter).__name__,
@@ -713,15 +730,9 @@ def provider_details(provider, budget, diagnostic=None):
         "provider_token_limit": "UNKNOWN",
         "configured_capacity": configured_capacity,
         "configured_capacity_is_ceiling": configured_capacity == 32768,
-        "capacity_estimation_method": (
-            capacity.get("estimator") if isinstance(capacity, dict)
-            else "UTF8_BYTES"
-        ),
-        "capacity_units": "approximate_tokens",
-        "capacity_estimation_units": (
-            "tokens" if getattr(adapter, "tokenizer", None) is not None
-            else "utf8_bytes"
-        ),
+        "capacity_estimation_method": estimation_method,
+        "capacity_units": estimation_units,
+        "capacity_estimation_units": estimation_units,
         "sdk_attempts": getattr(adapter, "transport_attempts", None),
         "confirmed_responses": getattr(adapter, "confirmed_responses", None),
         "transport_attempts": getattr(adapter, "transport_attempts", None),
@@ -1226,8 +1237,30 @@ def build_connected_assessment_package(report, journal_path, catalog=None):
 
 def _readable_section(section, value):
     """Accessible reading view with the exact source section available alongside it."""
+    def _humanize(raw):
+        acronyms = {
+            "wstg": "WSTG", "owasp": "OWASP", "id": "ID", "ids": "IDs",
+            "http": "HTTP", "url": "URL", "api": "API", "sarif": "SARIF",
+            "llm": "LLM", "sha256": "SHA-256", "json": "JSON", "html": "HTML",
+            "top10": "Top 10", "csrf": "CSRF", "xss": "XSS", "sqli": "SQLi",
+        }
+        parts = str(raw).split("_")
+        out = []
+        for idx, part in enumerate(parts):
+            low = part.lower()
+            if low in acronyms:
+                out.append(acronyms[low])
+            elif idx == 0:
+                out.append(part.capitalize())
+            else:
+                out.append(part.lower())
+        return " ".join(out)
+
     def label(key):
-        return escape(str(key).replace("_", " ").capitalize())
+        raw = str(key)
+        if raw.lower() == "owasp_top10_2025":
+            return escape("OWASP Top 10 (2025)")
+        return escape(_humanize(raw))
 
     def render(item):
         if item is None:
@@ -1283,9 +1316,9 @@ def _readable_section(section, value):
     if section == "wstg_coverage_matrix" and isinstance(value, dict):
         rows = []
         for row in value.get("controls", []):
-            details = render(row.get("evaluations", []))
+            details = ""
             if row.get("evaluations"):
-                details = "<details><summary>Review history</summary>" + details + "</details>"
+                details = "<details><summary>Review history</summary>" + render(row.get("evaluations", [])) + "</details>"
             suffix = " (partial)" if row.get("partial") else ""
             if row.get("conflicting_results"):
                 suffix += " (mixed results)"
@@ -1306,6 +1339,18 @@ def _readable_section(section, value):
             for event in value
         ) + "</ol>" if value else "No recorded events"
     return render(value)
+
+
+def _format_section_title(section):
+    acronyms = {
+        "wstg": "WSTG", "owasp": "OWASP", "id": "ID", "ids": "IDs",
+        "http": "HTTP", "url": "URL", "api": "API", "sarif": "SARIF",
+        "llm": "LLM", "sha256": "SHA-256",
+    }
+    return " ".join(
+        acronyms.get(part.lower(), part.capitalize())
+        for part in str(section).split("_")
+    )
 
 
 def render_assessment_html(report, *, package=None):
@@ -1352,7 +1397,7 @@ def render_assessment_html(report, *, package=None):
                 values[section], ensure_ascii=False, sort_keys=True, indent=2
             )
             rendered_sections.append(
-                f"<section><h2 id='{section}'>{escape(section.replace('_', ' ').title())}</h2>"
+                f"<section><h2 id='{section}'>{escape(_format_section_title(section))}</h2>"
                 + _readable_section(section, values[section])
                 + f"<details><summary>Source data</summary><pre data-report-section='{section}'>"
                 f"{escape(serialized)}</pre></details></section>"

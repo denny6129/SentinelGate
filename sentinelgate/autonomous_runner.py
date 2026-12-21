@@ -31,6 +31,16 @@ MAX_TASK_PROMPT_CHARS = 1000
 MAX_CANDIDATE_SIGNALS = 64
 _CANDIDATE_STAGES = frozenset({ActionType.RECON, ActionType.ENUMERATION, ActionType.VERIFICATION})
 _UNDECLARED_WEAKNESS = frozenset({"", "none", "na", "n_a", "recon"})
+_TRUNCATION_CAUSE_KEYS = (
+    "evidence_omitted",
+    "snippet_truncated",
+    "memory_truncated",
+    "rejection_history_truncated",
+    "operator_guidance_truncated",
+    "operator_context_truncated",
+    "byte_budget_truncated",
+    "prompt_truncated",
+)
 
 
 class OperatorTaskError(ValueError):
@@ -109,6 +119,8 @@ class SupervisedAssessmentRunner:
         self.steps_completed = 0
         self.operator_focus = ""
         self._candidate_signals = 0
+        self._seen_proposal_ids: set[str] = set()
+        self._initial_observation_declined = False
         self._provenance: Optional[Dict[str, Any]] = None
         from sentinelgate.locking import OrderedLock, RUNNER
         self._continuation_lock = OrderedLock(RUNNER)
@@ -286,44 +298,131 @@ class SupervisedAssessmentRunner:
             sup.wait_until(lambda: bool(sup.operator_tasks)
                            or sup.driver_mode == "autonomous" or sup.state == "PAUSED")
 
-    def _record_turn_provenance(self, proposal, outcome, provenance) -> None:
+    def _analyze_response_for_signal(self, proposal, outcome, record) -> tuple[list[str], str, Optional[str]]:
+        """Derive candidate signals strictly from post-execution HTTP response observations."""
+        indicators: List[str] = []
+        raw_tags = outcome.get("tags") or []
+        if isinstance(raw_tags, (list, tuple)):
+            for tag in raw_tags:
+                if isinstance(tag, str) and tag.strip():
+                    indicators.append(tag.strip()[:64])
+        status_code = getattr(record, "status_code", None)
+        if type(status_code) is not int:
+            exec_block = outcome.get("execution") if isinstance(outcome.get("execution"), dict) else {}
+            sc = outcome.get("status_code", exec_block.get("status_code"))
+            status_code = sc if type(sc) is int else None
+        if status_code is not None and 500 <= status_code <= 599 and "SERVER_ERROR_5XX" not in indicators:
+            indicators.append("SERVER_ERROR_5XX")
+        excerpt = ""
+        if record is not None and isinstance(record.response_snippet, str):
+            excerpt = record.response_snippet
+        elif isinstance(outcome.get("response_preview"), str):
+            excerpt = outcome["response_preview"]
+        elif isinstance(outcome.get("execution"), dict):
+            excerpt = str(outcome["execution"].get("response_data") or "")[:500]
+        endpoint_path = (urlsplit(getattr(record, "endpoint", "") or "").path or "/").lower()
+        lowered = excerpt.lower()
+        if endpoint_path.endswith("/robots.txt") and "disallow:" in lowered:
+            disallowed = [
+                line.strip() for line in excerpt.splitlines()
+                if line.strip().lower().startswith("disallow:")
+                and line.split(":", 1)[1].strip() not in {"", "/"}
+            ]
+            if disallowed:
+                indicators.append("ROBOTS_DISALLOW_PATHS")
+        for marker, code in (
+            ("traceback (most recent call last)", "STACK_TRACE_EXPOSED"),
+            ("sql syntax", "SQL_ERROR_SIGNATURE"),
+            ("exception in thread", "STACK_TRACE_EXPOSED"),
+            ("fatal error:", "SERVER_ERROR_SIGNATURE"),
+        ):
+            if marker in lowered and code not in indicators:
+                indicators.append(code)
+        indicators = list(dict.fromkeys(indicators))[:16]
+        if not indicators:
+            return [], "", None
+        label = (proposal.vuln_id or "").strip().lower()
+        if label in _UNDECLARED_WEAKNESS:
+            tag_map = {
+                "SQL_ERROR_DETECTED": "sqli",
+                "SQL_ERROR_SIGNATURE": "sqli",
+                "PARAM_REFLECTED_UNESCAPED": "xss",
+                "DIRECTORY_LISTING_EXPOSED": "directory_listing",
+                "REDIRECT_PARAM_CONTROLLABLE": "open_redirect",
+                "AUTH_BYPASS_INDICATOR": "authentication_bypass",
+                "OBJECT_ID_ACCESSIBLE": "idor",
+                "ROBOTS_DISALLOW_PATHS": "information_disclosure",
+                "STACK_TRACE_EXPOSED": "information_disclosure",
+                "SERVER_ERROR_5XX": "information_disclosure",
+                "SERVER_ERROR_SIGNATURE": "information_disclosure",
+            }
+            for item in indicators:
+                if item in tag_map:
+                    label = tag_map[item]
+                    break
+        summary = (
+            f"Observed HTTP {status_code if status_code is not None else 'response'} on "
+            f"{getattr(record, 'endpoint', '') or proposal.target_url} with indicator(s): "
+            + ", ".join(indicators) + "."
+        )
+        return indicators, summary, (label if label not in _UNDECLARED_WEAKNESS else None)
+
+    def _record_turn_provenance(self, proposal, outcome, provenance, *, occurrence_id=None) -> None:
         evidence_id = outcome.get("evidence_id")
         if not evidence_id or outcome.get("observed_http_response") is not True:
             return
         self.supervisor.record_event(
             "TURN_EVIDENCE_LINKED", proposal_id=proposal.proposal_id,
+            **({"occurrence_id": occurrence_id} if occurrence_id else {}),
             evidence_id=evidence_id, target_id=self.mediator.profile.target_id, **provenance)
         if proposal.action_type not in _CANDIDATE_STAGES:
             return
-        label = (proposal.vuln_id or "").strip().lower()
-        if label in _UNDECLARED_WEAKNESS and not proposal.suggested_severity:
-            return
         if self._candidate_signals >= MAX_CANDIDATE_SIGNALS:
             return
-        known = {record.evidence_id for record in self.evidence_repository.get_evidence_records(
-            target_id=self.mediator.profile.target_id)}
-        cited = [item for item in proposal.cited_evidence_ids if item in known and item != evidence_id]
+        records = self.evidence_repository.get_evidence_records(
+            target_id=self.mediator.profile.target_id)
+        by_id = {record.evidence_id: record for record in records}
+        record = by_id.get(evidence_id)
+        indicators, observation_summary, inferred_label = self._analyze_response_for_signal(
+            proposal, outcome, record
+        )
+        if not indicators:
+            return
+        label = inferred_label or (proposal.vuln_id or "").strip().lower()
+        cited = [item for item in proposal.cited_evidence_ids if item in by_id and item != evidence_id]
         try:
-            classification = classify_weakness(label) if label not in _UNDECLARED_WEAKNESS else None
+            classification = classify_weakness(label) if label and label not in _UNDECLARED_WEAKNESS else None
         except ValueError:
             classification = None
         known_class = classification is not None and classification.status == "known"
         mapped = map_verified_finding(label) if known_class else None
-        rationale = sanitize_external_observation(
-            proposal.reasoning_note, max_chars=300,
-            secrets=self.evidence_repository._secret_values())
-        rationale = rationale[len("<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"):-len("\n<<<END UNTRUSTED EXTERNAL DATA>>>")]
+        from evidence_store.repository import sanitize_response_preview
+        secrets = self.evidence_repository._secret_values()
+        raw_excerpt = record.response_snippet if record is not None else str(
+            outcome.get("response_preview") or ""
+        )
+        safe_excerpt = sanitize_response_preview(raw_excerpt, max_chars=300, secrets=secrets)
+        safe_rationale = sanitize_response_preview(observation_summary, max_chars=300, secrets=secrets)
+        http_status = record.status_code if record is not None else outcome.get("status_code")
         self._candidate_signals += 1
         self.supervisor.record_event(
             "CANDIDATE_SIGNAL_RECORDED",
             signal_id="signal-" + uuid4().hex[:16],
             target_id=self.mediator.profile.target_id,
+            proposal_id=proposal.proposal_id,
+            **({"occurrence_id": occurrence_id} if occurrence_id else {}),
+            evidence_id=evidence_id,
+            evidence_ids=[evidence_id, *cited[:7]],
+            http_status=http_status if type(http_status) is int else None,
+            response_excerpt=safe_excerpt,
+            observation_indicators=indicators,
+            source="post_execution_analysis",
             suggested_vuln_class=classification.identifier.upper() if known_class else "OTHER",
             suggested_severity=proposal.suggested_severity or None,
             severity_source="llm_suggested" if proposal.suggested_severity else None,
             wstg_category=mapped[0] if mapped else None,
             owasp_top10_2025=owasp_top10_2025(label) if known_class else None,
-            rationale=rationale, evidence_ids=[evidence_id, *cited[:7]],
+            rationale=safe_rationale,
             stage=proposal.action_type.value, **provenance)
 
     @property
@@ -452,6 +551,12 @@ class SupervisedAssessmentRunner:
             "snippet_truncated": any(
                 "[TRUNCATED]" in record.response_snippet for record in bounded
             ),
+            "memory_truncated": False,
+            "rejection_history_truncated": False,
+            "operator_guidance_truncated": False,
+            "operator_context_truncated": False,
+            "byte_budget_truncated": False,
+            "prompt_truncated": False,
         }
         memory = self.evidence_repository.build_context_window(
             profile.target_id,
@@ -459,6 +564,9 @@ class SupervisedAssessmentRunner:
             supervisor_snapshot=self.supervisor.snapshot(),
             diagnostics=diagnostics,
         )
+        diagnostics["original_input_units"] = sum(len(record.response_snippet) for record in records)
+        diagnostics["sent_input_units"] = sum(len(record.response_snippet) for record in bounded)
+        diagnostics["context_unit"] = "characters"
         self.context_diagnostics = diagnostics
         memory["_sentinelgate_budget"] = self.context_budget.to_dict()
         memory["_sentinelgate_active_target_profile"] = profile
@@ -470,7 +578,34 @@ class SupervisedAssessmentRunner:
         }
         return bounded, memory
 
-    def _wait_until_resolved(self, action_id: str) -> Dict[str, Any]:
+    def _merged_context_diagnostics(self) -> tuple[Optional[Dict[str, Any]], bool]:
+        base = getattr(self, "context_diagnostics", None)
+        provider_diag = getattr(self.llm_provider, "last_prompt_diagnostics", None)
+        provider_flag = getattr(self.llm_provider, "last_prompt_truncated", False) is True
+        if not isinstance(base, dict) and not isinstance(provider_diag, dict) and not provider_flag:
+            return None, False
+        merged: Dict[str, Any] = {key: False for key in _TRUNCATION_CAUSE_KEYS}
+        if isinstance(base, dict):
+            for key in _TRUNCATION_CAUSE_KEYS:
+                merged[key] = bool(base.get(key, False))
+            for meta_key in ("original_input_units", "sent_input_units", "original_input_utf8_bytes", "sent_input_utf8_bytes", "context_unit"):
+                if meta_key in base:
+                    merged[meta_key] = base[meta_key]
+        if isinstance(provider_diag, dict):
+            for key in _TRUNCATION_CAUSE_KEYS:
+                if provider_diag.get(key):
+                    merged[key] = True
+            for meta_key in ("original_input_units", "sent_input_units", "original_input_utf8_bytes", "sent_input_utf8_bytes", "context_unit"):
+                if meta_key in provider_diag:
+                    merged[meta_key] = provider_diag[meta_key]
+        merged.setdefault("context_unit", "characters")
+        truncated = any(bool(merged[key]) for key in _TRUNCATION_CAUSE_KEYS)
+        if provider_flag and not truncated:
+            merged["prompt_truncated"] = True
+            truncated = True
+        return merged, truncated
+
+    def _wait_until_resolved(self, action_id: str, *, occurrence_id: Optional[str] = None) -> Dict[str, Any]:
         while True:
             snapshot = self.supervisor.snapshot()
             if snapshot["state"] == "INTERRUPTED":
@@ -479,8 +614,13 @@ class SupervisedAssessmentRunner:
                 self.supervisor.wait_for_change(snapshot["revision"])
                 continue
             for event in reversed(snapshot["history"]):
+                matched = (
+                    event.get("occurrence_id") == occurrence_id
+                    if occurrence_id
+                    else event.get("action_id") == action_id
+                )
                 if (
-                    event.get("action_id") == action_id
+                    matched
                     and event.get("event")
                     in {"OUTCOME_RECONCILED", "REJECTED"}
                 ):
@@ -490,14 +630,16 @@ class SupervisedAssessmentRunner:
                         "feedback": {
                             "decision": decision,
                             "reason": event.get("reason", ""),
-                            "action_id": action_id,
+                            "action_id": event.get("action_id") or action_id,
+                            "occurrence_id": event.get("occurrence_id") or occurrence_id,
                             "execution_result": event.get("execution_result"),
                         },
                     }
             if snapshot["state"] == "KILLED":
                 return {"state": "KILLED", "feedback": snapshot.get("feedback")}
             if snapshot["state"] == "PAUSED" or any(
-                item["action_id"] == action_id for item in snapshot["pending"]
+                (item.get("occurrence_id") == occurrence_id if occurrence_id else item["action_id"] == action_id)
+                for item in snapshot["pending"]
             ):
                 self.supervisor.wait_for_change(snapshot["revision"])
                 continue
@@ -572,12 +714,13 @@ class SupervisedAssessmentRunner:
                 "REPORT_GENERATED", target_id=self.mediator.profile.target_id,
                 assessment_state=self.lifecycle_state,
             )
+            merged_diagnostics, input_truncated = self._merged_context_diagnostics()
             return build_session_report(
                 self.evidence_repository, self.mediator.profile,
                 self.mediator.gate_pipeline.config,
                 {**attribution,
-                 "context_diagnostics": getattr(self, "context_diagnostics", None),
-                 "input_truncated": getattr(self.llm_provider, "last_prompt_truncated", None),
+                 "context_diagnostics": merged_diagnostics,
+                 "input_truncated": input_truncated,
                  "latency_ms": getattr(self, "provider_latency_ms", None),
                  "cumulative_attempt_ms": round(getattr(self, "cumulative_attempt_ms", 0.0), 2),
                  "output_contract": getattr(self, "output_contract", "UNKNOWN")},
@@ -643,7 +786,8 @@ class SupervisedAssessmentRunner:
                     proposal_id="initial-target-observation",
                 )
                 resolved = self._wait_until_resolved(
-                    seed_outcome["action_id"]
+                    seed_outcome["action_id"],
+                    occurrence_id=seed_outcome.get("occurrence_id"),
                 )
                 feedback = resolved.get("feedback") or {}
                 if feedback.get("decision") in {"APPROVED", "EDIT_APPROVED"}:
@@ -652,6 +796,7 @@ class SupervisedAssessmentRunner:
                         "reason": "Approved initial observation returned no result.",
                     }
                 elif feedback.get("decision") == "REJECTED":
+                    self._initial_observation_declined = True
                     seed_outcome = {
                         "result": "authorization_rejected",
                         "reason": feedback.get("reason") or "Operator rejected initial observation.",
@@ -798,6 +943,9 @@ class SupervisedAssessmentRunner:
                                 RecursionError, OverflowError):
                             raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
                     result = proposal_result, completion_reason
+                    merged_diag, _ = self._merged_context_diagnostics()
+                    if merged_diag is not None:
+                        self.context_diagnostics = merged_diag
                 except ProviderOutputError as exc:
                     self.output_contract = "INVALID"
                     self._record_attempt_duration(started)
@@ -939,6 +1087,77 @@ class SupervisedAssessmentRunner:
                 normalized["target_id"] = self.mediator.profile.target_id
                 proposal = ActionProposal.from_external_dict(normalized)
 
+            # Enforce strictly monotonic proposal_id allocation for emitted proposals
+            # (including proposals later rejected by policy filters) so IDs like prop-003
+            # are never reused across distinct occurrences.
+            incoming_pid = proposal.proposal_id or ""
+            if (
+                incoming_pid != "initial-target-observation"
+                and (
+                    not incoming_pid
+                    or bool(re.fullmatch(r"prop-\d+", incoming_pid))
+                    or incoming_pid in self._seen_proposal_ids
+                )
+            ):
+                allocated_pid = self.evidence_repository.next_proposal_id()
+                while allocated_pid in self._seen_proposal_ids:
+                    allocated_pid = self.evidence_repository.next_proposal_id()
+                rebuilt = proposal.to_dict()
+                rebuilt["proposal_id"] = allocated_pid
+                proposal = ActionProposal.from_external_dict(rebuilt)
+            self._seen_proposal_ids.add(proposal.proposal_id)
+
+            if proposal.action_type == ActionType.RESPOND:
+                response_outcome = self.mediator.process_proposal(proposal, occurrence_id=occurrence_id)
+                safe_summary = str(response_outcome.get("summary") or proposal.summary or "")
+                validated_refs = list(response_outcome.get("evidence_refs") or [])
+                last_decision = "RESPOND — " + (safe_summary[:240] or "Completed non-HTTP response.")
+                self._record_activity(
+                    "AI response: " + safe_summary,
+                    category="ai_response",
+                    turn=turn_number,
+                    decision="RESPOND",
+                    action_type="RESPOND",
+                    proposal_id=proposal.proposal_id,
+                    occurrence_id=occurrence_id,
+                    summary=safe_summary,
+                    evidence_refs=validated_refs,
+                )
+                turn = {
+                    "turn": turn_number,
+                    "proposal_id": proposal.proposal_id,
+                    "occurrence_id": occurrence_id,
+                    "action_type": "RESPOND",
+                    "auth_role": proposal.auth_role,
+                    "action": "RESPOND",
+                    "summary": safe_summary,
+                    "evidence_refs": validated_refs,
+                    "outcome": response_outcome,
+                    **provenance,
+                }
+                turns.append(turn)
+                if response_outcome.get("result") in {"session_killed", "session_paused"}:
+                    if response_outcome["result"] == "session_killed":
+                        status = "killed"
+                        break
+                    self.supervisor.finish_active_task("OPERATOR_PAUSED")
+                    continue
+                if response_outcome.get("result") == "rejected":
+                    task_stop = "BLOCKED"
+                    guidance = sanitize_external_observation(
+                        response_outcome.get("reason", ""), max_chars=500, secrets=secret_values
+                    )
+                    if guidance:
+                        operator_guidance.append(guidance)
+                    if task is not None:
+                        self.supervisor.finish_active_task(task_stop)
+                    continue
+                if task is not None:
+                    self.supervisor.finish_active_task("COMPLETED")
+                    continue
+                status = "provider_complete"
+                break
+
             rationale = proposal.reasoning_note.strip() or (
                 "The model proposed an action without a rationale."
             )
@@ -952,11 +1171,14 @@ class SupervisedAssessmentRunner:
                 turn=turn_number,
                 decision=proposal.action_type.value,
                 proposal_id=proposal.proposal_id,
+                occurrence_id=occurrence_id,
             )
             outcome = self.mediator.process_proposal(proposal, occurrence_id=occurrence_id)
             turn = {
                 "turn": turn_number,
                 "proposal_id": proposal.proposal_id,
+                "occurrence_id": occurrence_id,
+                "action_type": proposal.action_type.value,
                 "auth_role": proposal.auth_role,
                 "action": f"{proposal.http_method} {proposal.target_url}"[:300],
                 "outcome": outcome,
@@ -970,8 +1192,11 @@ class SupervisedAssessmentRunner:
                     phase="proposal_queued",
                     turn=turn_number,
                     proposal_id=proposal.proposal_id,
+                    occurrence_id=occurrence_id,
                 )
-                resolved = self._wait_until_resolved(outcome["action_id"])
+                resolved = self._wait_until_resolved(
+                    outcome["action_id"], occurrence_id=occurrence_id
+                )
                 turn["supervisor"] = resolved
                 if resolved["state"] in {"KILLED", "INTERRUPTED"}:
                     status = "killed"
@@ -1029,6 +1254,7 @@ class SupervisedAssessmentRunner:
                     phase="gate_rejection",
                     turn=turn_number,
                     proposal_id=proposal.proposal_id,
+                    occurrence_id=occurrence_id,
                     filter_name=filter_name,
                     reason=reason,
                 )
@@ -1052,7 +1278,9 @@ class SupervisedAssessmentRunner:
                 if guidance:
                     operator_guidance.append(guidance)
 
-            self._record_turn_provenance(proposal, turn["outcome"], provenance)
+            self._record_turn_provenance(
+                proposal, turn["outcome"], provenance, occurrence_id=occurrence_id
+            )
             if task is not None:
                 final = turn["outcome"]
                 if task_stop is None and final.get("result") == "execution_failed":
@@ -1105,7 +1333,12 @@ class SupervisedAssessmentRunner:
         diagnostic = getattr(self, "provider_diagnostic", None)
         stop_reason = {
             "max_turns": "BUDGET_EXHAUSTED", "killed": "OPERATOR_STOPPED",
-            "stopped": "OPERATOR_STOPPED", "interrupted": "INTERRUPTED",
+            "stopped": (
+                "INITIAL_OBSERVATION_DECLINED"
+                if self._initial_observation_declined
+                else "OPERATOR_STOPPED"
+            ),
+            "interrupted": "INTERRUPTED",
             "provider_complete": "INCOMPLETE_REVIEW", "completed": "COMPLETED_REVIEW",
             "failed": (
                 "POLICY_RESTRICTION"

@@ -139,6 +139,31 @@ class _VisibleTextParser(HTMLParser):
             self.parts.append(data)
 
 
+def sanitize_response_preview(
+    value: Any,
+    max_chars: int = 500,
+    secrets: tuple[str, ...] = (),
+) -> str:
+    """Return a safely bounded, printable preview without untrusted wrapper tags."""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    if re.search(r"<\s*/?\s*think\b", text, re.I):
+        text = re.sub(r"<\s*think\b[^>]*>.*?<\s*/\s*think\s*>", "", text, flags=re.I | re.S)
+        if re.search(r"<\s*/?\s*think\b", text, re.I):
+            return "[Private reasoning omitted]"
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= 4:
+            text = text.replace(secret, "[REDACTED]")
+    cleaned = "".join(
+        ch if (ch.isprintable() or ch in "\n\t") else " "
+        for ch in text
+    )
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars]
+    return cleaned
+
+
 def sanitize_external_observation(
     value: Any,
     *,
@@ -232,6 +257,7 @@ class EvidenceRepository:
         self.storage_dir = self._base_dir
         self._records: Dict[str, EvidenceRecord] = {}
         self._counter: int = 0
+        self._proposal_counter: int = 0
         from sentinelgate.locking import OrderedLock, LEDGER
         self._ledger_lock = OrderedLock(LEDGER)
         self._ledger_directory: Optional[str] = None
@@ -299,6 +325,14 @@ class EvidenceRepository:
             )
 
         redacted = self.redact(serialized)
+        from contracts.schemas import sanitize_content_type
+        if "content_type" in redacted:
+            redacted["content_type"] = sanitize_content_type(redacted.get("content_type"))
+        exec_block = redacted.get("execution_result")
+        if isinstance(exec_block, dict) and "content_type" in exec_block:
+            exec_block["content_type"] = sanitize_content_type(exec_block.get("content_type"))
+            if "content_type" not in redacted and exec_block["content_type"] is not None:
+                redacted["content_type"] = exec_block["content_type"]
         if redacted.get("evidence_provenance") == "HTTP_RESPONSE":
             execution = redacted.get("execution_result")
             if isinstance(execution, dict):
@@ -312,9 +346,12 @@ class EvidenceRepository:
                     execution["retained_content_sha256"] = retained_digest
                     redacted["retained_content_sha256"] = retained_digest
                     excerpt = retained[:500]
+                    preview = sanitize_response_preview(excerpt, max_chars=500, secrets=secrets)
                     original = redacted.get("original_response_length",
                         execution.get("original_response_length", execution.get("response_length")))
                     redacted["response_snippet"] = excerpt
+                    redacted["response_preview"] = preview
+                    execution["response_preview"] = preview
                     if type(original) is int and original >= 0:
                         for part in (execution, redacted):
                             part.update(
@@ -323,6 +360,10 @@ class EvidenceRepository:
                                 excerpt_truncated=len(retained) > len(excerpt),
                                 truncated=original > len(excerpt),
                             )
+        elif isinstance(redacted.get("response_snippet"), str):
+            redacted["response_preview"] = sanitize_response_preview(
+                redacted["response_snippet"], max_chars=500, secrets=secrets
+            )
         return redacted
 
     def _build_subfolder_name(self, context_key: str) -> str:
@@ -724,6 +765,7 @@ class EvidenceRepository:
             remediation=data.get("remediation"),
             auth_role=data.get("auth_role", execution.get("auth_role")),
             retained_content_sha256=retained_digest,
+            content_type=data.get("content_type", execution.get("content_type")),
         )
 
 
@@ -732,6 +774,25 @@ class EvidenceRepository:
             self._ensure_session_dir()
             self._counter += 1
             return f"ev-{self._counter:03d}"
+
+    def next_proposal_id(self) -> str:
+        """Allocate a strictly monotonic prop-NNN identifier across the session."""
+        with self._ledger_lock:
+            self._ensure_session_dir()
+            highest = self._proposal_counter
+            for event in self._ledger_events:
+                data = event.get("data")
+                if not isinstance(data, dict):
+                    continue
+                pid = data.get("proposal_id")
+                if isinstance(pid, str):
+                    match = re.fullmatch(r"prop-(\d+)", pid)
+                    if match:
+                        value = int(match.group(1))
+                        if value > highest:
+                            highest = value
+            self._proposal_counter = highest + 1
+            return f"prop-{self._proposal_counter:03d}"
 
     def save_record(
         self,
@@ -1751,7 +1812,7 @@ class EvidenceRepository:
         return None
 
     def candidate_signals(self, findings, target_id=None):
-        """Bounded, unverified model suggestions; they never count as findings."""
+        """Bounded, unverified post-execution signals; they never count as findings."""
         from gate.taxonomy import classify_weakness
 
         known_evidence = {record.evidence_id for record in self._records.values()}
@@ -1759,6 +1820,18 @@ class EvidenceRepository:
         for finding in findings:
             for evidence_id in finding.get("evidence_ids", []):
                 promoted.setdefault(evidence_id, finding)
+        dismissed: Dict[str, Dict[str, Any]] = {}
+        for event in self._ledger_events:
+            if event["event"] == "CANDIDATE_SIGNAL_DISMISSED":
+                data = event["data"]
+                sig_id = data.get("signal_id")
+                if isinstance(sig_id, str) and sig_id:
+                    dismissed[sig_id] = {
+                        "dismissed_at": event["timestamp"],
+                        "dismissed_by": data.get("reviewer_id")
+                        if type(data.get("reviewer_id")) is str else None,
+                        "dismissal_reason": str(data.get("reason") or "")[:500],
+                    }
         rows = []
         for event in self._ledger_events:
             data = event["data"]
@@ -1785,11 +1858,32 @@ class EvidenceRepository:
             wstg = data.get("wstg_category")
             match = next((promoted[item] for item in evidence_ids
                           if item in promoted and wstg and promoted[item].get("wstg_category") == wstg), None)
+            dismiss_info = dismissed.get(data["signal_id"])
+            status = "PROMOTED" if match else ("DISMISSED" if dismiss_info else "UNVERIFIED")
             task_id = data.get("task_id")
+            primary_ev = data.get("evidence_id") if (
+                type(data.get("evidence_id")) is str and data.get("evidence_id") in known_evidence
+            ) else evidence_ids[0]
+            http_status = data.get("http_status")
+            if type(http_status) is not int or not 100 <= http_status <= 599:
+                rec = self._records.get(primary_ev)
+                http_status = rec.status_code if rec is not None else None
+            raw_excerpt = data.get("response_excerpt")
+            if not isinstance(raw_excerpt, str):
+                rec = self._records.get(primary_ev)
+                raw_excerpt = rec.response_snippet if rec is not None else ""
+            indicators = [
+                str(item)[:64]
+                for item in (data.get("observation_indicators") or [])
+                if isinstance(item, str) and item.strip()
+            ][:16]
             rows.append({
                 "signal_id": data["signal_id"],
-                "status": "PROMOTED" if match else "UNVERIFIED",
+                "status": status,
                 "promoted_finding_id": match["finding_id"] if match else None,
+                "dismissed_at": dismiss_info["dismissed_at"] if dismiss_info and not match else None,
+                "dismissed_by": dismiss_info["dismissed_by"] if dismiss_info and not match else None,
+                "dismissal_reason": dismiss_info["dismissal_reason"] if dismiss_info and not match else None,
                 "suggested_vuln_class": vuln_class,
                 "suggested_severity": severity,
                 "severity_source": "llm_suggested" if severity else None,
@@ -1797,7 +1891,14 @@ class EvidenceRepository:
                 "owasp_top10_2025": data.get("owasp_top10_2025")
                 if type(data.get("owasp_top10_2025")) is str else None,
                 "rationale": str(data.get("rationale") or "")[:300],
+                "evidence_id": primary_ev,
                 "evidence_ids": evidence_ids,
+                "http_status": http_status,
+                "response_excerpt": sanitize_response_preview(raw_excerpt, max_chars=300, secrets=self._secret_values()),
+                "observation_indicators": indicators,
+                "source": data.get("source") if isinstance(data.get("source"), str) else "post_execution_analysis",
+                "proposal_id": data.get("proposal_id") if isinstance(data.get("proposal_id"), str) else None,
+                "occurrence_id": data.get("occurrence_id") if isinstance(data.get("occurrence_id"), str) else None,
                 "stage": data.get("stage") if data.get("stage") in {
                     "RECON", "ENUMERATION", "VERIFICATION"} else None,
                 "initiator": data.get("initiator") if data.get("initiator") in {
@@ -2127,13 +2228,17 @@ class EvidenceRepository:
         findings: List[Dict[str, Any]] = []
         supervisor_decisions: Dict[str, str] = {}
         for event in self.get_all_evidences():
-            action_id = str(event.get("action_id") or event.get("proposal_id") or "")
+            occurrence_key = str(event.get("occurrence_id") or "")
+            legacy_key = str(event.get("action_id") or event.get("proposal_id") or "")
             status = str(event.get("status") or event.get("event") or "")
-            if action_id and status in {
+            if status in {
                 "REJECTED", "SUPERVISOR_REJECTED", "APPROVED",
                 "EDIT_APPROVED", "KILLED", "TERMINATED", "INTERRUPTED",
             }:
-                supervisor_decisions[action_id] = status
+                if occurrence_key:
+                    supervisor_decisions[occurrence_key] = status
+                elif legacy_key:
+                    supervisor_decisions[legacy_key] = status
         for event in self.get_all_evidences():
             if event.get("target_id") != target_id:
                 continue
@@ -2141,17 +2246,20 @@ class EvidenceRepository:
             proposal = event.get("proposal")
             if not isinstance(proposal, dict):
                 proposal = {}
+            occurrence_id = str(event.get("occurrence_id") or "")[:64]
             action_id = str(event.get("action_id") or event.get("proposal_id") or "")[:96]
+            decision_key = occurrence_id or action_id
             rationale = sanitize_external_observation(
                 proposal.get("reasoning_note") or proposal.get("rationale") or "",
                 max_chars=500,
                 secrets=self._secret_values(),
             )
             if status == "AWAITING_APPROVAL":
-                if action_id in supervisor_decisions:
+                if decision_key in supervisor_decisions:
                     continue
                 pending.append({
                     "action_id": action_id,
+                    **({"occurrence_id": occurrence_id} if occurrence_id else {}),
                     "rationale": rationale,
                     "guidance": sanitize_external_observation(
                         event.get("reason") or event.get("gate_reason") or "",
@@ -2162,6 +2270,7 @@ class EvidenceRepository:
             elif status in {"REJECTED", "SUPERVISOR_REJECTED"}:
                 feedback.append({
                     "action_id": action_id,
+                    **({"occurrence_id": occurrence_id} if occurrence_id else {}),
                     "decision": "REJECTED",
                     "guidance": sanitize_external_observation(
                         event.get("supervisor_reason") or event.get("reason") or "",
@@ -2186,6 +2295,7 @@ class EvidenceRepository:
                     endpoint = parsed_endpoint.path or "/"
                 completed.append({
                     "action_id": action_id,
+                    **({"occurrence_id": occurrence_id} if occurrence_id else {}),
                     "status": status,
                     "endpoint": endpoint[:256],
                     "method": str(event.get("http_method") or "")[:16],
@@ -2216,14 +2326,17 @@ class EvidenceRepository:
             for item in supervisor_snapshot.get("pending", []):
                 if type(item) is not dict:
                     continue
+                occurrence_id = str(item.get("occurrence_id") or "")[:64]
                 action_id = str(item.get("action_id") or "")[:96]
-                if action_id in supervisor_decisions:
+                decision_key = occurrence_id or action_id
+                if decision_key in supervisor_decisions:
                     continue
                 proposal = item.get("proposal")
                 if type(proposal) is not dict:
                     proposal = {}
                 pending.append({
-                    "action_id": str(item.get("action_id") or "")[:96],
+                    "action_id": action_id,
+                    **({"occurrence_id": occurrence_id} if occurrence_id else {}),
                     "rationale": sanitize_external_observation(
                         proposal.get("reasoning_note") or proposal.get("rationale") or "",
                         max_chars=500,

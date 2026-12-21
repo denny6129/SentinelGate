@@ -12,7 +12,9 @@ import requests
 
 from contracts.schemas import (
     normalize_response_header_metadata,
+    sanitize_content_type,
     ActionProposal,
+    ActionType,
     AssessmentStage,
     EvidenceRecord,
     FindingTag,
@@ -27,6 +29,7 @@ from evidence_store.repository import (
     EvidenceRepository,
     _to_serializable,
     sanitize_external_observation,
+    sanitize_response_preview,
 )
 from execution.http_client import HTTPClient
 from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
@@ -274,6 +277,115 @@ class PipelineMediator:
         normalized["target_id"] = self.profile.target_id
         return ActionProposal.from_external_dict(normalized)
 
+    def _handle_response_proposal(
+        self,
+        proposal: ActionProposal,
+        *,
+        occurrence_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Handle a first-class non-HTTP RESPOND/SUMMARIZE/FINISH_TASK action."""
+        control_result = self._supervisor_control_result(proposal.action_id)
+        if control_result is not None:
+            return control_result
+        occurrence_id = occurrence_id or uuid4().hex
+        if proposal.execution_kind != "response":
+            reason = "RESPOND action must not request HTTP, tool, proxy, or script execution."
+            rejection_entry = {
+                "proposal_id": proposal.proposal_id,
+                "action_id": proposal.action_id,
+                "occurrence_id": occurrence_id,
+                "status": "REJECTED",
+                "target_id": self.profile.target_id,
+                "failed_stage": "SyntacticSanityFilter",
+                "reason": reason,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.evidence_repo.save_evidence(rejection_entry)
+            self.audit_observer.notify("ACTION_REJECTED", rejection_entry)
+            return {
+                "result": "rejected",
+                "action_type": ActionType.RESPOND.value,
+                "proposal_id": proposal.proposal_id,
+                "occurrence_id": occurrence_id,
+                "failed_stage": "SyntacticSanityFilter",
+                "reason": reason,
+                "observed_http_response": False,
+                "evidence_provenance": "NONE",
+            }
+        same_target_records = self.evidence_repo.get_evidence_records(
+            target_id=self.profile.target_id
+        )
+        known_ids = {rec.evidence_id for rec in same_target_records}
+        requested_refs = [
+            ref.strip() for ref in (proposal.cited_evidence_ids or [])
+            if isinstance(ref, str) and ref.strip()
+        ]
+        unknown_refs = [ref for ref in requested_refs if ref not in known_ids]
+        if unknown_refs:
+            reason = (
+                "Unknown or out-of-scope evidence reference(s): "
+                + ", ".join(unknown_refs[:8])
+            )
+            rejection_entry = {
+                "proposal_id": proposal.proposal_id,
+                "action_id": proposal.action_id,
+                "occurrence_id": occurrence_id,
+                "status": "REJECTED",
+                "target_id": self.profile.target_id,
+                "failed_stage": "EvidenceCitationIntegrityFilter",
+                "reason": reason,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.evidence_repo.save_evidence(rejection_entry)
+            self.audit_observer.notify("ACTION_REJECTED", rejection_entry)
+            return {
+                "result": "rejected",
+                "action_type": ActionType.RESPOND.value,
+                "proposal_id": proposal.proposal_id,
+                "occurrence_id": occurrence_id,
+                "failed_stage": "EvidenceCitationIntegrityFilter",
+                "reason": reason,
+                "observed_http_response": False,
+                "evidence_provenance": "NONE",
+            }
+        validated_refs = list(dict.fromkeys(requested_refs))[:16]
+        safe_summary = sanitize_response_preview(
+            proposal.summary or proposal.reasoning_note or "",
+            max_chars=2000,
+            secrets=self._auth_secret_values(),
+        )
+        response_event = {
+            "proposal_id": proposal.proposal_id,
+            "action_id": proposal.action_id,
+            "occurrence_id": occurrence_id,
+            "action_type": ActionType.RESPOND.value,
+            "target_id": self.profile.target_id,
+            "summary": safe_summary,
+            "evidence_refs": validated_refs,
+            "observed_http_response": False,
+            "evidence_provenance": "NONE",
+        }
+        if self.supervisor is not None:
+            self.supervisor.record_event("MODEL_RESPONDED", **response_event)
+        else:
+            self.evidence_repo.save_evidence({
+                "event": "MODEL_RESPONDED",
+                "status": "MODEL_RESPONDED",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **response_event,
+            })
+        self.audit_observer.notify("MODEL_RESPONDED", response_event)
+        return {
+            "result": "responded",
+            "action_type": ActionType.RESPOND.value,
+            "proposal_id": proposal.proposal_id,
+            "occurrence_id": occurrence_id,
+            "summary": safe_summary,
+            "evidence_refs": validated_refs,
+            "observed_http_response": False,
+            "evidence_provenance": "NONE",
+        }
+
     def _process_proposal(
         self,
         proposal: ActionProposal,
@@ -283,6 +395,12 @@ class PipelineMediator:
         occurrence_id=None,
         active_stage: Optional[AssessmentStage] = None,
     ) -> Dict[str, Any]:
+        if isinstance(proposal, ActionProposal) and proposal.action_type == ActionType.RESPOND:
+            if verdict is not None:
+                raise ValueError("Pre-approved gate verdicts are not accepted.")
+            if passive_seed:
+                raise ValueError("Invalid passive seed proposal")
+            return self._handle_response_proposal(proposal, occurrence_id=occurrence_id)
         active_stage = (
             self._current_active_stage()
             if active_stage is None
@@ -386,8 +504,10 @@ class PipelineMediator:
             },
         )
         action_id = proposal.action_id
+        occurrence_id = occurrence_id or uuid4().hex
+        decision_id = None
+        audit_binding["occurrence_id"] = occurrence_id
         if self.supervisor is not None:
-            occurrence_id = occurrence_id or uuid4().hex
             decision_id = uuid4().hex
             audit_binding.update(occurrence_id=occurrence_id, policy_decision_id=decision_id)
             if action_id in self._supervisor_pending_proposals or action_id in self._consumed_supervisor_actions:
@@ -406,27 +526,38 @@ class PipelineMediator:
             not passive_seed
             or self.gate_pipeline.config.policy_mode == "double_check_all"
         ):
+            from sentinelgate.supervisor import _proposal_revision
+            proposal_dict = proposal.to_external_dict()
+            proposal_revision = _proposal_revision(proposal_dict)
             pending_entry = {
                 **audit_binding,
                 "action_id": action_id,
                 "proposal_id": proposal.proposal_id,
+                "occurrence_id": occurrence_id,
+                "proposal_revision": proposal_revision,
                 "status": "AWAITING_APPROVAL",
                 "target_id": self.profile.target_id,
                 "reason": verdict.reason,
                 "filter_traces": [_to_serializable(t) for t in verdict.filter_traces],
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
-            self.evidence_repo.save_evidence(pending_entry)
-            self.audit_observer.notify("AWAITING_APPROVAL", pending_entry)
             if self.supervisor is not None:
                 self._supervisor_pending_proposals[action_id] = proposal
-                self.supervisor.checkpoint(
-                    action_id, proposal.to_external_dict(), verdict.reason,
+                item = self.supervisor.checkpoint(
+                    action_id, proposal_dict, verdict.reason,
                     occurrence_id=occurrence_id, policy_decision_id=decision_id,
+                    proposal_id=proposal.proposal_id,
                 )
+                pending_entry["proposal_revision"] = item.proposal_revision
+            else:
+                self.evidence_repo.save_evidence(pending_entry)
+            self.audit_observer.notify("AWAITING_APPROVAL", pending_entry)
             return {
                 "result": "awaiting_approval",
                 "action_id": action_id,
+                "proposal_id": proposal.proposal_id,
+                "occurrence_id": occurrence_id,
+                "proposal_revision": pending_entry["proposal_revision"],
                 "gate_decision": GateDecision.REQUIRE_APPROVAL.value,
                 "reason": verdict.reason,
                 "verdict": _to_serializable(verdict),
@@ -652,6 +783,14 @@ class PipelineMediator:
         truncated = exec_result.get(
             "truncated", original_length > displayed_length
         )
+        status_code_val = int(exec_result.get("status_code", 200))
+        content_type_val = sanitize_content_type(exec_result.get("content_type"))
+        response_preview = sanitize_response_preview(
+            displayed_excerpt, max_chars=500, secrets=self._auth_secret_values()
+        )
+        if content_type_val is not None:
+            exec_result["content_type"] = content_type_val
+        exec_result["response_preview"] = response_preview
         finding_map = map_verified_finding(proposal.vuln_class)
         evidence_record = EvidenceRecord(
             evidence_id=evidence_id,
@@ -659,7 +798,7 @@ class PipelineMediator:
             http_method=proposal.http_method,
             parameter=proposal.parameter,
             payload_sent=proposal.payload,
-            status_code=int(exec_result.get("status_code", 200)),
+            status_code=status_code_val,
             response_snippet=displayed_excerpt,
             response_header_metadata=header_metadata,
             tags=detected_tags,
@@ -669,6 +808,7 @@ class PipelineMediator:
             displayed_excerpt_length=displayed_length,
             truncated=truncated,
             content_sha256=exec_result.get("content_sha256"),
+            content_type=content_type_val,
             evidence_provenance="HTTP_RESPONSE",
             target_id=self.profile.target_id,
             route_template=parsed_path,
@@ -689,7 +829,12 @@ class PipelineMediator:
             "evidence_id": evidence_id,
             "action_id": proposal.action_id,
             "proposal_id": proposal.proposal_id,
+            "occurrence_id": occurrence_id,
             "status": "EXECUTED",
+            "status_code": status_code_val,
+            "content_type": content_type_val,
+            "response_snippet": displayed_excerpt,
+            "response_preview": response_preview,
             "target_id": self.profile.target_id,
             "auth_role": proposal.auth_role,
             "observed_http_response": True,
@@ -705,7 +850,6 @@ class PipelineMediator:
             "displayed_excerpt_length": displayed_length,
             "truncated": truncated,
             "content_sha256": exec_result.get("content_sha256"),
-            "target_id": self.profile.target_id,
             "param_location": proposal.param_location.value,
             "vuln_id": proposal.vuln_id,
             "wstg_category": evidence_record.wstg_category,
@@ -722,9 +866,14 @@ class PipelineMediator:
 
         return {
             "result": "success",
+            "proposal_id": proposal.proposal_id,
+            "occurrence_id": occurrence_id,
             "observed_http_response": True,
             "evidence_provenance": "HTTP_RESPONSE",
             "evidence_id": evidence_id,
+            "status_code": status_code_val,
+            "content_type": content_type_val,
+            "response_preview": response_preview,
             "tags": [t.value for t in detected_tags],
             "execution": exec_result,
             "verdict": _to_serializable(verdict),
@@ -985,6 +1134,17 @@ class PipelineMediator:
                     response_tags.append(FindingTag(raw_tag).value)
                 except (TypeError, ValueError):
                     continue
+        content_type_val = (
+            sanitize_content_type(exec_result.get("content_type"))
+            if kind == "http" and isinstance(exec_result, dict) else None
+        )
+        response_preview = sanitize_response_preview(
+            response_text[:500], max_chars=500, secrets=self._auth_secret_values()
+        )
+        if kind == "http" and isinstance(exec_result, dict):
+            if content_type_val is not None:
+                exec_result["content_type"] = content_type_val
+            exec_result["response_preview"] = response_preview
         finding_map = map_verified_finding(proposal.vuln_class)
         supervisor.record_event(
             "OPERATION_OUTCOME", **binding_fields, operation_status=result_status,
@@ -993,7 +1153,6 @@ class PipelineMediator:
         event = {
             **binding_fields,
             "evidence_id": evidence_id,
-            "proposal_id": proposal.proposal_id,
             "status": "EXECUTED" if not error else "EXECUTION_FAILED",
             "target_id": self.profile.target_id,
             "auth_role": proposal.auth_role,
@@ -1005,7 +1164,9 @@ class PipelineMediator:
             "payload_sent": proposal.payload,
             "tags": response_tags,
             "status_code": status_code,
+            "content_type": content_type_val,
             "response_snippet": response_text[:500],
+            "response_preview": response_preview,
             "response_length": original_length,
             "original_response_length": original_length,
             "retained_content_length": retained_length,
@@ -1027,6 +1188,7 @@ class PipelineMediator:
             "supervisor_reason": reason,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        event.setdefault("proposal_id", proposal.proposal_id)
         if kind == "http" and observed:
             self.evidence_repo.save_http_observation(event)
         else:
@@ -1048,7 +1210,12 @@ class PipelineMediator:
         return {
             "result": result_status,
             "action_id": action_id,
+            "proposal_id": binding_fields.get("proposal_id", proposal.proposal_id),
+            "occurrence_id": binding_fields.get("occurrence_id"),
             "evidence_id": evidence_id,
+            "status_code": status_code,
+            "content_type": content_type_val,
+            "response_preview": response_preview,
             "observed_http_response": kind == "http" and observed,
             "evidence_provenance": provenance,
             "tags": response_tags,

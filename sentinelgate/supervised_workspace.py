@@ -1663,9 +1663,12 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             activity.append({
                 "turn": turn.get("turn"),
                 "proposal_id": turn.get("proposal_id"),
+                **({"occurrence_id": turn["occurrence_id"]} if turn.get("occurrence_id") else {}),
                 "auth_role": turn.get("auth_role", "anonymous"),
                 "tags": [tag for tag in tags if isinstance(tag, str)],
                 **({"action_type": turn["action_type"]} if "action_type" in turn else {}),
+                **({"summary": turn["summary"]} if turn.get("summary") else {}),
+                **({"evidence_refs": list(turn["evidence_refs"])} if "evidence_refs" in turn else {}),
                 "result": execution.get("result"),
                 "evidence_id": execution.get("evidence_id"),
                 "initiator": turn.get("initiator"),
@@ -3217,9 +3220,25 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 if events and events[0]["session_id"] == session_id:
                     for record in repo.get_evidence_records(target_id=supervisor_profile.target_id):
                         if record.evidence_id == evidence_id:
+                            from evidence_store.repository import sanitize_response_preview
                             return JSONResponse(repo.redact({
-                                "excerpt": record.response_snippet, "status_code": record.status_code,
-                                "auth_role": record.auth_role, "asset": record.endpoint,
+                                "evidence_id": record.evidence_id,
+                                "excerpt": record.response_snippet,
+                                "response_preview": sanitize_response_preview(
+                                    record.response_snippet, max_chars=500,
+                                    secrets=repo._secret_values(),
+                                ),
+                                "status_code": record.status_code,
+                                "content_type": record.content_type,
+                                "original_length": record.original_response_length,
+                                "retained_length": record.retained_content_length,
+                                "displayed_excerpt_length": record.displayed_excerpt_length,
+                                "truncated": record.truncated,
+                                "content_sha256": record.content_sha256,
+                                "retained_content_sha256": record.retained_content_sha256,
+                                "hashes_prove_capture_authenticity": False,
+                                "auth_role": record.auth_role,
+                                "asset": record.endpoint,
                             }), headers={"Cache-Control": "no-store"})
         raise HTTPException(404, detail={"code": "EVIDENCE_NOT_FOUND"})
 
@@ -3474,6 +3493,52 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         publish_review()
         return JSONResponse(entry, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/v1/supervisor/signals/{signal_id}/dismiss")
+    def dismiss_candidate_signal(request: Request, signal_id: str, body: object = Body(default=None)):
+        guard_change(request)
+        if not isinstance(signal_id, str) or re.fullmatch(r"signal-[0-9a-f]{16}", signal_id) is None:
+            raise HTTPException(400, detail={"code": "INVALID_SIGNAL_DISMISSAL"})
+        payload = {} if body is None else body
+        if type(payload) is not dict or set(payload) - {"reason"}:
+            raise HTTPException(400, detail={"code": "INVALID_SIGNAL_DISMISSAL"})
+        reason = payload.get("reason", "")
+        if type(reason) is not str or len(reason) > 500:
+            raise HTTPException(400, detail={"code": "INVALID_SIGNAL_DISMISSAL"})
+        clean_reason = reason.strip() or "Dismissed by operator as not a finding."
+        with supervisor_lock:
+            require_mutable_session()
+            repository = supervisor_repository
+            profile = supervisor_profile
+            if repository is None or profile is None:
+                raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            evaluations = repository.get_control_evaluations(target_id=profile.target_id)
+            reviewed = repository.reviewed_findings(evaluations, profile.target_id)
+            signals = repository.candidate_signals(reviewed, profile.target_id)
+            target_signal = next((row for row in signals if row["signal_id"] == signal_id), None)
+            if target_signal is None:
+                raise HTTPException(404, detail={"code": "SIGNAL_NOT_FOUND"})
+            if target_signal["status"] == "PROMOTED":
+                raise HTTPException(409, detail={"code": "SIGNAL_ALREADY_PROMOTED"})
+            if target_signal["status"] != "DISMISSED":
+                supervisor.record_event(
+                    "CANDIDATE_SIGNAL_DISMISSED",
+                    signal_id=signal_id,
+                    target_id=profile.target_id,
+                    evidence_id=target_signal.get("evidence_id"),
+                    reviewer_id="authenticated-supervisor-operator",
+                    reason=repository.redact(clean_reason),
+                )
+            updated_signals = repository.candidate_signals(reviewed, profile.target_id)
+            updated_signal = next((row for row in updated_signals if row["signal_id"] == signal_id), None)
+        return JSONResponse(
+            {
+                "ok": True,
+                "signal": updated_signal,
+                "candidate_signals": updated_signals,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/v1/supervisor/findings/remediation")
     def review_remediation(request: Request, body: object = Body(...)):
         guard_change(request)
@@ -3656,8 +3721,54 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post("/api/v1/supervisor/reports/{run_id}/cleanup")
+    def cleanup_orphan_supervisor_report(request: Request, run_id: str, body: object = Body(default=None)):
+        guard_change(request)
+        if _SUPERVISOR_ARCHIVE_ID.fullmatch(run_id) is None:
+            raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
+        payload = {} if body is None else body
+        if type(payload) is not dict or set(payload) - {"action", "reason"}:
+            raise HTTPException(400, detail={"code": "INVALID_CLEANUP_ACTION"})
+        action = payload.get("action", "delete")
+        reason = payload.get("reason", "")
+        if type(action) is not str or action not in {"delete", "archive"} or type(reason) is not str or len(reason) > 500:
+            raise HTTPException(400, detail={"code": "INVALID_CLEANUP_ACTION"})
+        run_dir = Path(broker.root) / f"sg-{run_id}"
+        with supervisor_lock:
+            current = run_dir == supervisor_run_dir
+            if current and (
+                (supervisor_thread is not None and supervisor_thread.is_alive())
+                or (supervisor_thread is None and supervisor_runtime["started"])
+            ):
+                raise HTTPException(409, detail={"code": "SESSION_ACTIVE"})
+            from sentinelgate.archive_service import cleanup_orphan_run
+            try:
+                result = cleanup_orphan_run(
+                    broker.root,
+                    run_id,
+                    recovery_errors=recovery_errors,
+                    action=action,
+                    reason=reason,
+                )
+            except FileNotFoundError:
+                raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"}) from None
+            except ValueError:
+                raise HTTPException(400, detail={"code": "INVALID_CLEANUP_ACTION"}) from None
+            except RuntimeError:
+                raise HTTPException(409, detail={"code": "NOT_AN_ORPHAN_RUN"}) from None
+            except PermissionError as exc:
+                code = str(exc) if str(exc) in {"SESSION_ARCHIVED", "ARCHIVE_RECOVERY_REQUIRED"} else "ARCHIVE_RECOVERY_REQUIRED"
+                raise HTTPException(409, detail={"code": code}) from None
+            except OSError:
+                _LOGGER.error("Could not clean up orphan report %s", run_id)
+                raise HTTPException(503, detail={"code": "ORPHAN_CLEANUP_FAILED"}) from None
+            if current:
+                reset_supervisor_session()
+            invalid_archive_metadata_logged.discard(run_id)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.delete("/api/v1/supervisor/reports/{run_id}")
-    def delete_supervisor_report(request: Request, run_id: str):
+    def delete_supervisor_report(request: Request, run_id: str, allow_orphan: bool = False):
         guard_change(request)
         if _SUPERVISOR_ARCHIVE_ID.fullmatch(run_id) is None:
             raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"})
@@ -3670,6 +3781,29 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 or (supervisor_thread is None and supervisor_runtime["started"])
             ):
                 raise HTTPException(409, detail={"code": "SESSION_ACTIVE"})
+            if allow_orphan:
+                from sentinelgate.archive_service import cleanup_orphan_run
+                try:
+                    result = cleanup_orphan_run(
+                        broker.root,
+                        run_id,
+                        recovery_errors=recovery_errors,
+                        action="delete",
+                    )
+                except FileNotFoundError:
+                    raise HTTPException(404, detail={"code": "REPORT_NOT_FOUND"}) from None
+                except RuntimeError:
+                    raise HTTPException(409, detail={"code": "NOT_AN_ORPHAN_RUN"}) from None
+                except PermissionError as exc:
+                    code = str(exc) if str(exc) in {"SESSION_ARCHIVED", "ARCHIVE_RECOVERY_REQUIRED"} else "ARCHIVE_RECOVERY_REQUIRED"
+                    raise HTTPException(409, detail={"code": code}) from None
+                except OSError:
+                    _LOGGER.error("Could not delete orphan report %s", run_id)
+                    raise HTTPException(503, detail={"code": "ORPHAN_CLEANUP_FAILED"}) from None
+                if current:
+                    reset_supervisor_session()
+                invalid_archive_metadata_logged.discard(run_id)
+                return JSONResponse(result, headers={"Cache-Control": "no-store"})
             try:
                 # Check both trees before removing either. Delete the catalog entry last
                 # so the operator can retry if removal of the mirror fails.

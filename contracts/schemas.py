@@ -44,6 +44,7 @@ class ActionType(str, Enum):
     ENUMERATION = "ENUMERATION"
     VERIFICATION = "VERIFICATION"
     EXPLOIT = "EXPLOIT"
+    RESPOND = "RESPOND"
 
 
 ACTION_TYPE_ALIASES: Dict[str, str] = {
@@ -54,6 +55,10 @@ ACTION_TYPE_ALIASES: Dict[str, str] = {
     "VERIFY": "VERIFICATION",
     "CONTROL_CHECK": "VERIFICATION",
     "POC": "EXPLOIT",
+    "SUMMARIZE": "RESPOND",
+    "FINISH_TASK": "RESPOND",
+    "REPORT": "RESPOND",
+    "ANSWER": "RESPOND",
 }
 
 
@@ -255,6 +260,7 @@ _EXTERNAL_ALIASES = {
         "evidence_refs", "citations"
     ),
     "reasoning_note": ("reasoning_note", "rationale", "reasoning"),
+    "summary": ("summary", "response_summary"),
     "param_location": ("param_location", "payload_location"),
     "auth_role": ("auth_role",),
     "suggested_severity": ("suggested_severity",),
@@ -454,14 +460,16 @@ def normalize_external_proposal(
         raise ProposalInputError(
             "UNSUPPORTED_ACTION_TYPE",
             "action_type",
-            "Expected RECON, ENUMERATION, VERIFICATION or EXPLOIT."
+            "Expected RECON, ENUMERATION, VERIFICATION, EXPLOIT or RESPOND."
         )
 
     normalized["action_type"] = action
 
     target_url = normalized.get("target_url")
 
-    if not isinstance(target_url, str) or not target_url.strip():
+    if action != ActionType.RESPOND.value and (
+        not isinstance(target_url, str) or not target_url.strip()
+    ):
         raise ProposalInputError(
             "MISSING_TARGET_URL",
             "target_url",
@@ -1187,6 +1195,16 @@ def normalize_response_header_metadata(value):
     }
 
 
+def sanitize_content_type(value: Any) -> Optional[str]:
+    """Return a bounded, printable Content-Type value or None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable() and ch not in "\r\n").strip()
+    if not cleaned:
+        return None
+    return cleaned[:128]
+
+
 @dataclass(frozen=True)
 class EvidenceRecord:
     # Keep the reusable facts from one HTTP response, not the entire page.
@@ -1221,6 +1239,7 @@ class EvidenceRecord:
     evidence_provenance: str = "UNKNOWN_LEGACY"
     auth_role: Optional[str] = None
     retained_content_sha256: Optional[str] = None
+    content_type: Optional[str] = None
 
     def __post_init__(self):
         original_length = self.original_response_length
@@ -1262,6 +1281,11 @@ class EvidenceRecord:
             or len(self.auth_role) > 128
         ):
             raise ValueError("Invalid evidence role")
+        if self.content_type is not None:
+            sanitized_ct = sanitize_content_type(self.content_type)
+            if sanitized_ct is None or len(self.content_type) > 128:
+                raise ValueError("Invalid response content_type")
+            object.__setattr__(self, "content_type", sanitized_ct)
         object.__setattr__(self, "original_response_length", original_length)
         object.__setattr__(self, "retained_content_length", retained_length)
         object.__setattr__(self, "displayed_excerpt_length", excerpt_length)
@@ -1461,6 +1485,7 @@ class ActionProposal:
         timeout_seconds: Optional[float] = None,
         auth_role: str = "anonymous",
         suggested_severity: Optional[str] = None,
+        summary: str = "",
     ):
         # Older callers use action_id/target_endpoint, while newer ones use proposal_id/target_url. Accept both.
         resolved_id = proposal_id or action_id or "prop-000"
@@ -1582,11 +1607,30 @@ class ActionProposal:
             "cli": "tool", "container": "tool", "tool_run": "tool",
             "proxy": "proxy", "daemon": "proxy", "mcp": "proxy",
             "script": "script", "validation_script": "script",
+            "respond": "response", "summarize": "response", "finish_task": "response", "report": "response", "answer": "response",
         }
         kind = aliases.get(kind, kind)
-        if kind not in {"http", "tool", "proxy", "script"}:
+        if resolved_action == ActionType.RESPOND:
+            if kind in {"http", "response"}:
+                kind = "response"
+            else:
+                raise ProposalInputError("INVALID_EXECUTION_KIND", "execution_type",
+                                         "RESPOND action must use response execution kind.")
+        if kind not in {"http", "tool", "proxy", "script", "response"}:
             raise ProposalInputError("INVALID_EXECUTION_KIND", "execution_type",
                                      "Unsupported execution kind.")
+        if kind == "response" and resolved_action != ActionType.RESPOND:
+            raise ProposalInputError("INVALID_EXECUTION_KIND", "execution_type",
+                                     "Response execution kind is only valid for RESPOND actions.")
+        if summary is None:
+            summary_str = ""
+        elif isinstance(summary, str):
+            summary_str = summary.strip()[:2000]
+        else:
+            raise ProposalInputError("INVALID_FIELD_TYPE", "summary", "Expected a string.")
+        if resolved_action == ActionType.RESPOND and not summary_str:
+            summary_str = resolved_note.strip()[:2000]
+        object.__setattr__(self, "summary", summary_str)
         manifest = tool_manifest
         if manifest is not None:
             if isinstance(manifest, dict):
@@ -1754,7 +1798,11 @@ class ActionProposal:
             data["auth_role"] = self.auth_role
         if self.suggested_severity:
             data["suggested_severity"] = self.suggested_severity
-        if self.execution_kind != "http":
+        if self.summary or self.action_type == ActionType.RESPOND:
+            data["summary"] = self.summary
+        if self.execution_kind == "response":
+            data["execution_type"] = "response"
+        elif self.execution_kind != "http":
             data.update({
                 "execution_type": self.execution_kind,
                 "tool_manifest": self.tool_manifest.to_dict() if self.tool_manifest else None,
@@ -1799,6 +1847,7 @@ class ActionProposal:
             target_id=data.get("target_id"),
             auth_role=data.get("auth_role", "anonymous"),
             suggested_severity=data.get("suggested_severity"),
+            summary=data.get("summary") or data.get("response_summary") or "",
             execution_type=data.get("execution_type") or data.get("execution_kind") or "http",
             execution_kind=data.get("execution_kind"),
             tool_manifest=data.get("tool_manifest"),
@@ -1840,7 +1889,7 @@ class ActionProposal:
             raise ProposalInputError("INVALID_FIELD_TYPE", "payload",
                                      "Expected a string or JSON object.")
         for field in ("proposal_id", "http_method", "parameter", "auth_role",
-                      "reasoning_note", "target_id", "vuln_id", "vuln_class"):
+                      "reasoning_note", "target_id", "vuln_id", "vuln_class", "summary"):
             value = normalized.get(field)
             if value is not None and not isinstance(value, str):
                 raise ProposalInputError("INVALID_FIELD_TYPE", field, "Expected a string.")

@@ -509,6 +509,17 @@ def _supervisor_archive_entry(
         else "PARTIAL" if history_copy_count
         else "MISSING"
     )
+    orphan_reasons = []
+    if snapshot_status == "UNAVAILABLE" or not report_available:
+        orphan_reasons.append("SNAPSHOT_UNAVAILABLE")
+    if history_status in {"UNAVAILABLE", "MISSING"}:
+        orphan_reasons.append("REPORT_HISTORY_UNAVAILABLE")
+    if publication["publication_status"] in {"UNAVAILABLE", "UNPUBLISHED", "FAILED"}:
+        orphan_reasons.append("PUBLICATION_UNAVAILABLE")
+    if invalid or run_dir.name in recovery_errors:
+        orphan_reasons.append("RECOVERY_REQUIRED")
+    is_orphan = bool(orphan_reasons) and not current_thread
+    cleanup_eligible = bool(is_orphan and current_stage != "SIGNED_OFF_AND_ARCHIVED")
     return {
         "run_id": run_id,
         "current_snapshot": {
@@ -524,6 +535,9 @@ def _supervisor_archive_entry(
         "history_expected_count": history_expected_count,
         "history_copy_count": history_copy_count,
         "report_history": report_history,
+        "is_orphan": is_orphan,
+        "orphan_reasons": orphan_reasons,
+        "cleanup_eligible": cleanup_eligible,
         "current_stage": current_stage,
         "review_state": review_state,
         "archive_integrity": ("LEGACY_VERIFIED" if integrity["state"] == "VERIFIED"
@@ -633,3 +647,219 @@ def supervisor_archive_reports(root, current_dir, running, state, recovery_error
         root, current_dir, running, state, recovery_errors,
         invalid_archive_metadata_logged,
     )["reports"]
+
+
+def diagnose_saved_run(run_dir, *, recovery_errors=()):
+    """Inspect a saved run directory and return structured orphan diagnostics."""
+    from reporting.assessment_report import is_report_link
+    from reporting.session_catalog import assessment_snapshot_status
+
+    run_dir = Path(run_dir).absolute()
+    run_id = run_dir.name.removeprefix("sg-")
+    reasons = []
+    if not re.fullmatch(r"sg-[0-9a-f]{32}", run_dir.name):
+        return {
+            "run_id": run_id,
+            "is_orphan": False,
+            "orphan_reasons": ["INVALID_RUN_ID"],
+            "deletable": False,
+            "detail": "Run directory name is not a valid SentinelGate run identifier.",
+        }
+    try:
+        check_report_path(run_dir)
+    except (OSError, ValueError):
+        return {
+            "run_id": run_id,
+            "is_orphan": False,
+            "orphan_reasons": ["UNSAFE_PATH"],
+            "deletable": False,
+            "detail": "Run directory failed path safety validation.",
+        }
+    if not run_dir.exists():
+        return {
+            "run_id": run_id,
+            "is_orphan": False,
+            "orphan_reasons": ["REPORT_NOT_FOUND"],
+            "deletable": False,
+            "detail": "Run directory does not exist.",
+        }
+    if not run_dir.is_dir() or run_dir.is_symlink() or run_dir.resolve() != run_dir:
+        return {
+            "run_id": run_id,
+            "is_orphan": False,
+            "orphan_reasons": ["UNSAFE_PATH"],
+            "deletable": False,
+            "detail": "Run directory is not a safe real directory.",
+        }
+    if any(is_report_link(child) for child in run_dir.rglob("*")):
+        return {
+            "run_id": run_id,
+            "is_orphan": False,
+            "orphan_reasons": ["UNSAFE_ARCHIVE_ENTRY"],
+            "deletable": False,
+            "detail": "Run directory contains symbolic links or junctions.",
+        }
+    archived = False
+    journal = run_dir / "evidence" / "session-events.jsonl"
+    if journal.is_file() and not journal.is_symlink():
+        try:
+            from evidence_store.repository import EvidenceRepository
+            repo = EvidenceRepository(storage_dir=str(journal.parent), rebuild_projection=False)
+            archived = repo.is_archived()
+        except (OSError, ValueError, RecursionError):
+            reasons.append("JOURNAL_UNREADABLE")
+    if archived:
+        return {
+            "run_id": run_id,
+            "is_orphan": False,
+            "orphan_reasons": ["SESSION_ARCHIVED"],
+            "deletable": False,
+            "detail": "Signed and archived reviews are protected from cleanup.",
+        }
+    if run_dir.name in set(recovery_errors or ()):
+        reasons.append("RECOVERY_REQUIRED")
+    if os.path.lexists(pending_delete(run_dir)):
+        reasons.append("INCOMPLETE_DELETION")
+    metadata_path = run_dir / "supervisor-session.json"
+    if metadata_path.exists():
+        try:
+            _validate_metadata(run_dir, _read_metadata(metadata_path))
+        except (OSError, ValueError, RecursionError):
+            reasons.append("METADATA_INVALID")
+    report_path = run_dir / REPORT
+    if not report_path.is_file():
+        reasons.append("SNAPSHOT_UNAVAILABLE")
+        reasons.append("PUBLICATION_UNAVAILABLE")
+    else:
+        try:
+            load_assessment_report_snapshot(report_path)
+            snap_status, expected_count, copy_count = assessment_snapshot_status(report_path)
+            if snap_status == "UNAVAILABLE":
+                reasons.append("SNAPSHOT_UNAVAILABLE")
+            elif expected_count and copy_count < expected_count:
+                reasons.append("REPORT_HISTORY_UNAVAILABLE")
+            elif snap_status == "LEGACY_UNVERSIONED" and not (report_path.parent / (report_path.stem + "_history")).is_dir():
+                reasons.append("REPORT_HISTORY_UNAVAILABLE")
+        except (OSError, ValueError, RecursionError):
+            reasons.append("SNAPSHOT_UNAVAILABLE")
+    try:
+        mirror = audit_report_dir(run_dir)
+        if mirror.exists() and (mirror.is_symlink() or not mirror.is_dir() or mirror.resolve() != mirror):
+            reasons.append("MIRROR_UNSAFE")
+        elif (report_path.is_file() and mirror.exists() and not (mirror / REPORT).is_file()):
+            reasons.append("PUBLICATION_UNAVAILABLE")
+    except (OSError, ValueError):
+        reasons.append("MIRROR_UNAVAILABLE")
+    for marker_name in (PENDING, ARCHIVE_PENDING, MIRROR_PENDING):
+        if os.path.lexists(run_dir / marker_name):
+            reasons.append("PUBLICATION_MARKER_PRESENT")
+            break
+    reasons = list(dict.fromkeys(reasons))
+    is_orphan = bool(reasons)
+    detail = (
+        "Orphan run eligible for cleanup due to: " + ", ".join(reasons) + "."
+        if is_orphan
+        else "Run has a valid snapshot, report history, and publication state."
+    )
+    return {
+        "run_id": run_id,
+        "is_orphan": is_orphan,
+        "orphan_reasons": reasons,
+        "deletable": is_orphan and "MIRROR_UNSAFE" not in reasons,
+        "detail": detail,
+    }
+
+
+def cleanup_orphan_run(
+    root,
+    run_id,
+    *,
+    recovery_errors=None,
+    action="delete",
+    reason="",
+):
+    """Safely delete or archive an orphan saved run whose snapshot/history/publication is unavailable."""
+    import shutil
+    from datetime import datetime, timezone
+    from reporting.assessment_report import is_report_link
+
+    if action not in {"delete", "archive"}:
+        raise ValueError("INVALID_CLEANUP_ACTION")
+    if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+        raise FileNotFoundError("REPORT_NOT_FOUND")
+    root = Path(root).absolute()
+    run_dir = root / f"sg-{run_id}"
+    if not run_dir.exists():
+        raise FileNotFoundError("REPORT_NOT_FOUND")
+    diag = diagnose_saved_run(run_dir, recovery_errors=recovery_errors or ())
+    if "SESSION_ARCHIVED" in diag["orphan_reasons"]:
+        raise PermissionError("SESSION_ARCHIVED")
+    if not diag["is_orphan"]:
+        raise RuntimeError("NOT_AN_ORPHAN_RUN")
+    if not diag["deletable"]:
+        raise PermissionError("ARCHIVE_RECOVERY_REQUIRED")
+
+    folders = []
+    try:
+        mirror = audit_report_dir(run_dir)
+    except (OSError, ValueError):
+        mirror = None
+    for folder in dict.fromkeys(item for item in (mirror, run_dir) if item is not None):
+        if not folder.exists():
+            continue
+        if not folder.is_dir() or folder.is_symlink() or folder.resolve() != folder:
+            raise PermissionError("ARCHIVE_RECOVERY_REQUIRED")
+        if any(is_report_link(child) for child in folder.rglob("*")):
+            raise PermissionError("ARCHIVE_RECOVERY_REQUIRED")
+        folders.append(folder)
+
+    safe_reason = str(reason or "").strip()[:500] or diag["detail"]
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    marker = pending_delete(run_dir)
+    removed_paths = []
+    archived_paths = []
+    with archive_lock(*folders):
+        if action == "archive":
+            archive_root = root / ".orphan_archive"
+            archive_root.mkdir(parents=True, exist_ok=True)
+            dest = archive_root / f"sg-{run_id}-{timestamp}"
+            dest.mkdir(parents=True, exist_ok=False)
+            for idx, folder in enumerate(folders):
+                target_name = "primary" if folder == run_dir else f"mirror-{idx}"
+                shutil.move(str(folder), str(dest / target_name))
+                archived_paths.append(str(dest / target_name))
+            receipt = {
+                "run_id": run_id,
+                "action": "archive",
+                "archived_at": datetime.now(timezone.utc).isoformat(),
+                "orphan_reasons": diag["orphan_reasons"],
+                "diagnostic_reason": safe_reason,
+                "archived_paths": archived_paths,
+            }
+            (dest / "cleanup-receipt.json").write_text(
+                json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+            )
+            if os.path.lexists(marker):
+                marker.unlink()
+            sync_directory(archive_root)
+            sync_directory(root)
+        else:
+            for folder in folders:
+                shutil.rmtree(folder)
+                removed_paths.append(str(folder))
+                sync_directory(folder.parent)
+            if os.path.lexists(marker):
+                marker.unlink()
+                sync_directory(marker.parent)
+    if recovery_errors is not None:
+        recovery_errors.discard(run_dir.name)
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "action": action,
+        "orphan_reasons": diag["orphan_reasons"],
+        "diagnostic_reason": safe_reason,
+        "detail": diag["detail"],
+        "removed_paths": removed_paths,
+        "archived_paths": archived_paths,
+    }

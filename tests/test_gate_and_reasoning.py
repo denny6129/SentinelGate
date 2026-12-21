@@ -403,7 +403,9 @@ def test_mock_provider_and_prompt_builder(full_evidence_store):
         budget=ContextBudget.for_profile("compact_local"),
         diagnostics=diagnostics,
     )
-    assert diagnostics == {"truncated": True}
+    assert diagnostics["truncated"] is True
+    assert diagnostics["snippet_truncated"] is True
+    assert diagnostics["context_unit"] == "characters"
     assert len(compact_prompt) <= 6000
 
 

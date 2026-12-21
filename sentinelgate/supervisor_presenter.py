@@ -28,6 +28,7 @@ API_ERROR_CODES = frozenset({
     "INVALID_ASSESSMENT_OBJECTIVE",
     "INVALID_ASSESSMENT_POLICY",
     "INVALID_CANCEL_REQUEST",
+    "INVALID_CLEANUP_ACTION",
     "INVALID_CLIENT_HEARTBEAT",
     "INVALID_CONNECTED_REQUEST",
     "INVALID_CONTROL_REVIEW",
@@ -35,6 +36,7 @@ API_ERROR_CODES = frozenset({
     "INVALID_CREDENTIAL_RETENTION",
     "INVALID_DOCKER_ACTION",
     "INVALID_DRIVER_MODE",
+    "INVALID_EVIDENCE_REF",
     "INVALID_FINDING_VERIFICATION",
     "INVALID_GGUF_MODEL",
     "INVALID_LLAMA_SERVER_EXECUTABLE",
@@ -55,6 +57,7 @@ API_ERROR_CODES = frozenset({
     "INVALID_REPORT_PAGE",
     "INVALID_REPORT_REQUEST",
     "INVALID_ROUTE_MANIFEST",
+    "INVALID_SIGNAL_DISMISSAL",
     "INVALID_STAGE_TRANSITION",
     "INVALID_START",
     "INVALID_SUPERVISOR_CONTINUE",
@@ -70,6 +73,8 @@ API_ERROR_CODES = frozenset({
     "INVALID_URL_LIST",
     "LOCAL_LLM_ALREADY_RUNNING",
     "MANAGED_AUDIT_UNAVAILABLE",
+    "NOT_AN_ORPHAN_RUN",
+    "ORPHAN_CLEANUP_FAILED",
     "PROFILE_FILES_CHANGED",
     "PROFILE_ID_CONFLICT",
     "PROFILE_LIMIT",
@@ -99,6 +104,8 @@ API_ERROR_CODES = frozenset({
     "SESSION_START_IN_PROGRESS",
     "SESSION_STEP_LIMIT",
     "SESSION_CLOSED",
+    "SIGNAL_ALREADY_PROMOTED",
+    "SIGNAL_NOT_FOUND",
     "SIGNED_SOURCE_REVISION_REQUIRED",
     "SNAPSHOT_UNAVAILABLE",
     "STALE_PREVIEW",
@@ -285,6 +292,18 @@ def _redacted_failure_reason(exc):
     return f"Assessment stopped because of {error_name}."
 
 
+_TRUNCATION_CAUSE_KEYS = (
+    "evidence_omitted",
+    "snippet_truncated",
+    "memory_truncated",
+    "rejection_history_truncated",
+    "operator_guidance_truncated",
+    "operator_context_truncated",
+    "byte_budget_truncated",
+    "prompt_truncated",
+)
+
+
 def _dashboard_context(runner, provider):
     budget = getattr(runner, "context_budget", None)
     if not isinstance(budget, ContextBudget):
@@ -293,7 +312,7 @@ def _dashboard_context(runner, provider):
     truncated = None
     if isinstance(diagnostics, dict):
         truncated = (
-            any(diagnostics.values())
+            any(diagnostics.get(key) is True for key in _TRUNCATION_CAUSE_KEYS)
             or getattr(provider, "last_prompt_truncated", False) is True
         )
     adapter = getattr(provider, "_provider", provider)

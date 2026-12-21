@@ -3471,9 +3471,25 @@ def _candidate_proposal(profile, proposal_id, path, vuln_id, severity):
 
 
 def _run_candidate_task(tmp_path, monkeypatch, proposals, *, mode="human_driven"):
-    profile, _, repository, supervisor, provider, runner = _human_runner(
+    from types import SimpleNamespace
+
+    profile, session, repository, supervisor, provider, runner = _human_runner(
         tmp_path, monkeypatch, [], max_turns=6, mode=mode
     )
+
+    def indicator_get(url, **kwargs):
+        session.calls.append(("GET", url))
+        body = "Traceback (most recent call last): test indicator"
+        return SimpleNamespace(
+            status_code=500,
+            headers={"Content-Type": "text/plain"},
+            text=body,
+            content=body.encode("utf-8"),
+            cookies={},
+            url=url,
+        )
+
+    session.get = indicator_get
     provider.responses = list(proposals(profile)) + [None]
     runner.submit_operator_task(prompt="Review the page", max_task_steps=len(provider.responses))
     driven = _Driven(runner)
