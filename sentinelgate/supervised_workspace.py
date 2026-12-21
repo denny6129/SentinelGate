@@ -1515,6 +1515,11 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             running = bool(supervisor_thread and supervisor_thread.is_alive())
             ready = supervisor_thread is not None and not running and supervisor_profile is not None
             runtime = copy.deepcopy(supervisor_runtime)
+            if supervisor_profile is not None:
+                target_origin = urlsplit(supervisor_profile.base_url)
+                runtime["pinned_port"] = target_origin.port or (
+                    443 if target_origin.scheme == "https" else 80
+                )
             runtime["context"] = _dashboard_context(
                 supervisor_runner, getattr(supervisor_runner, "llm_provider", None)
             )

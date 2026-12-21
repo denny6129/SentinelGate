@@ -210,7 +210,7 @@ def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
         / "assets"
         / "supervised.html"
     ).read_text(encoding="utf-8")
-    assert "if(pendingEditorActionId!==item.action_id)" in source
+    assert "if(pendingEditorActionId!==(item.occurrence_id||item.action_id))" in source
     assert "Mandatory human review:" in source
     assert 'max="64"' in source
     assert "stateInterrupted:'INTERRUPTED'" in source
@@ -331,7 +331,8 @@ def test_saved_run_recovery_card_and_shared_brand_contract():
     ).read_text(encoding="utf-8")
     assert "archiveRecoveryRequired" in source
     assert "delete-blocked" in source
-    assert "remove.disabled=recoveryRequired" in source
+    assert "remove.disabled=(recoveryRequired&&!cleanup)" in source
+    assert "report.cleanup_eligible===true" in source
     assert "renderErrorExplainer(explainer,error,report.run_id)" in source
     assert "unavailableReport:'Publication unavailable'" in source
     assert "unavailableReport:'Pubblicazione non disponibile'" in source
@@ -350,6 +351,180 @@ def test_saved_run_recovery_card_and_shared_brand_contract():
         assert "__SG_FAVICON__" not in page
         assert "__SG_ERROR_EXPLAINERS__" not in page
     assert 'viewBox="0 0 64 64"' in FAVICON_SVG
+
+
+def test_dashboard_connection_forms_are_independent():
+    from html.parser import HTMLParser
+
+    class Forms(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.current = None
+            self.elements = {}
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "form":
+                assert self.current is None, "Forms must not be nested"
+                self.current = attrs.get("id")
+            if "id" in attrs:
+                self.elements[attrs["id"]] = (tag, attrs, self.current)
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self.current = None
+
+    from sentinelgate.supervised_workspace import _supervisor_ui_response
+
+    page = _supervisor_ui_response().body.decode("utf-8")
+    parser = Forms()
+    parser.feed(page)
+    assert parser.elements["llm-port"][2] == "local-model-form"
+    test_button = parser.elements["test-provider"]
+    assert test_button[2] == "provider-form"
+    assert test_button[1]["type"] == "button" and "formnovalidate" in test_button[1]
+    assert parser.elements["start"][1]["form"] == "start-form"
+    assert parser.elements["target-url"][1]["form"] == "start-form"
+
+
+def test_dashboard_browser_form_counts_and_report_smoke(tmp_path):
+    import html
+    import re
+    import shutil
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from reporting.assessment_report import build_verified_findings_report, render_assessment_html
+    from sentinelgate.supervised_workspace import _supervisor_ui_response
+
+    edge = shutil.which("msedge")
+    if not edge:
+        candidate = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        edge = str(candidate) if candidate.is_file() else None
+    if not edge:
+        pytest.skip("Microsoft Edge is not available")
+    page = _supervisor_ui_response().body.decode("utf-8").replace(
+        "<script>", '<script>window.fetch=async()=>new Response("{}",{status:401,'
+        'headers:{"Content-Type":"application/json"}});', 1,
+    )
+    probe = """
+    (async()=>{
+      const checks={};
+      try{
+        authenticated=true;selectProvider('local-compatible');
+        $('target-url').value='http://127.0.0.1:8000';
+        $('provider-url').value='http://127.0.0.1:1235/v1';$('model').value='test-model';
+        $('llm-port').value='';
+        let calls=0;
+        api=async(path)=>{
+          if(path==='/api/v1/supervisor/test-provider'){
+            calls++;return {ok:true,verification_id:'ok',warnings:[]};
+          }
+          throw Error('Unexpected request: '+path);
+        };
+        $('test-provider').disabled=false;$('test-provider').click();
+        await new Promise(resolve=>setTimeout(resolve,30));
+        checks.forms=calls===1&&$('llm-port').validity.valueMissing&&
+          $('llm-port').form.id==='local-model-form'&&$('test-provider').form.id==='provider-form';
+        checks.labels=$('provider-kind-label').textContent==='Provider type'&&
+          $('api-key-label').textContent==='API key (optional for local)';
+        checks.brain=$('brain-status').textContent.includes('generation unverified');
+        checks.counts=[formatRunCounts({turn_count:0,observation_count:1}),
+          formatRunCounts({turn_count:1,observation_count:2})];
+        queueState={candidate_signals:[{signal_id:'signal-0123456789abcdef',
+          status:'UNVERIFIED',evidence_ids:['ev-1'],http_status:500,
+          response_excerpt:'<img src=x>'}]};
+        renderCandidates(true);
+        checks.candidate=$('candidate-list').textContent.includes('HTTP 500')&&
+          $('candidate-list').textContent.includes('<img src=x>')&&
+          !$('candidate-list').querySelector('img')&&
+          !!$('candidate-list').querySelector('[data-dismiss-signal-id]');
+        checks.docked=getComputedStyle($('steer-pinned')).position!=='sticky';
+        evidenceDetails.set('s/ev-1',{data:{asset:'http://127.0.0.1:8000/test?q=private',
+          status_code:200,original_length:42,response_preview:'<safe>'}});
+        runState={session_id:'s',turns:[
+          {turn:1,occurrence_id:'occ-1',action:'GET http://127.0.0.1:8000/test',
+           outcome:{result:'success',evidence_id:'ev-1',status_code:200}},
+          {turn:2,occurrence_id:'occ-2',action:'GET http://127.0.0.1:8000/blocked',
+           outcome:{result:'rejected'}},
+          {turn:3,occurrence_id:'occ-3',action:'GET http://127.0.0.1:8000/rejected',
+           supervisor:{feedback:{decision:'REJECTED'}},outcome:{result:'awaiting_approval'}}
+        ]};
+        queueState.state='RUNNING';queueState.driver_mode='human_driven';
+        queueState.history=[{event:'MODEL_OUTPUT_VALID',occurrence_id:'occ-1',initiator:'human_prompt'},
+          {event:'MODEL_OUTPUT_VALID',occurrence_id:'occ-2',initiator:'autonomous_planner'}];
+        renderSteering(false);
+        const turns=$('steer-turns').textContent;
+        checks.turns=turns.includes('GET')&&turns.includes('/test')&&turns.includes('HTTP 200')&&
+          turns.includes('Policy blocked')&&turns.includes('Human rejected')&&
+          initiatorForOccurrence('occ-2')==='autonomous_planner';
+        const evidence=renderExecutionEvidence('ev-1');
+        checks.evidence=evidence.textContent.includes('/test')&&!evidence.textContent.includes('q=private')&&
+          evidence.textContent.includes('42 bytes')&&evidence.textContent.includes('<safe>')&&
+          !evidence.querySelector('safe');
+        let endpoint='';
+        api=async(path)=>{endpoint=path;return {};};
+        refresh=async()=>{};renderQueue=()=>{};
+        $('candidate-list').querySelector('[data-dismiss-signal-id]').click();
+        await new Promise(resolve=>setTimeout(resolve,30));
+        checks.dismiss=endpoint==='/api/v1/supervisor/signals/signal-0123456789abcdef/dismiss';
+        queueState=null;runState={};confirmReview=async()=>true;
+        await deleteHistoricalReport({run_id:'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          is_orphan:true,cleanup_eligible:true,archive_recovery_required:true});
+        checks.cleanup=endpoint==='/api/v1/supervisor/reports/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cleanup';
+      }catch(error){checks.error=String(error.stack||error);}
+      const output=document.createElement('div');output.id='smoke-result';
+      output.textContent=JSON.stringify(checks);document.body.append(output);
+    })();
+    """
+    page = page.replace("</script>\n</body>", probe + "</script>\n</body>")
+    report = build_verified_findings_report([], [], target_id="smoke")
+    report["evidence_inventory"] = {"observations": [{
+        "evidence_id": "ev-smoke", "status_code": 200,
+        "content_type": "text/plain", "response_preview": "Safe smoke preview",
+    }]}
+    report_html = render_assessment_html(report)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = (report_html if self.path == "/report" else page).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    args = [edge, "--headless", "--disable-gpu", "--no-first-run", "--disable-extensions",
+            f"--user-data-dir={tmp_path / 'edge-profile'}", "--virtual-time-budget=1500", "--dump-dom"]
+    try:
+        dashboard = subprocess.run(args + [base + "/dashboard"], capture_output=True,
+                                   encoding="utf-8", errors="replace", timeout=40, check=True)
+        match = re.search(r'<div id="smoke-result">(.*?)</div>', dashboard.stdout, re.S)
+        assert match, dashboard.stderr
+        checks = json.loads(html.unescape(match.group(1)))
+        assert "error" not in checks, checks
+        assert all(checks[key] for key in ("forms", "labels", "brain", "candidate", "docked",
+                                            "turns", "evidence", "dismiss", "cleanup")), checks
+        assert checks["counts"] == ["0 model steps \u00b7 1 HTTP observation (initial)",
+                                    "1 model step \u00b7 2 HTTP observations"]
+        rendered = subprocess.run(args + [base + "/report"], capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=40, check=True)
+        assert all(value in rendered.stdout for value in (
+            "WSTG Coverage Matrix", "97 top-level controls", "107 rows",
+            "Safe smoke preview", "text/plain", "HTTP status",
+        ))
+        assert "None recordedNone recorded" not in rendered.stdout
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_supervised_runner_records_live_activity_and_gate_rejections(
@@ -2332,6 +2507,7 @@ def test_supervisor_failure_reason_is_redacted_from_session_snapshot(
     assert "models.list()" in snapshot["provider_compatibility"]["connectivity"]
     assert snapshot["runner"]["context"]["profile"] == "compact_local"
     runner_state = snapshot["runner"]
+    assert runner_state["pinned_port"] == 8765
     assert runner_state["failure_reason"] == (
         "Assessment stopped because of RuntimeError."
     )

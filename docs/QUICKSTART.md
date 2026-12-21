@@ -82,7 +82,9 @@ URL and the current terminal token. The source requirements include all extras
 for Python 3.11+. The dashboard with provider support uses the `service` and
 `providers` extras. The offline CLI needs neither.
 
-**Test AI Connection** calls `models.list()` for endpoint connectivity only.
+**Test AI Connection** calls `models.list()` for endpoint connectivity only;
+it does not run a generation or JSON-contract probe. The OpenAI-compatible local
+server form also accepts an optional API key.
 If generation fails after a successful check, confirm the model identifier
 and JSON support. OpenAI-compatible URLs are flagged if they lack a `/v1`
 suffix or have a trailing slash; check these warnings against the provider's
@@ -110,7 +112,8 @@ are `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
 
 Step 3 offers a **Driver Mode** next to **Start Assessment**. **Human-Driven**
 (the default) starts idle with no automatic model calls. Use **Prompt / Steer
-AI** in Step 4 to run 1 to 5 steps per prompt; the task ends early on a denial,
+AI** in Step 4 to run 1 to 5 steps per prompt. A limit of 1 ends the task at
+`MAX_TASK_STEPS` after one model step unless it finishes sooner; the task also ends early on a denial,
 a blocked or `OUT_OF_SCOPE` action, an error, a completion signal, a pause or
 the session step limit. **Autonomous** lets the planner continue by itself:
 **Queue Next & Resume** runs your prompt first, and **Take Over** switches to
@@ -120,10 +123,12 @@ same five filters and your approval, and each turn is tagged `Human Prompt` or
 `Autonomous`.
 
 Model suggestions from earlier stages appear as **Unverified / Suggested**
-candidate signals. They are excluded from verified-finding counts, reports and
-SARIF until you stop the session, choose **Review / Promote**, and confirm the
+candidate signals. They are included in reports as unverified suggestions but
+excluded from verified-finding counts and SARIF until you stop the session,
+choose **Review / Promote**, and confirm the
 class, severity and remediation yourself. Severities are labelled
-`llm_suggested`; numeric CVSS scores from a model are never accepted.
+`llm_suggested`; numeric CVSS scores from a model are never accepted. Use
+**Dismiss / Not a finding** to record that disposition without promoting it.
 
 ### OWASP WSTG v4.2 report statuses
 

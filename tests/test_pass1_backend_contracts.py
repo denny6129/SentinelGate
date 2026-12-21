@@ -414,6 +414,60 @@ def test_http_metadata_and_safe_preview_persisted_in_json_and_html_report(tmp_pa
     assert "hashes_prove_capture_authenticity" in html
 
 
+def test_html_report_matrix_acronyms_and_evidence_fields():
+    from html.parser import HTMLParser
+    from reporting.assessment_report import build_verified_findings_report
+
+    class Matrix(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.in_matrix = False
+            self.cell = None
+            self.cells = []
+            self.rows = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "h2" and dict(attrs).get("id") == "wstg_coverage_matrix":
+                self.in_matrix = True
+            elif self.in_matrix and tag == "tr":
+                self.cells = []
+            elif self.in_matrix and tag in {"td", "th"}:
+                self.cell = []
+
+        def handle_data(self, data):
+            if self.cell is not None:
+                self.cell.append(data)
+
+        def handle_endtag(self, tag):
+            if self.in_matrix and tag in {"td", "th"} and self.cell is not None:
+                self.cells.append("".join(self.cell).strip())
+                self.cell = None
+            elif self.in_matrix and tag == "tr" and self.cells:
+                self.rows.append(self.cells)
+            elif self.in_matrix and tag == "section":
+                self.in_matrix = False
+
+    report = build_verified_findings_report([], [], target_id="fixture")
+    report["evidence_inventory"] = {"observations": [{
+        "evidence_id": "ev-001", "status_code": 200,
+        "content_type": "text/plain", "response_preview": "<safe> & preview",
+        "content_sha256": "abc",
+    }]}
+    report["session_id"] = "session-1"
+    report["executive_summary"]["owasp_top10_2025"] = "A01"
+    report["executive_summary"]["evidence_ids"] = ["ev-001"]
+    html = render_assessment_html(report)
+    matrix = Matrix()
+    matrix.feed(html)
+    assert len(matrix.rows) == 108
+    assert all(row[-1] == "None recorded" for row in matrix.rows[1:])
+    for label in ("WSTG Coverage Matrix", "Session ID", "OWASP Top 10 (2025)", "Evidence IDs",
+                  "97 top-level controls", "107 rows", "WSTG-INPV-05.1", "WSTG-INPV-11.2",
+                  "HTTP status", "Content type", "Safe response preview", "text/plain",
+                  "&lt;safe&gt; &amp; preview", "abc", "do not establish capture authenticity"):
+        assert label in html
+
+
 # 5. Candidate signals quality & dismiss transition
 
 

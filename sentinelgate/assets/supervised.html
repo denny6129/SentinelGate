@@ -130,6 +130,7 @@
     .technical{margin:.8rem 0;border:1px solid var(--line);border-radius:.6rem;padding:.7rem}
     .technical pre,.proposal-summary{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface-raised);padding:.8rem;border-radius:.45rem}
     .timeline,#compatibility-fields{overflow-wrap:anywhere}.timeline{list-style:none;padding:0;margin:0}.timeline li{border-left:3px solid var(--line);padding:.35rem .8rem;margin:.5rem 0}
+    .timeline pre{white-space:pre-wrap;overflow-wrap:anywhere}
     #session-activity-feed,#history{max-height:280px;overflow-y:auto;overscroll-behavior:contain}
     .timeline li strong{display:block}.summary{display:flex;gap:.8rem;flex-wrap:wrap}.metric{background:var(--surface-raised);border-radius:.6rem;padding:.65rem .9rem}
     .small{font-size:.9rem}[hidden]{display:none!important}
@@ -139,8 +140,9 @@
 .steer-panel{border:1px solid var(--line);border-left:3px solid var(--ai);margin:1rem 0}
 .steer-panel textarea{width:100%;box-sizing:border-box}
 .steer-panel input[type=number]{width:5rem}
-.steer-pinned{position:sticky;bottom:.6rem;z-index:5;display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-top:.9rem;padding:.6rem .8rem;border:1px solid var(--line);border-radius:.8rem;background:var(--surface-raised)}
+.steer-pinned{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-top:.9rem;padding:.6rem .8rem;border:1px solid var(--line);border-radius:.8rem;background:var(--surface-raised)}
 .steer-pinned strong{margin-right:auto}
+#steer-run:not(:disabled),#steer-queue:not(:disabled){background:var(--start);color:var(--start-ink);border-color:var(--start)}
 .initiator-badge{display:inline-flex;align-items:center;min-height:1.4rem;padding:.15rem .55rem;border:1px solid var(--line);border-radius:99px;background:var(--surface-raised);color:var(--muted);font-size:.78rem;font-weight:750}
 .initiator-badge[data-initiator=human]{border-color:var(--ai);color:var(--ai)}
 .candidate-list{list-style:none;padding:0;margin:.5rem 0}
@@ -347,7 +349,7 @@
       <a id="registered-target-link" class="target-link" target="_blank" rel="noopener noreferrer" data-i18n="openRegisteredTarget">Open registered website in a new tab</a>
     </div>
 
-    <form id="start-form" autocomplete="off">
+    <form id="start-form" autocomplete="off"></form>
     <section id="setup" class="workflow-block" aria-labelledby="target-heading">
       <p class="step" data-i18n="step1">Step 1 · Target URL &amp; Authorization</p>
       <div class="heading-row"><h2 id="target-heading" data-i18n="targetHeading">Choose the page to review</h2>
@@ -358,10 +360,10 @@
         <label for="target-url"><span data-i18n="targetLabel">Target URL</span>
           <span class="help-wrap"><button class="help-button" type="button" data-help="targetHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="targetHelp"></span></span>
         </label>
-        <input id="target-url" type="url" required maxlength="2048" autocomplete="off" placeholder="http://127.0.0.1:3000">
+        <input id="target-url" form="start-form" type="url" required maxlength="2048" autocomplete="off" placeholder="http://127.0.0.1:3000">
         <p class="small target-note" data-i18n="targetNote">The resolved IP/CIDR and exact origin are pinned for this run. Link-local and cloud metadata addresses are always blocked.</p>
         <label class="mode-card" for="authorized-scope">
-          <input id="authorized-scope" type="checkbox" required>
+          <input id="authorized-scope" form="start-form" type="checkbox" required>
           <span data-i18n="authorizedScope">I am authorized to assess this target and confirm this exact-origin scope.</span>
           <span class="help-wrap"><button class="help-button" type="button" data-help="authorizedHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="authorizedHelp"></span></span>
         </label>
@@ -396,6 +398,7 @@
         </div>
         <p class="block-description" data-i18n="block2Description">Choose a local or cloud AI model, enter its connection details, and test it.</p>
         <section id="local-model-runtime" aria-labelledby="local-model-runtime-heading">
+          <form id="local-model-form" autocomplete="off">
           <div class="heading-row"><h3 id="local-model-runtime-heading" data-i18n="localModelHeading">Launch Local GGUF Model (llama-server)</h3></div>
           <p class="muted" data-i18n="localModelDescription">Launch a discovered llama-server and GGUF model directly from this dashboard.</p>
           <div class="statusbar">
@@ -429,10 +432,12 @@
           </div>
           <p id="llm-message" class="status" role="status" aria-live="polite" data-tone="info"></p>
           <div class="actions">
-            <button id="start-local-model" type="button" data-i18n="llmStart">Start Local Model</button>
-            <button id="stop-local-model" class="danger" type="button" data-i18n="llmStop">Stop Local Model</button>
+            <button id="start-local-model" type="submit" data-i18n="llmStart">Start Local Model</button>
+            <button id="stop-local-model" class="danger" type="button" formnovalidate data-i18n="llmStop">Stop Local Model</button>
           </div>
+          </form>
         </section>
+        <form id="provider-form" autocomplete="off">
         <div class="provider-switch" role="group" data-i18n-aria="providerType">
           <span class="action-help"><button type="button" class="secondary" id="local-choice" aria-pressed="true" data-i18n="localProvider">Connect Existing Local Server (Ollama)</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="localProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="localProviderHelp"></span></span>
@@ -443,9 +448,8 @@
           <span class="action-help"><button type="button" class="secondary" id="cloud-choice" aria-pressed="false" data-i18n="cloudProvider">Connect Cloud API</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="cloudProviderHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="cloudProviderHelp"></span></span>
           </span>
-          <span class="help-wrap"><button class="help-button" type="button" data-help="providerSelectorHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="providerSelectorHelp"></span></span>
         </div>
-        <label for="provider-kind" data-i18n="cloudProviderKindLabel">Cloud provider</label>
+        <label id="provider-kind-label" for="provider-kind" data-i18n="cloudProviderKindLabel">Cloud provider</label>
         <select id="provider-kind" disabled>
           <option value="openai_compatible" data-i18n="compatibleProvider">OpenAI-compatible API</option>
           <option value="groq">Groq</option>
@@ -453,27 +457,27 @@
         <div class="grid">
           <div>
             <label for="model" data-i18n="modelLabel">Model name</label>
-            <input id="model" type="text" maxlength="256" autocomplete="off" required>
+            <input id="model" form="start-form" type="text" maxlength="256" autocomplete="off" required>
           </div>
           <div id="provider-url-wrap">
             <label for="provider-url" data-i18n="providerUrlLabel">Provider URL</label>
-            <input id="provider-url" type="url" maxlength="2048" autocomplete="off" required>
+            <input id="provider-url" form="start-form" type="url" maxlength="2048" autocomplete="off" required>
           </div>
         </div>
-        <label for="api-key" data-i18n="apiKeyLabel">API key (cloud providers)</label>
+        <label id="api-key-label" for="api-key" data-i18n="apiKeyLabel">API key (cloud providers)</label>
         <input id="api-key" type="password" maxlength="4096" autocomplete="off" placeholder="Paste API key or leave blank to use configured credentials" disabled>
-        <p class="small muted" data-i18n="providerCredentialsNote">Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.</p>
+        <p id="provider-credentials-note" class="small muted" data-i18n="providerCredentialsNote">Paste your cloud API key here, or leave it blank to use a key already configured on this service. The key is never shown in status or reports.</p>
         <label class="credential-opt-in">
           <input type="checkbox" data-persist-credentials>
           <span><strong data-i18n="persistCredentialsLabel">Persist provider credentials</strong><small data-i18n="persistCredentialsNote">Off by default. Opt in only for one trusted operator: provider credentials may be stored in the configured SentinelGate environment file. Role credentials always remain session-only. Remove saved credentials there and restart SentinelGate.</small></span>
         </label>
         <div class="actions">
           <span id="brain-status" role="status" class="pill" data-tone="warning" data-i18n="brainNotChecked">AI Brain Status · not checked</span>
-          <span class="action-help"><button id="test-provider" class="secondary" type="button" disabled data-i18n="testConnection">Test AI Connection</button>
+          <span class="action-help"><button id="test-provider" class="secondary" type="button" formnovalidate disabled data-i18n="testConnection">Test AI Connection</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="testHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="testHelp"></span></span>
           </span>
         </div>
-        <p id="connectivity-note" class="small muted"></p>
+        <p id="connectivity-note" class="small muted" data-i18n="providerConnectivityOnly"></p>
         <p id="provider-context" class="status" role="status"></p>
         <p id="provider-decision" class="small"></p>
         <details>
@@ -481,6 +485,7 @@
           <p id="context-profiles"></p>
           <dl id="compatibility-fields"></dl>
         </details>
+        </form>
     </section>
     <section id="governance" class="workflow-block" aria-labelledby="governance-heading">
       <p><strong data-i18n="stageLabel">Current stage</strong> <span data-i18n="PLANNING">Planning</span></p>
@@ -532,13 +537,12 @@
               <strong data-i18n="driverAutonomous">Autonomous</strong><span class="muted" data-i18n="driverAutonomousDescription">The AI plans the next step itself; you can steer or take over at any time.</span>
             </label>
           </fieldset>
-          <span class="action-help"><button id="start" type="submit" data-i18n="startTarget">Start Target</button>
+          <span class="action-help"><button id="start" form="start-form" type="submit" data-i18n="startTarget">Start Target</button>
             <span class="help-wrap"><button class="help-button" type="button" data-help="startHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="startHelp"></span></span>
           </span>
           <span id="start-prerequisites" class="small muted" role="status" aria-live="polite"></span>
         </div>
     </section>
-    </form>
 
     <section id="live" class="workflow-block" aria-labelledby="live-heading" hidden>
       <p class="step" data-i18n="step4">Step 4 · Human Supervision</p>
@@ -602,6 +606,7 @@
         </div>
         <label for="steer-steps"><span data-i18n="stepsPerPrompt">Steps per prompt</span> (1-5)</label>
         <input id="steer-steps" type="number" min="1" max="5" value="1" inputmode="numeric">
+        <p class="small muted" data-i18n="stepsPerPromptNote">One step stops the task at MAX_TASK_STEPS after one model step unless it finishes sooner. Choose up to five for a multi-step prompt.</p>
         <details class="compact-details">
           <summary data-i18n="attachContext">Attach context</summary>
           <p class="small muted" data-i18n="attachNote">Attachments are bounded by the local context budget and delimited as untrusted observations.</p>
@@ -917,7 +922,12 @@ const I18N={
     unavailableReport:'Publication unavailable',historyUnavailableBadge:'Report history unavailable',
     readOnlyRevision:'Read-only revision',currentSnapshot:'Current snapshot',
     deleteBlocked:'Deletion blocked',whatHappened:'What happened',whatToDo:'What to do',technicalCode:'Technical code',
-    activeReportLabel:'Active run',savedRun:'Saved run',unknown:'Unknown',reviewStateLabel:'Review',completenessLabel:'Completeness',
+    activeReportLabel:'Active run',savedRun:'Saved runs',unknown:'Unknown',reviewStateLabel:'Review',completenessLabel:'Completeness',
+    modelStepOne:'model step',modelStepMany:'model steps',httpObservationOne:'HTTP observation',httpObservationMany:'HTTP observations',initialObservation:'initial',
+    providerKindLocal:'Provider type',apiKeyLocal:'API key (optional for local)',localCredentialsNote:'An API key is optional for OpenAI-compatible local servers. It is never shown in status or reports.',
+    evidencePreview:'Safe response preview',evidenceLoading:'Loading evidence…',evidenceUnavailable:'Evidence details unavailable',retryEvidence:'Retry evidence',
+    policyBlocked:'Policy blocked',humanRejected:'Human rejected',candidateDismiss:'Dismiss / Not a finding',candidateDismissed:'Dismissed',
+    stepsPerPromptNote:'One step stops the task at MAX_TASK_STEPS after one model step unless it finishes sooner. Choose up to five for a multi-step prompt.',
     budgetLabel:'Budget',integrityDeferred:'Integrity checks are deferred for older saved runs.',
     recoveryWarning:'{notice}',noComparison:'No comparison',archiveExactConfirm:'Archive session {session} at source revision {revision}? It cannot be edited, continued or deleted afterward.',
     noChangeEvidence:'No change in evidence count.',noChangeEvaluations:'No change in evaluation count.',
@@ -967,9 +977,9 @@ const I18N={
     loginInvalid:'The token did not match this session. Copy the full token from the current terminal and try again.',
     loginFailed:'The local service did not finish opening the workspace. Check that SentinelGate is running and try again.',
     gateActive:'Gate Active · strict scope checks',brainNotChecked:'AI Brain Status · not checked',brainChecking:'AI Brain Status · checking…',
-    brainConnected:'AI Brain Status · connected',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
+    brainConnected:'AI Brain Status · reachable (generation unverified)',brainDisconnected:'AI Brain Status · not connected',testConnection:'Test AI Connection',
     testHelp:'Send a small connection check to the selected AI provider. This does not start a review or contact the target page.',
-    providerConnectivityOnly:'Provider reachable via models.list(). Generation readiness and JSON compatibility are not verified.',
+    providerConnectivityOnly:'This check uses models.list() only. It does not generate a response or test the JSON contract; model readiness remains unverified.',
     providerMissingV1:'The OpenAI-compatible URL does not end in /v1; check the provider endpoint.',
     providerTrailingSlash:'The OpenAI-compatible URL has a trailing slash; check the provider endpoint.',
     dashboardReady:'Workspace unlocked.',
@@ -1229,7 +1239,12 @@ const I18N={
     unavailableReport:'Pubblicazione non disponibile',historyUnavailableBadge:'Cronologia report non disponibile',
     readOnlyRevision:'Revisione di sola lettura',currentSnapshot:'Snapshot corrente',
     deleteBlocked:'Eliminazione bloccata',whatHappened:'Cosa è successo',whatToDo:'Cosa fare',technicalCode:'Codice tecnico',
-    activeReportLabel:'Sessione attiva',savedRun:'Sessione salvata',unknown:'Sconosciuto',reviewStateLabel:'Revisione',completenessLabel:'Completezza',
+    activeReportLabel:'Sessione attiva',savedRun:'Sessioni salvate',unknown:'Sconosciuto',reviewStateLabel:'Revisione',completenessLabel:'Completezza',
+    modelStepOne:'passaggio del modello',modelStepMany:'passaggi del modello',httpObservationOne:'osservazione HTTP',httpObservationMany:'osservazioni HTTP',initialObservation:'iniziale',
+    providerKindLocal:'Tipo di provider',apiKeyLocal:'Chiave API (opzionale in locale)',localCredentialsNote:'La chiave API è opzionale per i server locali compatibili con OpenAI. Non compare negli stati o nei report.',
+    evidencePreview:'Anteprima sicura della risposta',evidenceLoading:'Caricamento evidenza…',evidenceUnavailable:'Dettagli evidenza non disponibili',retryEvidence:'Riprova evidenza',
+    policyBlocked:'Bloccato dalla policy',humanRejected:'Rifiutato dall’operatore',candidateDismiss:'Ignora / Non è un risultato',candidateDismissed:'Ignorato',
+    stepsPerPromptNote:'Un passaggio termina l’attività con MAX_TASK_STEPS dopo un passaggio del modello, salvo conclusione anticipata. Scegline fino a cinque per richieste più lunghe.',
     budgetLabel:'Budget',integrityDeferred:'I controlli di integrità sono rinviati per le sessioni più vecchie.',
     recoveryWarning:'{notice}',noComparison:'Nessun confronto',archiveExactConfirm:'Archiviare la sessione {session} alla revisione sorgente {revision}? Non potrà più essere modificata, continuata o eliminata.',
     noChangeEvidence:'Nessuna variazione nel numero di evidenze.',noChangeEvaluations:'Nessuna variazione nel numero di valutazioni.',
@@ -1284,10 +1299,10 @@ const I18N={
     loginInvalid:'Token non valido. Usa il token stampato nel terminale o copiato all’avvio.',
     loginFailed:'Impossibile sbloccare il workspace. Controlla il servizio locale e riprova.',
     gateActive:'Gate attivo · controlli rigorosi dell’ambito',brainNotChecked:'Stato AI · non verificato',
-    brainChecking:'Stato AI · verifica in corso…',brainConnected:'Stato AI · connesso',
+    brainChecking:'Stato AI · verifica in corso…',brainConnected:'Stato AI · raggiungibile (generazione non verificata)',
     brainDisconnected:'Stato AI · non connesso',testConnection:'Verifica connessione AI',
     testHelp:'Invia una breve verifica al provider AI selezionato. Non avvia una revisione né contatta la pagina obiettivo.',
-    providerConnectivityOnly:'Provider raggiungibile tramite models.list(). Generazione e compatibilità JSON non sono verificate.',
+    providerConnectivityOnly:'Questa verifica usa solo models.list(). Non genera risposte né verifica il contratto JSON; la disponibilità del modello resta non verificata.',
     providerMissingV1:'L’URL compatibile OpenAI non termina con /v1; verifica l’indirizzo del provider.',
     providerTrailingSlash:'L’URL compatibile OpenAI termina con una barra; verifica l’indirizzo del provider.',
     dashboardReady:'Workspace sbloccato.',
@@ -1671,7 +1686,7 @@ function applyTranslations(){
   $('lang-toggle').textContent=language==='en'?'IT':'EN';
   $('theme-toggle').textContent=t(theme==='dark'?'themeLight':'themeDark');
   $('show-token').textContent=t($('token').type==='password'?'show':'hide');
-  $('api-key').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
+  updateProviderLabels();
   updateReportsToggle();
   updateStartTargetLabel();
   document.documentElement.dataset.theme=theme;
@@ -1739,6 +1754,7 @@ function startHeartbeat(){
 }
 function showLockedWorkspace(message=''){
   authenticated=false;
+  evidenceDetails.clear();openEvidencePreviews.clear();
   stopHeartbeat();
   cancelRuntimeRefresh();
   refreshEpoch++;
@@ -2148,17 +2164,24 @@ function selectProvider(kind){
   $('provider-kind').disabled=local||localCompatible;
   $('provider-kind').value='openai_compatible';
   $('provider-url-wrap').hidden=false;
-  $('api-key').disabled=local||localCompatible;
+  $('api-key').disabled=local;
   $('api-key').value='';
-  $('api-key').placeholder=t(local||localCompatible?'localKeyPlaceholder':'apiKeyPlaceholder');
+  updateProviderLabels();
   updatePrerequisiteControls();
+}
+function updateProviderLabels(){
+  const localCompatible=providerChoice==='local-compatible';
+  $('provider-kind-label').textContent=t(localCompatible?'providerKindLocal':'cloudProviderKindLabel');
+  $('api-key-label').textContent=t(localCompatible?'apiKeyLocal':'apiKeyLabel');
+  $('provider-credentials-note').textContent=t(localCompatible?'localCredentialsNote':'providerCredentialsNote');
+  $('api-key').placeholder=t(providerChoice==='ollama'?'localKeyPlaceholder':'apiKeyPlaceholder');
 }
 function providerConfig(){
   const kind=providerChoice==='ollama'?'ollama':
     providerChoice==='local-compatible'?'openai_compatible':$('provider-kind').value;
   const config={kind,model:$('model').value.trim()};
   if(kind!=='groq')config.base_url=$('provider-url').value.trim();
-  if(providerChoice==='cloud'&&$('api-key').value.trim())
+  if(providerChoice!=='ollama'&&$('api-key').value.trim())
     config.api_key=$('api-key').value.trim();
   return config;
 }
@@ -2517,12 +2540,15 @@ $('review-form').onsubmit=async event=>{
   finally{setBusy(false);renderQueue();}
 };
 async function deleteHistoricalReport(report){
-  if(report.archive_recovery_required)return;
+  const cleanup=report.is_orphan===true&&report.cleanup_eligible===true;
+  if(report.archive_recovery_required&&!cleanup)return;
   if(busy||!await confirmReview(t('deleteConfirm').replace('{id}',report.run_id)))return;
   setBusy(true);
   try{
     $('delete-error').hidden=true;
-    await api('/api/v1/supervisor/reports/'+encodeURIComponent(report.run_id),null,'DELETE');
+    const path='/api/v1/supervisor/reports/'+encodeURIComponent(report.run_id);
+    if(cleanup)await api(path+'/cleanup',{action:'delete'});
+    else await api(path,null,'DELETE');
     if(reviewRun?.run_id===report.run_id)clearReview();
     if(runState?.run_id===report.run_id)lastPublished=null;
     historicalReports=null;
@@ -2566,7 +2592,7 @@ function renderHistoricalReports(){
     const summary=document.createElement('span');
     const summaryLine=document.createElement('span');
     summaryLine.textContent=t('historicalReportRun')+' '+report.run_id+' · '+(incompleteWarning(report.status)||report.status)+
-      ' · '+report.turn_count+' '+t('historicalReportTurns')+' · '+report.observation_count+' '+t('historicalReportObservations')+
+      ' · '+formatRunCounts(report)+
       ' · '+t('reviewStateLabel')+' '+(report.review_state||'UNKNOWN')+
       ' · '+t('completenessLabel')+' '+(report.assessment_completeness||'INCOMPLETE');
     const badges=document.createElement('span');
@@ -2592,7 +2618,7 @@ function renderHistoricalReports(){
     if(report.snapshot_status==='UNAVAILABLE'||!report.report_available)badge(t('unavailableReport'),'error');
     summary.append(summaryLine,badges);
     item.append(summary);
-    if(recoveryRequired){
+    if(recoveryRequired&&!report.cleanup_eligible){
       const recovery=document.createElement('div');
       recovery.className='recovery-delete';
       const blocked=document.createElement('strong');
@@ -2635,10 +2661,14 @@ function renderHistoricalReports(){
     }
     const remove=document.createElement('button');
     remove.type='button';
-    remove.className=recoveryRequired?'secondary danger-outline delete-blocked':'secondary danger-outline';
-    remove.textContent=t(recoveryRequired?'deleteBlocked':'deleteReport');
+    const cleanup=report.is_orphan===true&&report.cleanup_eligible===true;
+    remove.className=recoveryRequired&&!cleanup?'secondary danger-outline delete-blocked':'secondary danger-outline';
+    remove.textContent=t(recoveryRequired&&!cleanup?'deleteBlocked':'deleteReport');
     remove.setAttribute('aria-label',t('deleteReport')+' '+report.run_id);
-    remove.disabled=recoveryRequired||
+    const reasonKeys={SNAPSHOT_UNAVAILABLE:'snapshotUnavailable',REPORT_HISTORY_UNAVAILABLE:'historyUnavailableBadge',PUBLICATION_UNAVAILABLE:'unavailableReport'};
+    const reasons=(report.orphan_reasons||[]).map(reason=>reasonKeys[reason]?t(reasonKeys[reason]):reason);
+    if(reasons.length)remove.title=reasons.join(' · ');
+    remove.disabled=(recoveryRequired&&!cleanup)||
       (report.run_id===runState?.run_id&&['starting','running'].includes(runState.status));
     remove.onclick=()=>deleteHistoricalReport(report);
     if(report.current_stage!=='SIGNED_OFF_AND_ARCHIVED')actions.append(remove);
@@ -2648,6 +2678,12 @@ function renderHistoricalReports(){
   const pagination=document.querySelector('[data-catalog-pagination]');
   pagination.hidden=!catalogCursor;
   document.querySelector('[data-catalog-more]').disabled=busy;
+}
+function formatRunCounts(report){
+  const steps=report.turn_count,observations=report.observation_count;
+  return steps+' '+t(steps===1?'modelStepOne':'modelStepMany')+' · '+
+    observations+' '+t(observations===1?'httpObservationOne':'httpObservationMany')+
+    (steps===0&&observations===1?' ('+t('initialObservation')+')':'');
 }
 async function retryPublication(report){
   if(busy)return;
@@ -2711,9 +2747,7 @@ function renderProviderDetails(item){
   const limits=budget=>budget.profile+' '+budget.max_context_chars.toLocaleString(language)+
     ' / '+budget.max_snippet_chars.toLocaleString(language);
   if(metadata){
-    $('connectivity-note').textContent=language==='it'
-      ?'models.list() verifica solo la connessione. Modello, generazione e formato JSON restano da verificare.'
-      :metadata.connectivity;
+    $('connectivity-note').textContent=t('providerConnectivityOnly');
     $('context-profiles').textContent=t('contextLabel')+' \u00b7 '+
       Object.values(metadata.context_profiles).map(limits).join(' \u00b7 ');
     const fields=$('compatibility-fields');
@@ -2735,6 +2769,58 @@ function renderProviderDetails(item){
     status.dataset.tone=context?.truncated?'warning':'info';
     $(block+'-decision').textContent=t('decisionLabel')+' \u00b7 '+decision.slice(0,320);
   }
+}
+const evidenceDetails=new Map(),openEvidencePreviews=new Set();
+function evidenceForSession(evidenceId){
+  const sessionId=runState?.session_id;
+  if(!sessionId||!evidenceId)return null;
+  const key=sessionId+'/'+evidenceId;
+  if(!evidenceDetails.has(key)){
+    const entry={loading:true};
+    evidenceDetails.set(key,entry);
+    api('/api/v1/supervisor/evidence/'+encodeURIComponent(evidenceId)+'?session_id='+encodeURIComponent(sessionId))
+      .then(data=>{entry.data=data;})
+      .catch(error=>{entry.error=friendlyError(error);})
+      .finally(()=>{
+        entry.loading=false;
+        if(authenticated&&runState?.session_id===sessionId&&queueState)renderQueue();
+      });
+  }
+  return evidenceDetails.get(key);
+}
+function endpointPath(value){
+  if(!value)return '';
+  try{return new URL(value,window.location.origin).pathname;}
+  catch(error){if(error instanceof TypeError)return '';throw error;}
+}
+function renderExecutionEvidence(evidenceId){
+  const item=document.createElement('li');
+  item.className='outcome-executed';
+  const entry=evidenceForSession(evidenceId),data=entry?.data;
+  const label=document.createElement('strong');
+  label.textContent=[evidenceId,endpointPath(data?.asset),
+    data?.status_code!=null?'HTTP '+data.status_code:'',
+    data?.original_length!=null?data.original_length+' bytes':''].filter(Boolean).join(' · ');
+  item.append(label);
+  if(entry?.loading)item.append(t('evidenceLoading'));
+  else if(entry?.error){
+    item.append(t('evidenceUnavailable')+': '+entry.error+' ');
+    const retry=document.createElement('button');
+    retry.type='button';retry.className='secondary';retry.textContent=t('retryEvidence');
+    retry.onclick=()=>{evidenceDetails.delete(runState.session_id+'/'+evidenceId);renderQueue();};
+    item.append(retry);
+  }
+  else if(data){
+    const details=document.createElement('details'),summary=document.createElement('summary'),preview=document.createElement('pre');
+    const key=runState.session_id+'/'+evidenceId;
+    summary.textContent=t('evidencePreview');
+    preview.textContent=data.response_preview||t('none');
+    details.open=openEvidencePreviews.has(key);
+    details.addEventListener('toggle',()=>details.open?openEvidencePreviews.add(key):openEvidencePreviews.delete(key));
+    details.append(summary,preview);
+    item.append(details);
+  }
+  return item;
 }
 function renderQueue(){
   if(!queueState)return;
@@ -2773,7 +2859,10 @@ function renderQueue(){
   $('mode-status').textContent=t('safetyPrefix')+t({
     balanced:'policyBalanced',double_check_all:'policyDoubleCheck',read_only:'policyReadOnly'
   }[runState?.policy_mode||'double_check_all']);
-  const resolved=(queueState.resolved_ip||[]).join(', ');
+  const resolved=(queueState.resolved_ip||[]).map(ip=>{
+    const host=ip.includes(':')?'['+ip+']':ip;
+    return runState?.pinned_port?host+':'+runState.pinned_port:host;
+  }).join(', ');
   const cidrs=(queueState.allowed_cidr||[]).join(', ');
   $('pinned-target').hidden=!resolved&&!cidrs;
   $('pinned-target').textContent=t('pinnedPrefix')+resolved+
@@ -2801,6 +2890,14 @@ function renderQueue(){
     if(event.initiator)activity.append(' ',initiatorBadge(event.initiator));
     sessionActivity.append(activity);
   }
+  const executionIds=new Set();
+  const initial=runState?.initial_observation;
+  if(initial?.observed_http_response&&initial.evidence_id)executionIds.add(initial.evidence_id);
+  for(const turn of runState?.turns||[]){
+    const execution=turn.supervisor?.feedback?.execution_result||turn.outcome;
+    if(execution?.observed_http_response===true&&execution.evidence_id)executionIds.add(execution.evidence_id);
+  }
+  for(const evidenceId of executionIds)sessionActivity.append(renderExecutionEvidence(evidenceId));
   if(!sessionActivity.children.length){
     const empty=document.createElement('li');
     empty.textContent=t('activityFeedEmpty');
@@ -2814,7 +2911,7 @@ function renderQueue(){
   if(item){
     const proposal=item.proposal||{};
     renderActionLabels($('pending-action-labels'),proposal.action_type,runState?.current_stage);
-    const initiator=initiatorForProposal(proposal.proposal_id||item.action_id);
+    const initiator=initiatorForOccurrence(item.occurrence_id);
     if(initiator)$('pending-action-labels').append(initiatorBadge(initiator));
     $('what').textContent=[
       proposal.action_type||'Action',
@@ -2848,8 +2945,8 @@ function renderQueue(){
       pendingEditorActionId=null;
       $('proposal-editor').dataset.revision=item.proposal_revision;
     }
-    if(pendingEditorActionId!==item.action_id){
-      pendingEditorActionId=item.action_id;
+    if(pendingEditorActionId!==(item.occurrence_id||item.action_id)){
+      pendingEditorActionId=item.occurrence_id||item.action_id;
       $('tool-arguments-editor').value=executionKind==='tool'
         ?JSON.stringify(proposal.tool_arguments||{},null,2):'';
       $('script-editor').value=executionKind==='script'?String(proposal.script||''):'';
@@ -2865,8 +2962,8 @@ function renderQueue(){
   }else if(!$('workspace').hidden){
     const target=$('approval-target');
     if(target.textContent!==$('what').textContent)target.textContent=$('what').textContent;
-    if(lastNotifiedActionId!==item.action_id){
-      lastNotifiedActionId=item.action_id;
+    if(lastNotifiedActionId!==(item.occurrence_id||item.action_id)){
+      lastNotifiedActionId=item.occurrence_id||item.action_id;
       $('approval-toast').hidden=false;
       updateTitle();
       $('pending-card').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'center'});
@@ -2933,7 +3030,7 @@ function renderQueue(){
   for(const row of queueState.history||[]){
     const actionType=row.action_type||row.proposal?.action_type||
       row.proposal_metadata?.action_type;
-    if(actionType&&row.action_id)actionTypesById.set(row.action_id,actionType);
+    if(actionType&&row.occurrence_id)actionTypesById.set(row.occurrence_id,actionType);
   }
   for(const event of queueState.history||[]){
     const item=document.createElement('li');
@@ -2945,7 +3042,7 @@ function renderQueue(){
     const title=document.createElement('strong');
     title.textContent=lifecycleTitles[eventName];
     const actionType=event.action_type||event.proposal?.action_type||
-      event.proposal_metadata?.action_type||actionTypesById.get(event.action_id);
+      event.proposal_metadata?.action_type||actionTypesById.get(event.occurrence_id);
     const detail=document.createElement('span');
     detail.textContent=operatorText(event.feedback?.decision||event.status||event.reason||event.feedback?.reason)||t('updated');
     item.append(title);
@@ -3398,6 +3495,7 @@ $('logout').onclick=async()=>{
   refreshEpoch++;
   comparisonSequence++;evidenceSequence++;
   token='';authenticated=false;setupData=null;queueState=null;runState=null;
+  evidenceDetails.clear();openEvidencePreviews.clear();
   targetVerificationId='';providerVerificationId='';
   $('api-key').value='';
   pendingEditorActionId=null;historicalReports=null;
@@ -3527,7 +3625,8 @@ $('docker-start').onclick=()=>dockerAction('start');
 $('docker-stop').onclick=()=>dockerAction('stop');
 $('browse-llm-binary').onclick=()=>browseLocalFile('binary',$('llm-executable'));
 $('browse-llm-model').onclick=()=>browseLocalFile('model',$('llm-model'));
-$('start-local-model').onclick=startLocalModel;
+$('local-model-form').onsubmit=event=>{event.preventDefault();startLocalModel();};
+$('provider-form').onsubmit=event=>event.preventDefault();
 $('stop-local-model').onclick=stopLocalModel;
 $('test-provider').onclick=testProvider;
 $('new-assessment').onclick=beginNewAssessment;
@@ -3545,9 +3644,10 @@ function initiatorBadge(initiator){
   badge.textContent=t(human?'initiatorHuman':'initiatorAutonomous');
   return badge;
 }
-function initiatorForProposal(proposalId){
+function initiatorForOccurrence(occurrenceId){
+  if(!occurrenceId)return '';
   for(const event of queueState?.history||[]){
-    if(event.event==='MODEL_OUTPUT_VALID'&&event.proposal_id===proposalId&&event.initiator)
+    if(event.event==='MODEL_OUTPUT_VALID'&&event.occurrence_id===occurrenceId&&event.initiator)
       return event.initiator;
   }
   return '';
@@ -3583,10 +3683,20 @@ function renderSteering(terminal){
     item.textContent=task.task_id+' · '+task.steps_used+'/'+task.max_task_steps+' '+t('taskStepsUsed')+' · '+operatorText(task.prompt);
     return item;
   }):[Object.assign(document.createElement('li'),{textContent:t('noQueuedTasks')})]));
-  const turns=(queueState.activity||[]).slice(-5);
+  const turns=(runState?.turns||[]).slice(-5);
   $('steer-turns').replaceChildren(...(turns.length?turns.map(turn=>{
     const item=document.createElement('li');
-    item.append('#'+turn.turn+' · '+[turn.action_type,turn.result].filter(Boolean).join(' · ')+' ');
+    const execution=turn.supervisor?.feedback?.execution_result||turn.outcome||{};
+    const decision=turn.supervisor?.feedback?.decision;
+    const result=decision==='REJECTED'?t('humanRejected'):
+      execution.result==='rejected'?t('policyBlocked'):execution.result;
+    const action=String(turn.action||'').match(/^([A-Z]+)\s+(.+)$/);
+    const evidence=execution.evidence_id?evidenceForSession(execution.evidence_id)?.data:null;
+    const status=evidence?.status_code??execution.status_code;
+    item.append('#'+turn.turn+' · '+[
+      turn.action_type,action?.[1],endpointPath(evidence?.asset||action?.[2]),
+      status!=null?'HTTP '+status:'',result
+    ].filter(Boolean).join(' · ')+' ');
     if(turn.initiator)item.append(initiatorBadge(turn.initiator));
     return item;
   }):[Object.assign(document.createElement('li'),{textContent:t('noTurnsYet')})]));
@@ -3665,10 +3775,10 @@ function renderCandidates(terminal){
   $('candidate-section').hidden=!rows.length;
   $('candidate-list').replaceChildren(...rows.map(row=>{
     const item=document.createElement('li');
-    const promoted=row.status==='PROMOTED';
+    const promoted=row.status==='PROMOTED',dismissed=row.status==='DISMISSED';
     const state=document.createElement('span');
     state.className='badge'+(promoted?' low':'');
-    state.textContent=t(promoted?'candidatePromoted':'candidateUnverified');
+    state.textContent=t(promoted?'candidatePromoted':dismissed?'candidateDismissed':'candidateUnverified');
     const summary=document.createElement('p');
     summary.textContent=[
       row.suggested_vuln_class,
@@ -3679,17 +3789,26 @@ function renderCandidates(terminal){
     const rationale=document.createElement('p');
     rationale.className='small muted';
     rationale.textContent=operatorText(row.rationale);
+    const observation=document.createElement('p');
+    observation.className='small muted';
+    observation.textContent=[row.http_status!=null?'HTTP '+row.http_status:'',row.response_excerpt||''].filter(Boolean).join(' · ');
     const review=document.createElement('button');
     review.type='button';
     review.className='secondary';
     review.dataset.signalId=row.signal_id;
     review.textContent=t('candidateReview');
-    review.disabled=busy||promoted||!terminal;
+    review.disabled=busy||promoted||dismissed||!terminal;
     if(!terminal)review.title=t('candidateEndFirst');
     const actions=document.createElement('div');
     actions.className='actions';
-    actions.append(review);
-    item.append(state,' ',summary,rationale,actions);
+    const dismiss=document.createElement('button');
+    dismiss.type='button';
+    dismiss.className='secondary';
+    dismiss.dataset.dismissSignalId=row.signal_id;
+    dismiss.textContent=t('candidateDismiss');
+    dismiss.disabled=busy||promoted||dismissed;
+    actions.append(review,dismiss);
+    item.append(state,' ',summary,rationale,observation,actions);
     return item;
   }));
 }
@@ -3705,6 +3824,16 @@ $('candidate-list').addEventListener('click',event=>{
   describeSuggestion(row);
   $('verify-suggestion-wrap').hidden=false;
   $('verify-dialog').showModal();
+});
+$('candidate-list').addEventListener('click',async event=>{
+  const button=event.target.closest('[data-dismiss-signal-id]');
+  if(!button||button.disabled||busy)return;
+  setBusy(true);
+  try{
+    await api('/api/v1/supervisor/signals/'+encodeURIComponent(button.dataset.dismissSignalId)+'/dismiss',{});
+    await refresh();
+  }catch(error){setStatus(friendlyError(error),'error');}
+  finally{setBusy(false);if(queueState)renderQueue();}
 });
 $('steer-run').onclick=submitOperatorTask;
 $('steer-queue').onclick=submitOperatorTask;

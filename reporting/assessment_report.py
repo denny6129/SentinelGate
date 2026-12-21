@@ -486,6 +486,8 @@ def build_verified_findings_report(
         "counts": coverage_counts,
         "summary": coverage_summary(evaluation_rows or []),
         "denominator": f"{len(WSTG_CONTROLS) - len(WSTG_CHILD_CONTROLS)} top-level controls. "
+                       f"The table has {len(WSTG_CONTROLS)} rows including sub-controls "
+                       "WSTG-INPV-05.1–05.8 and WSTG-INPV-11.1–11.2. "
                        "A family counts once when a current observed, "
                        "not observed, verified or inconclusive evaluation cites evidence. "
                        "This measures review activity, not compliance.",
@@ -1313,6 +1315,25 @@ def _readable_section(section, value):
         return ("<p>Unverified, model-suggested signals. They are not findings and are "
                 "excluded from verified counts and SARIF until an operator promotes them.</p>"
                 + render(value))
+    if section == "evidence_inventory" and isinstance(value, dict):
+        observations = value.get("observations")
+        if isinstance(observations, list):
+            rows = "".join(
+                "<tr><td>" + render(row.get("evidence_id")) + "</td><td>"
+                + render(row.get("status_code")) + "</td><td>"
+                + render(row.get("content_type")) + "</td><td>"
+                + render(str(row.get("response_preview") or "")[:500]) + "</td><td>"
+                + "<details><summary>Observation details</summary>"
+                + render({key: item for key, item in row.items() if key not in {
+                    "evidence_id", "status_code", "content_type", "response_preview"
+                }}) + "</details></td></tr>"
+                for row in observations if isinstance(row, dict)
+            )
+            table = ("<table><caption>HTTP observations</caption>"
+                     "<thead><tr><th>Evidence ID</th><th>HTTP status</th>"
+                     "<th>Content type</th><th>Safe response preview</th><th>Details</th></tr></thead>"
+                     "<tbody>" + rows + "</tbody></table>") if observations else "None recorded"
+            return table + render({key: item for key, item in value.items() if key != "observations"})
     if section == "wstg_coverage_matrix" and isinstance(value, dict):
         rows = []
         for row in value.get("controls", []):
