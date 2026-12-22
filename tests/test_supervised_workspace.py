@@ -459,6 +459,29 @@ def test_dashboard_browser_form_counts_and_report_smoke(tmp_path):
         checks.turns=turns.includes('GET')&&turns.includes('/test')&&turns.includes('HTTP 200')&&
           turns.includes('Policy blocked')&&turns.includes('Human rejected')&&
           initiatorForOccurrence('occ-2')==='autonomous_planner';
+        queueState.activity=[{turn:4,occurrence_id:'occ-x',action_type:'RESPOND',
+          summary:'<img src=x onerror=alert(1)>',decision:'RESPOND',evidence_refs:['ev-1'],
+          response_preview:'<img src=x onerror=alert(1)>',invalid_output:true,
+          llm_input:{included_evidence_ids:['ev-1'],omitted_evidence_count:2,selection_confirmed:true,
+            evidence_previews:[{snippet_preview:'<img src=x onerror=alert(1)>'}],
+            operator_guidance:['<img src=x>'],rejection_history:[],
+            diagnostics:{evidence_omitted:true,context_unit:'characters',
+              original_input_units:100,sent_input_units:80}}}];
+        $('workspace').hidden=false;$('live').hidden=false;
+        renderSteering(false);
+        const inspector=$('steer-turns').querySelector('details');
+        inspector.open=true;
+        await new Promise(resolve=>setTimeout(resolve,0));
+        inspector.querySelector('summary').focus();
+        renderSteering(false);
+        checks.inspector=$('steer-turns').querySelector('details')===inspector&&inspector.open&&
+          inspector.textContent.includes('AI response (unverified)')&&
+          inspector.textContent.includes('evidence_omitted=true')&&
+          inspector.textContent.includes('100 → 80 characters')&&
+          inspector.textContent.includes('<img src=x')&&!inspector.querySelector('img');
+        inspector.querySelector('summary').blur();
+        renderSteering(false);
+        checks.inspector=checks.inspector&&$('steer-turns').querySelector('details').open;
         const evidence=renderExecutionEvidence('ev-1');
         checks.evidence=evidence.textContent.includes('/test')&&!evidence.textContent.includes('q=private')&&
           evidence.textContent.includes('42 bytes')&&evidence.textContent.includes('<safe>')&&
@@ -511,7 +534,7 @@ def test_dashboard_browser_form_counts_and_report_smoke(tmp_path):
         checks = json.loads(html.unescape(match.group(1)))
         assert "error" not in checks, checks
         assert all(checks[key] for key in ("forms", "labels", "brain", "candidate", "docked",
-                                            "turns", "evidence", "dismiss", "cleanup")), checks
+                                            "turns", "inspector", "evidence", "dismiss", "cleanup")), checks
         assert checks["counts"] == ["0 model steps \u00b7 1 HTTP observation (initial)",
                                     "1 model step \u00b7 2 HTTP observations"]
         rendered = subprocess.run(args + [base + "/report"], capture_output=True,
@@ -2877,6 +2900,51 @@ def test_dashboard_context_and_private_reasoning(tmp_path, monkeypatch):
     assert "private text" not in str(history)
 
 
+def test_turn_inspector_activity_keys_decisions_and_http_metadata():
+    from contracts.schemas import EvidenceRecord
+
+    record = EvidenceRecord(
+        evidence_id="ev-001", endpoint="http://example.test/",
+        http_method="GET", parameter="", payload_sent="", status_code=201,
+        response_snippet="<think>hidden</think>body secret-token",
+        original_response_length=123, content_type="text/plain",
+    )
+    turns = [
+        {"turn": 1, "occurrence_id": "blocked", "action": "GET http://example.test/",
+         "outcome": {"result": "rejected", "verdict": {
+             "failed_stage": "ScopeFilter", "reason": "Not allowed"}}},
+        {"turn": 2, "occurrence_id": "approved", "action_type": "RECON",
+         "action": "GET http://example.test/",
+         "supervisor": {"feedback": {"decision": "EDIT_APPROVED"}},
+         "outcome": {"result": "success", "evidence_id": "ev-001", "status_code": 201}},
+        {"turn": 3, "occurrence_id": "response", "action_type": "RESPOND",
+         "summary": "Result", "evidence_refs": ["ev-001"], "outcome": {"result": "responded"}},
+        {"turn": 4, "occurrence_id": "revalidated",
+         "supervisor": {"feedback": {"decision": "APPROVED", "execution_result": {
+             "result": "rejected", "verdict": {"failed_stage": "ScopeFilter", "reason": "Changed"}}}},
+         "outcome": {"result": "awaiting_approval"}},
+    ]
+    inputs = {key: {"turn": index, "occurrence_id": key}
+              for index, key in enumerate(("blocked", "approved", "response", "revalidated"), 1)}
+    items = workspace._turn_inspector_activity(
+        turns, inputs, [], {"ev-001": record}, ("secret-token",)
+    )
+    by_id = {item["occurrence_id"]: item for item in items}
+    assert by_id["blocked"]["decision"] == "Policy blocked"
+    assert by_id["blocked"]["filter_name"] == "ScopeFilter"
+    assert by_id["approved"]["decision"] == "EDIT_APPROVED"
+    assert (by_id["approved"]["status_code"], by_id["approved"]["content_type"],
+            by_id["approved"]["original_length"]) == (201, "text/plain", 123)
+    assert "secret-token" not in by_id["approved"]["response_preview"]
+    assert "hidden" not in by_id["approved"]["response_preview"]
+    assert by_id["response"]["decision"] == "RESPOND"
+    assert by_id["response"]["evidence_refs"] == ["ev-001"]
+    assert by_id["revalidated"]["decision"] == "Policy blocked"
+    assert by_id["revalidated"]["approval_decision"] == "APPROVED"
+    assert by_id["revalidated"]["reason"] == "Changed"
+    assert all(item["llm_input"]["occurrence_id"] == item["occurrence_id"] for item in items)
+
+
 def test_dashboard_accessibility_and_incomplete_warnings():
     from html.parser import HTMLParser
     from sentinelgate.supervised_workspace import _supervisor_session_state
@@ -3598,6 +3666,12 @@ def test_human_driven_api_session_accepts_tasks_switches_modes_and_stops_cleanly
         assert queued.status_code == 200, queued.text
         assert queued.json()["task"]["max_task_steps"] == 1
         pending = _wait_for(lambda: snapshot()["pending"])
+        pending_snapshot = client.get("/api/v1/supervisor")
+        assert pending_snapshot.headers["cache-control"] == "no-store"
+        pending_activity = pending_snapshot.json()["activity"][-1]
+        assert pending_activity["occurrence_id"] == pending[0]["occurrence_id"]
+        assert pending_activity["decision"] == "Awaiting approval"
+        assert pending_activity["llm_input"]["occurrence_id"] == pending[0]["occurrence_id"]
         client.post("/api/v1/supervisor/decision", json={
             "action_id": pending[0]["action_id"], "decision": "reject",
             "revision": snapshot()["revision"], "reason": "Denied for this test.",
@@ -3605,6 +3679,10 @@ def test_human_driven_api_session_accepts_tasks_switches_modes_and_stops_cleanly
         _wait_for(lambda: snapshot()["task_state"] == "AWAITING_OPERATOR_TASK")
         activity = snapshot()["activity"]
         assert activity and activity[-1]["initiator"] == "human_prompt" and activity[-1]["task_id"]
+        assert activity[-1]["occurrence_id"] == pending[0]["occurrence_id"]
+        assert activity[-1]["decision"] == "Human rejected"
+        assert activity[-1]["method"] == "GET"
+        assert activity[-1]["endpoint"].endswith("/robots.txt")
 
         assert client.post("/api/v1/supervisor/task", json={
             "prompt": "Read https://other.invalid/"}).json()["detail"]["code"] == "OUT_OF_SCOPE"

@@ -623,6 +623,53 @@ def test_truncation_diagnostics_always_name_exact_cause_and_consistent_units(tmp
     assert details["capacity_estimation_units"] == "utf8_bytes"
 
 
+def test_llm_input_snapshot_redacts_and_adapter_retains_only_telemetry(tmp_path, monkeypatch):
+    from reasoning.llm_adapter import OpenAICompatibleAdapter
+    from sentinelgate.supervised_workspace import _SupervisedScopeProvider
+
+    profile, _, repo, _, _, _, runner = _setup_stack(tmp_path, [])
+    monkeypatch.setenv("LLM_MAX_EVIDENCE", "5")
+    monkeypatch.setattr(repo, "_secret_values", lambda: ("secret-token",))
+    records = [
+        EvidenceRecord(
+            evidence_id=f"ev-{index:03d}", endpoint=profile.base_url + "/",
+            http_method="GET", parameter="", payload_sent="", status_code=200,
+            response_snippet="<think>private reasoning</think>visible secret-token",
+            target_id=profile.target_id,
+        )
+        for index in range(1, 8)
+    ]
+    monkeypatch.setattr(repo, "get_evidence_records", lambda **kwargs: records)
+    bounded, memory = runner._context()
+    adapter = OpenAICompatibleAdapter.__new__(OpenAICompatibleAdapter)
+    adapter.profile = profile
+    monkeypatch.setattr(adapter, "_request_proposal", lambda *args, **kwargs: (None, {}, "done"))
+    provider = _SupervisedScopeProvider(adapter)
+    assert provider._checked(ActionProposal(
+        proposal_id="response", target_id=profile.target_id,
+        action_type=ActionType.RESPOND, summary="Safe summary",
+    )).action_type == ActionType.RESPOND
+    runner.llm_provider = provider
+    provider.generate_supervised_decision(bounded, [], context_memory=memory)
+    runner._record_llm_input(
+        1, "occ-test", bounded, memory, [], ["<think>private guidance</think>secret-token"],
+        provider_diagnostics=provider.last_prompt_diagnostics,
+    )
+    snapshot = runner.last_llm_input
+    assert snapshot["occurrence_id"] == "occ-test"
+    assert snapshot["selection_confirmed"]
+    assert snapshot["included_evidence_ids"] == [f"ev-{index:03d}" for index in range(3, 8)]
+    assert snapshot["omitted_evidence_count"] == 2
+    assert snapshot["diagnostics"]["evidence_omitted"] is True
+    assert "secret-token" not in str(snapshot)
+    assert "private reasoning" not in str(snapshot) and "private guidance" not in str(snapshot)
+    assert "visible" in str(snapshot)
+    assert not any("prompt" in key and key not in {"last_prompt_diagnostics", "last_prompt_truncated"}
+                   for key in vars(adapter))
+    assert "visible" not in str(adapter.last_prompt_diagnostics)
+    assert "private reasoning" not in str(vars(adapter)) and "visible secret-token" not in str(vars(adapter))
+
+
 # 7. Termination explanation & orphan saved-runs cleanup
 
 

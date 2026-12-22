@@ -32,6 +32,7 @@ from starlette.background import BackgroundTask
 
 from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
 from contracts.schemas import ActionType, AssessmentStage, TargetProfile
+from evidence_store.repository import sanitize_response_preview
 from sentinelgate.governance import (
     OPERATOR_ROLE,
     ReviewProjection,
@@ -62,6 +63,87 @@ from sentinelgate.workspace_auth import runtime_cleanup_token
 _LOGGER = logging.getLogger(__name__)
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 _SUPERVISOR_ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _turn_inspector_activity(turns, llm_inputs, history, evidence, secrets):
+    def safe(value, limit=500):
+        return sanitize_response_preview(value, max_chars=limit, secrets=secrets)
+
+    by_occurrence = {turn.get("occurrence_id") for turn in turns}
+    rows = list(turns)
+    rows.extend(
+        {"turn": item["turn"], "occurrence_id": occurrence_id, "outcome": {}}
+        for occurrence_id, item in llm_inputs.items()
+        if occurrence_id not in by_occurrence
+    )
+    activity = []
+    for turn in sorted(rows, key=lambda row: row.get("turn") or 0):
+        occurrence_id = turn.get("occurrence_id")
+        outcome = turn.get("outcome") or {}
+        feedback = (turn.get("supervisor") or {}).get("feedback") or {}
+        execution = feedback.get("execution_result") or outcome
+        verdict = execution.get("verdict") or outcome.get("verdict") or {}
+        traces = verdict.get("filter_traces") or []
+        failed = next((trace for trace in traces if isinstance(trace, dict)
+                       and trace.get("passed") is False), {})
+        decision = feedback.get("decision")
+        if decision == "REJECTED":
+            decision = "Human rejected"
+        elif execution.get("result") == "rejected":
+            decision = "Policy blocked"
+        elif decision in {"APPROVED", "EDIT_APPROVED"}:
+            pass
+        elif outcome.get("result") == "awaiting_approval":
+            decision = "Awaiting approval"
+        elif turn.get("action_type") == "RESPOND":
+            decision = "RESPOND"
+        evidence_id = execution.get("evidence_id")
+        record = evidence.get(evidence_id)
+        details = execution.get("execution") or {}
+        action = safe(turn.get("action"))
+        method, separator, endpoint = action.partition(" ")
+        invalid = any(event.get("event") == "MODEL_OUTPUT_INVALID"
+                      and event.get("occurrence_id") == occurrence_id for event in history)
+        finish = next((event for event in reversed(history)
+                       if event.get("event") == "SESSION_ACTIVITY"
+                       and event.get("decision") == "FINISH"
+                       and event.get("occurrence_id") == occurrence_id), None)
+        tags = execution.get("tags", [])
+        activity.append({
+            "turn": turn.get("turn"),
+            "proposal_id": turn.get("proposal_id"),
+            **({"occurrence_id": occurrence_id} if occurrence_id else {}),
+            "auth_role": turn.get("auth_role", "anonymous"),
+            "tags": [tag for tag in tags if isinstance(tag, str)],
+            **({"action_type": turn["action_type"]} if "action_type" in turn else {}),
+            **({"summary": safe(turn["summary"])} if turn.get("summary") else {}),
+            **({"evidence_refs": list(turn["evidence_refs"])} if "evidence_refs" in turn else {}),
+            "action": action,
+            "method": method if separator else "",
+            "endpoint": endpoint if separator else "",
+            "reasoning_note": safe(turn.get("reasoning_note")),
+            "finish_summary": safe(finish.get("message")) if finish else "",
+            "result": execution.get("result"),
+            "decision": decision,
+            "approval_decision": feedback.get("decision"),
+            "filter_name": safe(verdict.get("failed_stage") or failed.get("filter_name")
+                                or execution.get("failed_stage") or outcome.get("failed_stage")),
+            "reason": safe((feedback.get("reason") if feedback.get("decision") == "REJECTED" else None)
+                           or verdict.get("reason") or failed.get("detail")
+                           or execution.get("reason") or feedback.get("reason") or outcome.get("reason")),
+            "evidence_id": evidence_id,
+            "status_code": execution.get("status_code", getattr(record, "status_code", None)),
+            "content_type": safe(execution.get("content_type") or getattr(record, "content_type", None)),
+            "original_length": details.get("original_response_length",
+                execution.get("original_response_length", getattr(record, "original_response_length", None))),
+            "response_preview": safe(execution.get("response_preview")
+                                     or getattr(record, "response_snippet", None)),
+            "llm_input": llm_inputs.get(occurrence_id),
+            "invalid_output": invalid,
+            "initiator": turn.get("initiator"),
+            "task_id": turn.get("task_id"),
+        })
+    return activity
 
 
 _LOCAL_LLM_EXECUTABLE_DIRS = (
@@ -788,12 +870,16 @@ class _SupervisedScopeProvider(ILLMProvider):
     def last_prompt_truncated(self):
         return getattr(self._provider, "last_prompt_truncated", False) is True
 
+    @property
+    def last_prompt_diagnostics(self):
+        return getattr(self._provider, "last_prompt_diagnostics", None)
+
     def model_identity(self):
         return self._provider.model_identity()
 
     def _checked(self, proposal):
         if proposal is not None and proposal.execution_kind not in {
-            "http", "tool", "script", "proxy"
+            "http", "tool", "script", "proxy", "response"
         }:
             raise ValueError("Unsupported browser supervisor execution kind")
         return proposal
@@ -1523,7 +1609,22 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             runtime["context"] = _dashboard_context(
                 supervisor_runner, getattr(supervisor_runner, "llm_provider", None)
             )
+            llm_inputs = {}
+            inspector_evidence = {}
+            inspector_secrets = ()
             if supervisor_runner is not None:
+                llm_inputs = copy.deepcopy(getattr(supervisor_runner, "llm_inputs", {}))
+                runtime["last_llm_input"] = copy.deepcopy(
+                    getattr(supervisor_runner, "last_llm_input", None)
+                )
+                if supervisor_repository is not None:
+                    inspector_secrets = supervisor_repository._secret_values()
+                    inspector_evidence = {
+                        record.evidence_id: record
+                        for record in supervisor_repository.get_evidence_records(
+                            target_id=supervisor_profile.target_id
+                        )
+                    }
                 runtime["status"] = supervisor_runner.status
                 runtime["turns"] = copy.deepcopy(supervisor_runner.turns)
                 action_types = {}
@@ -1657,28 +1758,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             and saved.get("review_state") == "SIGNED_OFF"
             and saved.get("review_digest") == runtime["review_digest"]
         )
-        activity = []
-        for turn in runtime["turns"]:
-            outcome = turn.get("outcome") or {}
-            feedback = (
-                (turn.get("supervisor") or {}).get("feedback") or {}
-            )
-            execution = feedback.get("execution_result") or outcome
-            tags = execution.get("tags", [])
-            activity.append({
-                "turn": turn.get("turn"),
-                "proposal_id": turn.get("proposal_id"),
-                **({"occurrence_id": turn["occurrence_id"]} if turn.get("occurrence_id") else {}),
-                "auth_role": turn.get("auth_role", "anonymous"),
-                "tags": [tag for tag in tags if isinstance(tag, str)],
-                **({"action_type": turn["action_type"]} if "action_type" in turn else {}),
-                **({"summary": turn["summary"]} if turn.get("summary") else {}),
-                **({"evidence_refs": list(turn["evidence_refs"])} if "evidence_refs" in turn else {}),
-                "result": execution.get("result"),
-                "evidence_id": execution.get("evidence_id"),
-                "initiator": turn.get("initiator"),
-                "task_id": turn.get("task_id"),
-            })
+        activity = _turn_inspector_activity(
+            runtime["turns"], llm_inputs, base["history"], inspector_evidence, inspector_secrets
+        )
         return source_session, {
             **(base if include_base else {}),
             "provider_compatibility": provider_compatibility_metadata(),

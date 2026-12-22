@@ -1197,6 +1197,15 @@ const I18N={
     resumeAutonomous:'Resume Autonomous',pauseStop:'Pause / Stop',
     queuedTasks:'Task queue',noQueuedTasks:'No queued tasks.',recentTurnsHeading:'Latest turns',
     noTurnsYet:'No turns yet.',
+    turnInspector:'Live turn inspector',sentToLlm:'Sent to LLM',modelOutput:'Model output',
+    gateApproval:'Gate & approval',httpResponse:'HTTP response',includedEvidence:'Included evidence',
+    omittedEvidence:'Omitted evidence count',omittedIds:'Recent omitted evidence IDs',selectionUnconfirmed:'Selection passed to adapter; final selection unavailable',
+    previewMayDiffer:'Previews passed to adapter; final text may be further truncated.',
+    guidanceLabel:'Operator guidance',rejectionsLabel:'Rejection history',focusLabel:'Operator focus',taskLabel:'Operator task',
+    truncationLabel:'Truncation causes',unitsLabel:'Input units',bytesLabel:'UTF-8 bytes',
+    aiResponseUnverified:'AI response (unverified)',invalidOutputRetry:'Invalid output; validation retry or failure.',
+    responsePreviewLabel:'Safe response preview',noInspectorData:'Not available yet.',
+    inspectorApproved:'Approved',inspectorEditApproved:'Edit approved',inspectorAwaiting:'Awaiting approval',
     taskStateAwaiting:'Awaiting your prompt',taskStateRunning:'Running your task',
     taskStateAutonomous:'Autonomous planning',taskStateQueued:'Task queued',
     taskStateClosed:'Session closed',taskStateNone:'Not started',
@@ -1527,6 +1536,15 @@ const I18N={
     resumeAutonomous:'Riprendi in autonomia',pauseStop:'Pausa / Stop',
     queuedTasks:'Coda delle attività',noQueuedTasks:'Nessuna attività in coda.',recentTurnsHeading:'Ultimi turni',
     noTurnsYet:'Nessun turno finora.',
+    turnInspector:'Dettagli del turno in tempo reale',sentToLlm:'Inviato al modello',modelOutput:'Risposta del modello',
+    gateApproval:'Filtro e approvazione',httpResponse:'Risposta HTTP',includedEvidence:'Evidenze incluse',
+    omittedEvidence:'Numero di evidenze escluse',omittedIds:'ID recenti delle evidenze escluse',selectionUnconfirmed:'Selezione passata all’adattatore; selezione finale non disponibile',
+    previewMayDiffer:'Anteprime passate all’adattatore; il testo finale potrebbe essere ulteriormente troncato.',
+    guidanceLabel:'Indicazioni operatore',rejectionsLabel:'Rifiuti precedenti',focusLabel:'Obiettivo operatore',taskLabel:'Attività operatore',
+    truncationLabel:'Cause di troncamento',unitsLabel:'Unità di input',bytesLabel:'Byte UTF-8',
+    aiResponseUnverified:'Risposta AI (non verificata)',invalidOutputRetry:'Risposta non valida; ripetizione della validazione o errore.',
+    responsePreviewLabel:'Anteprima sicura della risposta',noInspectorData:'Non ancora disponibile.',
+    inspectorApproved:'Approvato',inspectorEditApproved:'Approvato con modifiche',inspectorAwaiting:'In attesa di approvazione',
     taskStateAwaiting:'In attesa della tua richiesta',taskStateRunning:'Attività in esecuzione',
     taskStateAutonomous:'Pianificazione autonoma',taskStateQueued:'Attività in coda',
     taskStateClosed:'Sessione chiusa',taskStateNone:'Non avviata',
@@ -2886,7 +2904,8 @@ function renderQueue(){
     if(event.phase==='gate_rejection')activity.classList.add('outcome-denied');
     else if(event.phase==='proposal_queued')activity.classList.add('outcome-awaiting');
     else if(event.phase==='assessment_completed')activity.classList.add('outcome-executed');
-    activity.textContent=(event.category==='ai_decision'?'Model summary (unverified) · ':'')+operatorText(event.message);
+    activity.textContent=(event.category==='ai_decision'?'Model summary (unverified) · ':
+      event.category==='ai_response'?t('aiResponseUnverified')+' · ':'')+operatorText(event.message);
     if(event.initiator)activity.append(' ',initiatorBadge(event.initiator));
     sessionActivity.append(activity);
   }
@@ -3023,7 +3042,7 @@ function renderQueue(){
   const lifecycleTitles={
     SESSION_CREATED:'Session created',SESSION_CONTINUED:'Session continued',
     APPROVED:'Step approved',EDIT_APPROVED:'Step approved (edited)',
-    REJECTED:'Step rejected',EXECUTION_OUTCOME:'Execution outcome',
+    REJECTED:'Step rejected',MODEL_RESPONDED:'AI response (unverified)',EXECUTION_OUTCOME:'Execution outcome',
     TERMINATED:'Terminated'
   };
   const actionTypesById=new Map();
@@ -3175,6 +3194,9 @@ async function refreshSnapshot(epoch){
   if(epoch!==refreshEpoch||credential!==authenticated)return;
   if(runState?.run_id===snapshot.runner?.run_id&&
     runState?.journal_revision>snapshot.runner?.journal_revision)return;
+  if(runState?.run_id&&runState.run_id!==snapshot.runner?.run_id){
+    openTurnInspectors.clear();openTurnPreviews.clear();
+  }
   runState=snapshot.runner;
   const archiveDialog=$('confirm-review');
   if(archiveDialog.open&&archiveDialog.dataset.sessionId&&(
@@ -3652,6 +3674,90 @@ function initiatorForOccurrence(occurrenceId){
   }
   return '';
 }
+const openTurnInspectors=new Set();
+const openTurnPreviews=new Set();
+const truncationCauseKeys=['evidence_omitted','snippet_truncated','memory_truncated',
+  'rejection_history_truncated','operator_guidance_truncated','operator_context_truncated',
+  'byte_budget_truncated','prompt_truncated'];
+function renderTurnInspector(turn){
+  const details=document.createElement('details');
+  const id=turn.occurrence_id;
+  details.dataset.occurrenceId=id;
+  details.open=openTurnInspectors.has(id);
+  details.addEventListener('toggle',()=>{
+    if(details.open)openTurnInspectors.add(id);else openTurnInspectors.delete(id);
+  });
+  const title=document.createElement('summary');
+  title.textContent=t('turnInspector')+' · '+id;
+  details.append(title);
+  function block(label, lines){
+    const section=document.createElement('section');
+    const heading=document.createElement('strong');
+    heading.textContent=label;
+    const text=document.createElement('pre');
+    text.style.whiteSpace='pre-wrap';
+    text.style.overflowWrap='anywhere';
+    text.textContent=lines.filter(Boolean).join('\n')||t('noInspectorData');
+    section.append(heading,text);details.append(section);
+    return section;
+  }
+  const input=turn.llm_input;
+  const diag=input?.diagnostics||{};
+  const inputBlock=block(t('sentToLlm'),input?[
+    t('includedEvidence')+': '+(input.included_evidence_ids||[]).join(', '),
+    t('omittedEvidence')+': '+input.omitted_evidence_count,
+    t('omittedIds')+': '+(input.omitted_evidence_ids||[]).join(', '),
+    !input.selection_confirmed?t('selectionUnconfirmed'):'',
+    t('previewMayDiffer'),
+    ...(input.evidence_previews||[]).map(row=>[row.evidence_id,row.endpoint,row.status_code,
+      row.content_type,row.snippet_preview].filter(value=>value!=null&&value!=='').join(' · ')),
+    t('focusLabel')+': '+(input.operator_focus||''),
+    t('taskLabel')+': '+(input.operator_task||''),
+    t('guidanceLabel')+': '+(input.operator_guidance||[]).join(' | '),
+    t('rejectionsLabel')+': '+(input.rejection_history||[]).join(' | '),
+    t('unitsLabel')+': '+(diag.original_input_units??'—')+' → '+(diag.sent_input_units??'—')+' '+(diag.context_unit||''),
+    t('bytesLabel')+': '+(diag.original_input_utf8_bytes??'—')+' → '+(diag.sent_input_utf8_bytes??'—')
+  ]:[]);
+  if(input){
+    const causes=document.createElement('div');
+    causes.append(t('truncationLabel')+': ');
+    for(const key of truncationCauseKeys){
+      const badge=document.createElement('span');
+      badge.className='badge';
+      badge.textContent=key+'='+String(diag[key]===true);
+      causes.append(badge,' ');
+    }
+    inputBlock.append(causes);
+  }
+  block(t('modelOutput'),[
+    turn.invalid_output?t('invalidOutputRetry'):'',
+    turn.action_type==='RESPOND'?t('aiResponseUnverified')+': '+(turn.summary||''):
+      [turn.action_type,turn.action,turn.reasoning_note,turn.finish_summary].filter(Boolean).join(' · '),
+    turn.evidence_refs?.length?'Evidence refs: '+turn.evidence_refs.join(', '):''
+  ]);
+  const decisionLabel={APPROVED:t('inspectorApproved'),EDIT_APPROVED:t('inspectorEditApproved'),
+    'Awaiting approval':t('inspectorAwaiting'),'Policy blocked':t('policyBlocked'),
+    'Human rejected':t('humanRejected')}[turn.decision]||turn.decision;
+  block(t('gateApproval'),[decisionLabel,
+    turn.approval_decision&&turn.decision==='Policy blocked'?turn.approval_decision:'',
+    turn.filter_name,turn.reason]);
+  const response=block(t('httpResponse'),[
+    [turn.evidence_id,turn.status_code!=null?'HTTP '+turn.status_code:'',
+      turn.content_type,turn.original_length!=null?turn.original_length+' bytes':''].filter(Boolean).join(' · ')
+  ]);
+  if(turn.response_preview){
+    const preview=document.createElement('details');
+    preview.open=openTurnPreviews.has(id);
+    preview.addEventListener('toggle',()=>{
+      if(preview.open)openTurnPreviews.add(id);else openTurnPreviews.delete(id);
+    });
+    const summary=document.createElement('summary');summary.textContent=t('responsePreviewLabel');
+    const text=document.createElement('pre');text.style.whiteSpace='pre-wrap';text.style.overflowWrap='anywhere';
+    text.textContent=turn.response_preview;
+    preview.append(summary,text);response.append(preview);
+  }
+  return details;
+}
 function renderSteering(terminal){
   const mode=queueState.driver_mode==='human_driven'?'human_driven':'autonomous';
   const open=!terminal&&['RUNNING','PAUSED','AWAITING_APPROVAL'].includes(queueState.state);
@@ -3683,21 +3789,24 @@ function renderSteering(terminal){
     item.textContent=task.task_id+' · '+task.steps_used+'/'+task.max_task_steps+' '+t('taskStepsUsed')+' · '+operatorText(task.prompt);
     return item;
   }):[Object.assign(document.createElement('li'),{textContent:t('noQueuedTasks')})]));
-  const turns=(runState?.turns||[]).slice(-5);
+  if($('steer-turns').contains(document.activeElement))return;
+  const turns=(queueState.activity||runState?.turns||[]).slice(-5);
   $('steer-turns').replaceChildren(...(turns.length?turns.map(turn=>{
     const item=document.createElement('li');
     const execution=turn.supervisor?.feedback?.execution_result||turn.outcome||{};
-    const decision=turn.supervisor?.feedback?.decision;
+    const decision=turn.decision||turn.supervisor?.feedback?.decision;
     const result=decision==='REJECTED'?t('humanRejected'):
-      execution.result==='rejected'?t('policyBlocked'):execution.result;
+      decision==='Human rejected'?t('humanRejected'):decision==='Policy blocked'?t('policyBlocked'):
+      execution.result==='rejected'?t('policyBlocked'):decision||turn.result||execution.result;
     const action=String(turn.action||'').match(/^([A-Z]+)\s+(.+)$/);
     const evidence=execution.evidence_id?evidenceForSession(execution.evidence_id)?.data:null;
-    const status=evidence?.status_code??execution.status_code;
+    const status=turn.status_code??evidence?.status_code??execution.status_code;
     item.append('#'+turn.turn+' · '+[
       turn.action_type,action?.[1],endpointPath(evidence?.asset||action?.[2]),
       status!=null?'HTTP '+status:'',result
     ].filter(Boolean).join(' · ')+' ');
     if(turn.initiator)item.append(initiatorBadge(turn.initiator));
+    if(turn.occurrence_id&&queueState.activity)item.append(renderTurnInspector(turn));
     return item;
   }):[Object.assign(document.createElement('li'),{textContent:t('noTurnsYet')})]));
 }

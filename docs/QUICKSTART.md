@@ -122,6 +122,14 @@ evidence or history. A prompt never widens scope. Every action still passes the
 same five filters and your approval, and each turn is tagged `Human Prompt` or
 `Autonomous`.
 
+Expand **Live turn inspector** under **Latest turns** to review bounded,
+redacted model input previews, model output, gate and approval decisions, and
+HTTP response details. Previews are not full prompts and can differ from text
+further shortened by the provider; when final evidence selection is unavailable,
+the inspector identifies the selection passed to the adapter instead. Input
+snapshots are kept in memory for the latest 64 occurrences and are not included
+in reports. Model responses remain unverified.
+
 Model suggestions from earlier stages appear as **Unverified / Suggested**
 candidate signals. They are included in reports as unverified suggestions but
 excluded from verified-finding counts and SARIF until you stop the session,

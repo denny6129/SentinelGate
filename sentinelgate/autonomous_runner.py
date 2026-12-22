@@ -13,7 +13,9 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from contracts.schemas import ActionProposal, ActionType, EvidenceRecord, TargetProfile
-from evidence_store.repository import EvidenceRepository, sanitize_external_observation
+from evidence_store.repository import (
+    EvidenceRepository, sanitize_external_observation, sanitize_response_preview,
+)
 from gate.taxonomy import classify_weakness, owasp_top10_2025
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import ContextBudget, ILLMProvider, ProviderOutputError
@@ -41,6 +43,12 @@ _TRUNCATION_CAUSE_KEYS = (
     "byte_budget_truncated",
     "prompt_truncated",
 )
+
+
+def _public_observation(value, *, max_chars, secrets):
+    text = value if isinstance(value, str) else str(value or "")
+    text = sanitize_response_preview(text, max_chars=len(text), secrets=secrets)
+    return sanitize_external_observation(text, max_chars=max_chars, secrets=secrets)
 
 
 class OperatorTaskError(ValueError):
@@ -113,6 +121,10 @@ class SupervisedAssessmentRunner:
         self.monitor = ProgressMonitor()
         self.context_budget = budget
         self.context_diagnostics = None
+        self.last_llm_input: Optional[Dict[str, Any]] = None
+        self.llm_inputs: Dict[str, Dict[str, Any]] = {}
+        self._context_evidence_total = 0
+        self._context_evidence_ids: List[str] = []
         self.status = "ready"
         self.turns: List[Dict[str, Any]] = []
         self.initial_observation: Optional[Dict[str, Any]] = None
@@ -132,7 +144,7 @@ class SupervisedAssessmentRunner:
         opening = "<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n"
         closing = "\n<<<END UNTRUSTED EXTERNAL DATA>>>"
         submitted = value.strip()
-        bounded = sanitize_external_observation(
+        bounded = _public_observation(
             submitted,
             max_chars=1200,
             secrets=self.evidence_repository._secret_values(),
@@ -191,7 +203,7 @@ class SupervisedAssessmentRunner:
         if self.steps_completed >= self.max_turns:
             raise OperatorTaskError("SESSION_STEP_LIMIT", 409)
         submitted = prompt.strip()
-        safe = sanitize_external_observation(
+        safe = _public_observation(
             submitted, max_chars=MAX_TASK_PROMPT_CHARS,
             secrets=self.evidence_repository._secret_values(),
         )
@@ -519,11 +531,16 @@ class SupervisedAssessmentRunner:
         records = self.evidence_repository.get_evidence_records(
             target_id=profile.target_id
         )
+        self._context_evidence_total = len(records)
+        self._context_evidence_ids = [
+            record.evidence_id for record in records[-64:]
+            if isinstance(getattr(record, "evidence_id", None), str)
+        ]
         bounded = []
         used_chars = 0
         secrets = self.evidence_repository._secret_values()
         for record in reversed(records):
-            safe_snippet = sanitize_external_observation(
+            safe_snippet = _public_observation(
                 record.response_snippet,
                 max_chars=self.context_budget.max_snippet_chars,
                 secrets=secrets,
@@ -532,7 +549,7 @@ class SupervisedAssessmentRunner:
             if bounded and used_chars + cost > self.context_budget.max_context_chars // 2:
                 break
             if not bounded and cost > self.context_budget.max_context_chars // 2:
-                safe_snippet = sanitize_external_observation(
+                safe_snippet = _public_observation(
                     record.response_snippet,
                     max_chars=max(
                         128,
@@ -577,6 +594,74 @@ class SupervisedAssessmentRunner:
             "stage_history": stage_projection["stage_history"],
         }
         return bounded, memory
+
+    def _record_llm_input(self, turn, occurrence_id, records, memory, rejections,
+                          guidance, *, provider_diagnostics=None):
+        secrets = self.evidence_repository._secret_values()
+
+        def safe(value, limit=300):
+            text = sanitize_response_preview(value, max_chars=limit, secrets=secrets)
+            wrapped = sanitize_external_observation(text, max_chars=max(limit, 128), secrets=secrets)
+            return wrapped.removeprefix("<<<BEGIN UNTRUSTED EXTERNAL DATA>>>\n").removesuffix(
+                "\n<<<END UNTRUSTED EXTERNAL DATA>>>"
+            )
+
+        selected = None
+        if isinstance(provider_diagnostics, dict):
+            ids = provider_diagnostics.get("included_evidence_ids")
+            if isinstance(ids, list):
+                selected = {item for item in ids if isinstance(item, str)}
+        included = [record for record in records
+                    if selected is None or getattr(record, "evidence_id", None) in selected]
+        included_ids = {record.evidence_id for record in included}
+        if provider_diagnostics is None:
+            diagnostics = self.context_diagnostics
+            truncated = any(bool((diagnostics or {}).get(key)) for key in _TRUNCATION_CAUSE_KEYS)
+        else:
+            diagnostics, truncated = self._merged_context_diagnostics()
+        diagnostics = diagnostics or {key: False for key in _TRUNCATION_CAUSE_KEYS}
+        diagnostics = {
+            **{key: bool(diagnostics.get(key)) for key in _TRUNCATION_CAUSE_KEYS},
+            **{key: diagnostics.get(key) for key in (
+                "original_input_units", "sent_input_units", "original_input_utf8_bytes",
+                "sent_input_utf8_bytes", "context_unit",
+            )},
+            "truncated": truncated,
+        }
+        snapshot = {
+            "turn": turn,
+            "occurrence_id": occurrence_id,
+            "included_evidence_ids": [safe(record.evidence_id, 100) for record in included],
+            "omitted_evidence_count": max(0, self._context_evidence_total - len(included)),
+            "omitted_evidence_ids": [
+                safe(evidence_id, 100) for evidence_id in self._context_evidence_ids
+                if evidence_id not in included_ids
+            ][-32:],
+            "selection_confirmed": selected is not None,
+            "evidence_previews": [{
+                "evidence_id": safe(record.evidence_id, 100),
+                "endpoint": safe(record.endpoint),
+                "status_code": record.status_code,
+                "content_type": safe(record.content_type, 128),
+                "snippet_preview": safe(record.response_snippet),
+            } for record in included[-8:]],
+            "rejection_history": [safe(item.reason) for item in rejections[-2:]],
+            "operator_guidance": [safe(item) for item in guidance[-4:]],
+            "operator_focus": safe(memory.get("_sentinelgate_operator_focus", "")),
+            "operator_task": safe(
+                (memory.get("_sentinelgate_operator_task") or {}).get("prompt", "")
+            ),
+            "context_memory_summary": {
+                safe(key, 100): len(value) if isinstance(value, (list, dict, tuple)) else None
+                for key, value in list(memory.items())[:32] if isinstance(key, str)
+            },
+            "diagnostics": diagnostics,
+        }
+        with self.supervisor.lock:
+            self.last_llm_input = snapshot
+            self.llm_inputs[occurrence_id] = snapshot
+            while len(self.llm_inputs) > 64:
+                del self.llm_inputs[next(iter(self.llm_inputs))]
 
     def _merged_context_diagnostics(self) -> tuple[Optional[Dict[str, Any]], bool]:
         base = getattr(self, "context_diagnostics", None)
@@ -883,7 +968,7 @@ class SupervisedAssessmentRunner:
             rejection_history = [
                 replace(
                     verdict,
-                    reason=sanitize_external_observation(
+                    reason=_public_observation(
                         verdict.reason or "",
                         max_chars=500,
                         secrets=secret_values,
@@ -901,10 +986,22 @@ class SupervisedAssessmentRunner:
 
             def generate(guidance):
                 nonlocal repair_used
+                self._record_llm_input(
+                    turn_number, occurrence_id, records, memory, rejection_history, guidance
+                )
+                previous_diagnostics = getattr(
+                    self.llm_provider, "last_prompt_diagnostics", None
+                )
+
+                def current_diagnostics():
+                    diagnostics = getattr(self.llm_provider, "last_prompt_diagnostics", None)
+                    return diagnostics if diagnostics is not previous_diagnostics else None
+
                 self.supervisor.record_event(
                     "MODEL_ATTEMPT",
                     turn=turn_number,
                     target_id=self.mediator.profile.target_id,
+                    occurrence_id=occurrence_id,
                     **provenance,
                 )
                 try:
@@ -943,10 +1040,19 @@ class SupervisedAssessmentRunner:
                                 RecursionError, OverflowError):
                             raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
                     result = proposal_result, completion_reason
-                    merged_diag, _ = self._merged_context_diagnostics()
-                    if merged_diag is not None:
-                        self.context_diagnostics = merged_diag
+                    if current_diagnostics() is not None:
+                        merged_diag, _ = self._merged_context_diagnostics()
+                        if merged_diag is not None:
+                            self.context_diagnostics = merged_diag
+                    self._record_llm_input(
+                        turn_number, occurrence_id, records, memory, rejection_history,
+                        guidance, provider_diagnostics=current_diagnostics(),
+                    )
                 except ProviderOutputError as exc:
+                    self._record_llm_input(
+                        turn_number, occurrence_id, records, memory, rejection_history,
+                        guidance, provider_diagnostics=current_diagnostics(),
+                    )
                     self.output_contract = "INVALID"
                     self._record_attempt_duration(started)
                     err_code = getattr(exc, "code", "INVALID_MODEL_OUTPUT")
@@ -956,6 +1062,7 @@ class SupervisedAssessmentRunner:
                         stage="MODEL_ATTEMPT",
                         error_type=type(exc).__name__,
                         error_code=err_code,
+                        occurrence_id=occurrence_id,
                     )
                     if not repair_used and err_code in {"INVALID_JSON", "INVALID_MODEL_OUTPUT"}:
                         repair_used = True
@@ -972,6 +1079,10 @@ class SupervisedAssessmentRunner:
                         return generate(list(guidance) + [schema_hint])
                     raise
                 except Exception as exc:
+                    self._record_llm_input(
+                        turn_number, occurrence_id, records, memory, rejection_history,
+                        guidance, provider_diagnostics=current_diagnostics(),
+                    )
                     self._record_attempt_duration(started)
                     self.supervisor.record_event(
                         "OPERATIONAL_ERROR",
@@ -987,6 +1098,7 @@ class SupervisedAssessmentRunner:
                     self.supervisor.record_event(
                         "MODEL_OUTPUT_EMPTY",
                         turn=turn_number,
+                        occurrence_id=occurrence_id,
                         completion_reason_length=(
                             len(result[1]) if isinstance(result, tuple)
                             and len(result) > 1 and isinstance(result[1], str)
@@ -1039,6 +1151,7 @@ class SupervisedAssessmentRunner:
                         category="ai_decision",
                         turn=turn_number,
                         decision="FINISH",
+                        occurrence_id=occurrence_id,
                     )
                     profile = self.mediator.profile
                     observed = records[-1].endpoint if records else (
@@ -1074,6 +1187,7 @@ class SupervisedAssessmentRunner:
                         category="ai_decision",
                         turn=turn_number,
                         decision="FINISH",
+                        occurrence_id=occurrence_id,
                     )
                     if task is not None:
                         self.supervisor.finish_active_task("TASK_COMPLETE")
@@ -1144,7 +1258,7 @@ class SupervisedAssessmentRunner:
                     continue
                 if response_outcome.get("result") == "rejected":
                     task_stop = "BLOCKED"
-                    guidance = sanitize_external_observation(
+                    guidance = _public_observation(
                         response_outcome.get("reason", ""), max_chars=500, secrets=secret_values
                     )
                     if guidance:
@@ -1181,6 +1295,9 @@ class SupervisedAssessmentRunner:
                 "action_type": proposal.action_type.value,
                 "auth_role": proposal.auth_role,
                 "action": f"{proposal.http_method} {proposal.target_url}"[:300],
+                "reasoning_note": sanitize_response_preview(
+                    proposal.reasoning_note, max_chars=500, secrets=secret_values
+                ),
                 "outcome": outcome,
                 **provenance,
             }
@@ -1209,7 +1326,7 @@ class SupervisedAssessmentRunner:
                     turn["outcome"] = feedback["execution_result"]
                 if feedback.get("decision") == "REJECTED":
                     task_stop = "DENIED"
-                    guidance = sanitize_external_observation(
+                    guidance = _public_observation(
                         feedback.get("reason", ""),
                         max_chars=500,
                         secrets=secret_values,
@@ -1262,7 +1379,7 @@ class SupervisedAssessmentRunner:
                 task_stop = (
                     "OUT_OF_SCOPE" if filter_name == "NetworkScopeBoundaryFilter" else "BLOCKED"
                 )
-                guidance = sanitize_external_observation(
+                guidance = _public_observation(
                     outcome.get("reason", ""),
                     max_chars=500,
                     secrets=secret_values,
@@ -1270,7 +1387,7 @@ class SupervisedAssessmentRunner:
                 if guidance:
                     operator_guidance.append(guidance)
             else:
-                guidance = sanitize_external_observation(
+                guidance = _public_observation(
                     outcome.get("reason", ""),
                     max_chars=500,
                     secrets=secret_values,

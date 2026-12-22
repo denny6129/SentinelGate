@@ -732,6 +732,9 @@ class ReasoningPromptBuilder:
             diagnostics["sent_input_utf8_bytes"] = sent_prompt_utf8_bytes
             diagnostics["context_unit"] = "characters"
             diagnostics["truncated"] = any(cause_flags.values())
+            diagnostics["included_evidence_ids"] = [
+                item["evidence_id"] for item in summary
+            ] if context_evidence else []
         return prompt
 
 
