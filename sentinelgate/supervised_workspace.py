@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
+import urllib.error
+import urllib.request
 
 from fastapi import Body, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -102,8 +104,10 @@ def _turn_inspector_activity(turns, llm_inputs, history, evidence, secrets):
         details = execution.get("execution") or {}
         action = safe(turn.get("action"))
         method, separator, endpoint = action.partition(" ")
-        invalid = any(event.get("event") == "MODEL_OUTPUT_INVALID"
-                      and event.get("occurrence_id") == occurrence_id for event in history)
+        invalid_event = next((event for event in reversed(history)
+                              if event.get("event") == "MODEL_OUTPUT_INVALID"
+                              and event.get("occurrence_id") == occurrence_id), None)
+        invalid = invalid_event is not None
         finish = next((event for event in reversed(history)
                        if event.get("event") == "SESSION_ACTIVITY"
                        and event.get("decision") == "FINISH"
@@ -140,6 +144,8 @@ def _turn_inspector_activity(turns, llm_inputs, history, evidence, secrets):
                                      or getattr(record, "response_snippet", None)),
             "llm_input": llm_inputs.get(occurrence_id),
             "invalid_output": invalid,
+            **({"error_code": safe(invalid_event.get("error_code"))} if invalid_event and invalid_event.get("error_code") else {}),
+            **({"validation_detail": safe(invalid_event.get("validation_detail"))} if invalid_event and invalid_event.get("validation_detail") else {}),
             "initiator": turn.get("initiator"),
             "task_id": turn.get("task_id"),
         })
@@ -874,6 +880,10 @@ class _SupervisedScopeProvider(ILLMProvider):
     def last_prompt_diagnostics(self):
         return getattr(self._provider, "last_prompt_diagnostics", None)
 
+    @property
+    def handles_validation_retries(self):
+        return getattr(self._provider, "handles_validation_retries", False) is True
+
     def model_identity(self):
         return self._provider.model_identity()
 
@@ -905,6 +915,93 @@ class _SupervisedScopeProvider(ILLMProvider):
             context_evidence, rejection_history, **kwargs
         )
         return self._checked(proposal), reason
+
+
+_NON_CHAT_MODEL_MARKERS = (
+    "whisper",
+    "tts",
+    "orpheus",
+    "guard",
+    "embed",
+    "moderation",
+    "rerank",
+    "dall-e",
+    "gpt-image",
+    "transcribe",
+    "realtime-translate",
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect refused", headers, fp)
+
+
+def _normalize_provider_models_url(kind, base_url):
+    if kind == "groq":
+        return "https://api.groq.com/openai/v1/models"
+    if type(base_url) is not str or not base_url.strip() or len(base_url) > 2048:
+        raise ValueError("A valid provider URL is required.")
+    parsed = urlsplit(base_url.strip())
+    if parsed.username or parsed.password:
+        raise ValueError("Provider URL must not include embedded credentials.")
+    if parsed.fragment or parsed.query:
+        raise ValueError("Provider URL must not include query parameters or fragments.")
+    hostname = (parsed.hostname or "").casefold().rstrip(".")
+    if not hostname:
+        raise ValueError("Provider URL must include a valid host.")
+    scheme = parsed.scheme.casefold()
+    is_loopback = hostname == "localhost"
+    try:
+        ip = ipaddress.ip_address(hostname)
+        is_loopback = ip.is_loopback
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError("Provider URL host is not allowed.")
+    except ValueError as exc:
+        if "not allowed" in str(exc):
+            raise
+    if hostname == "169.254.169.254":
+        raise ValueError("Provider URL host is not allowed.")
+    if scheme == "https":
+        pass
+    elif scheme == "http" and is_loopback:
+        pass
+    else:
+        raise ValueError("Provider URL must use https:// (or http:// for loopback hosts only).")
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/models"):
+        path = f"{path}/models"
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def _parse_provider_models_payload(payload):
+    if type(payload) is not dict or type(payload.get("data")) is not list:
+        raise ValueError("Invalid models payload")
+    items = []
+    for item in payload["data"]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("active", True) is False:
+            continue
+        model_id = item.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        model_id = model_id.strip()
+        context_window = None
+        for key in ("context_window", "context_length", "max_model_len"):
+            val = item.get(key)
+            if type(val) is int and val > 0:
+                context_window = val
+                break
+        lowered = model_id.casefold()
+        category = "other" if any(marker in lowered for marker in _NON_CHAT_MODEL_MARKERS) else "chat"
+        items.append({
+            "id": model_id,
+            "context_window": context_window,
+            "category": category,
+        })
+    items.sort(key=lambda m: (0 if m["category"] == "chat" else 1, m["id"].casefold()))
+    return items
 
 
 def _browser_provider_config(value):
@@ -2166,7 +2263,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         if not valid_workspace_origin(request.headers, origin, required=True):
             raise HTTPException(403, detail={"code": "CONNECTED_ACCESS_DENIED"})
         if type(body) is not dict or set(body) - {
-            "executable_path", "model_path", "port", "context_size", "gpu_layers"
+            "executable_path", "model_path", "port", "context_size", "gpu_layers",
+            "disable_thinking",
         } or not {"executable_path", "model_path"}.issubset(body):
             raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_REQUEST"})
         executable_path = body["executable_path"]
@@ -2174,6 +2272,9 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         port = body.get("port", 1235)
         context_size = body.get("context_size", 20480)
         gpu_layers = body.get("gpu_layers", 99)
+        disable_thinking = body.get("disable_thinking", True)
+        if type(disable_thinking) is not bool:
+            raise HTTPException(400, detail={"code": "INVALID_LOCAL_LLM_REQUEST"})
         if (
             type(executable_path) is not str
             or not executable_path
@@ -2220,6 +2321,20 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "-ctv", "q8_0",
                 "--temp", "0.2",
             ]
+            if disable_thinking:
+                try:
+                    help_proc = subprocess.run(
+                        [str(executable), "--help"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        shell=False,
+                    )
+                    help_text = (help_proc.stdout or "") + "\n" + (help_proc.stderr or "")
+                    if "--reasoning" in help_text:
+                        command.extend(["--reasoning", "off"])
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             creation_options = {}
             if os.name == "nt":
                 creation_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -2327,6 +2442,56 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             "provider_kinds": ["ollama", "groq", "openai_compatible"],
             "policy_modes": ["balanced", "double_check_all", "read_only"],
         }, headers={"Cache-Control": "no-store"})
+
+    def _probe_local_provider(preferred: str = "any"):
+        import urllib.request
+
+        candidates = []
+        if preferred in {"any", "ollama"}:
+            candidates.append(("ollama", "ollama", "http://127.0.0.1:11434", "/api/tags"))
+        if preferred in {"any", "local-compatible", "openai_compatible"}:
+            candidates.append(("local-compatible", "openai_compatible", "http://127.0.0.1:1235", "/v1/models"))
+            candidates.append(("local-compatible", "openai_compatible", "http://127.0.0.1:8080", "/v1/models"))
+        for mode, kind, base_url, path in candidates:
+            try:
+                req = urllib.request.Request(base_url + path, method="GET")
+                with urllib.request.urlopen(req, timeout=0.6) as resp:
+                    if resp.status != 200:
+                        continue
+                    payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            model = ""
+            if kind == "ollama" and isinstance(payload, dict):
+                models = payload.get("models")
+                if isinstance(models, list) and models and isinstance(models[0], dict):
+                    model = str(models[0].get("name") or models[0].get("model") or "").strip()
+            elif kind == "openai_compatible" and isinstance(payload, dict):
+                data = payload.get("data")
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    model = str(data[0].get("id") or "").strip()
+            return {
+                "detected": True,
+                "mode": mode,
+                "kind": kind,
+                "base_url": base_url,
+                "model": model,
+                "message": f"Detected {mode} server at {base_url}.",
+            }
+        return {
+            "detected": False,
+            "mode": None,
+            "kind": None,
+            "base_url": "",
+            "model": "",
+            "message": "No running local LLM server detected on loopback (Ollama 11434, OpenAI-compatible 1235/8080). Enter details manually.",
+        }
+
+    @app.get("/api/v1/supervisor/provider/detect")
+    def detect_local_provider(request: Request, preferred: str = "any"):
+        guard(request)
+        pref = preferred if preferred in {"any", "ollama", "local-compatible", "openai_compatible"} else "any"
+        return JSONResponse(_probe_local_provider(pref), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/connected/headers/queue")
     def queue(request: Request):
@@ -2464,6 +2629,172 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             )
         finally:
             client._session.close()
+
+    @app.post("/api/providers/models")
+    def list_provider_models(request: Request, body: object = Body(...)):
+        guard_change(request)
+        headers = {"Cache-Control": "no-store"}
+        if type(body) is not dict:
+            return JSONResponse({"error": "Invalid request body."}, status_code=400, headers=headers)
+        kind = body.get("kind")
+        if kind not in {"groq", "openai_compatible"}:
+            return JSONResponse({"error": "Unsupported provider kind."}, status_code=400, headers=headers)
+
+        base_url = body.get("base_url")
+        try:
+            models_url = _normalize_provider_models_url(kind, base_url)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400, headers=headers)
+
+        raw_key = body.get("api_key")
+        if raw_key is not None and type(raw_key) is not str:
+            return JSONResponse({"error": "Invalid API key."}, status_code=400, headers=headers)
+        api_key = raw_key.strip() if raw_key else ""
+        if api_key and (len(api_key) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in api_key)):
+            return JSONResponse({"error": "Invalid API key."}, status_code=400, headers=headers)
+
+        if not api_key:
+            env_name = body.get("api_key_env")
+            if env_name is not None and (
+                type(env_name) is not str
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_name)
+                or env_name.casefold() in {"sg_workspace_token", "sentinelgate_operator_token"}
+            ):
+                return JSONResponse({"error": "Invalid API key environment variable."}, status_code=400, headers=headers)
+            candidates = (
+                [env_name or "GROQ_API_KEY"]
+                if kind == "groq"
+                else ([env_name] if env_name else ["LLM_API_KEY", "OPENAI_API_KEY"])
+            )
+            for ref in candidates:
+                try:
+                    resolved = _provider_key({"credential_env": ref}, broker.env_file)
+                    if resolved:
+                        api_key = resolved
+                        break
+                except ValueError:
+                    continue
+
+        if kind == "groq" and not api_key:
+            return JSONResponse(
+                {"error": "A Groq API key is required to load models."},
+                status_code=400,
+                headers=headers,
+            )
+
+        req_headers = {
+            "Accept": "application/json",
+            "User-Agent": "SentinelGate/1.0",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(models_url, headers=req_headers, method="GET")
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        try:
+            with opener.open(req, timeout=10.0) as resp:
+                raw_payload = resp.read()
+        except urllib.error.HTTPError as exc:
+            status = getattr(exc, "code", 0)
+            if status in {301, 302, 303, 307, 308}:
+                return JSONResponse(
+                    {"error": "Provider redirected the models request; redirects are refused."},
+                    status_code=502,
+                    headers=headers,
+                )
+            if status == 400:
+                err_body = ""
+                try:
+                    raw_err = exc.read(1024) if exc.fp is not None else b""
+                    err_body = raw_err.decode("utf-8", errors="ignore")
+                except OSError:
+                    err_body = ""
+                lowered = err_body.lower()
+                try:
+                    err_json = json.loads(err_body)
+                    err_obj = err_json.get("error") if isinstance(err_json, dict) else None
+                    if isinstance(err_obj, dict):
+                        lowered = " ".join(
+                            str(err_obj.get(k) or "") for k in ("code", "type", "message")
+                        ).lower()
+                    elif isinstance(err_json, dict):
+                        lowered = " ".join(
+                            str(err_json.get(k) or "") for k in ("code", "type", "message")
+                        ).lower()
+                except (ValueError, TypeError):
+                    pass
+                if any(tok in lowered for tok in (
+                    "invalid_api_key", "invalid api key", "authentication_error", "unauthorized"
+                )):
+                    return JSONResponse(
+                        {"error": "Invalid API key — rejected by provider. Check your key and try again."},
+                        status_code=400,
+                        headers=headers,
+                    )
+            if status == 401:
+                return JSONResponse(
+                    {"error": "Invalid API key — rejected by provider (401). Check your key and try again."},
+                    status_code=401,
+                    headers=headers,
+                )
+            if status == 403:
+                err_body = ""
+                try:
+                    raw_err = exc.read(512) if exc.fp is not None else b""
+                    err_body = raw_err.decode("utf-8", errors="ignore")
+                except OSError:
+                    err_body = ""
+                lowered_403 = err_body.lower()
+                msg = (
+                    "Request blocked by provider WAF/edge (HTTP 403 / code 1010)."
+                    if ("1010" in lowered_403 or "cloudflare" in lowered_403)
+                    else "API key rejected or lacks permission to list models (403)."
+                )
+                return JSONResponse(
+                    {"error": msg},
+                    status_code=403,
+                    headers=headers,
+                )
+            if status == 404:
+                return JSONResponse(
+                    {"error": "Provider URL does not expose a /models endpoint (404). Enter the model name manually."},
+                    status_code=404,
+                    headers=headers,
+                )
+            if status == 429:
+                return JSONResponse(
+                    {"error": "Rate limited by provider (429). Wait a moment and try again."},
+                    status_code=429,
+                    headers=headers,
+                )
+            return JSONResponse(
+                {"error": f"Provider returned HTTP {status} when listing models."},
+                status_code=502,
+                headers=headers,
+            )
+        except (TimeoutError, socket.timeout):
+            return JSONResponse(
+                {"error": "Timed out waiting for provider models."},
+                status_code=504,
+                headers=headers,
+            )
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            return JSONResponse(
+                {"error": "Could not reach the provider models endpoint."},
+                status_code=502,
+                headers=headers,
+            )
+
+        try:
+            payload = json.loads(raw_payload.decode("utf-8"))
+            models = _parse_provider_models_payload(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return JSONResponse(
+                {"error": "Provider returned an invalid models response."},
+                status_code=502,
+                headers=headers,
+            )
+
+        return JSONResponse({"models": models, "provider": kind}, headers=headers)
 
     @app.post("/api/v1/supervisor/test-provider")
     def test_provider(request: Request, body: object = Body(...)):
@@ -3410,6 +3741,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         guard_change(request)
         with supervisor_lock:
             require_review_revision(body)
+            if supervisor.snapshot()["decision_in_progress"]:
+                raise HTTPException(409, detail={"code": "APPROVAL_IN_PROGRESS"})
             if (type(body) is not dict
                     or set(body) not in (
                         {"session_id", "revision", "stage"},
@@ -3425,6 +3758,15 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             runtime = supervisor_snapshot_extra()["runner"]
             current = runtime["current_stage"]
             valid = False
+
+            def record_stage(**fields):
+                try:
+                    supervisor.record_event("STAGE_TRANSITIONED", **fields)
+                except ValueError as exc:
+                    if str(exc) != "Cannot change stage during an approval decision":
+                        raise
+                    raise HTTPException(409, detail={"code": "APPROVAL_IN_PROGRESS"}) from None
+
             if current in {item.value for item in AssessmentStage}:
                 if archive:
                     valid = STAGE_FORWARD_TRANSITIONS.get(AssessmentStage(current)) == AssessmentStage.SIGNED_OFF_AND_ARCHIVED
@@ -3452,16 +3794,16 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                     raise HTTPException(
                         409, detail={"code": "SIGNED_SOURCE_REVISION_REQUIRED"}
                     ) from None
-                supervisor.record_event(
-                    "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
+                record_stage(
+                    target_id=supervisor_profile.target_id,
                     from_stage=current, to_stage=body["stage"],
                     source_revision=body["revision"], content_revision=runtime["content_revision"],
                     review_digest=runtime["review_digest"], report_revision_id=runtime["report_revision_id"],
                     reviewer_id=OPERATOR_ROLE,
                 )
             else:
-                supervisor.record_event(
-                    "STAGE_TRANSITIONED", target_id=supervisor_profile.target_id,
+                record_stage(
+                    target_id=supervisor_profile.target_id,
                     from_stage=current, to_stage=body["stage"],
                     source_revision=body["revision"], reviewer_id=OPERATOR_ROLE,
                 )
@@ -3654,13 +3996,19 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         required_fields = {
             "evidence_id", "vuln_class", "severity", "remediation_note"
         }
-        if type(body) is not dict or set(body) - {"run_id", "evidence_ids", "justification", "severity_reason"} != required_fields:
+        if type(body) is not dict or set(body) - {"run_id", "evidence_ids", "justification", "severity_reason", "suggested_severity"} != required_fields:
             raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
 
         evidence_id = body["evidence_id"]
         evidence_ids = body.get("evidence_ids", [evidence_id])
         justification = body.get("justification", "Verified by authenticated operator")
         severity_reason = body.get("severity_reason", "Operator severity assessment")
+        suggested_severity = body.get("suggested_severity")
+        if suggested_severity is not None and (
+            type(suggested_severity) is not str
+            or suggested_severity not in {"NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_FINDING_VERIFICATION"})
         if (type(evidence_ids) is not list or not 1 <= len(evidence_ids) <= 64
                 or any(type(key) is not str for key in evidence_ids)
                 or len(set(evidence_ids)) != len(evidence_ids) or evidence_id not in evidence_ids
@@ -3693,8 +4041,6 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             auth_vault = supervisor_auth_vault
             if repository is None or profile is None or auth_vault is None:
                 raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
-            if not supervisor_thread or supervisor_thread.is_alive():
-                raise HTTPException(409, detail={"code": "REVIEW_REQUIRES_ENDED_SESSION"})
             if ("run_id" in body and body["run_id"] != supervisor_runtime["run_id"]):
                 raise HTTPException(409, detail={"code": "STALE_REVIEW_REFRESH_SESSION"})
             if not profile.authorized or not any(
@@ -3730,6 +4076,8 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 "wstg_category": mapped[0],
                 "cwe_id": mapped[1],
                 "severity": severity,
+                "confirmed_severity": severity,
+                **({"suggested_severity": suggested_severity} if suggested_severity else {}),
                 "remediation_note": safe_remediation,
                 "evidence_id": evidence_id,
                 "evidence_ids": evidence_ids,

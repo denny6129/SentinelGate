@@ -112,7 +112,8 @@
     .mode-card input{accent-color:var(--brand)}.mode-card strong{display:block;margin:.25rem 0}
     .provider-switch{display:flex;gap:.5rem;flex-wrap:wrap;margin:.6rem 0}
     .provider-switch button[aria-pressed=true]{background:var(--brand);color:var(--brand-ink)}
-    .status{min-height:1.5rem;font-weight:650}.badge{display:inline-block;padding:.22rem .65rem;border-radius:99px;background:var(--warn-bg);color:var(--warn);font-weight:800}
+    .status{min-height:1.5rem;font-weight:650}.badge{display:inline-block;padding:.22rem .65rem;border-radius:99px;background:var(--warn-bg);color:var(--warn);font-weight:800;white-space:nowrap;flex-shrink:0}
+.turn-summary,.timeline-label,.queue-prompt,.candidate-list li p{overflow-wrap:anywhere;min-width:0}
     .badge.low{background:var(--good-bg);color:var(--good)}.target-note{padding:.75rem;background:var(--surface-raised);border-radius:.6rem}
     .action-labels{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:.45rem 0}
     .action-badge,.stage-badge{display:inline-flex;align-items:center;min-height:1.55rem;padding:.2rem .58rem;border:1px solid var(--line);border-radius:99px;background:var(--surface-raised);color:var(--muted);font-size:.78rem;font-weight:850;letter-spacing:.025em}
@@ -192,6 +193,22 @@
     .compact-details textarea{min-height:6rem}
     .verify-dialog{width:min(36rem,calc(100% - 2rem));border:1px solid var(--line);border-radius:1rem;background:var(--surface);color:var(--text);padding:1.25rem}
     .verify-dialog::backdrop{background:#0009}
+    .badge.sev-critical{background:#dc2626;color:#fff;font-weight:800;border:1px solid #991b1b}
+    .badge.sev-high{background:#ea580c;color:#fff;font-weight:750;border:1px solid #c2410c}
+    .badge.sev-medium{background:#f59e0b;color:#111827;font-weight:750;border:1px solid #d97706}
+    .badge.sev-low{background:#2563eb;color:#fff;font-weight:700;border:1px solid #1d4ed8}
+    .badge.sev-info{background:#64748b;color:#fff;font-weight:700;border:1px solid #475569}
+    .badge.sev-none{background:#e2e8f0;color:#334155;font-weight:600;border:1px solid #cbd5e1}
+    .severity-toast{margin:.6rem 0;padding:.75rem 1rem;border-radius:.65rem;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;border:1px solid var(--line)}
+    .severity-toast[hidden]{display:none}
+    .severity-toast.sev-critical{background:#dc2626;color:#fff;border-color:#991b1b}
+    .severity-toast.sev-high{background:#ea580c;color:#fff;border-color:#c2410c}
+    .severity-toast.sev-medium{background:#f59e0b;color:#111827;border-color:#d97706}
+    .severity-toast.sev-low{background:#2563eb;color:#fff;border-color:#1d4ed8}
+    .severity-toast.sev-info{background:#64748b;color:#fff;border-color:#475569}
+    .confirmed-section{border-left:4px solid #dc2626}
+    .confirmed-counts{display:inline-flex;gap:.35rem;flex-wrap:wrap;margin-left:.5rem;vertical-align:middle}
+    .exploit-verdict-box{margin-top:.55rem;padding:.55rem .7rem;border:1px solid var(--line);border-radius:.55rem;background:var(--surface-raised);font-size:.86rem}
     .executed-item{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
     .finding-tag-badges{display:inline-flex;gap:.35rem;flex-wrap:wrap}
     .finding-tag-badges .finding-tag{background:color-mix(in srgb,var(--ai) 16%,var(--surface-raised));color:var(--ai);border:1px solid color-mix(in srgb,var(--ai) 42%,var(--line));font-size:.78rem}
@@ -252,6 +269,9 @@
     .notification>span{flex:1;min-width:0;overflow-wrap:anywhere}
     .notification>button{padding:.2rem .45rem;background:transparent;color:var(--text);border-color:var(--line)}
     #start-prerequisites.status-error{color:var(--warn);font-weight:700}
+    #models-status[data-tone=error]{color:var(--danger);font-weight:650}
+    #models-status[data-tone=warning]{color:var(--warn)}
+    #models-status[data-tone=ok]{color:var(--good)}
     .report-path{display:flex;gap:.75rem;align-items:baseline;flex-wrap:wrap;background:var(--surface-raised);padding:.75rem;border-radius:.6rem}
     #audit-report-path{user-select:all;min-width:0}
     .diagnostics-grid>div{min-width:0}
@@ -429,6 +449,12 @@
               <label for="llm-context-size" data-i18n="llmContextLabel">Context size</label>
               <input id="llm-context-size" type="number" min="2048" max="65536" autocomplete="off" required>
             </div>
+            <div>
+              <label class="checkbox-inline" for="llm-disable-thinking">
+                <input id="llm-disable-thinking" type="checkbox" checked>
+                <span data-i18n="llmDisableThinkingLabel">Disable thinking / reasoning (--reasoning off)</span>
+              </label>
+            </div>
           </div>
           <p id="llm-message" class="status" role="status" aria-live="polite" data-tone="info"></p>
           <div class="actions">
@@ -458,6 +484,15 @@
           <div>
             <label for="model" data-i18n="modelLabel">Model name</label>
             <input id="model" form="start-form" type="text" maxlength="256" autocomplete="off" required>
+            <div id="model-picker-wrap" hidden style="margin-top:6px">
+              <div style="display:flex;gap:6px;align-items:center">
+                <select id="model-select" aria-label="Choose model" style="flex:1;min-width:0">
+                  <option value="">Choose model...</option>
+                </select>
+                <button id="load-models" class="secondary" type="button" formnovalidate style="white-space:nowrap">Load models</button>
+              </div>
+              <p id="models-status" class="small muted" role="status" style="margin:4px 0 0"></p>
+            </div>
           </div>
           <div id="provider-url-wrap">
             <label for="provider-url" data-i18n="providerUrlLabel">Provider URL</label>
@@ -497,7 +532,8 @@
         <label data-i18n="safetyMode">Policy mode</label>
         <div class="mode-grid">
           <label class="mode-card"><input type="radio" name="policy-mode" value="double_check_all" checked>
-            <strong data-i18n="doubleCheck">Double-Check Every Step</strong><span class="muted" data-i18n="doubleCheckDescription">AI asks your permission before every action.</span>
+            <strong data-i18n="doubleCheck">Double-Check Every Step</strong> <span class="badge" data-i18n="recommendedLabel">Recommended</span><span class="muted" data-i18n="doubleCheckDescription">AI asks your permission before every action.</span>
+            <span class="small muted" data-i18n="recommendedPolicyHint">Best default for first-time users: keeps every action under your review.</span>
             <span class="help-wrap"><button class="help-button" type="button" data-help="doubleCheckHelp" data-i18n-aria="helpAria" aria-expanded="false">(?)</button><span class="tooltip" role="tooltip" data-i18n="doubleCheckHelp"></span></span>
           </label>
           <label class="mode-card"><input type="radio" name="policy-mode" value="balanced">
@@ -531,7 +567,8 @@
           <fieldset id="driver-mode" class="driver-mode">
             <legend data-i18n="driverMode">Driver Mode</legend>
             <label class="mode-card"><input type="radio" name="driver-mode" value="human_driven" checked>
-              <strong data-i18n="driverHuman">Human-Driven</strong><span class="muted" data-i18n="driverHumanDescription">The AI waits for your prompt and runs 1 to 5 steps per prompt.</span>
+              <strong data-i18n="driverHuman">Human-Driven</strong> <span class="badge" data-i18n="recommendedLabel">Recommended</span><span class="muted" data-i18n="driverHumanDescription">The AI waits for your prompt and runs 1 to 5 steps per prompt.</span>
+              <span class="small muted" data-i18n="recommendedDriverHint">Start here to guide each goal; switch to Autonomous anytime.</span>
             </label>
             <label class="mode-card"><input type="radio" name="driver-mode" value="autonomous">
               <strong data-i18n="driverAutonomous">Autonomous</strong><span class="muted" data-i18n="driverAutonomousDescription">The AI plans the next step itself; you can steer or take over at any time.</span>
@@ -604,9 +641,9 @@
           <button type="button" class="chip" data-template="tplRoutesText" data-i18n="tplRoutes">Look for routes</button>
           <button type="button" class="chip" data-template="tplSummaryText" data-i18n="tplSummary">Summarize and stop</button>
         </div>
-        <label for="steer-steps"><span data-i18n="stepsPerPrompt">Steps per prompt</span> (1-5)</label>
-        <input id="steer-steps" type="number" min="1" max="5" value="1" inputmode="numeric">
-        <p class="small muted" data-i18n="stepsPerPromptNote">One step stops the task at MAX_TASK_STEPS after one model step unless it finishes sooner. Choose up to five for a multi-step prompt.</p>
+        <label for="steer-steps"><span data-i18n="stepsPerPrompt">Steps per prompt</span></label>
+        <input id="steer-steps" type="number" min="1" value="1" inputmode="numeric">
+        <p class="small muted" data-i18n="stepsPerPromptNote">The session's remaining step budget limits how many steps can run.</p>
         <details class="compact-details">
           <summary data-i18n="attachContext">Attach context</summary>
           <p class="small muted" data-i18n="attachNote">Attachments are bounded by the local context budget and delimited as untrusted observations.</p>
@@ -632,10 +669,19 @@
           <button id="steer-stop" class="danger" type="button" data-i18n="stop">Stop session</button>
         </div>
       </section>
+      <div id="severity-toast" class="severity-toast" role="status" aria-live="polite" hidden>
+        <span id="severity-toast-text"></span>
+        <button id="severity-toast-action" type="button" class="secondary" hidden>Review</button>
+      </div>
       <section id="candidate-section" class="card" aria-labelledby="candidate-heading" hidden>
         <h3 id="candidate-heading" data-i18n="candidateTitle">Candidate signals</h3>
-        <p class="small muted"><span class="badge" data-i18n="candidateUnverified">Unverified / Suggested</span> <span data-i18n="candidateNote">Model suggestions only. They never count as findings until you review and promote them after the session ends.</span></p>
+        <p class="small muted"><span class="badge" data-i18n="candidateUnverified">Unverified / Suggested</span> <span data-i18n="candidateNote">Model suggestions only. They never count as findings until you explicitly review and promote them.</span></p>
         <ol id="candidate-list" class="candidate-list"></ol>
+      </section>
+      <section id="confirmed-section" class="card confirmed-section" aria-labelledby="confirmed-heading" hidden>
+        <h3 id="confirmed-heading">Confirmed Vulnerabilities <span id="confirmed-counts" class="confirmed-counts"></span></h3>
+        <p class="small muted">Human-promoted findings verified by an authenticated operator.</p>
+        <ol id="confirmed-list" class="candidate-list"></ol>
       </section>
       <article id="pending-card" class="card pending" hidden>
         <div class="heading-row"><h3 id="proposal-heading" tabindex="-1" data-i18n="proposalHeading">What the AI wants to do</h3>
@@ -927,7 +973,7 @@ const I18N={
     providerKindLocal:'Provider type',apiKeyLocal:'API key (optional for local)',localCredentialsNote:'An API key is optional for OpenAI-compatible local servers. It is never shown in status or reports.',
     evidencePreview:'Safe response preview',evidenceLoading:'Loading evidence…',evidenceUnavailable:'Evidence details unavailable',retryEvidence:'Retry evidence',
     policyBlocked:'Policy blocked',humanRejected:'Human rejected',candidateDismiss:'Dismiss / Not a finding',candidateDismissed:'Dismissed',
-    stepsPerPromptNote:'One step stops the task at MAX_TASK_STEPS after one model step unless it finishes sooner. Choose up to five for a multi-step prompt.',
+    stepsPerPromptNote:'The session\u0027s remaining step budget limits how many steps can run.',
     budgetLabel:'Budget',integrityDeferred:'Integrity checks are deferred for older saved runs.',
     recoveryWarning:'{notice}',noComparison:'No comparison',archiveExactConfirm:'Archive session {session} at source revision {revision}? It cannot be edited, continued or deleted afterward.',
     noChangeEvidence:'No change in evidence count.',noChangeEvaluations:'No change in evaluation count.',
@@ -1067,7 +1113,7 @@ const I18N={
     invalidToolManifestsJson:'Tool manifests must be a JSON array.',
     executionKindLabel:'Execution kind:',toolArgumentsLabel:'Tool arguments (JSON)',scriptSourceLabel:'Script source',
     invalidToolArgumentsJson:'Tool arguments must be a JSON object.',
-    safetyMode:'Safety mode',doubleCheck:'Double-Check Every Step',doubleCheckDescription:'AI asks your permission before every action.',
+    safetyMode:'Safety mode',recommendedLabel:'Recommended',recommendedPolicyHint:'Best default for first-time users: keeps every action under your review.',recommendedDriverHint:'Start here to guide each goal; switch to Autonomous anytime.',doubleCheck:'Double-Check Every Step',doubleCheckDescription:'AI asks your permission before every action.',
     doubleCheckHelp:'The AI pauses for your approval at every proposed step before anything proceeds.',
     balanced:'Balanced Auto-Pilot',balancedDescription:'AI reads safely on its own and asks before changes or tools. This dashboard remains approval-first.',
     balancedHelp:'The AI may help review safely, but anything requiring approval still waits for your decision here.',
@@ -1206,7 +1252,7 @@ const I18N={
     aiResponseUnverified:'AI response (unverified)',invalidOutputRetry:'Invalid output; validation retry or failure.',
     responsePreviewLabel:'Safe response preview',noInspectorData:'Not available yet.',
     inspectorApproved:'Approved',inspectorEditApproved:'Edit approved',inspectorAwaiting:'Awaiting approval',
-    taskStateAwaiting:'Awaiting your prompt',taskStateRunning:'Running your task',
+    taskStateAwaiting:'Awaiting your prompt',taskStateWaitingAI:'Waiting for AI response...',taskStateRunning:'Running your task',
     taskStateAutonomous:'Autonomous planning',taskStateQueued:'Task queued',
     taskStateClosed:'Session closed',taskStateNone:'Not started',
     initiatorHuman:'Human Prompt',initiatorAutonomous:'Autonomous',
@@ -1214,7 +1260,7 @@ const I18N={
     taskStepsUsed:'steps',
     candidateTitle:'Candidate signals',candidateUnverified:'Unverified / Suggested',
     candidatePromoted:'Promoted',candidateReview:'Review / Promote',
-    candidateNote:'Model suggestions only. They never count as findings until you review and promote them after the session ends.',
+    candidateNote:'Model suggestions only. They never count as findings until you explicitly review and promote them.',
     candidateSuggestion:'Model suggestion (read-only, unverified)',
     candidateLlmSuggested:'LLM-suggested',candidateEndFirst:'Stop the session to review this signal.',
     suggestedClassLabel:'Suggested class',suggestedSeverityLabel:'Suggested severity',
@@ -1223,7 +1269,7 @@ const I18N={
     rationaleNote:'AI rationale: unverified and never authoritative. Review the exact request below.',
     requestFieldsHeading:'Exact request that will be sent',
     taskError_INVALID_TASK_PROMPT:'Enter a prompt of 1 to 1000 characters.',
-    taskError_INVALID_TASK_STEPS:'Steps per prompt must be a whole number from 1 to 5.',
+    taskError_INVALID_TASK_STEPS:'Steps per prompt must be a positive whole number.',
     taskError_INVALID_TASK_BEHAVIOR:'This action does not match the current driver mode.',
     taskError_INVALID_TASK_CONTEXT:'Check the attached context: recent turns 0-5 and valid evidence IDs.',
     taskError_UNKNOWN_EVIDENCE:'One of the evidence IDs does not belong to this session.',
@@ -1253,7 +1299,7 @@ const I18N={
     providerKindLocal:'Tipo di provider',apiKeyLocal:'Chiave API (opzionale in locale)',localCredentialsNote:'La chiave API è opzionale per i server locali compatibili con OpenAI. Non compare negli stati o nei report.',
     evidencePreview:'Anteprima sicura della risposta',evidenceLoading:'Caricamento evidenza…',evidenceUnavailable:'Dettagli evidenza non disponibili',retryEvidence:'Riprova evidenza',
     policyBlocked:'Bloccato dalla policy',humanRejected:'Rifiutato dall’operatore',candidateDismiss:'Ignora / Non è un risultato',candidateDismissed:'Ignorato',
-    stepsPerPromptNote:'Un passaggio termina l’attività con MAX_TASK_STEPS dopo un passaggio del modello, salvo conclusione anticipata. Scegline fino a cinque per richieste più lunghe.',
+    stepsPerPromptNote:'Il budget di passaggi rimanenti della sessione limita il numero di passaggi eseguibili.',
     budgetLabel:'Budget',integrityDeferred:'I controlli di integrità sono rinviati per le sessioni più vecchie.',
     recoveryWarning:'{notice}',noComparison:'Nessun confronto',archiveExactConfirm:'Archiviare la sessione {session} alla revisione sorgente {revision}? Non potrà più essere modificata, continuata o eliminata.',
     noChangeEvidence:'Nessuna variazione nel numero di evidenze.',noChangeEvaluations:'Nessuna variazione nel numero di valutazioni.',
@@ -1399,7 +1445,7 @@ const I18N={
     invalidToolManifestsJson:'I manifest degli strumenti devono essere un array JSON.',
     executionKindLabel:'Tipo di esecuzione:',toolArgumentsLabel:'Argomenti dello strumento (JSON)',scriptSourceLabel:'Codice sorgente dello script',
     invalidToolArgumentsJson:'Gli argomenti dello strumento devono essere un oggetto JSON.',
-    safetyMode:'Modalità di sicurezza',doubleCheck:'Conferma ogni passaggio',
+    safetyMode:'Modalità di sicurezza',recommendedLabel:'Consigliato',recommendedPolicyHint:'Scelta predefinita consigliata: ogni azione resta sotto la tua revisione.',recommendedDriverHint:'Inizia da qui per guidare ogni obiettivo; passa ad Autonoma in qualsiasi momento.',doubleCheck:'Conferma ogni passaggio',
     doubleCheckDescription:'L’AI chiede il permesso prima di ogni azione.',
     doubleCheckHelp:'L’AI si ferma a ogni passaggio proposto e attende la tua approvazione.',
     balanced:'Pilota automatico bilanciato',
@@ -1545,7 +1591,7 @@ const I18N={
     aiResponseUnverified:'Risposta AI (non verificata)',invalidOutputRetry:'Risposta non valida; ripetizione della validazione o errore.',
     responsePreviewLabel:'Anteprima sicura della risposta',noInspectorData:'Non ancora disponibile.',
     inspectorApproved:'Approvato',inspectorEditApproved:'Approvato con modifiche',inspectorAwaiting:'In attesa di approvazione',
-    taskStateAwaiting:'In attesa della tua richiesta',taskStateRunning:'Attività in esecuzione',
+    taskStateAwaiting:'In attesa della tua richiesta',taskStateWaitingAI:'In attesa della risposta IA...',taskStateRunning:'Attività in esecuzione',
     taskStateAutonomous:'Pianificazione autonoma',taskStateQueued:'Attività in coda',
     taskStateClosed:'Sessione chiusa',taskStateNone:'Non avviata',
     initiatorHuman:'Richiesta umana',initiatorAutonomous:'Autonoma',
@@ -1562,7 +1608,7 @@ const I18N={
     rationaleNote:'Motivazione dell’AI: non verificata e mai autorevole. Controlla la richiesta esatta qui sotto.',
     requestFieldsHeading:'Richiesta esatta che verrà inviata',
     taskError_INVALID_TASK_PROMPT:'Inserisci una richiesta da 1 a 1000 caratteri.',
-    taskError_INVALID_TASK_STEPS:'I passaggi per richiesta devono essere un numero intero da 1 a 5.',
+    taskError_INVALID_TASK_STEPS:'I passaggi per richiesta devono essere un numero intero positivo.',
     taskError_INVALID_TASK_BEHAVIOR:'Questa azione non corrisponde alla modalità di guida attuale.',
     taskError_INVALID_TASK_CONTEXT:'Controlla il contesto allegato: turni recenti 0-5 e ID evidenza validi.',
     taskError_UNKNOWN_EVIDENCE:'Uno degli ID evidenza non appartiene a questa sessione.',
@@ -2004,7 +2050,8 @@ async function startLocalModel(){
       model_path:$('llm-model').value,
       port:Number($('llm-port').value),
       context_size:Number($('llm-context-size').value),
-      gpu_layers:99
+      gpu_layers:99,
+      disable_thinking:Boolean($('llm-disable-thinking')?.checked)
     });
     renderLocalLlmStatus(result.llm_server);
     await refreshRuntime();
@@ -2095,7 +2142,7 @@ async function api(path,body,method=body?'POST':'GET',signal=null){
   const headers={'Accept':'application/json'};
   if(token)headers['X-SG-Operator-Token']=token;
   const options={method,headers,cache:'no-store',credentials:'same-origin',signal};
-  if(body){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
+  if(body){headers['Content-Type']='application/json';options.body=typeof body==='string'?body:JSON.stringify(body);}
   const response=await fetch(path,options);
   const data=await response.json();
   if(!response.ok){
@@ -2171,6 +2218,197 @@ function updatePrerequisiteControls(){
   $('start').disabled=busy||!ready||(!!runState?.started&&!returningToSetup);
   $('start').setAttribute('aria-describedby','start-prerequisites');
 }
+let modelFetchController=null,modelFetchSeq=0,modelFetchTimer=null;
+function activeModelKind(){
+  if(providerChoice==='ollama')return 'ollama';
+  if(providerChoice==='local-compatible')return 'openai_compatible';
+  return $('provider-kind').value;
+}
+function clearModelPicker(statusText='',tone=''){
+  if(modelFetchTimer){clearTimeout(modelFetchTimer);modelFetchTimer=null;}
+  if(modelFetchController){modelFetchController.abort();modelFetchController=null;}
+  modelFetchSeq++;
+  const sel=$('model-select');
+  if(sel){
+    const placeholder=document.createElement('option');
+    placeholder.value='';
+    placeholder.textContent='Choose model...';
+    sel.replaceChildren(placeholder);
+  }
+  const st=$('models-status');
+  if(st){
+    st.textContent=statusText;
+    st.dataset.tone=tone||'';
+    st.setAttribute('role',tone==='error'?'alert':'status');
+  }
+}
+function isLoopbackProviderUrl(rawUrl){
+  if(!rawUrl)return false;
+  try{
+    const h=new URL(rawUrl).hostname.toLowerCase();
+    return h==='localhost'||h==='127.0.0.1'||h==='::1'||h==='[::1]';
+  }catch(_e){return false;}
+}
+function syncProviderUrlConstraint(){
+  const wrap=$('provider-url-wrap');
+  const input=$('provider-url');
+  if(!wrap||!input)return;
+  const hideUrl=providerChoice==='cloud'&&$('provider-kind').value==='groq';
+  wrap.hidden=hideUrl;
+  const active=!hideUrl;
+  input.required=active;
+  input.disabled=!active;
+}
+function updateModelPickerState(preserveStatus=false){
+  const kind=activeModelKind();
+  const loadBtn=$('load-models');
+  const sel=$('model-select');
+  const st=$('models-status');
+  if(kind!=='groq'&&kind!=='openai_compatible'){
+    if(loadBtn)loadBtn.disabled=true;
+    if(sel)sel.disabled=true;
+    return false;
+  }
+  const apiKey=$('api-key').value.trim();
+  const baseUrl=$('provider-url').value.trim();
+  let ready=false,hint='';
+  if(kind==='groq'){
+    ready=Boolean(apiKey);
+    if(!ready)hint='Paste your API key first to load models.';
+  }else if(kind==='openai_compatible'){
+    if(!baseUrl){
+      ready=false;
+      hint=isLoopbackProviderUrl(baseUrl)?'Enter Provider URL first to load models.':'Enter Provider URL and API key first to load models.';
+    }else if(!apiKey&&!isLoopbackProviderUrl(baseUrl)){
+      ready=false;
+      hint='Enter Provider URL and API key first to load models.';
+    }else{
+      ready=true;
+    }
+  }
+  if(loadBtn)loadBtn.disabled=!ready;
+  if(sel)sel.disabled=!ready||sel.options.length<=1;
+  if(!preserveStatus&&st&&!ready){
+    st.textContent=hint;
+    st.dataset.tone='';
+    st.setAttribute('role','status');
+  }
+  return ready;
+}
+function updateModelPickerVisibility(){
+  const kind=activeModelKind();
+  const show=kind==='groq'||kind==='openai_compatible';
+  const wrap=$('model-picker-wrap');
+  if(wrap)wrap.hidden=!show;
+  if(!show)clearModelPicker('');
+  updateModelPickerState();
+}
+function renderModelOptions(models){
+  const sel=$('model-select');
+  if(!sel)return;
+  const current=$('model').value.trim();
+  const placeholder=document.createElement('option');
+  placeholder.value='';
+  placeholder.textContent='Choose model...';
+  sel.replaceChildren(placeholder);
+  const chat=[],other=[];
+  for(const m of models){
+    if(m.category==='other')other.push(m);
+    else chat.push(m);
+  }
+  const formatLabel=m=>m.context_window?`${m.id} (${Math.round(m.context_window/1000)}k)`:m.id;
+  for(const m of chat){
+    const opt=document.createElement('option');
+    opt.value=m.id;
+    opt.textContent=formatLabel(m);
+    sel.appendChild(opt);
+  }
+  if(other.length){
+    const grp=document.createElement('optgroup');
+    grp.label='Embeddings / Audio / Guard / Other';
+    for(const m of other){
+      const opt=document.createElement('option');
+      opt.value=m.id;
+      opt.textContent=formatLabel(m);
+      grp.appendChild(opt);
+    }
+    sel.appendChild(grp);
+  }
+  const ids=new Set(models.map(m=>m.id));
+  if(current&&ids.has(current)){
+    sel.value=current;
+  }else if(!current&&chat.length){
+    $('model').value=chat[0].id;
+    sel.value=chat[0].id;
+    invalidateProviderVerification();
+  }
+}
+async function fetchProviderModels(){
+  const kind=activeModelKind();
+  if(kind!=='groq'&&kind!=='openai_compatible')return;
+  const baseUrl=$('provider-url').value.trim();
+  const apiKey=$('api-key').value.trim();
+  if(kind==='groq'&&!apiKey){
+    clearModelPicker('Paste your API key first to load models.');
+    updateModelPickerState(true);
+    return;
+  }
+  if(kind==='openai_compatible'&&!baseUrl){
+    clearModelPicker('Enter Provider URL and API key first to load models.');
+    updateModelPickerState(true);
+    return;
+  }
+  if(kind==='openai_compatible'&&!apiKey&&!isLoopbackProviderUrl(baseUrl)){
+    clearModelPicker('Enter Provider URL and API key first to load models.');
+    updateModelPickerState(true);
+    return;
+  }
+  if(kind==='groq'&&apiKey&&apiKey.length<12){
+    return;
+  }
+  if(modelFetchController){modelFetchController.abort();}
+  const controller=new AbortController();
+  modelFetchController=controller;
+  const seq=++modelFetchSeq;
+  const st=$('models-status');
+  if(st){st.textContent='Loading models...';st.dataset.tone='';st.setAttribute('role','status');}
+  const payload={kind};
+  if(kind==='openai_compatible')payload.base_url=baseUrl;
+  if(apiKey)payload.api_key=apiKey;
+  try{
+    const result=await api('/api/providers/models',payload,'POST',controller.signal);
+    if(seq!==modelFetchSeq)return;
+    const list=(result&&Array.isArray(result.models))?result.models:[];
+    renderModelOptions(list);
+    updateModelPickerState(true);
+    if(st){
+      st.textContent=list.length?`Loaded ${list.length} model${list.length===1?'':'s'}.`:'No models returned. Enter manually.';
+      st.dataset.tone=list.length?'ok':'warning';
+      st.setAttribute('role','status');
+    }
+  }catch(err){
+    if(seq!==modelFetchSeq||(err&&err.name==='AbortError'))return;
+    const msg=(err&&err.message)||'Could not load models. Enter manually.';
+    const isAuthErr=(err&&(err.status===401||err.status===403))||/\b(401|403)\b|invalid api key/i.test(msg);
+    if(isAuthErr){
+      clearModelPicker(msg,'error');
+      updateModelPickerState(true);
+    }else if(st){
+      st.textContent=msg;
+      st.dataset.tone='error';
+      st.setAttribute('role','alert');
+    }
+  }finally{
+    if(seq===modelFetchSeq)modelFetchController=null;
+  }
+}
+function scheduleFetchProviderModels(){
+  if(modelFetchTimer)clearTimeout(modelFetchTimer);
+  modelFetchTimer=setTimeout(()=>{
+    modelFetchTimer=null;
+    fetchProviderModels();
+  },400);
+}
 function selectProvider(kind){
   invalidateProviderVerification();
   providerChoice=kind;
@@ -2181,9 +2419,11 @@ function selectProvider(kind){
   $('cloud-choice').setAttribute('aria-pressed',String(!local&&!localCompatible));
   $('provider-kind').disabled=local||localCompatible;
   $('provider-kind').value='openai_compatible';
-  $('provider-url-wrap').hidden=false;
+  syncProviderUrlConstraint();
   $('api-key').disabled=local;
   $('api-key').value='';
+  clearModelPicker('');
+  updateModelPickerVisibility();
   updateProviderLabels();
   updatePrerequisiteControls();
 }
@@ -2988,7 +3228,7 @@ function renderQueue(){
       $('pending-card').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'center'});
     }
   }
-  const terminal=['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
+  const terminal=isTerminalSession(runState,queueState);
   const stage=runState?.current_stage||'PLANNING';
   if($('current-stage').textContent!==t(stage))$('current-stage').textContent=t(stage);
   const stageRows=runState?.stage_history||[];
@@ -3206,8 +3446,7 @@ async function refreshSnapshot(epoch){
     archiveDialog.close('cancel');
   }
   renderPublication(runState);
-  const terminal=['max_turns','provider_complete','killed','failed','terminated'].includes(runState?.status)||
-    ['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(runState?.session_state);
+  const terminal=isTerminalSession(runState,snapshot);
   queueState={
     ...snapshot,
     pending:(snapshot.pending||[])[0]||null,
@@ -3608,19 +3847,78 @@ $('start-form').addEventListener('submit',async event=>{
     if(queueState)renderQueue();
   }
 });
-$('local-choice').onclick=()=>selectProvider('ollama');
-$('local-compatible-choice').onclick=()=>selectProvider('local-compatible');
+async function autoDetectLocalProvider(preferred){
+  if(!authenticated)return;
+  try{
+    const result=await api('/api/v1/supervisor/provider/detect?preferred='+encodeURIComponent(preferred));
+    if(result&&result.detected){
+      if(result.mode&&result.mode!==providerChoice){
+        selectProvider(result.mode);
+      }
+      if(result.base_url)$('provider-url').value=result.base_url;
+      if(result.model)$('model').value=result.model;
+      $('provider-context').textContent=result.message||('Detected '+result.mode+' at '+result.base_url);
+      $('provider-context').dataset.tone='ok';
+    }else{
+      $('provider-context').textContent=(result&&result.message)||'No running local LLM server detected. Enter details manually.';
+      $('provider-context').dataset.tone='warning';
+    }
+  }catch(_err){
+    $('provider-context').textContent='Could not probe local LLM server. Enter details manually.';
+    $('provider-context').dataset.tone='warning';
+  }
+}
+$('local-choice').onclick=()=>{selectProvider('ollama');autoDetectLocalProvider('ollama');};
+$('local-compatible-choice').onclick=()=>{selectProvider('local-compatible');autoDetectLocalProvider('local-compatible');};
 $('cloud-choice').onclick=()=>selectProvider('cloud');
 $('provider-kind').onchange=()=>{
   invalidateProviderVerification();
-  if($('provider-kind').value==='groq'){
-    $('provider-url-wrap').hidden=true;
-  }else{
-    $('provider-url-wrap').hidden=false;
-  }
+  syncProviderUrlConstraint();
   $('provider-url').value='';
   $('model').value='';
+  clearModelPicker('');
+  updateModelPickerVisibility();
 };
+$('model-select').addEventListener('change',()=>{
+  const val=$('model-select').value;
+  if(val){
+    $('model').value=val;
+    invalidateProviderVerification();
+  }
+});
+$('load-models').addEventListener('click',()=>fetchProviderModels());
+$('api-key').addEventListener('input',()=>{
+  const kind=activeModelKind();
+  if(kind==='groq'||kind==='openai_compatible'){
+    clearModelPicker('');
+    updateModelPickerState();
+  }
+});
+$('api-key').addEventListener('paste',()=>{
+  setTimeout(()=>{
+    const kind=activeModelKind();
+    updateModelPickerState();
+    if(kind==='groq'&&$('api-key').value.trim().length>=12)scheduleFetchProviderModels();
+    else if(kind==='openai_compatible'&&$('provider-url').value.trim()&&$('api-key').value.trim())scheduleFetchProviderModels();
+  },0);
+});
+for(const ev of ['change','blur']){
+  $('provider-url').addEventListener(ev,()=>{
+    if(activeModelKind()==='openai_compatible'){
+      updateModelPickerState();
+      if($('provider-url').value.trim()&&($('api-key').value.trim()||isLoopbackProviderUrl($('provider-url').value.trim())))scheduleFetchProviderModels();
+      else clearModelPicker('');
+    }
+  });
+}
+$('provider-url').addEventListener('input',()=>{
+  if(activeModelKind()==='openai_compatible'){
+    clearModelPicker('');
+    updateModelPickerState();
+  }
+});
+syncProviderUrlConstraint();
+updateModelPickerState();
 $('target-url').addEventListener('input',updateStartTargetLabel);
 $('authorized-scope').addEventListener('change',updateStartTargetLabel);
 $('target-url').addEventListener('input',()=>{
@@ -3730,7 +4028,11 @@ function renderTurnInspector(turn){
     inputBlock.append(causes);
   }
   block(t('modelOutput'),[
-    turn.invalid_output?t('invalidOutputRetry'):'',
+    turn.invalid_output?[
+      t('invalidOutputRetry'),
+      turn.error_code||'',
+      turn.validation_detail||''
+    ].filter(Boolean).join(' · '):'',
     turn.action_type==='RESPOND'?t('aiResponseUnverified')+': '+(turn.summary||''):
       [turn.action_type,turn.action,turn.reasoning_note,turn.finish_summary].filter(Boolean).join(' · '),
     turn.evidence_refs?.length?'Evidence refs: '+turn.evidence_refs.join(', '):''
@@ -3767,10 +4069,11 @@ function renderSteering(terminal){
     AUTONOMOUS_RUNNING:'taskStateAutonomous',QUEUED_TASK:'taskStateQueued',
     PAUSED:'statePaused',CLOSED:'taskStateClosed'
   }[queueState.task_state]||'taskStateNone';
+  const waitingAI=open&&!paused&&queueState.task_state==='AWAITING_OPERATOR_TASK'&&(busy||!!queueState.active_task);
   const badge=$('steer-state');
-  const label=t(mode==='human_driven'?'driverHuman':'driverAutonomous')+' · '+t(open?stateKey:'taskStateClosed');
+  const label=t(mode==='human_driven'?'driverHuman':'driverAutonomous')+' · '+t(open?(waitingAI?'taskStateWaitingAI':stateKey):'taskStateClosed');
   if(badge.textContent!==label)badge.textContent=label;
-  badge.dataset.tone=!open?'error':queueState.task_state==='AWAITING_OPERATOR_TASK'?'warning':'success';
+  badge.dataset.tone=!open?'error':(!waitingAI&&queueState.task_state==='AWAITING_OPERATOR_TASK')?'warning':'success';
   const hasPrompt=$('steer-prompt').value.trim().length>0;
   $('steer-run').hidden=mode!=='human_driven';
   $('steer-resume-auto').hidden=mode!=='human_driven';
@@ -3826,20 +4129,21 @@ function insertTemplate(key){
 async function submitOperatorTask(){
   if(busy||!queueState)return;
   const autonomous=queueState.driver_mode!=='human_driven';
-  const prompt=$('steer-prompt').value.trim();
-  if(!prompt){setStatus(t('taskError_INVALID_TASK_PROMPT'),'error');$('steer-prompt').focus();return;}
-  const steps=Number($('steer-steps').value);
+  const prompt=$('steer-prompt').value;
+  if(!prompt.trim()){setStatus(t('taskError_INVALID_TASK_PROMPT'),'error');$('steer-prompt').focus();return;}
+  const steps=$('steer-steps').value.trim();
   const recent=Number($('steer-recent').value||0);
-  if(!Number.isInteger(steps)||steps<1||steps>5){setStatus(t('taskError_INVALID_TASK_STEPS'),'error');return;}
+  if(!/^\d+$/.test(steps)||!/[1-9]/.test(steps)){setStatus(t('taskError_INVALID_TASK_STEPS'),'error');return;}
   if(!Number.isInteger(recent)||recent<0||recent>5){setStatus(t('taskError_INVALID_TASK_CONTEXT'),'error');return;}
   setBusy(true);
   try{
-    await api('/api/v1/supervisor/task',{
-      prompt,max_task_steps:steps,behavior:autonomous?'queue_next':'run_now',
+    const taskBody=JSON.stringify({
+      prompt,max_task_steps:null,behavior:autonomous?'queue_next':'run_now',
       recent_turns:recent,
       evidence_ids:$('steer-evidence').value.split(',').map(value=>value.trim()).filter(Boolean),
       include_path_observations:$('steer-paths').checked
-    });
+    }).replace('"max_task_steps":null','"max_task_steps":'+steps.replace(/^0+/,''));
+    await api('/api/v1/supervisor/task',taskBody);
     $('steer-prompt').value='';
     await refresh();
     if(autonomous&&queueState?.state==='PAUSED')
@@ -3879,9 +4183,88 @@ function describeSuggestion(row){
     return [term,detail];
   }));
 }
+function isTerminalSession(rs,qs){
+  return ['max_turns','provider_complete','killed','failed','terminated'].includes(rs?.status)||
+    ['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(rs?.session_state)||
+    ['INTERRUPTED','FAILED','COMPLETED','TERMINATED','BUDGET_EXHAUSTED','STOPPED'].includes(qs?.state);
+}
+function severityClass(sev){
+  const s=String(sev||'NONE').toUpperCase();
+  if(s==='CRITICAL')return 'sev-critical';
+  if(s==='HIGH')return 'sev-high';
+  if(s==='MEDIUM')return 'sev-medium';
+  if(s==='LOW')return 'sev-low';
+  if(s==='INFO')return 'sev-info';
+  return 'sev-none';
+}
+function severityBadge(sev){
+  const s=String(sev||'NONE').toUpperCase();
+  const badge=document.createElement('span');
+  badge.className='badge '+severityClass(s);
+  badge.textContent=s;
+  return badge;
+}
+function showSeverityNotice(text,sev,actionLabel,onAction){
+  const toast=$('severity-toast');
+  if(!toast)return;
+  toast.className='severity-toast '+severityClass(sev||'INFO');
+  $('severity-toast-text').textContent=text;
+  const btn=$('severity-toast-action');
+  if(actionLabel&&typeof onAction==='function'){
+    btn.textContent=actionLabel;
+    btn.hidden=false;
+    btn.onclick=onAction;
+  }else{
+    btn.hidden=true;
+    btn.onclick=null;
+  }
+  toast.hidden=false;
+}
+function renderConfirmedVulnerabilities(){
+  const list=$('confirmed-list'),section=$('confirmed-section'),countsEl=$('confirmed-counts');
+  if(!list||!section||!countsEl)return;
+  const findings=(queueState?.verified_findings||runState?.verified_findings||[]).filter(f=>f&&f.finding_verified);
+  section.hidden=!findings.length;
+  const counts={};
+  for(const f of findings){
+    const s=String(f.confirmed_severity||f.severity||'INFO').toUpperCase();
+    counts[s]=(counts[s]||0)+1;
+  }
+  countsEl.replaceChildren(...['CRITICAL','HIGH','MEDIUM','LOW','INFO'].filter(s=>counts[s]).map(s=>{
+    const b=document.createElement('span');
+    b.className='badge '+severityClass(s);
+    b.textContent=counts[s]+' '+s;
+    return b;
+  }));
+  list.replaceChildren(...findings.map(f=>{
+    const item=document.createElement('li');
+    const sev=String(f.confirmed_severity||f.severity||'INFO').toUpperCase();
+    const header=document.createElement('p');
+    header.append(severityBadge(sev),' ',document.createTextNode([
+      f.vuln_class||f.wstg_category||'FINDING',
+      f.endpoint||'',
+      (f.evidence_ids||[f.evidence_id].filter(Boolean)).join(', ')
+    ].filter(Boolean).join(' · ')));
+    const note=document.createElement('p');
+    note.className='small muted';
+    note.textContent=[f.remediation_note||'',f.verified_at||''].filter(Boolean).join(' · ');
+    item.append(header,note);
+    return item;
+  }));
+}
 function renderCandidates(terminal){
+  renderConfirmedVulnerabilities();
   const rows=queueState?.candidate_signals||[];
   $('candidate-section').hidden=!rows.length;
+  const unverifiedPotential=rows.find(r=>r.status==='UNVERIFIED'&&r.suggested_severity&&r.suggested_severity!=='NONE');
+  if(unverifiedPotential&&$('severity-toast')?.hidden){
+    showSeverityNotice(
+      'Potential vulnerability detected (Unverified · '+unverifiedPotential.suggested_severity+') — review required',
+      unverifiedPotential.suggested_severity,
+      'Review signals',
+      ()=>$('candidate-section').scrollIntoView({behavior:'smooth',block:'center'})
+    );
+  }
   $('candidate-list').replaceChildren(...rows.map(row=>{
     const item=document.createElement('li');
     const promoted=row.status==='PROMOTED',dismissed=row.status==='DISMISSED';
@@ -3889,11 +4272,21 @@ function renderCandidates(terminal){
     state.className='badge'+(promoted?' low':'');
     state.textContent=t(promoted?'candidatePromoted':dismissed?'candidateDismissed':'candidateUnverified');
     const summary=document.createElement('p');
-    summary.textContent=[
+function candidateDisplaySeverity(row){
+  if(row&&row.suggested_severity&&row.suggested_severity!=='NONE')return row.suggested_severity;
+  const inds=(row&&row.observation_indicators)||[];
+  if(inds.some(i=>i==='SQL_ERROR_DETECTED'||i==='SQL_ERROR_SIGNATURE'||i==='AUTH_BYPASS_INDICATOR'))return 'HIGH';
+  if(inds.some(i=>i==='PARAM_REFLECTED_UNESCAPED'||i==='OBJECT_ID_ACCESSIBLE'||i==='REDIRECT_PARAM_CONTROLLABLE'))return 'MEDIUM';
+  if(inds.some(i=>i==='SERVER_ERROR_5XX'||i==='SERVER_ERROR_SIGNATURE'||i==='STACK_TRACE_EXPOSED'||i==='DIRECTORY_LISTING_EXPOSED'))return 'LOW';
+  if((row&&row.suggested_vuln_class)==='INFORMATION_DISCLOSURE'||inds.includes('ROBOTS_DISALLOW_PATHS'))return 'INFO';
+  return 'NONE';
+}
+    summary.append(severityBadge(candidateDisplaySeverity(row)),' ');
+    summary.append(document.createTextNode([
       row.suggested_vuln_class,
       row.suggested_severity?row.suggested_severity+' ('+t('candidateLlmSuggested')+')':'',
       row.wstg_category||'',row.owasp_top10_2025||'',(row.evidence_ids||[]).join(', ')
-    ].filter(Boolean).join(' · ')+' ';
+    ].filter(Boolean).join(' · ')+' '));
     if(row.initiator)summary.append(initiatorBadge(row.initiator));
     const rationale=document.createElement('p');
     rationale.className='small muted';
@@ -3906,7 +4299,7 @@ function renderCandidates(terminal){
     review.className='secondary';
     review.dataset.signalId=row.signal_id;
     review.textContent=t('candidateReview');
-    review.disabled=busy||promoted||dismissed||!terminal;
+    review.disabled=busy||promoted||dismissed;
     if(!terminal)review.title=t('candidateEndFirst');
     const actions=document.createElement('div');
     actions.className='actions';
@@ -3926,6 +4319,7 @@ $('candidate-list').addEventListener('click',event=>{
   const row=(queueState?.candidate_signals||[]).find(entry=>entry.signal_id===button?.dataset.signalId);
   if(!row||!row.evidence_ids?.length)return;
   $('verify-dialog').dataset.runId=runState.run_id;
+  $('verify-dialog').dataset.suggestedSeverity=row.suggested_severity||'';
   $('verify-evidence-id').value=row.evidence_ids[0];
   $('verify-class').value='';
   $('verify-severity').value='';
@@ -3980,17 +4374,25 @@ $('verify-form').addEventListener('submit',async event=>{
   if(busy)return;
   setBusy(true);
   try{
+    const chosenSev=$('verify-severity').value;
+    const chosenClass=$('verify-class').value;
+    const suggestedSev=$('verify-dialog').dataset.suggestedSeverity||undefined;
     await api('/api/v1/supervisor/findings/verify',{
       run_id:$('verify-dialog').dataset.runId,
       evidence_id:$('verify-evidence-id').value,
       evidence_ids:[$('verify-evidence-id').value,...$('verify-extra').value.split(',').map(v=>v.trim()).filter(Boolean)],
       justification:$('verify-why').value,severity_reason:$('verify-severity-why').value,
-      vuln_class:$('verify-class').value,
-      severity:$('verify-severity').value,
+      vuln_class:chosenClass,
+      severity:chosenSev,
+      ...(suggestedSev?{suggested_severity:suggestedSev}:{}),
       remediation_note:$('verify-remediation').value.trim()
     });
     $('verify-dialog').close();
     await refresh();
+    showSeverityNotice(
+      'Vulnerability confirmed: '+chosenSev+' — '+chosenClass+' on '+$('verify-evidence-id').value,
+      chosenSev
+    );
     setStatus(t('findingPromoted'),'success');
   }catch(error){setStatus(t('findingPromotionFailed'),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}

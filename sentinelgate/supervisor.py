@@ -161,6 +161,9 @@ class SupervisorSession:
 
     def record_event(self, event: str, **fields: Any) -> Dict[str, Any]:
         with self.lock:
+            if (event == "STAGE_TRANSITIONED" and self._decision_owner is not None
+                    and self._decision_owner != get_ident()):
+                raise ValueError("Cannot change stage during an approval decision")
             if (event == "EXECUTION_OUTCOME" and not fields.get("action_id")
                     and fields.get("lifecycle") not in {None, "COMPLETED", "BUDGET_EXHAUSTED",
                                                         "STOPPED", "FAILED", "INTERRUPTED"}):

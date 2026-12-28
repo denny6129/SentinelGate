@@ -6,6 +6,7 @@ from types import MappingProxyType
 from reasoning.llm_adapter import ContextBudget
 
 API_ERROR_CODES = frozenset({
+    "APPROVAL_IN_PROGRESS",
     "ARCHIVE_RECOVERY_REQUIRED",
     "ASSESSMENT_ALREADY_OPEN",
     "ASSESSMENT_BUSY",
@@ -138,6 +139,16 @@ API_ERROR_CODES = frozenset({
 
 
 _EN_IT = {
+    "APPROVAL_IN_PROGRESS": {
+        "en": {
+            "headline": "An approval decision is in progress",
+            "action": "Wait for the approval to finish, refresh the session, and retry.",
+        },
+        "it": {
+            "headline": "Una decisione di approvazione è in corso",
+            "action": "Attendi il completamento, aggiorna la sessione e riprova.",
+        },
+    },
     "ARCHIVE_RECOVERY_REQUIRED": {
         "en": {
             "headline": "Deletion is blocked because archive recovery is required",
