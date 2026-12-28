@@ -2668,6 +2668,13 @@ def test_runtime_llm_validates_paths_starts_loopback_and_stops(tmp_path, monkeyp
     process.wait.return_value = 0
     popen = Mock(return_value=process)
     monkeypatch.setattr(workspace.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        workspace.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess(
+            args=[str(executable), "--help"], returncode=0, stdout="", stderr=""
+        )),
+    )
     headers = {
         "X-SG-Operator-Token": broker.token,
         "Origin": "http://127.0.0.1:8000",
@@ -3362,12 +3369,12 @@ def test_human_driven_session_idles_without_llm_calls_and_stops_cleanly(tmp_path
 @pytest.mark.parametrize(
     "reason,steps,max_turns,script,decisions,calls",
     [
-        ("MAX_TASK_STEPS", 1, 4, ["/a", "/b"], ["APPROVE"], 1),
-        ("MAX_TASK_STEPS", 2, 4, ["/a", "/b", "/c"], ["APPROVE", "APPROVE"], 2),
-        ("TASK_COMPLETE", 3, 4, ["/a", None], ["APPROVE"], 2),
-        ("DENIED", 3, 4, ["/a", "/b"], ["REJECT"], 1),
-        ("OUT_OF_SCOPE", 3, 4, ["https://outside.invalid/x"], [], 1),
-        ("SESSION_MAX_STEPS", 3, 1, ["/a", "/b"], ["APPROVE"], 1),
+        ("COMPLETED", 1, 4, ["/a", "/b"], [], 1),
+        ("COMPLETED", 2, 4, ["/a", "/b", "/c"], ["APPROVE"], 2),
+        ("COMPLETED", 3, 4, ["/a", None], ["APPROVE"], 2),
+        ("DENIED", 3, 4, ["/a", "/b"], ["REJECT"], 2),
+        ("OUT_OF_SCOPE", 3, 4, ["https://outside.invalid/x", "/b"], [], 2),
+        ("COMPLETED", 3, 1, ["/a", "/b"], [], 1),
         ("EXECUTION_ERROR", 3, 4, None, [], 1),
     ],
 )
@@ -3406,7 +3413,7 @@ def test_operator_task_mini_loop_stops_on_each_termination_condition(
     assert [row["termination_reason"] for row in finished] == [reason]
     assert finished[0]["max_task_steps"] == steps and finished[0]["driver_mode"] == "human_driven"
     assert counter() == calls
-    if reason == "SESSION_MAX_STEPS":
+    if max_turns == 1:
         assert driven.join(3)["status"] == "max_turns"
     else:
         _wait_for(lambda: supervisor.snapshot()["task_state"] == "AWAITING_OPERATOR_TASK")
@@ -3448,10 +3455,10 @@ def test_human_task_context_provenance_and_audit_events(tmp_path, monkeypatch):
     assert task["max_task_steps"] == 2 and task["behavior"] == "run_now"
     _decide_next(supervisor)
     finished = _wait_for(lambda: _events(supervisor, "OPERATOR_TASK_FINISHED"))
-    assert finished[0]["termination_reason"] == "TASK_COMPLETE" and finished[0]["steps_used"] == 2
+    assert finished[0]["termination_reason"] == "COMPLETED" and finished[0]["steps_used"] == 2
 
     memory = provider.calls[0]["context_memory"]["_sentinelgate_operator_task"]
-    assert memory["task_id"] == task["task_id"] and "<b>" not in memory["prompt"]
+    assert memory["task_id"] == task["task_id"] and memory["prompt"] == secret_prompt
     assert [row["evidence_id"] for row in memory["evidence"]] == ["ev-001"]
     assert "UNTRUSTED EXTERNAL DATA" in memory["evidence"][0]["snippet"]
 
@@ -3479,27 +3486,29 @@ def test_autonomous_queue_next_take_over_and_resume_autonomous(tmp_path, monkeyp
     )
     provider.responses = [
         _proposal(profile, "p1", "/a"), _proposal(profile, "p2", "/b"),
-        _proposal(profile, "p3", "/c"), None,
+        _proposal(profile, "p3", "/c"), _proposal(profile, "p4", "/d"), None,
     ]
-    queued = runner.submit_operator_task(prompt="Check /a before anything else")
+    queued = runner.submit_operator_task(prompt="Check /a before anything else", max_task_steps=2)
     assert queued["behavior"] == "queue_next"
     driven = _Driven(runner)
 
     _decide_next(supervisor)  # priority operator task
-    _wait_for(lambda: len(provider.calls) == 2)
+    _wait_for(lambda: len(provider.calls) == 3)
     assert supervisor.set_driver_mode("human_driven", reason="operator_takeover")
     _decide_next(supervisor)  # the in-flight autonomous proposal still needs approval
     _wait_for(lambda: supervisor.snapshot()["task_state"] == "AWAITING_OPERATOR_TASK")
     import time
 
     time.sleep(0.1)
-    assert len(provider.calls) == 2
-    assert [turn["initiator"] for turn in runner.turns] == ["human_prompt", "autonomous_planner"]
+    assert len(provider.calls) == 3
+    assert [turn["initiator"] for turn in runner.turns] == [
+        "human_prompt", "human_prompt", "autonomous_planner"
+    ]
 
     assert supervisor.set_driver_mode("autonomous", reason="resume_autonomous")
     _decide_next(supervisor)
     result = driven.join(5)
-    assert result["status"] == "provider_complete" and len(provider.calls) == 4
+    assert result["status"] == "provider_complete" and len(provider.calls) == 5
     assert [row["driver_mode"] for row in _events(supervisor, "DRIVER_MODE_CHANGED")] == [
         "autonomous", "human_driven", "autonomous",
     ]
@@ -3529,7 +3538,6 @@ def test_take_over_ends_an_active_queued_task(tmp_path, monkeypatch):
         ({"prompt": "x" * 1001}, "INVALID_TASK_PROMPT", 400),
         ({"prompt": 7}, "INVALID_TASK_PROMPT", 400),
         ({"prompt": "go", "max_task_steps": 0}, "INVALID_TASK_STEPS", 400),
-        ({"prompt": "go", "max_task_steps": 6}, "INVALID_TASK_STEPS", 400),
         ({"prompt": "go", "max_task_steps": True}, "INVALID_TASK_STEPS", 400),
         ({"prompt": "go", "behavior": "queue_next"}, "INVALID_TASK_BEHAVIOR", 400),
         ({"prompt": "go", "recent_turns": 6}, "INVALID_TASK_CONTEXT", 400),
@@ -3548,6 +3556,325 @@ def test_operator_task_validation_rejects_invalid_input(tmp_path, monkeypatch, f
         runner.submit_operator_task(**fields)
     assert (raised.value.code, raised.value.status) == (code, status)
     assert supervisor.snapshot()["operator_tasks"] == []
+
+
+@pytest.mark.parametrize("steps", [6, 20, 100, 1000])
+def test_operator_task_accepts_large_step_counts(tmp_path, monkeypatch, steps):
+    _, _, _, _, _, runner = _human_runner(tmp_path, monkeypatch, [])
+    task = runner.submit_operator_task(prompt="Inspect the application", max_task_steps=steps)
+    assert task["max_task_steps"] == steps
+
+
+def test_operator_task_rejects_registered_secrets_instead_of_rewriting(tmp_path, monkeypatch):
+    from sentinelgate.autonomous_runner import OperatorTaskError
+
+    _, _, repository, _, _, runner = _human_runner(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(repository, "_secret_values", lambda: ("fixture-secret",))
+    with pytest.raises(OperatorTaskError, match="INVALID_TASK_PROMPT"):
+        runner.submit_operator_task(prompt="Inspect fixture-secret")
+
+
+def test_runner_derives_budget_from_wrapped_provider_window(tmp_path, monkeypatch):
+    from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
+
+    _, _, repository, supervisor, provider, original = _human_runner(tmp_path, monkeypatch, [])
+    provider.context_capacity = 32768
+    provider.max_output_tokens = 384
+    smaller = SupervisedAssessmentRunner(provider, original.mediator, supervisor, repository)
+    provider.context_capacity = 65536
+    larger = SupervisedAssessmentRunner(provider, original.mediator, supervisor, repository)
+    assert smaller.context_budget.profile == "provider_window"
+    assert 512 < smaller.context_budget.max_context_chars < larger.context_budget.max_context_chars
+    assert smaller.context_budget.max_snippet_chars == smaller.context_budget.max_context_chars // 4
+
+
+@pytest.mark.parametrize("error_code", [
+    "PROVIDER_TIMEOUT", "INVALID_JSON", "INVALID_PROVIDER_RESPONSE",
+    "PROVIDER_REFUSAL", "OUTPUT_TRUNCATED",
+])
+@pytest.mark.parametrize("steps,max_turns", [(1, 4), (2, 4), (100, 1)])
+def test_final_task_step_falls_back_to_grounded_response(
+    tmp_path, monkeypatch, error_code, steps, max_turns
+):
+    from reasoning.llm_adapter import ProviderFailure, ProviderOutputError
+
+    profile, session, _, supervisor, provider, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=max_turns
+    )
+    contexts = []
+
+    def generate(*args, **kwargs):
+        task = kwargs["context_memory"]["_sentinelgate_operator_task"]
+        contexts.append(task)
+        if not task["report_step"]:
+            return _proposal(profile, "active", "/a"), None
+        error = ProviderOutputError if error_code != "PROVIDER_TIMEOUT" else ProviderFailure
+        raise error(error_code)
+
+    monkeypatch.setattr(provider, "generate_supervised_decision", generate)
+    runner.submit_operator_task(prompt="find vulns and report them", max_task_steps=steps)
+    driven = _Driven(runner)
+    if steps == 2:
+        _decide_next(supervisor)
+    _wait_for(lambda: _events(supervisor, "OPERATOR_TASK_FINISHED"))
+    assert runner.turns[-1]["action_type"] == "RESPOND"
+    assert runner.turns[-1]["outcome"]["result"] == "responded"
+    assert runner.turns[-1]["evidence_refs"]
+    assert "Untested/budget-cut items" in runner.turns[-1]["summary"]
+    assert "no vulnerabilities found" not in runner.turns[-1]["summary"].lower()
+    assert contexts[-1]["remaining_http_steps"] == 0
+    assert contexts[-1]["report_requested"] is True
+    assert len(session.calls) == (2 if steps == 2 else 1)
+    if max_turns == 1:
+        driven.join(3)
+    else:
+        _stop(supervisor)
+        driven.join(3)
+
+
+@pytest.mark.parametrize("kind", ["refusal", "truncation", "invalid_json"])
+def test_final_task_step_falls_back_after_real_adapter_error(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+    from reasoning.llm_adapter import OpenAICompatibleAdapter
+
+    profile, session, _, supervisor, _, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=1
+    )
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="length" if kind == "truncation" else "stop",
+            message=SimpleNamespace(
+                role="assistant", content='{"action_type":',
+                refusal="Declined" if kind == "refusal" else None,
+            ),
+        )])
+
+    adapter = OpenAICompatibleAdapter.__new__(OpenAICompatibleAdapter)
+    adapter.profile = profile
+    adapter.model = "fixture"
+    adapter.max_output_tokens = 256
+    adapter.json_mode = True
+    adapter.client = SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create)
+    ))
+    runner.llm_provider = adapter
+    runner.submit_operator_task(prompt="audit headers and CORS", max_task_steps=1)
+    driven = _Driven(runner)
+    driven.join(3)
+    assert runner.turns[-1]["action_type"] == "RESPOND"
+    assert "Untested/budget-cut items" in runner.turns[-1]["summary"]
+    assert runner.turns[-1]["evidence_refs"] == ["ev-001"]
+    assert len(calls) == (1 if kind == "refusal" else 3)
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize("summary,refs", [
+    ("A finding was observed.", ["ev-999"]),
+    ("No vulnerabilities were identified.", ["ev-001"]),
+])
+def test_final_task_step_replaces_ungrounded_summary(tmp_path, monkeypatch, summary, refs):
+    from contracts.schemas import ActionProposal, ActionType
+
+    profile, _, _, supervisor, provider, runner = _human_runner(tmp_path, monkeypatch, [])
+    provider.responses = [ActionProposal(
+        action_type=ActionType.RESPOND, target_id=profile.target_id,
+        execution_kind="response", summary=summary, cited_evidence_ids=refs,
+    )]
+    runner.submit_operator_task(prompt="audit headers", max_task_steps=1)
+    driven = _Driven(runner)
+    _wait_for(lambda: _events(supervisor, "OPERATOR_TASK_FINISHED"))
+    assert "Untested/budget-cut items" in runner.turns[-1]["summary"]
+    assert "ev-999" not in runner.turns[-1]["evidence_refs"]
+    _stop(supervisor)
+    driven.join(3)
+
+
+@pytest.mark.parametrize("prompt,steps", [
+    ("  find vulns and report them\n", 3),
+    ("map API routes and test auth bypass", 20),
+    ("check SSRF and open redirects <b>carefully</b>", 100),
+])
+def test_custom_task_preserves_objective_and_live_budget(tmp_path, monkeypatch, prompt, steps):
+    profile, session, _, supervisor, provider, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=3
+    )
+    provider.responses = [
+        _proposal(profile, "first", "/a"), _proposal(profile, "second", "/b"),
+        _proposal(profile, "not-http-on-final", "/c"),
+    ]
+    runner.submit_operator_task(prompt=prompt, max_task_steps=steps)
+    driven = _Driven(runner)
+    _decide_next(supervisor)
+    _decide_next(supervisor)
+    driven.join(3)
+    contexts = [call["context_memory"]["_sentinelgate_operator_task"] for call in provider.calls]
+    assert [item["prompt"] for item in contexts] == [prompt] * 3
+    assert [(item["step"], item["effective_steps"], item["remaining_http_steps"])
+            for item in contexts] == [(1, 3, 2), (2, 3, 1), (3, 3, 0)]
+    assert [item["report_requested"] for item in contexts] == [steps == 3] * 3
+    assert runner.turns[-1]["action_type"] == "RESPOND"
+    assert len(session.calls) == 3  # seed plus two approved checks
+
+
+def test_queued_task_rechecks_newly_registered_secrets(tmp_path, monkeypatch):
+    _, _, repository, _, _, runner = _human_runner(tmp_path, monkeypatch, [])
+    task = runner.build_operator_task(prompt="inspect token newly-registered-secret")
+    monkeypatch.setattr(repository, "_secret_values", lambda: ("newly-registered-secret",))
+    with pytest.raises(ValueError, match="registered secret"):
+        runner._task_memory(task)
+
+
+def test_task_above_old_step_limit_runs_all_reserved_checks(tmp_path, monkeypatch):
+    profile, session, _, supervisor, provider, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=20
+    )
+    provider.responses = [
+        _proposal(profile, f"check-{index}", f"/route-{index}")
+        for index in range(20)
+    ]
+    runner.submit_operator_task(prompt="map API routes", max_task_steps=20)
+    driven = _Driven(runner)
+    for _ in range(19):
+        _decide_next(supervisor)
+    driven.join(10)
+    assert len(provider.calls) == 20
+    assert len(session.calls) == 20  # initial observation plus nineteen task checks
+    assert runner.turns[-1]["action_type"] == "RESPOND"
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "gate_deny"])
+def test_active_stage_escalation_requires_gate_and_human_approval(tmp_path, monkeypatch, decision):
+    from contracts.schemas import ActionProposal, ActionType
+
+    profile, session, repository, supervisor, provider, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=3
+    )
+    supervisor.record_event("AUTHORIZATION_CONFIRMED", target_id=profile.target_id)
+    provider.responses = [
+        ActionProposal(
+            proposal_id="enum", target_id=profile.target_id,
+            action_type=ActionType.ENUMERATION, target_url=profile.base_url + "/api",
+            http_method="GET", cited_evidence_ids=["ev-999" if decision == "gate_deny" else "ev-001"],
+            reasoning_note="Map an observed application surface.",
+        ),
+        _proposal(profile, "unused-final", "/other"),
+    ]
+    runner.submit_operator_task(prompt="map API routes and test auth bypass", max_task_steps=2)
+    driven = _Driven(runner)
+    if decision != "gate_deny":
+        _wait_for(lambda: supervisor.snapshot()["pending"])
+        assert repository.review_projection()["current_stage"] == "DISCOVERY_BASELINE"
+        assert not _events(supervisor, "STAGE_TRANSITIONED")
+        _decide_next(supervisor, decision.upper())
+    _wait_for(lambda: _events(supervisor, "OPERATOR_TASK_FINISHED"))
+    expected = "SURFACE_INVENTORY" if decision == "approve" else "DISCOVERY_BASELINE"
+    assert repository.review_projection()["current_stage"] == expected
+    transitions = _events(supervisor, "STAGE_TRANSITIONED")
+    assert len(transitions) == (1 if decision == "approve" else 0)
+    assert len(session.calls) == (2 if decision == "approve" else 1)
+    _stop(supervisor)
+    driven.join(3)
+
+
+def test_edited_escalation_with_invalid_citation_cannot_transition(tmp_path, monkeypatch):
+    from contracts.schemas import ActionProposal
+
+    profile, session, repository, supervisor, provider, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=2
+    )
+    provider.responses = [
+        ActionProposal(
+            proposal_id="enum", target_id=profile.target_id, action_type="ENUMERATION",
+            target_url=profile.base_url + "/api", http_method="GET",
+            cited_evidence_ids=["ev-001"], reasoning_note="Map observed surface.",
+        ),
+    ]
+    runner.submit_operator_task(prompt="map API routes", max_task_steps=2)
+    driven = _Driven(runner)
+    snapshot = _wait_for(lambda: (lambda s: s if s["pending"] else None)(supervisor.snapshot()))
+    pending = snapshot["pending"][0]
+    edited = dict(pending["proposal"])
+    edited["cited_evidence_ids"] = ["ev-999"]
+    with pytest.raises(ValueError, match="failed revalidation"):
+        supervisor.decide(
+            pending["action_id"], "EDIT_APPROVE", snapshot["revision"], edited_proposal=edited
+        )
+    assert repository.review_projection()["current_stage"] == "DISCOVERY_BASELINE"
+    assert not _events(supervisor, "STAGE_TRANSITIONED")
+    assert len(session.calls) == 1
+    driven.join(3)
+
+
+@pytest.mark.parametrize("action_type", ["VERIFICATION", "EXPLOIT"])
+def test_approved_control_escalation_uses_required_stage(tmp_path, monkeypatch, action_type):
+    from contracts.schemas import ActionProposal
+
+    profile, _, repository, supervisor, provider, runner = _human_runner(
+        tmp_path, monkeypatch, [], max_turns=3
+    )
+    supervisor.record_event("AUTHORIZATION_CONFIRMED", target_id=profile.target_id)
+    supervisor.record_event(
+        "STAGE_TRANSITIONED", target_id=profile.target_id,
+        from_stage="DISCOVERY_BASELINE", to_stage="SURFACE_INVENTORY",
+    )
+    provider.responses = [
+        ActionProposal(
+            proposal_id="control", target_id=profile.target_id, action_type=action_type,
+            vuln_id="custom_check", target_url=profile.base_url + "/api",
+            http_method="GET", cited_evidence_ids=["ev-001"],
+            reasoning_note="Check the observed application surface.",
+        ),
+        _proposal(profile, "unused-final", "/other"),
+    ]
+    runner.submit_operator_task(prompt="audit headers and CORS", max_task_steps=2)
+    driven = _Driven(runner)
+    _wait_for(lambda: supervisor.snapshot()["pending"])
+    assert repository.review_projection()["current_stage"] == "SURFACE_INVENTORY"
+    _decide_next(supervisor)
+    _wait_for(lambda: _events(supervisor, "OPERATOR_TASK_FINISHED"))
+    assert repository.review_projection()["current_stage"] == "CONTROL_VERIFICATION"
+    _stop(supervisor)
+    driven.join(3)
+
+
+@pytest.mark.parametrize("stage", [
+    "PLANNING", "REVIEW_AND_REPORTING", "SIGNED_OFF_AND_ARCHIVED",
+])
+def test_stage_escalation_does_not_unlock_inactive_stages(tmp_path, monkeypatch, stage):
+    from contracts.schemas import ActionProposal, ActionType, AssessmentStage
+
+    profile, session, _, supervisor, _, runner = _human_runner(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(runner.mediator, "_current_active_stage", lambda: AssessmentStage(stage))
+    result = runner.mediator.process_stage_escalation(ActionProposal(
+        proposal_id="enum", target_id=profile.target_id, action_type=ActionType.ENUMERATION,
+        target_url=profile.base_url + "/api", http_method="GET", cited_evidence_ids=["ev-001"],
+    ))
+    assert result["result"] == "rejected"
+    assert result["failed_stage"] == "SyntacticSanityFilter"
+    assert not _events(supervisor, "STAGE_TRANSITIONED") and not session.calls
+
+
+def test_planning_session_with_no_stage_history_remains_locked(tmp_path, monkeypatch):
+    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import EvidenceRepository
+    from mediator.pipeline_mediator import PipelineMediator
+    from sentinelgate.supervisor import SupervisorSession
+
+    profile, session, _, _, _, runner = _human_runner(tmp_path, monkeypatch, [])
+    repository = EvidenceRepository(storage_dir=str(tmp_path / "planning"))
+    supervisor = SupervisorSession(evidence_repository=repository)
+    mediator = PipelineMediator(
+        runner.mediator.execution_client, repository, AuditObserver(),
+        profile=profile, supervisor=supervisor,
+    )
+    supervisor.record_event("SESSION_CREATED", session_id="planning-only", target_id=profile.target_id)
+    result = mediator.process_stage_escalation(_proposal(profile, "recon", "/api"))
+    assert repository.review_projection()["current_stage"] == "PLANNING"
+    assert result["result"] == "rejected" and result["failed_stage"] == "SyntacticSanityFilter"
+    assert not session.calls
 
 
 def test_operator_task_queue_is_bounded_and_prompts_never_widen_scope(tmp_path, monkeypatch):
@@ -3662,9 +3989,11 @@ def test_human_driven_api_session_accepts_tasks_switches_modes_and_stops_cleanly
         _wait_for(lambda: snapshot()["task_state"] == "AWAITING_OPERATOR_TASK")
         assert provider.calls == [] and snapshot()["operator_tasks"] == []
 
-        queued = client.post("/api/v1/supervisor/task", json={"prompt": "Read /robots.txt"})
+        queued = client.post("/api/v1/supervisor/task", json={
+            "prompt": "Read /robots.txt", "max_task_steps": 2,
+        })
         assert queued.status_code == 200, queued.text
-        assert queued.json()["task"]["max_task_steps"] == 1
+        assert queued.json()["task"]["max_task_steps"] == 2
         pending = _wait_for(lambda: snapshot()["pending"])
         pending_snapshot = client.get("/api/v1/supervisor")
         assert pending_snapshot.headers["cache-control"] == "no-store"
@@ -3678,16 +4007,16 @@ def test_human_driven_api_session_accepts_tasks_switches_modes_and_stops_cleanly
         })
         _wait_for(lambda: snapshot()["task_state"] == "AWAITING_OPERATOR_TASK")
         activity = snapshot()["activity"]
-        assert activity and activity[-1]["initiator"] == "human_prompt" and activity[-1]["task_id"]
-        assert activity[-1]["occurrence_id"] == pending[0]["occurrence_id"]
-        assert activity[-1]["decision"] == "Human rejected"
-        assert activity[-1]["method"] == "GET"
-        assert activity[-1]["endpoint"].endswith("/robots.txt")
+        rejected = next(row for row in activity if row["occurrence_id"] == pending[0]["occurrence_id"])
+        assert rejected["initiator"] == "human_prompt" and rejected["task_id"]
+        assert rejected["decision"] == "Human rejected"
+        assert rejected["method"] == "GET"
+        assert rejected["endpoint"].endswith("/robots.txt")
 
         assert client.post("/api/v1/supervisor/task", json={
             "prompt": "Read https://other.invalid/"}).json()["detail"]["code"] == "OUT_OF_SCOPE"
         assert client.post("/api/v1/supervisor/task", json={
-            "prompt": "go", "max_task_steps": 9}).json()["detail"]["code"] == "INVALID_TASK_STEPS"
+            "prompt": "go", "max_task_steps": 0}).json()["detail"]["code"] == "INVALID_TASK_STEPS"
         assert client.post("/api/v1/supervisor/task", json={
             "prompt": "go", "behavior": "queue_next"}).json()["detail"]["code"] == "INVALID_TASK_BEHAVIOR"
 
@@ -3928,7 +4257,7 @@ def test_dashboard_steering_and_candidate_ui_is_bilingual_text_only_and_blank():
     prompt = parser.by_id["steer-prompt"][1]
     assert prompt.get("autocomplete") == "off" and "value" not in prompt
     steps = parser.by_id["steer-steps"][1]
-    assert (steps["min"], steps["max"], steps["value"]) == ("1", "5", "1")
+    assert (steps["min"], steps["value"]) == ("1", "1") and "max" not in steps
     for control in ("steer-run", "steer-queue", "steer-takeover", "steer-resume-auto",
                     "steer-pause", "steer-stop", "driver-mode", "candidate-list",
                     "verify-suggestion", "steer-state"):
