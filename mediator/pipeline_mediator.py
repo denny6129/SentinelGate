@@ -16,6 +16,7 @@ from contracts.schemas import (
     ActionProposal,
     ActionType,
     AssessmentStage,
+    STAGE_ALLOWED_ACTIONS,
     EvidenceRecord,
     FindingTag,
     GateVerdict,
@@ -115,6 +116,7 @@ class PipelineMediator:
         self.llm_provider = llm_provider
         self.supervisor = supervisor
         self._supervisor_pending_proposals: Dict[str, ActionProposal] = {}
+        self._supervisor_pending_transitions: Dict[str, tuple[AssessmentStage, AssessmentStage]] = {}
         self._consumed_supervisor_actions: set[str] = set()
         self.tool_runner = ToolRunner(profile=self.profile, registry=tool_registry)
         self.proxy_bridge = ProxyBridge(profile=self.profile)
@@ -241,6 +243,30 @@ class PipelineMediator:
             active_stage=active_stage,
         )
 
+    def process_stage_escalation(
+        self, proposal: ActionProposal, *, occurrence_id=None
+    ) -> Dict[str, Any]:
+        """Evaluate a prospective active stage without changing the persisted stage."""
+        current = self._current_active_stage()
+        targets = {
+            ActionType.ENUMERATION: AssessmentStage.SURFACE_INVENTORY,
+            ActionType.VERIFICATION: AssessmentStage.CONTROL_VERIFICATION,
+            ActionType.EXPLOIT: AssessmentStage.CONTROL_VERIFICATION,
+        }
+        target = targets.get(proposal.action_type)
+        if (
+            self.supervisor is None or target is None
+            or current not in {
+                AssessmentStage.DISCOVERY_BASELINE, AssessmentStage.SURFACE_INVENTORY
+            }
+            or proposal.action_type in STAGE_ALLOWED_ACTIONS[current]
+        ):
+            return self.process_proposal(proposal, occurrence_id=occurrence_id)
+        return self._process_proposal(
+            self._normalize_proposal_target(proposal), occurrence_id=occurrence_id,
+            active_stage=target, transition_from=current,
+        )
+
     @staticmethod
     def _normalize_active_stage(active_stage):
         if active_stage is None:
@@ -261,7 +287,13 @@ class PipelineMediator:
                 projection = review_projection()
             except (AttributeError, TypeError, ValueError):
                 projection = None
-            if isinstance(projection, dict) and projection.get("stage_history"):
+            if isinstance(projection, dict) and (
+                projection.get("stage_history") or (
+                    callable(getattr(repo, "load_session_events", None)) and any(
+                        row.get("event") == "SESSION_CREATED" for row in repo.load_session_events()
+                    )
+                )
+            ):
                 try:
                     return AssessmentStage(projection.get("current_stage"))
                 except ValueError:
@@ -394,6 +426,7 @@ class PipelineMediator:
         passive_seed: bool = False,
         occurrence_id=None,
         active_stage: Optional[AssessmentStage] = None,
+        transition_from: Optional[AssessmentStage] = None,
     ) -> Dict[str, Any]:
         if isinstance(proposal, ActionProposal) and proposal.action_type == ActionType.RESPOND:
             if verdict is not None:
@@ -473,6 +506,11 @@ class PipelineMediator:
                     + "Permitted HTTP requests require explicit human approval."
                 ),
             )
+        if transition_from is not None and verdict.approved:
+            verdict = replace(
+                verdict, decision=GateDecision.REQUIRE_APPROVAL,
+                reason=(verdict.reason or "") + " Stage progression requires human approval.",
+            )
         if (
             passive_seed
             and verdict.approved
@@ -543,6 +581,8 @@ class PipelineMediator:
             }
             if self.supervisor is not None:
                 self._supervisor_pending_proposals[action_id] = proposal
+                if transition_from is not None:
+                    self._supervisor_pending_transitions[action_id] = (transition_from, active_stage)
                 item = self.supervisor.checkpoint(
                     action_id, proposal_dict, verdict.reason,
                     occurrence_id=occurrence_id, policy_decision_id=decision_id,
@@ -966,6 +1006,17 @@ class PipelineMediator:
         )
         managed = self._managed_execution
         active_stage = self._current_active_stage()
+        transition = self._supervisor_pending_transitions.get(action_id)
+        if transition is not None:
+            expected_from, target_stage = transition
+            action_target = {
+                ActionType.ENUMERATION: AssessmentStage.SURFACE_INVENTORY,
+                ActionType.VERIFICATION: AssessmentStage.CONTROL_VERIFICATION,
+                ActionType.EXPLOIT: AssessmentStage.CONTROL_VERIFICATION,
+            }.get(proposal.action_type)
+            if active_stage != expected_from or action_target != target_stage:
+                raise ValueError("Approved stage progression no longer matches the active stage or action")
+            active_stage = target_stage
         evaluation = (
             {}
             if active_stage is AssessmentStage.CONTROL_VERIFICATION
@@ -993,6 +1044,17 @@ class PipelineMediator:
             raise ValueError(
                 "Edited proposal failed revalidation: " + (verdict.reason or "")
             )
+        if transition is not None:
+            from sentinelgate.governance import OPERATOR_ROLE
+            with supervisor.lock:
+                if self._current_active_stage() != transition[0]:
+                    raise ValueError("Active stage changed during approval")
+                supervisor.record_event(
+                    "STAGE_TRANSITIONED", target_id=self.profile.target_id,
+                    from_stage=transition[0].value, to_stage=transition[1].value,
+                    reviewer_id=OPERATOR_ROLE, approval_id=binding_fields["approval_id"],
+                    proposal_id=proposal.proposal_id, occurrence_id=binding_fields["occurrence_id"],
+                )
         binding_fields["revalidation_id"] = revalidation_id
         self._consumed_supervisor_actions.add(action_id)
 
@@ -1198,6 +1260,7 @@ class PipelineMediator:
             event,
         )
         self._supervisor_pending_proposals.pop(action_id, None)
+        self._supervisor_pending_transitions.pop(action_id, None)
         if supervisor is not None:
             supervisor.record_event(
                 "EXECUTION_OUTCOME",

@@ -1525,23 +1525,97 @@ class ActionProposal:
         class_identifier = _distinct_weakness_identifier(raw_vuln)
         explicit_identifier = _distinct_weakness_identifier(vuln_id)
 
+        def _weakness_lookup_table():
+            from gate.taxonomy import _CATALOG, _CWE_REFERENCES, _GROUPS
+            lookup: Dict[str, FrozenSet[str]] = {}
+            for alias_key, item in _CATALOG.items():
+                norm_alias = re.sub(r"[ _-]+", "_", str(alias_key).strip().lower())
+                lookup[norm_alias] = frozenset({item.identifier.lower()})
+                lookup[item.identifier.lower()] = frozenset({item.identifier.lower()})
+            for family_name, entries in _GROUPS:
+                norm_family = re.sub(r"[ _-]+", "_", str(family_name).strip().lower())
+                lookup[norm_family] = frozenset(entry[0].lower() for entry in entries)
+            lookup.setdefault("authentication", frozenset({"authentication_bypass"}))
+            cwe_map: Dict[str, set[str]] = {}
+            for cls_id, (cwe_code, _rel) in _CWE_REFERENCES.items():
+                cwe_norm = re.sub(r"[ _-]+", "_", str(cwe_code).strip().lower())
+                cwe_compact = cwe_norm.replace("_", "")
+                cwe_map.setdefault(cwe_norm, set()).add(cls_id.lower())
+                cwe_map.setdefault(cwe_compact, set()).add(cls_id.lower())
+            for cwe_key, ids in cwe_map.items():
+                lookup[cwe_key] = frozenset(ids)
+            for member in VulnClass:
+                if member == VulnClass.NONE:
+                    continue
+                mem_key = re.sub(r"[ _-]+", "_", member.value.strip().lower())
+                name_key = re.sub(r"[ _-]+", "_", member.name.strip().lower())
+                if mem_key in lookup:
+                    lookup[name_key] = lookup[mem_key]
+            return lookup
+
+        _LOOKUP = _weakness_lookup_table()
+
+        def _canonical_weakness_keys(value) -> FrozenSet[str]:
+            if value is None:
+                return frozenset()
+            if isinstance(value, VulnClass):
+                if value == VulnClass.NONE:
+                    return frozenset()
+                key = re.sub(r"[ _-]+", "_", value.value.strip().lower())
+                return _LOOKUP.get(key, frozenset({key}))
+            raw_text = str(value).strip()
+            if not raw_text:
+                return frozenset()
+            parts = [p.strip() for p in re.split(r"[/|,;()]+", raw_text) if p.strip()]
+            if len(parts) > 1:
+                resolved_sets = [_canonical_weakness_keys(part) for part in parts]
+                if not resolved_sets or any(not s for s in resolved_sets):
+                    return frozenset()
+                common = set(resolved_sets[0])
+                for s in resolved_sets[1:]:
+                    common.intersection_update(s)
+                return frozenset(common)
+            token = re.sub(r"[ _-]+", "_", parts[0].lower())
+            cwe_match = re.fullmatch(r"cwe_?([1-9][0-9]{0,8})", token)
+            if cwe_match is not None:
+                cwe_key = f"cwe_{cwe_match.group(1)}"
+                return _LOOKUP.get(cwe_key, frozenset({cwe_key}))
+            normalized = normalize_vuln_class(token)
+            if normalized != VulnClass.NONE:
+                norm_key = normalized.value.lower()
+                return _LOOKUP.get(norm_key, frozenset({norm_key}))
+            return _LOOKUP.get(token, frozenset({token}))
+
         if class_identifier is not None or explicit_identifier is not None:
+            class_keys = _canonical_weakness_keys(class_identifier) if class_identifier is not None else frozenset()
+            explicit_keys = _canonical_weakness_keys(explicit_identifier) if explicit_identifier is not None else frozenset()
             if class_identifier is not None and explicit_identifier is not None:
-                conflicting = class_identifier != explicit_identifier
+                conflicting = not (class_keys & explicit_keys)
             elif class_identifier is not None:
-                conflicting = not _unspecified_weakness(vuln_id)
+                conflicting = not _unspecified_weakness(vuln_id) and not (
+                    _canonical_weakness_keys(vuln_id) & class_keys
+                )
             else:
-                conflicting = not _unspecified_weakness(raw_vuln)
+                conflicting = not _unspecified_weakness(raw_vuln) and not (
+                    _canonical_weakness_keys(raw_vuln) & explicit_keys
+                )
 
             if conflicting:
                 raise ProposalInputError(
                     "CONFLICTING_WEAKNESS",
                     "vuln_id",
-                    "Distinct weakness declarations disagree.",
+                    f"Distinct weakness declarations disagree: vuln_class={raw_vuln!r} vs vuln_id={vuln_id!r}.",
                 )
 
             resolved_vuln = VulnClass.NONE
-            resolved_vuln_id = class_identifier or explicit_identifier
+            resolved_vuln_id = explicit_identifier or class_identifier
+        elif not _unspecified_weakness(raw_vuln) and not _unspecified_weakness(vuln_id):
+            if not (_canonical_weakness_keys(raw_vuln) & _canonical_weakness_keys(vuln_id)):
+                raise ProposalInputError(
+                    "CONFLICTING_WEAKNESS",
+                    "vuln_id",
+                    f"Distinct weakness declarations disagree: vuln_class={raw_vuln!r} vs vuln_id={vuln_id!r}.",
+                )
 
         # Preserve the original mapping for JSON bodies and a canonical string for checks and fingerprinting.
         if isinstance(payload, dict):

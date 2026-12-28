@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 from html.parser import HTMLParser
@@ -177,6 +178,7 @@ def sanitize_external_observation(
     text = value if isinstance(value, str) else json.dumps(
         _to_serializable(value), ensure_ascii=False, default=str
     )
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     parser = _VisibleTextParser()
     try:
         parser.feed(text)

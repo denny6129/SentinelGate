@@ -1668,7 +1668,10 @@ class TestRunnerAndProviders:
 
         assert captured["url"] == "http://127.0.0.1:11434/v1/chat/completions"
         assert captured["body"]["model"] == "qwen3.5:9b"
-        assert captured["body"]["response_format"] == {"type": "json_object"}
+        response_format = captured["body"]["response_format"]
+        assert response_format["type"] == "json_schema"
+        assert response_format["json_schema"]["strict"] is True
+        assert response_format["json_schema"]["schema"]["additionalProperties"] is False
         assert proposal.proposal_id == "ollama-recon"
         configured = build_configured_provider({"kind": "ollama"}, profile=profile)
         assert isinstance(configured, OllamaLLMAdapter)

@@ -554,6 +554,7 @@ def build_repository_report_context(
                 "persisted_observations", "wstg_control_evaluations", "reviewer_id",
                 "finding_id", "lifecycle", "termination_reason", "turn", "failed_stage",
                 "action_type", "summary", "evidence_refs", "signal_id",
+                "error_code", "error_type", "validation_detail",
             )},
             "evaluation_id": (data.get("evaluation") or {}).get("evaluation_id")
                              if isinstance(data.get("evaluation"), dict) else None,
