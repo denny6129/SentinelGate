@@ -2800,8 +2800,9 @@ class OpenAICompatibleAdapter(ILLMProvider):
             "api_key": self.api_key,
             "timeout": self.timeout_seconds,
             "http_client": transport,
-            "max_retries": 0,
         }
+        if max_retries is not None:
+            client_options["max_retries"] = max_retries
         try:
             self.client = OpenAI(**client_options)
         except BaseException:
@@ -3137,7 +3138,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 unsupported = status in (400, 422) or (
                     host in {"localhost", "127.0.0.1", "::1"} and status == 500
                 )
-                if unsupported and mode is not None and mode_index + 1 < len(modes) and attempt < 1:
+                if unsupported and mode is not None and mode_index + 1 < len(modes) and attempt < 2:
                     mode_index += 1
                     logging.getLogger(__name__).info(
                         "Retrying supervised LLM call (attempt %d): trigger=response_format_fallback mode=%s",
@@ -3166,7 +3167,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
                     and isinstance(reasoning_val, str)
                     and reasoning_val.strip()
                 ):
-                    if not disable_thinking and not disable_thinking_dropped and attempt < 1:
+                    if not disable_thinking and not disable_thinking_dropped and attempt < 2:
                         disable_thinking = True
                         feedback = "REASONING_EXHAUSTED: return JSON directly without reasoning text."
                         logging.getLogger(__name__).info(
@@ -3180,7 +3181,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
                     raise error
                 if getattr(choice, "finish_reason", None) in {"length", "max_tokens"}:
                     feedback = "OUTPUT_TRUNCATED: response exceeded max_tokens"
-                    if attempt < 1:
+                    if attempt < 2:
                         logging.getLogger(__name__).info(
                             "Retrying supervised LLM call (attempt %d): trigger=output_truncated",
                             attempt + 2,
@@ -3229,7 +3230,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
                 api_key = getattr(self, "api_key", None)
                 if api_key:
                     feedback = feedback.replace(api_key, "[REDACTED]")
-                if attempt < 1:
+                if attempt < 2:
                     logging.getLogger(__name__).info(
                         "Retrying supervised LLM call (attempt %d): trigger=validation_error code=%s",
                         attempt + 2, code,
@@ -3488,7 +3489,8 @@ class CircuitBreakerLLMDecorator(ILLMProvider):
                 return proposal
             except Exception as err:
                 if isinstance(err, ProviderFailure) and (
-                    not err.retryable or err.code == "PROVIDER_RATE_LIMIT"
+                    not err.retryable
+                    or (err.code == "PROVIDER_RATE_LIMIT" and bool(err.retry_after))
                 ):
                     raise
                 last_err = err

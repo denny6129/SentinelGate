@@ -88,13 +88,17 @@ server form also accepts an optional API key.
 If generation fails after a successful check, confirm the model identifier
 and JSON support. OpenAI-compatible URLs are flagged if they lack a `/v1`
 suffix or have a trailing slash; check these warnings against the provider's
-documented endpoint. Invalid model JSON or action schemas receive at most one
-repair attempt per turn; an invalid retry fails without executing the action.
-The offline panel lists Python constructor fields without
-values. The dashboard defaults to `compact_local` (6,000 context / 1,500 snippet
-characters). `standard_cloud` allows 24,000 / 6,000. The runner determines
-the effective limits independently of the provider name. A truncation warning
-means some input was shortened or omitted. Review the saved evidence for details.
+documented endpoint. Supervised OpenAI-compatible requests make at most two
+retries, including format fallback and validation repairs; explicit refusals
+are not retried. Invalid output never executes an action.
+The offline panel lists Python constructor fields without values. Where a
+provider specifies a context window, prompt and snippet budgets are derived
+from it, with compaction around 75% of the window. Otherwise the dashboard
+uses `compact_local` (6,000 context / 1,500 snippet characters), or
+`standard_cloud` (24,000 / 6,000) when selected. A truncation warning means
+some input was shortened or omitted. If mandatory instructions and the
+verbatim task cannot fit, a capacity error is surfaced instead. Review the
+saved evidence for details.
 
 Review the pending revision before approving. If a revision is stale, refresh
 and review the current proposal. Edited approvals record both revisions.
@@ -112,10 +116,12 @@ are `SyntacticSanityFilter`, `NetworkScopeBoundaryFilter`,
 
 Step 3 offers a **Driver Mode** next to **Start Assessment**. **Human-Driven**
 (the default) starts idle with no automatic model calls. Use **Prompt / Steer
-AI** in Step 4 to run 1 to 5 steps per prompt. A limit of 1 ends the task at
-`MAX_TASK_STEPS` after one model step unless it finishes sooner; the task also ends early on a denial,
-a blocked or `OUT_OF_SCOPE` action, an error, a completion signal, a pause or
-the session step limit. **Autonomous** lets the planner continue by itself:
+AI** in Step 4 to choose a positive number of steps per prompt, limited at
+execution by the remaining session budget. The last step is reserved for a
+non-HTTP response; a one-step task only reports existing observations. A denial
+or blocked action stops further checks and, if a step remains, produces a report.
+Errors, completion signals and pauses can also end a task early. **Autonomous**
+lets the planner continue by itself:
 **Queue Next & Resume** runs your prompt first, and **Take Over** switches to
 Human-Driven at once. **Resume Autonomous** switches back without losing
 evidence or history. A prompt never widens scope. Every action still passes the

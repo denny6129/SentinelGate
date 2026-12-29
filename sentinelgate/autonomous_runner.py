@@ -1182,6 +1182,7 @@ class SupervisedAssessmentRunner:
                 )
                 for verdict in self.mediator.rejection_history[-8:]
             ]
+            from contracts.schemas import GateVerdict
             for prev_turn in self.turns[-8:]:
                 fb = (prev_turn.get("supervisor") or {}).get("feedback") or {}
                 decision = fb.get("decision") or prev_turn.get("decision")
