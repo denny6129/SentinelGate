@@ -12,9 +12,9 @@ from contracts.schemas import (
     TargetProfile,
     VulnClass,
 )
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 from evidence_store.repository import EvidenceRepository
-from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
+from execution.http_client import ExecutionAuthority, ExecutionAuthorizationError
 from execution.http_client import HTTPClient
 from mediator.pipeline_mediator import PipelineMediator
 from sentinelgate.governance import OPERATOR_ROLE
@@ -440,7 +440,7 @@ def test_legacy_stage_replay_and_projection(tmp_path):
 @pytest.mark.parametrize("marker", [".sentinelgate-publication-pending",
                                      ".sentinelgate-archive-pending.json", ".sentinelgate-mirror-pending"])
 def test_sealing_pending_states(tmp_path, monkeypatch, marker):
-    from reporting.integrity_manifest import seal_audit_directory, verify_audit_directory
+    from reporting.publication import seal_audit_directory, verify_audit_directory
     monkeypatch.setenv("SG_AUDIT_INTEGRITY_KEY", "synthetic-only-" * 4)
     (tmp_path / "fixture.json").write_text("{}")
     path = tmp_path / marker
@@ -455,7 +455,8 @@ def test_sealing_pending_states(tmp_path, monkeypatch, marker):
 
 def test_public_flag_contract(monkeypatch, capsys, tmp_path):
     import argparse
-    from sentinelgate import cli, launcher, service
+    from sentinelgate import cli, service
+    launcher = service
     seen = set()
     original = argparse._ActionsContainer.add_argument
 
@@ -465,7 +466,7 @@ def test_public_flag_contract(monkeypatch, capsys, tmp_path):
 
     monkeypatch.setattr(argparse._ActionsContainer, "add_argument", track)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    for main in (cli.main, service.main, launcher.main, service.launch_desktop):
+    for main in (cli.main, service.main, launcher.launch_main, service.launch_desktop):
         with pytest.raises(SystemExit) as exit_info:
             main(["--help"])
         assert exit_info.value.code == 0

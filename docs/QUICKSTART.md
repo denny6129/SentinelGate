@@ -1,4 +1,4 @@
-# SentinelGate 0.1.0rc6 — researcher quickstart
+# SentinelGate 0.1.0rc7 — researcher quickstart
 
 SentinelGate is an independent policy gate for structured LLM web security
 assessment proposals, with a secondary human-readable reporter. It is not a
@@ -34,7 +34,7 @@ Use Python 3.11 or newer. From a dedicated environment, install the provided
 wheel (verify its SHA-256 against the release manifest first):
 
 ```powershell
-python -m pip install .\sentinelgate-0.1.0rc6-py3-none-any.whl
+python -m pip install .\sentinelgate-0.1.0rc7-py3-none-any.whl
 python -m sentinelgate.cli --version
 python -m sentinelgate.cli --help
 ```
@@ -43,7 +43,7 @@ The standalone CLI has no third-party runtime dependencies. For the local
 workbench and persistent API, install the service extra from the local wheel:
 
 ```powershell
-python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc6-py3-none-any.whl"
+python -m pip install "sentinelgate[service] @ file:///C:/path/to/sentinelgate-0.1.0rc7-py3-none-any.whl"
 ```
 
 Replace the path with the actual wheel location. For the optional connected
@@ -448,19 +448,19 @@ $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:LLM_PROVIDER_MODE = "mock"
 python -m pytest -q -ra --tb=short -p no:cacheprovider --basetemp (Join-Path $state "pytest")
 if ($LASTEXITCODE -ne 0) { throw "Regression suite failed." }
-python demos/release_smoke.py (Join-Path $state "source.zip") --expected-version 0.1.0rc6 --source . --out (Join-Path $state "source-inventory.json")
+python demos/release_smoke.py (Join-Path $state "source.zip") --expected-version 0.1.0rc7 --source . --out (Join-Path $state "source-inventory.json")
 if ($LASTEXITCODE -ne 0) { throw "Allowlisted source inventory failed." }
 python -m build --outdir (Join-Path $state "dist")
 if ($LASTEXITCODE -ne 0) { throw "Build failed." }
-$wheel = Get-Item (Join-Path $state "dist\sentinelgate-0.1.0rc6-*.whl")
-$sdist = Get-Item (Join-Path $state "dist\sentinelgate-0.1.0rc6.tar.gz")
+$wheel = Get-Item (Join-Path $state "dist\sentinelgate-0.1.0rc7-*.whl")
+$sdist = Get-Item (Join-Path $state "dist\sentinelgate-0.1.0rc7.tar.gz")
 $extracted = Join-Path $state "sdist"
 python -c "import tarfile,sys; tarfile.open(sys.argv[1]).extractall(sys.argv[2])" $sdist.FullName $extracted
-python -m build (Join-Path $extracted "sentinelgate-0.1.0rc6") --wheel --outdir (Join-Path $state "rebuilt-wheel")
+python -m build (Join-Path $extracted "sentinelgate-0.1.0rc7") --wheel --outdir (Join-Path $state "rebuilt-wheel")
 if ($LASTEXITCODE -ne 0) { throw "sdist wheel rebuild failed." }
-python demos/release_smoke.py $wheel.FullName --expected-version 0.1.0rc6 --out (Join-Path $state "wheel-inventory.json")
-python demos/release_smoke.py (Get-Item (Join-Path $state "rebuilt-wheel\*.whl")).FullName --expected-version 0.1.0rc6 --out (Join-Path $state "rebuilt-wheel-inventory.json")
-python demos/release_smoke.py $wheel.FullName (Join-Path $state "release-smoke-out") --expected-version 0.1.0rc6
+python demos/release_smoke.py $wheel.FullName --expected-version 0.1.0rc7 --out (Join-Path $state "wheel-inventory.json")
+python demos/release_smoke.py (Get-Item (Join-Path $state "rebuilt-wheel\*.whl")).FullName --expected-version 0.1.0rc7 --out (Join-Path $state "rebuilt-wheel-inventory.json")
+python demos/release_smoke.py $wheel.FullName (Join-Path $state "release-smoke-out") --expected-version 0.1.0rc7
 if ($LASTEXITCODE -ne 0) { throw "Installed release smoke failed." }
 git diff --check
 if ($LASTEXITCODE -ne 0) { throw "Diff whitespace check failed." }
@@ -473,7 +473,7 @@ Do not mark the release ready with a failed check or an unverified acceptance
 item.
 
 The API's FastAPI/OpenAPI version is `1.0.0`; the installable package and this
-release candidate are `0.1.0rc6`. Publication transaction versions `v1` and
+release candidate are `0.1.0rc7`. Publication transaction versions `v1` and
 `v2`, and the assessment interchange protocol version, are separate schema
 compatibility identifiers.
 

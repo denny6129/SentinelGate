@@ -32,7 +32,7 @@ from fastapi import Body, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
-from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
+from sentinelgate.common import FAVICON_LINK, LOGO_SVG
 from contracts.schemas import ActionType, AssessmentStage, TargetProfile
 from evidence_store.repository import sanitize_response_preview
 from sentinelgate.governance import (
@@ -44,11 +44,11 @@ from sentinelgate.governance import (
 from reasoning.llm_adapter import (
     ILLMProvider, build_configured_provider, provider_compatibility_metadata,
 )
-from sentinelgate.supervisor_presenter import (
+from sentinelgate.workbench import (
     _dashboard_context, _redacted_failure_reason, _supervised_observation_count,
     serializable_error_explainers,
 )
-from sentinelgate.connect import _model_text, _provider_key
+from sentinelgate.client import _model_text, _provider_key
 from sentinelgate.supervised import Assessment
 from sentinelgate.supervisor import SupervisorSession, mount_supervisor_api
 from sentinelgate.archive_service import (
@@ -1346,7 +1346,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
     lock = broker.lock
     run = None
     provider = None
-    from sentinelgate.locking import OrderedLock, WORKSPACE
+    from sentinelgate.common import OrderedLock, WORKSPACE
     supervisor_lock = OrderedLock(WORKSPACE)
     idle_runtime = {
         "started": False,
@@ -3167,10 +3167,10 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             if hasattr(model_provider, "max_output_tokens"):
                 model_provider.max_output_tokens = 2048
 
-            from evidence_store.audit_observer import AuditObserver
+            from evidence_store.repository import AuditObserver
             from evidence_store.repository import EvidenceRepository
             from execution.http_client import HTTPClient
-            from execution.tool_registry import ToolRegistry
+            from execution.tools import ToolRegistry
             from gate.handlers import GatePolicyConfig, VerificationGatePipeline
             from mediator.pipeline_mediator import PipelineMediator
             from sentinelgate.autonomous_runner import SupervisedAssessmentRunner
@@ -4357,7 +4357,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
                 raise HTTPException(404, detail={"code": "REVISION_NOT_FOUND"})
             selected = revisions[revision - 1] if revision else report_path
             report_data = read_export(selected)
-            from reporting.integrity_manifest import verify_audit_directory
+            from reporting.publication import verify_audit_directory
             integrity = verify_audit_directory(run_dir)
             coverage = integrity.get("coverage", "UNAVAILABLE")
             covered = (integrity["state"] == "VERIFIED"
@@ -4388,7 +4388,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             ),
         }
         if format == "sarif":
-            from reporting.sarif import render_sarif
+            from reporting.control_catalog import render_sarif
             try:
                 output = render_sarif(report_data)
             except (KeyError, ValueError, TypeError):
@@ -4476,7 +4476,7 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
         }
         headers["X-Artifact-Mode"] = "rendered" if format != "json" else "stored-json-projection"
         if format == "sarif":
-            from reporting.sarif import render_sarif
+            from reporting.control_catalog import render_sarif
             try:
                 output = render_sarif(report_data)
             except (KeyError, ValueError, TypeError):

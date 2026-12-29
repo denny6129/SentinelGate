@@ -442,7 +442,7 @@ def test_snapshot_reports_missing_partial_and_full_history(tmp_path):
 def test_delete_protected_and_partial(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from tests.test_supervised_workspace import _runtime_test_app
-    from reporting.integrity_manifest import MANIFEST_NAME
+    from reporting.publication import MANIFEST_NAME
     import shutil
 
     monkeypatch.setenv("AUDIT_LOG_DIR", str(tmp_path / "audit"))

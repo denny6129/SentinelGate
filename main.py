@@ -1,7 +1,7 @@
 # Direct execution opens the authenticated local dashboard. Importing main:app
 # keeps the ASGI startup path unchanged.
 if __name__ == "__main__":
-    from sentinelgate.launcher import main as launch
+    from sentinelgate.service import launch_main as launch
     raise SystemExit(launch())
 
 import json
@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 
-from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
+from sentinelgate.common import FAVICON_LINK, LOGO_SVG
 
 from contracts.schemas import (
     ActionProposal,
@@ -33,9 +33,9 @@ from contracts.schemas import (
     resolve_profile,
 )
 from reporting.audit_report import build_audit_report, build_campaign_metrics, build_campaign_run_reports
-from reporting.integrity_manifest import verify_audit_directory
+from reporting.publication import verify_audit_directory
 from reporting.session_catalog import list_session_integrity
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 from evidence_store.repository import EvidenceRepository, _to_serializable
 from execution.http_client import HTTPClient
 from gate.handlers import GatePolicyConfig, VerificationGatePipeline
@@ -745,7 +745,7 @@ def autonomous_turn() -> Dict[str, Any]:
 @app.get("/api/v1/evidences", dependencies=[Depends(_require_operator)])
 @_serialize_runtime
 def get_evidences() -> Dict[str, Any]:
-    from gate.passive_verification import evaluate_evidence_passively
+    from gate.handlers import evaluate_evidence_passively
 
     records = evidence_repo.get_evidence_records()
 
@@ -860,10 +860,8 @@ def health_check() -> Dict[str, Any]:
 
 @app.get("/", response_class=HTMLResponse)
 def serve_gui_dashboard():
-    if getattr(app.state, "supervised_landing", False):
-        from sentinelgate.workbench import serve_supervised_workspace
-        return serve_supervised_workspace()
-    return _GUI_HTML
+    from sentinelgate.workbench import serve_supervised_workspace
+    return serve_supervised_workspace()
 
 
 @app.get("/api/v1/gui/status", dependencies=[Depends(_require_operator)])
@@ -1680,12 +1678,6 @@ def get_observer_events() -> Dict[str, Any]:
     return {"events": _to_serializable(audit_observer.events), "verdicts": _to_serializable(audit_observer.verdicts)}
 
 
-# Compatibility export for the explicit laboratory console.
-_GUI_HTML = (
-    package_files("sentinelgate").joinpath("assets", "legacy-console.html")
-    .read_text(encoding="utf-8")
-    .replace("__SG_LOGO__", LOGO_SVG).replace("__SG_FAVICON__", FAVICON_LINK)
-)
 
 
 

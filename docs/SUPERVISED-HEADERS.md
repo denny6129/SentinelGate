@@ -2,11 +2,9 @@
 
 Start in the candidate checkout. For a local acceptance run use these two PowerShell terminals in the same folder.
 
-**1. Start the fixed test website.**
+**1. Start a local test HTTP server you own or are authorized to test.**
 
-```powershell
-python .\docs\examples\supervised\fixture.py
-```
+Point `docs/examples/supervised/profile.json` and `catalog.json` at that server.
 
 **2. Start the local approval dashboard.** The example uses the existing Groq provider configuration. Supply your credential privately as LLM_API_KEY or add --env-file followed by the path to your existing private provider environment file. A provider call can consume credits.
 

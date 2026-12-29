@@ -1187,16 +1187,6 @@ def test_sg_audit_summary_api_is_read_only(monkeypatch):
     assert data["counts"]["http_observed"] == 0
 
 
-def test_sg_audit_summary_console_button_present():
-    import main
-    from fastapi.testclient import TestClient
-
-    page = TestClient(main.app).get("/")
-
-    assert page.status_code == 200
-    assert 'onclick="inspectAuditReport()"' in page.text
-    assert "function inspectAuditReport()" in page.text
-    assert "/api/v1/gui/audit-report" in page.text
 
 
 
@@ -1549,16 +1539,6 @@ def test_sg_campaign_metrics_api_offline(monkeypatch):
     assert result["execution"]["execution_failed"] == 1
 
 
-def test_sg_campaign_metrics_ui_present():
-    import main
-    from fastapi.testclient import TestClient
-
-    page = TestClient(main.app).get("/")
-
-    assert page.status_code == 200
-    assert 'onclick="inspectCampaignMetrics()"' in page.text
-    assert "function inspectCampaignMetrics()" in page.text
-    assert "/api/v1/gui/campaign-metrics" in page.text
 
 
 
@@ -1914,21 +1894,8 @@ def test_sg_run_turns_persists_abort_without_claiming_completion(
     assert events[-1]["turns_completed"] == 0
 
 
-def test_sg_campaign_run_console_preserved():
-    import main
-    from fastapi.testclient import TestClient
-
-    html = TestClient(main.app).get("/").text
-
-    assert (
-        'onclick="inspectCampaignRuns()"'
-        in html
-    )
-
-    assert "function inspectCampaignRuns()" in html
-    assert "Campaign ID:" in html
 def test_sg_integrity_links_rejection_failure_and_observation():
-    from reporting.campaign_integrity import corroborate_campaign_turns
+    from reporting.audit_report import corroborate_campaign_turns
 
     cid = "cmp-aaaaaaaaaaaaaaaa"
 
@@ -2001,7 +1968,7 @@ def test_sg_integrity_links_rejection_failure_and_observation():
 
 
 def test_sg_integrity_catches_marker_without_audit():
-    from reporting.campaign_integrity import corroborate_campaign_turns
+    from reporting.audit_report import corroborate_campaign_turns
 
     cid = "cmp-bbbbbbbbbbbbbbbb"
 
@@ -2025,7 +1992,7 @@ def test_sg_integrity_catches_marker_without_audit():
 
 
 def test_sg_integrity_catches_conflicting_http_status_and_target():
-    from reporting.campaign_integrity import corroborate_campaign_turns
+    from reporting.audit_report import corroborate_campaign_turns
 
     cid = "cmp-cccccccccccccccc"
 
@@ -2064,7 +2031,7 @@ def test_sg_integrity_catches_conflicting_http_status_and_target():
 
 
 def test_sg_integrity_catches_duplicate_terminal_audits():
-    from reporting.campaign_integrity import corroborate_campaign_turns
+    from reporting.audit_report import corroborate_campaign_turns
 
     cid = "cmp-dddddddddddddddd"
 
@@ -2093,7 +2060,7 @@ def test_sg_integrity_catches_duplicate_terminal_audits():
 
 
 def test_sg_integrity_never_accepts_reused_action_ids_across_campaigns():
-    from reporting.campaign_integrity import corroborate_campaign_turns
+    from reporting.audit_report import corroborate_campaign_turns
 
     first = "cmp-eeeeeeeeeeeeeeee"
     second = "cmp-ffffffffffffffff"
@@ -2124,7 +2091,7 @@ def test_sg_integrity_never_accepts_reused_action_ids_across_campaigns():
 
 
 def test_sg_integrity_link_fingerprint_changes_on_audit_change():
-    from reporting.campaign_integrity import corroborate_campaign_turns
+    from reporting.audit_report import corroborate_campaign_turns
 
     cid = "cmp-0123456789abcdef"
 
@@ -2163,7 +2130,7 @@ def test_sg_integrity_link_fingerprint_changes_on_audit_change():
     import hashlib
     import json
     from reporting.audit_report import build_audit_report
-    from reporting.campaign_integrity import event_source_sha256
+    from reporting.audit_report import event_source_sha256
 
     def legacy(events, **kwargs):
         encoded = sorted(json.dumps(item, sort_keys=True, separators=(",", ":"),
@@ -2242,13 +2209,12 @@ def test_sg_repository_root_contains_only_main_python_script():
     ) == ["main.py"]
 
     assert (root / "reporting" / "audit_report.py").is_file()
-    assert (root / "reporting" / "campaign_integrity.py").is_file()
 
 
 # Signed per-session audit manifest (no target HTTP or LLM calls).
 
 def test_sg_integrity_manifest_signed_snapshot(tmp_path):
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         seal_audit_directory,
         verify_audit_directory,
     )
@@ -2276,7 +2242,7 @@ def test_sg_integrity_manifest_signed_snapshot(tmp_path):
 
 
 def test_sg_integrity_manifest_detects_modification(tmp_path):
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         seal_audit_directory,
         verify_audit_directory,
     )
@@ -2297,7 +2263,7 @@ def test_sg_integrity_manifest_detects_modification(tmp_path):
 
 
 def test_sg_integrity_manifest_detects_deletions_and_insertions(tmp_path):
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         seal_audit_directory,
         verify_audit_directory,
     )
@@ -2323,7 +2289,7 @@ def test_sg_integrity_manifest_detects_deletions_and_insertions(tmp_path):
 
 def test_sg_integrity_manifest_tampering_invalidates_signature(tmp_path):
     import json
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         MANIFEST_NAME,
         seal_audit_directory,
         verify_audit_directory,
@@ -2373,7 +2339,7 @@ def test_sg_integrity_manifest_tampering_invalidates_signature(tmp_path):
 
 def test_sg_integrity_manifest_requires_key_and_refuses_reseal(tmp_path):
     import pytest
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         seal_audit_directory,
         verify_audit_directory,
     )
@@ -2402,7 +2368,7 @@ def test_sg_integrity_manifest_requires_key_and_refuses_reseal(tmp_path):
 
 
 def test_sg_integrity_manifest_rejects_invalid_format(tmp_path):
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         MANIFEST_NAME,
         verify_audit_directory,
     )
@@ -2421,7 +2387,7 @@ def test_sg_integrity_manifest_rejects_invalid_format(tmp_path):
 
 def test_sg_integrity_manifest_not_mistaken_for_audit_event(tmp_path):
     from evidence_store.repository import EvidenceRepository
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         MANIFEST_NAME,
         seal_audit_directory,
     )
@@ -2449,7 +2415,7 @@ def test_sg_integrity_api_and_console_are_read_only(
     from fastapi.testclient import TestClient
 
     monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
-    from reporting.integrity_manifest import (
+    from reporting.publication import (
         seal_audit_directory,
     )
 
@@ -2502,23 +2468,6 @@ def test_sg_integrity_api_and_console_are_read_only(
     assert api.status_code == 200
     assert api.json()["state"] == "VERIFIED"
 
-    html = client.get("/").text
-
-    assert (
-        'onclick="inspectAuditIntegrity()"'
-        in html
-    )
-
-    assert (
-        "function inspectAuditIntegrity()"
-        in html
-    )
-
-    assert (
-        "/api/v1/gui/audit-integrity"
-        in html
-    )
-
     assert sorted(
         (p.name, p.read_bytes())
         for p in tmp_path.iterdir()
@@ -2543,7 +2492,7 @@ def test_sg_session_catalog_sealed_and_unsealed(
     tmp_path, monkeypatch
 ):
     from reporting.session_catalog import list_session_integrity
-    from reporting.integrity_manifest import seal_audit_directory
+    from reporting.publication import seal_audit_directory
 
     monkeypatch.setenv(
         "SG_AUDIT_INTEGRITY_KEY",
@@ -2603,7 +2552,7 @@ def test_sg_session_catalog_detects_changed_records(
     tmp_path, monkeypatch
 ):
     from reporting.session_catalog import list_session_integrity
-    from reporting.integrity_manifest import seal_audit_directory
+    from reporting.publication import seal_audit_directory
 
     monkeypatch.setenv(
         "SG_AUDIT_INTEGRITY_KEY",
@@ -2790,18 +2739,6 @@ def test_sg_session_catalog_api_is_offline_and_console_present(
         "/api/v1/gui/audit-session-integrity?session=no_such_session"
     ).status_code == 404
 
-    page = client.get("/")
-
-    assert (
-        'onclick="inspectSavedSessions()"'
-        in page.text
-    )
-
-    assert (
-        "function inspectSavedSessions()"
-        in page.text
-    )
-
     assert (
         (folder / "record.json").read_text(
             encoding="utf-8"
@@ -2817,7 +2754,7 @@ def test_sg_session_cli_rejects_invalid_names_and_symlinks(
     tmp_path
 ):
     import pytest
-    from reporting.session_cli import session_path
+    from sentinelgate.cli import session_path
 
     for value in (
         "../other",
@@ -2840,8 +2777,8 @@ def test_sg_session_cli_seal_requires_stale_nonempty_records(
     import time
     import pytest
 
-    from reporting.session_cli import seal_saved_session
-    from reporting.integrity_manifest import MANIFEST_NAME
+    from sentinelgate.cli import seal_saved_session
+    from reporting.publication import MANIFEST_NAME
 
     monkeypatch.setenv(
         "SG_AUDIT_INTEGRITY_KEY",
@@ -2901,7 +2838,7 @@ def test_sg_session_cli_verify_read_only_and_detects_tampering(
 ):
     import os
     import time
-    from reporting.session_cli import main
+    from sentinelgate.cli import session_main as main
 
     monkeypatch.setenv(
         "SG_AUDIT_INTEGRITY_KEY",
@@ -2973,7 +2910,7 @@ def test_sg_session_cli_verify_read_only_and_detects_tampering(
 def test_sg_session_cli_list_and_unsealed_read_only(
     tmp_path, capsys
 ):
-    from reporting.session_cli import main
+    from sentinelgate.cli import session_main as main
 
     (tmp_path / "existing").mkdir()
 
@@ -3001,7 +2938,7 @@ def test_sg_session_cli_rejects_symlinked_session(
     tmp_path
 ):
     import pytest
-    from reporting.session_cli import session_path
+    from sentinelgate.cli import session_path
 
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -3120,7 +3057,7 @@ def test_sg_session_cli_rejects_symlinked_session(
 def test_sg_outcome_classifier_is_conservative(
     state, turns, audit, expected, basis
 ):
-    from reporting.campaign_outcomes import classify_campaign_outcome
+    from reporting.audit_report import classify_campaign_outcome
 
     result = classify_campaign_outcome({
         "state": state,
@@ -4277,7 +4214,7 @@ def test_sg_campaign_reasoning_invalid_id_is_rejected():
 
 
 def test_sg_campaign_reasoning_nonaborted_run_cannot_claim_failure():
-    from reporting.campaign_outcomes import corroborate_reasoning_failure
+    from reporting.audit_report import corroborate_reasoning_failure
 
     cid = "cmp-" + "a" * 16
     events = _sg_campaign_reasoning_test_events(cid)
@@ -7557,7 +7494,7 @@ def test_sg_capabilities_custom_registration_and_snapshot_integrity():
 
 
 def test_sg_passive_framework_header_outcomes():
-    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+    from gate.handlers import ResponseObservation, evaluate_passive_check
 
     html = (("Content-Type", "text/html; charset=UTF-8"),)
     cases = [
@@ -7583,7 +7520,7 @@ def test_sg_passive_framework_header_outcomes():
 
 def test_sg_passive_framework_rejects_invalid_observations():
     import pytest
-    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+    from gate.handlers import ResponseObservation, evaluate_passive_check
 
     for headers in ((("X-Test", "\x00"),), (("X-Test", "\x7f"),), [], (("Bad Name", "value"),), (("X-Test", "a\nb"),),
                     (("X-Test", "\ud800"),), (("X-Test", 1),),
@@ -7617,7 +7554,7 @@ def test_sg_passive_framework_is_detached_and_read_only(monkeypatch):
     import subprocess
     from dataclasses import FrozenInstanceError, asdict
     import pytest
-    from gate.passive_verification import (ResponseObservation, evaluate_passive_check, list_passive_checks)
+    from gate.handlers import (ResponseObservation, evaluate_passive_check, list_passive_checks)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Offline check attempted external operation")
@@ -7660,7 +7597,7 @@ def test_sg_passive_framework_is_detached_and_read_only(monkeypatch):
 
 
 def test_sg_passive_expansion_csp_header():
-    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+    from gate.handlers import ResponseObservation, evaluate_passive_check
 
     html = (("Content-Type", "text/html"),)
     cases = [
@@ -7683,7 +7620,7 @@ def test_sg_passive_expansion_csp_header():
 
 
 def test_sg_passive_expansion_frame_protection():
-    from gate.passive_verification import ResponseObservation, evaluate_passive_check
+    from gate.handlers import ResponseObservation, evaluate_passive_check
 
     html = (("Content-Type", "text/html"),)
     cases = [
@@ -7711,7 +7648,7 @@ def test_sg_passive_expansion_referrer_and_applicability(monkeypatch):
     import socket
     import subprocess
     from dataclasses import asdict
-    from gate.passive_verification import ResponseObservation, evaluate_passive_check, list_passive_checks
+    from gate.handlers import ResponseObservation, evaluate_passive_check, list_passive_checks
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Offline verification attempted external access")
@@ -8878,7 +8815,7 @@ def test_sg_assessment_contract_is_descriptive_and_detached():
     from dataclasses import replace
     from contracts.schemas import SCHEMA_VERSION
     from gate.handlers import describe_assessment_contract, GatePolicyConfig, _policy_digest
-    from gate.passive_verification import list_passive_checks
+    from gate.handlers import list_passive_checks
     from gate.strategies import StrategyRegistry
 
     profile = _sg_execution_policy_profile()
@@ -9263,7 +9200,7 @@ def test_sg_provider_json_generation_failure_classification():
         ModelTextAdapter, ProviderFailure, _classify_provider_exception,
         evaluate_text_adapter,
     )
-    from sentinelgate.connect import _model_text
+    from sentinelgate.client import _model_text
 
     secret = "private-failed-generation-must-not-be-exported"
     profile = _sg_provider_portable_profile()

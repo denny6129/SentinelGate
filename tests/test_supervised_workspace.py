@@ -244,7 +244,7 @@ def test_supervisor_dashboard_retains_pending_edits_and_releases_states():
 def test_supervisor_dashboard_has_localized_deterministic_error_explainers():
     import ast
 
-    from sentinelgate.supervisor_presenter import (
+    from sentinelgate.workbench import (
         API_ERROR_CODES, serializable_error_explainers,
     )
 
@@ -319,7 +319,7 @@ def test_supervisor_dashboard_has_localized_deterministic_error_explainers():
 
 def test_saved_run_recovery_card_and_shared_brand_contract():
     import main
-    from sentinelgate.branding import FAVICON_LINK, FAVICON_SVG, LOGO_SVG
+    from sentinelgate.common import FAVICON_LINK, FAVICON_SVG, LOGO_SVG
     from sentinelgate.supervised_workspace import _supervisor_ui_response
     from sentinelgate.workbench import serve_workbench
 
@@ -342,7 +342,7 @@ def test_saved_run_recovery_card_and_shared_brand_contract():
     pages = (
         _supervisor_ui_response().body.decode("utf-8"),
         serve_workbench().body.decode("utf-8"),
-        main.serve_gui_dashboard(),
+        main.serve_gui_dashboard().body.decode("utf-8"),
     )
     for page in pages:
         assert LOGO_SVG in page
@@ -1532,7 +1532,7 @@ def _make_supervised_runner(
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from evidence_store.repository import EvidenceRepository
     from execution.http_client import HTTPClient
     from gate.handlers import GatePolicyConfig, VerificationGatePipeline
@@ -3858,7 +3858,7 @@ def test_stage_escalation_does_not_unlock_inactive_stages(tmp_path, monkeypatch,
 
 
 def test_planning_session_with_no_stage_history_remains_locked(tmp_path, monkeypatch):
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from evidence_store.repository import EvidenceRepository
     from mediator.pipeline_mediator import PipelineMediator
     from sentinelgate.supervisor import SupervisorSession
@@ -4105,7 +4105,7 @@ def _promote(repository, profile, evidence_id, finding_id, vuln_class, wstg, cwe
 
 
 def test_candidate_signals_are_bounded_validated_and_never_verified_findings(tmp_path, monkeypatch):
-    from reporting.sarif import render_sarif
+    from reporting.control_catalog import render_sarif
 
     profile, repository, supervisor, runner = _run_candidate_task(
         tmp_path, monkeypatch,
@@ -4143,7 +4143,7 @@ def test_candidate_promotion_remediation_and_withdrawal_keep_json_html_sarif_con
     tmp_path, monkeypatch, severity, level
 ):
     from reporting.assessment_report import render_assessment_html
-    from reporting.sarif import render_sarif
+    from reporting.control_catalog import render_sarif
 
     profile, repository, supervisor, runner = _run_candidate_task(
         tmp_path, monkeypatch,

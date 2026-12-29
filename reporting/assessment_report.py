@@ -18,7 +18,7 @@ from uuid import uuid4
 from contracts.schemas import REPORT_ACTION_TYPES, EvidenceRecord, validate_proposal_report_metadata
 from gate.taxonomy import classify_weakness, owasp_top10_2025
 from reporting.control_catalog import REVISION, control_metadata
-from sentinelgate.branding import (
+from sentinelgate.common import (
     DARK_LOGO_SVG, DARK_PALETTE, LIGHT_LOGO_SVG, LIGHT_PALETTE,
     TAGLINE, wordmark_html,
 )

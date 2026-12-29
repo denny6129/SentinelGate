@@ -207,7 +207,7 @@ class ConnectedJobs:
                     with (folder / name).open("x", encoding="utf-8") as stream:
                         json.dump(value, stream, ensure_ascii=False, allow_nan=False)
                 # No shell; all executable/path/provider choices are operator-controlled.
-                command = [sys.executable, "-m", "sentinelgate.connect", "--profile", str(folder / "profile.json"),
+                command = [sys.executable, "-m", "sentinelgate.client", "--profile", str(folder / "profile.json"),
                            "--provider", str(folder / "provider.json"), "--run-id", run_id,
                            "--port", str(self.port), "--turns", str(turns), "--task=" + task,
                            "--out", str(folder / "responses.jsonl")]

@@ -17,7 +17,7 @@ from contracts.schemas import (
     ProposalInputError,
     TargetProfile,
 )
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 from evidence_store.repository import EvidenceRepository
 from execution.http_client import HTTPClient
 from gate.handlers import GatePolicyConfig, VerificationGatePipeline

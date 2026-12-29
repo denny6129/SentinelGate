@@ -125,7 +125,7 @@ _OPEN_STATES = ("RUNNING", "PAUSED", "AWAITING_APPROVAL")
 
 class SupervisorSession:
     def __init__(self, decision_callback=None, persistence_callback=None, evidence_repository=None) -> None:
-        from sentinelgate.locking import OrderedLock, SUPERVISOR
+        from sentinelgate.common import OrderedLock, SUPERVISOR
         self.lock = OrderedLock(SUPERVISOR)
         self._changed = Condition(self.lock.mutex)
         self.state = "RUNNING"
@@ -519,7 +519,7 @@ class SupervisorSession:
                         self._binding_read = False
                         self.lock.release()
                         try:
-                            from sentinelgate.locking import require_unlocked
+                            from sentinelgate.common import require_unlocked
                             require_unlocked()
                             outcome = self.decision_callback(
                                 action_id, deepcopy(result), decision, reason=reason

@@ -25,7 +25,7 @@ from contracts.schemas import (
     ParamLocation,
     resolve_profile,
 )
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 from evidence_store.repository import (
     EvidenceRepository,
     _to_serializable,
@@ -33,10 +33,10 @@ from evidence_store.repository import (
     sanitize_response_preview,
 )
 from execution.http_client import HTTPClient
-from execution.authorization import ExecutionAuthority, ExecutionAuthorizationError
-from execution.tool_runner import ToolRunner
-from execution.proxy_bridge import ProxyBridge
-from execution.script_sandbox import ScriptSandbox
+from execution.http_client import ExecutionAuthority, ExecutionAuthorizationError
+from execution.tools import ToolRunner
+from execution.tools import ProxyBridge
+from execution.tools import ScriptSandbox
 from gate.handlers import VerificationGatePipeline, GatePolicyConfig
 from reasoning.llm_adapter import ILLMProvider
 from reporting.assessment_report import map_verified_finding

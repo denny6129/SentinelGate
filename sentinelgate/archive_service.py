@@ -8,7 +8,7 @@ import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 
 from reporting.assessment_report import _publish, check_report_path, audit_report_dir, mirror_supervisor_session
-from reporting.integrity_manifest import MANIFEST_NAME, verify_audit_directory
+from reporting.publication import MANIFEST_NAME, verify_audit_directory
 from reporting.publication import (REPORT, PENDING, pending_delete, sync_directory, archive_lock, recover_publication,
                                    publication_event, _digest)
 from reporting.session_catalog import (load_assessment_report_snapshot, OFFLINE_EVENT_MAX_BYTES,

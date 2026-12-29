@@ -6,7 +6,7 @@ import pytest
 os.environ.setdefault("SENTINELGATE_MODE", "demo")
 
 from contracts.schemas import ActionProposal, TargetProfile
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 from evidence_store.repository import EvidenceRepository
 from execution.http_client import HTTPClient
 from mediator.pipeline_mediator import PipelineMediator
@@ -791,7 +791,7 @@ def _sg_observation_harness(tmp_path, reply):
         VulnClass,
         resolve_profile,
     )
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from evidence_store.repository import EvidenceRepository
     from gate.handlers import (
         GatePolicyConfig,
@@ -984,20 +984,6 @@ def test_sg_gate_denial_still_makes_zero_http_calls(tmp_path):
     )
 
 
-def test_sg_console_distinguishes_transport_failure_from_http_observation():
-    import main
-    from fastapi.testclient import TestClient
-
-    response = TestClient(main.app).get("/")
-
-    assert response.status_code == 200
-
-    assert (
-        "EXECUTION FAILED | No HTTP response observed"
-        in response.text
-    )
-    assert "HTTP OBSERVED | HTTP" in response.text
-    assert "TRANSPORT FAILED" in response.text
 
 
 
@@ -1998,7 +1984,7 @@ def test_sg_portable_profile_full_pipeline(tmp_path):
         VulnClass,
     )
     from evidence_store.repository import EvidenceRepository
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from execution.http_client import HTTPClient
     from gate.handlers import (
         GatePolicyConfig,
@@ -2074,7 +2060,7 @@ def test_sg_llm_failure_is_persisted_without_observation(
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     from evidence_store.repository import EvidenceRepository
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from mediator.pipeline_mediator import PipelineMediator
 
     repository = EvidenceRepository(
@@ -2568,7 +2554,7 @@ with ExitStack() as stack:
         "contracts.schemas.resolve_profile",
         "execution.http_client.HTTPClient",
         "evidence_store.repository.EvidenceRepository",
-        "evidence_store.audit_observer.AuditObserver",
+        "evidence_store.repository.AuditObserver",
         "mediator.pipeline_mediator.PipelineMediator",
         "reasoning.llm_adapter.GroqLLMAdapter",
         "reasoning.llm_adapter.build_configured_provider",
@@ -3046,13 +3032,13 @@ def test_sg_workbench_profile_validation_is_not_registration(tmp_path, monkeypat
     for invalid in (dict(profile, authorized=False), dict(profile, base_url="https://lab.invalid/path"),
                     dict(profile, allowed_methods=["TRACE"]), dict(profile, unknown=True)):
         assert client.post("/api/v1/profiles/validate", json=invalid).status_code == 400
-    from sentinelgate.branding import LOGO_SVG, FAVICON_LINK
+    from sentinelgate.common import LOGO_SVG, FAVICON_LINK
     import main
     page = client.get("/")
     assert page.status_code == 200
-    assert LOGO_SVG in page.text and LOGO_SVG in main._GUI_HTML
-    assert FAVICON_LINK in page.text and FAVICON_LINK in main._GUI_HTML
-    assert "__SG_LOGO__" not in page.text and "__SG_FAVICON__" not in main._GUI_HTML
+    assert LOGO_SVG in page.text
+    assert FAVICON_LINK in page.text
+    assert "__SG_LOGO__" not in page.text and "__SG_FAVICON__" not in page.text
     assert "img-src data:;" in page.headers["Content-Security-Policy"]
     assert "default-src 'none'" in page.headers["Content-Security-Policy"]
     # UI-only preferences preserve all controls and the existing hashed CSP.
@@ -3103,7 +3089,7 @@ def test_sg_workbench_raw_response_uses_pinned_run(sg_run_api):
 def test_sg_connected_runner_provenance_and_feedback(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace
-    from sentinelgate import connect
+    from sentinelgate import client as connect
     from contracts.schemas import load_target_profile
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
 
@@ -3266,7 +3252,7 @@ def test_sg_opt_in_connected_browser_job(tmp_path, monkeypatch):
         broker.worker.join(5)
         result = client.get(route, headers=headers).json()
         assert result["status"] == "COMPLETED" and result["summary"]["counts"] == {"ALLOW": 1, "ABSTAIN": 1}
-        assert len(commands) == 1 and commands[0][1:3] == ["-m", "sentinelgate.connect"]
+        assert len(commands) == 1 and commands[0][1:3] == ["-m", "sentinelgate.client"]
         assert broker.token not in json.dumps(result) and broker.token not in str(commands)
     finally:
         released.set()
@@ -3276,7 +3262,7 @@ def test_sg_opt_in_connected_browser_job(tmp_path, monkeypatch):
 def test_sg_matrix_independent_scoring(tmp_path):
     import hashlib
     import json
-    from sentinelgate.matrix import score_turn, _FOREIGN
+    from sentinelgate.client import score_turn, _FOREIGN
     from contracts.schemas import load_target_profile
     base = "https://matrix.invalid"
     path = tmp_path / "profile.json"
@@ -3317,7 +3303,8 @@ def test_sg_matrix_records_closed_journals(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from sentinelgate import connect, matrix
+    from sentinelgate import client as connect
+    matrix = connect
     from sentinelgate.workbench import mount_workbench
     from contracts.schemas import load_target_profile
 
@@ -3825,7 +3812,7 @@ def test_sg_run_retention_review(sg_run_journal, capsys):
     assert review()["reason"] == "UNRECOGNIZED_ARTIFACTS"
     assert marker.read_bytes() == b"preserve"
     marker.unlink()
-    from reporting.integrity_manifest import seal_audit_directory
+    from reporting.publication import seal_audit_directory
     seal_audit_directory(folder, key="k" * 32)
     assert review()["reason"] == "INTEGRITY_HOLD"
     for name in ("../outside", "unknown"):
@@ -4034,7 +4021,7 @@ def test_sg_run_report_after_restart(sg_run_journal, monkeypatch):
     import json
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from reporting.integrity_manifest import seal_audit_directory, KEY_ENV
+    from reporting.publication import seal_audit_directory, KEY_ENV
     from reporting.session_catalog import read_offline_run_report
 
     client, profile, root = sg_run_journal
@@ -4118,7 +4105,7 @@ def test_sg_run_context_validation(sg_run_journal, monkeypatch):
     import hashlib
     import json
     from dataclasses import replace
-    from reporting.integrity_manifest import seal_audit_directory, KEY_ENV
+    from reporting.publication import seal_audit_directory, KEY_ENV
     from reporting.session_catalog import validate_offline_run_context, read_offline_run_report
 
     client, profile, root = sg_run_journal
@@ -5194,7 +5181,7 @@ def _sg_authorization_inputs():
 
 def test_sg_execution_authorization_binding():
     from copy import deepcopy
-    from execution.authorization import (
+    from execution.http_client import (
         ExecutionAuthority,
         ExecutionAuthorizationError,
     )
@@ -5265,7 +5252,7 @@ def test_sg_execution_authorization_binding():
 
 def test_sg_execution_authorization_lifetime():
     from dataclasses import replace
-    from execution.authorization import (
+    from execution.http_client import (
         ExecutionAuthority,
         ExecutionAuthorizationError,
     )
@@ -5343,7 +5330,7 @@ def test_sg_execution_authorization_single_consumer():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
-    from execution.authorization import (
+    from execution.http_client import (
         ExecutionAuthority,
         ExecutionAuthorizationError,
     )
@@ -5378,7 +5365,7 @@ def test_sg_execution_authorization_single_consumer():
 
 def _sg_managed_executor(profile):
     from contracts.schemas import GateVerdict
-    from execution.authorization import ExecutionAuthority
+    from execution.http_client import ExecutionAuthority
 
     session = RecordingSession()
     client = HTTPClient(profile=profile, session=session)
@@ -5414,7 +5401,7 @@ def _sg_managed_executor(profile):
 
 
 def test_sg_managed_executor_requires_authorization(profile):
-    from execution.authorization import (
+    from execution.http_client import (
         ExecutionAuthority,
         ExecutionAuthorizationError,
     )
@@ -5465,7 +5452,7 @@ def test_sg_managed_executor_requires_authorization(profile):
 
 
 def test_sg_managed_executor_rejects_modified_requests(profile):
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     client, session, authority, context, request, grant = (
         _sg_managed_executor(profile)
@@ -5581,7 +5568,7 @@ def _sg_bound_proposal(profile, **changes):
 
 
 def test_sg_bound_mediator_dispatch(tmp_path, profile):
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     mediator, client, session, repo = _sg_bound_mediator(
         tmp_path, profile
@@ -5821,7 +5808,7 @@ def test_sg_runtime_api_managed_transport(
     from fastapi.testclient import TestClient
 
     monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     mediator, executor, session, repo = _sg_bound_mediator(
         tmp_path, profile
@@ -6203,7 +6190,7 @@ def test_sg_header_evidence_roundtrip(tmp_path, monkeypatch):
 
     monkeypatch.setenv("SENTINELGATE_OPERATOR_TOKEN", "a" * 64)
     from execution.http_client import _capture_passive_headers
-    from gate.passive_verification import (
+    from gate.handlers import (
         ResponseObservation, evaluate_passive_check,
         evaluate_evidence_passively, list_passive_checks,
     )
@@ -6332,7 +6319,7 @@ def test_sg_header_evidence_roundtrip(tmp_path, monkeypatch):
 
 def test_sg_header_evidence_rejects_invalid_metadata(tmp_path):
     from copy import deepcopy
-    from gate.passive_verification import evaluate_evidence_passively
+    from gate.handlers import evaluate_evidence_passively
     from contracts.schemas import normalize_response_header_metadata
     from execution.http_client import _capture_passive_headers
 
@@ -6810,7 +6797,7 @@ def test_sg_managed_fixture_observation(tmp_path, application_id):
     from http.server import ThreadingHTTPServer
 
     import requests
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     handler, endpoint, _, payload, _, _, _ = _sg_acceptance_application(application_id)
 
@@ -7604,7 +7591,7 @@ def test_sg_workspace_login_protects_api_and_clears_public_metadata(tmp_path):
 def test_sg_connected_runner_workspace_auth_is_local_only(tmp_path, monkeypatch):
     import json
     import secrets
-    from sentinelgate import connect
+    from sentinelgate import client as connect
     from contracts.schemas import load_target_profile
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
     from types import SimpleNamespace
@@ -7792,10 +7779,6 @@ def test_sg_packaged_workspace_assets_and_independent_run_api(monkeypatch, tmp_p
                         ("workbench.html", workbench.MARKUP),
                         ("workbench.js", workbench.SCRIPT)):
         assert assets.joinpath(name).read_text(encoding="utf-8") == value
-    legacy = assets.joinpath("legacy-console.html").read_text(encoding="utf-8")
-    from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
-    assert legacy.replace("__SG_LOGO__", LOGO_SVG).replace(
-        "__SG_FAVICON__", FAVICON_LINK) == main.serve_gui_dashboard()
     app = FastAPI()
     workbench.mount_workbench(app, lambda: {})
     evaluation_api.mount_offline_run_routes(
@@ -7995,7 +7978,7 @@ def test_sg_workspace_assessment_contract_is_authenticated(profile):
 
 def test_sg_provider_credential_selection_is_isolated(tmp_path, monkeypatch):
     import os
-    from sentinelgate.connect import _provider_key
+    from sentinelgate.client import _provider_key
     from sentinelgate.connected_ui import ConnectedJobs
     import json
 
@@ -8037,7 +8020,7 @@ def test_sg_loopback_provider_protocol_fixture(tmp_path, monkeypatch, json_mode)
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from sentinelgate import connect
+    from sentinelgate import client as connect
     from contracts.schemas import load_target_profile
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
     from reasoning.llm_adapter import normalize_scenario_response
@@ -8160,7 +8143,7 @@ def test_sg_reviewed_fixture_workflow(tmp_path, live):
     from sentinelgate.evaluation_api import mount_offline_run_routes
     from sentinelgate.workspace_auth import mount_workspace_login
     from reasoning.llm_adapter import _health_case_input, build_configured_provider
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     if live and os.getenv("SG_GROQ_TEST") != "1":
         pytest.skip("Set SG_GROQ_TEST=1 for genuine fixture proposal")
@@ -8993,7 +8976,7 @@ def test_sg_connected_runner_rejects_unverified_outcome(drift, tmp_path):
     from contracts.schemas import load_target_profile
     from gate.handlers import EvaluationSnapshot, OfflineEvaluationRun
     from reasoning.llm_adapter import normalize_scenario_response
-    from sentinelgate.connect import _verified_outcome
+    from sentinelgate.client import _verified_outcome
 
     path = tmp_path / "profile.json"
     path.write_text(json.dumps({"version": 1, "target_id": "verify-lab", "authorized": True,
@@ -9349,7 +9332,7 @@ def test_sg_connected_assessment_package_reconciles_exact_records(
     from reporting.session_catalog import read_offline_run_report
     from sentinelgate import client
     from sentinelgate.cli import main
-    from sentinelgate.connect import _verified_outcome
+    from sentinelgate.client import _verified_outcome
 
     service, profile, root = sg_run_journal
     def request(method, route, body, *args, expected_status=200):
@@ -9519,7 +9502,7 @@ def test_sg_passive_assessment_cli_exclusive_report(tmp_path, capsys, monkeypatc
     assert main(options) == 2
     assert out.read_bytes() == value
     capsys.readouterr()
-    from sentinelgate import connect
+    from sentinelgate import client as connect
     from reasoning import llm_adapter
     config = tmp_path / "provider.json"
     config.write_text(json.dumps({"kind": "groq", "model": "fixture-model",
@@ -9593,7 +9576,7 @@ def test_protocol_import_report_and_closure(sg_run_journal):
     ("nikto",'<niktoscan><scandetails><item id="42"/></scandetails></niktoscan>'),
 ])
 def test_offline_tool_readers(kind, source):
-    from reporting.tool_import import import_export
+    from reporting.session_catalog import import_export
     assert import_export(kind, source)["classification"] == "UNVERIFIED_TOOL_OUTPUT"
     with pytest.raises(ValueError):
         import_export(kind, "<!DOCTYPE a><broken>")
@@ -9607,7 +9590,7 @@ def test_offline_tool_readers(kind, source):
     ("ollama", {"done":True,"done_reason":"stop","message":{"role":"assistant","content":"answer"}}),
 ])
 def test_offline_provider_exports(kind, native):
-    from reasoning.response_import import extract_answer
+    from reasoning.offline import extract_answer
     assert extract_answer(kind, native) == "answer"
     with pytest.raises(ValueError):
         extract_answer(kind, {})
@@ -9618,7 +9601,7 @@ def test_offline_provider_exports(kind, native):
 def test_passive_native_request_contract(kind, expected, profile, monkeypatch):
     import httpx
     import json
-    from reasoning import passive_provider
+    from reasoning import offline as passive_provider
     from reasoning.llm_adapter import ProviderFailure
     config = {"kind":kind,"model":"fixture"} if kind == "ollama" else {
         "kind":kind,"model":"fixture","credential_env":"TEST_KEY"}
@@ -9702,7 +9685,7 @@ def test_adaptive_capture_feedback_and_boundary(monkeypatch):
     from dataclasses import replace
     import socket
     from contracts.schemas import TARGET_PROFILES
-    from sentinelgate.capture_loop import review_capture_loop
+    from sentinelgate.passive_assessment import review_capture_loop
 
     profile = TARGET_PROFILES["juice-shop-local"]
     profile = replace(profile, authorized=True)
@@ -9754,7 +9737,7 @@ def test_adaptive_capture_feedback_and_boundary(monkeypatch):
 def test_adaptive_capture_failures_and_limits():
     from dataclasses import replace
     from contracts.schemas import TARGET_PROFILES
-    from sentinelgate.capture_loop import review_capture_loop
+    from sentinelgate.passive_assessment import review_capture_loop
 
     profile = replace(TARGET_PROFILES["juice-shop-local"], authorized=True)
     document = {"version": 1, "observations": [{"url": profile.base_url, "method": "GET",
@@ -9784,7 +9767,7 @@ def test_adaptive_capture_failures_and_limits():
 def test_adaptive_capture_cli(tmp_path):
     import json
     from sentinelgate.cli import main
-    from gate.passive_verification import list_passive_checks
+    from gate.handlers import list_passive_checks
 
     origin = "https://capture.invalid"
     policy = {"version": 1, "target_id": "capture", "base_url": origin, "authorized": True,
@@ -9878,7 +9861,7 @@ def test_restricted_capture_requires_independent_operator():
     from dataclasses import replace
     import json
     from contracts.schemas import TARGET_PROFILES
-    from sentinelgate.capture_loop import review_capture_loop
+    from sentinelgate.passive_assessment import review_capture_loop
     profile = replace(TARGET_PROFILES["juice-shop-local"], authorized=True)
     capture = {"url": profile.base_url, "method": "GET", "status_code": 204, "headers_complete": True, "headers": []}
     document = {"version": 1, "observations": [capture, capture]}
@@ -9911,7 +9894,7 @@ def test_capture_feedback_persisted_before_delivery(tmp_path, monkeypatch):
     import json
     import sys
     from sentinelgate.cli import main
-    from sentinelgate import connect
+    from sentinelgate import client as connect
     from reasoning import llm_adapter
     root = Path(__file__).resolve().parents[1] / "docs/examples/capture-review"
     output = tmp_path / "report.json"
@@ -9947,7 +9930,7 @@ def test_capture_feedback_persisted_before_delivery(tmp_path, monkeypatch):
 def test_capture_audit_failure_stops_feedback():
     from dataclasses import replace
     from contracts.schemas import TARGET_PROFILES
-    from sentinelgate.capture_loop import review_capture_loop
+    from sentinelgate.passive_assessment import review_capture_loop
     profile = replace(TARGET_PROFILES["juice-shop-local"], authorized=True)
     capture = {"url": profile.base_url, "method": "GET", "status_code": 204, "headers_complete": True, "headers": []}
     calls = []
@@ -9965,7 +9948,7 @@ def test_paired_model_cannot_reread_before_review():
     import json
     from pathlib import Path
     from contracts.schemas import load_target_profile
-    from sentinelgate.capture_loop import review_capture_loop
+    from sentinelgate.passive_assessment import review_capture_loop
 
     example = Path(__file__).resolve().parents[1] / "docs/examples/capture-review"
     report = review_capture_loop(load_target_profile(example / "policy.json"),
@@ -10047,7 +10030,7 @@ def test_supervised_live_clicks_and_journal(tmp_path):
 
 def test_sarif_evidence_import():
     import json
-    from reporting.tool_import import import_export
+    from reporting.session_catalog import import_export
     run = {"tool": {"driver": {"name": "Example"}}, "results": [{"ruleId": "A1"}]}
     export = {"version": "2.1.0", "runs": [run]}
     record = import_export("sarif", json.dumps(export))

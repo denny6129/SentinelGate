@@ -53,7 +53,7 @@ from contracts.schemas import (
 )
 
 
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 
 
 from evidence_store.repository import EvidenceRepository, sanitize_external_observation
@@ -62,16 +62,16 @@ from evidence_store.repository import EvidenceRepository, sanitize_external_obse
 from execution.http_client import HTTPClient, SessionAuthVault
 
 
-from execution.proxy_bridge import ProxyBridge
+from execution.tools import ProxyBridge
 
 
-from execution.script_sandbox import ScriptSandbox
+from execution.tools import ScriptSandbox
 
 
-from execution.tool_registry import ToolRegistry
+from execution.tools import ToolRegistry
 
 
-from execution.tool_runner import ToolRunner
+from execution.tools import ToolRunner
 
 
 from gate.handlers import EvaluationSnapshot, GatePolicyConfig, VerificationGatePipeline, evaluate_preview
@@ -2019,7 +2019,8 @@ class TestPolicyAndConnectedUI:
 
 class TestLauncherAndUX:
     def test_main_launcher_opens_supervised_dashboard_by_default(self, monkeypatch):
-        from sentinelgate import launcher, service
+        from sentinelgate import service as launcher
+        service = launcher
 
         calls = []
         monkeypatch.setattr(launcher, "_available_local_port", lambda *_args, **_kwargs: 8000)
@@ -2027,13 +2028,14 @@ class TestLauncherAndUX:
             service, "launch_desktop",
             lambda arguments: calls.append(arguments) or 0,
         )
-        assert launcher.main([]) == 0
+        assert launcher.launch_main([]) == 0
         assert calls == [["--port", "8000"]]
-        assert launcher.main(["--port", "8001", "--no-browser"]) == 0
+        assert launcher.launch_main(["--port", "8001", "--no-browser"]) == 0
         assert calls[-1] == ["--port", "8001", "--no-browser"]
 
     def test_main_launcher_uses_next_local_port_when_default_is_busy(self, monkeypatch):
-        from sentinelgate import launcher, service
+        from sentinelgate import service as launcher
+        service = launcher
 
         calls = []
         monkeypatch.setattr(launcher, "_available_local_port", lambda *_args, **_kwargs: 8001)
@@ -2041,12 +2043,13 @@ class TestLauncherAndUX:
             service, "launch_desktop",
             lambda arguments: calls.append(arguments) or 0,
         )
-        assert launcher.main([]) == 0
+        assert launcher.launch_main([]) == 0
         assert calls == [["--port", "8001"]]
 
     def test_main_launcher_can_stop_compose_or_keep_native_alias(self, monkeypatch):
         from types import SimpleNamespace
-        from sentinelgate import launcher, service
+        from sentinelgate import service as launcher
+        service = launcher
 
         compose_calls = []
         monkeypatch.setattr(
@@ -2055,7 +2058,7 @@ class TestLauncherAndUX:
             lambda command, **kwargs: compose_calls.append(command)
             or SimpleNamespace(returncode=0),
         )
-        assert launcher.main(["--stop"]) == 0
+        assert launcher.launch_main(["--stop"]) == 0
         assert compose_calls == [["docker", "compose", "down"]]
 
         native_calls = []
@@ -2063,7 +2066,7 @@ class TestLauncherAndUX:
             service, "launch_desktop",
             lambda arguments: native_calls.append(arguments) or 0,
         )
-        assert launcher.main(["--native", "--port", "8001"]) == 0
+        assert launcher.launch_main(["--native", "--port", "8001"]) == 0
         assert native_calls == [["--port", "8001"]]
 
     def test_unified_launcher_mounts_supervised_dashboard_and_auto_unlocks(self, tmp_path, monkeypatch):

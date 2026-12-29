@@ -25,26 +25,26 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 FILES = {
-    '': '.dockerignore Dockerfile MANIFEST.in README.md docker-compose.yml main.py pyproject.toml requirements-docker.lock requirements.txt',
+    '': '.dockerignore .gitignore Dockerfile MANIFEST.in README.md docker-compose.yml main.py pyproject.toml requirements-docker.lock requirements.txt',
     'contracts': '__init__.py schemas.py',
-    'demos': '__init__.py defensive_acceptance.py demo_gate_reasoning.py release_smoke.py',
+    'demos': '__init__.py defensive_acceptance.py release_smoke.py',
     'docs': 'ADAPTIVE-CAPTURE-REVIEW.md ASSESSMENT-INTERCHANGE.md QUICKSTART.md SESSION-RECOVERY.md SUPERVISED-HEADERS.md',
     'docs/examples/capture-review': 'groq.json observations.json policy.json turns.json',
-    'docs/examples/supervised': 'catalog.json fixture.py profile.json',
-    'evidence_store': '__init__.py audit_observer.py repository.py',
-    'execution': '__init__.py authorization.py http_client.py proxy_bridge.py script_sandbox.py tool_registry.py tool_runner.py',
-    'gate': '__init__.py assessment_protocol.py handlers.py passive_verification.py strategies.py taxonomy.py',
+    'docs/examples/supervised': 'catalog.json profile.json',
+    'evidence_store': '__init__.py repository.py',
+    'execution': '__init__.py http_client.py tools.py',
+    'gate': '__init__.py handlers.py strategies.py taxonomy.py',
     'mediator': '__init__.py pipeline_mediator.py',
-    'reasoning': '__init__.py llm_adapter.py passive_provider.py response_import.py',
-    'reporting': '__init__.py assessment_report.py audit_report.py campaign_integrity.py campaign_outcomes.py control_catalog.py integrity_manifest.py publication.py sarif.py session_catalog.py session_cli.py tool_import.py',
-    'sentinelgate': '__init__.py archive_service.py autonomous_runner.py branding.py capture_loop.py cli.py client.py connect.py connected_ui.py evaluation_api.py governance.py launcher.py locking.py matrix.py passive_assessment.py service.py supervised.py supervised_workspace.py supervisor.py supervisor_presenter.py workbench.py workspace_auth.py',
-    'sentinelgate/assets': 'legacy-console.html supervised.html supervised_legacy.html workbench.css workbench.html workbench.js',
-    'tests': '__init__.py test_full_pipeline.py test_gate_and_reasoning.py test_mediator_and_execution.py test_publication_recovery.py test_release_governance.py test_standard_chain.py test_supervised_workspace.py test_universal_gate.py',
+    'reasoning': '__init__.py llm_adapter.py offline.py',
+    'reporting': '__init__.py assessment_report.py audit_report.py control_catalog.py publication.py session_catalog.py',
+    'sentinelgate': '__init__.py archive_service.py autonomous_runner.py cli.py client.py common.py connected_ui.py evaluation_api.py governance.py passive_assessment.py service.py supervised.py supervised_workspace.py supervisor.py workbench.py workspace_auth.py',
+    'sentinelgate/assets': 'supervised.html workbench.css workbench.html workbench.js',
+    'tests': '__init__.py test_full_pipeline.py test_gate_and_reasoning.py test_local_llm_validation_fixes.py test_mediator_and_execution.py test_pass1_backend_contracts.py test_publication_recovery.py test_release_governance.py test_standard_chain.py test_supervised_workspace.py test_universal_gate.py',
     'tests/schemas': 'sarif-schema-2.1.0.json',
 }
 SOURCE = {(Path(folder) / name).as_posix()
           for folder, names in FILES.items() for name in names.split()}
-REVIEWED_SOURCE_FILE_COUNT = 99
+REVIEWED_SOURCE_FILE_COUNT = 78
 RUNTIME = {name for name in SOURCE if name == "main.py" or
            ("/" in name and not name.startswith(("tests/", "docs/", "demos/")))}
 METADATA = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"}

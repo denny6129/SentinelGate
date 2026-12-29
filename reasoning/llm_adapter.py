@@ -2810,7 +2810,7 @@ class OpenAICompatibleAdapter(ILLMProvider):
             raise
 
     def _record_transport_attempt(self, request):
-        from sentinelgate.locking import require_unlocked
+        from sentinelgate.common import require_unlocked
         require_unlocked()
         # HTTPX dispatches this hook for each SDK retry and format fallback.
         self.transport_attempts += 1

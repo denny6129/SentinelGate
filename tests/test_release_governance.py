@@ -14,8 +14,8 @@ from demos import release_smoke as artifacts, release_smoke as smoke
 
 from reporting import assessment_report as reports
 from reporting.control_catalog import TITLES
-from reporting.integrity_manifest import seal_audit_directory, verify_audit_directory
-from reporting.sarif import render_sarif
+from reporting.publication import seal_audit_directory, verify_audit_directory
+from reporting.control_catalog import render_sarif
 from reporting.session_catalog import ASSESSMENT_REPORT_MAX_BYTES, load_assessment_report_snapshot
 from sentinelgate.governance import ProgressMonitor
 from sentinelgate.supervisor import SupervisorSession, session_outcome
@@ -310,7 +310,7 @@ def test_sarif_schema_and_rules():
 
 def test_sealing_pending_or_interrupted(tmp_path, monkeypatch):
     from reporting.publication import PENDING
-    from reporting.integrity_manifest import MANIFEST_NAME
+    from reporting.publication import MANIFEST_NAME
     marker = tmp_path / PENDING
     marker.write_text("invalid")
     with pytest.raises(ValueError):
@@ -474,7 +474,7 @@ def test_dashboard_action_badges_and_evidence_payload():
 
 def test_legacy_manifest_coverage(tmp_path):
     import hmac
-    from reporting import integrity_manifest as integrity
+    from reporting import publication as integrity
     key = b"x" * 32
     (tmp_path / "report.json").write_bytes(b"{}")
     (tmp_path / "report.html").write_bytes(b"old")
@@ -526,7 +526,7 @@ def test_failed_publication_is_separate_from_saved_review(tmp_path, monkeypatch)
 
 
 def test_lock_order_and_callback_boundary():
-    from sentinelgate.locking import OrderedLock, WORKSPACE, RUNNER, SUPERVISOR, LEDGER, ARCHIVE, require_unlocked
+    from sentinelgate.common import OrderedLock, WORKSPACE, RUNNER, SUPERVISOR, LEDGER, ARCHIVE, require_unlocked
     locks = [OrderedLock(rank) for rank in (WORKSPACE, RUNNER, SUPERVISOR, LEDGER, ARCHIVE)]
     for lower, upper in zip(locks, locks[1:]):
         with lower, upper:
@@ -795,7 +795,7 @@ def test_source_allowlist(tmp_path):
     path = tmp_path / "source.zip"
     artifacts.source_zip(Path(__file__).parents[1], path, "0.1.0rc7")
     rows = artifacts.inventory(path, "0.1.0rc7")
-    assert len(artifacts.SOURCE) == 99
+    assert len(artifacts.SOURCE) == 78
     assert len(rows) == len(artifacts.SOURCE)
     assert all(len(row["sha256"]) == 64 for row in rows)
     assert {"Dockerfile", "docker-compose.yml", ".dockerignore", "tests/test_standard_chain.py",

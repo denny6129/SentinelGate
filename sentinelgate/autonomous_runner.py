@@ -249,7 +249,7 @@ class SupervisedAssessmentRunner:
         self._seen_proposal_ids: set[str] = set()
         self._initial_observation_declined = False
         self._provenance: Optional[Dict[str, Any]] = None
-        from sentinelgate.locking import OrderedLock, RUNNER
+        from sentinelgate.common import OrderedLock, RUNNER
         self._continuation_lock = OrderedLock(RUNNER)
         self._continuation_ids: set[str] = set()
 
@@ -1231,7 +1231,7 @@ class SupervisedAssessmentRunner:
                     from time import monotonic
                     started = monotonic()
                     self.output_contract = "UNKNOWN"
-                    from sentinelgate.locking import require_unlocked
+                    from sentinelgate.common import require_unlocked
                     require_unlocked()
                     result = self.llm_provider.generate_supervised_decision(
                         context_evidence=records,

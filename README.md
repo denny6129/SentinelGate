@@ -119,7 +119,7 @@ python -m pytest -q tests/test_release_governance.py -p no:cacheprovider
 ```
 
 The FastAPI/OpenAPI API version is `1.0.0`; that is independent of the
-SentinelGate package release version `0.1.0rc6`.
+SentinelGate package release version `0.1.0rc7`.
 
 Optional integrations are disabled by default. Examples follow. Set the corresponding environment variable before running pytest.
 

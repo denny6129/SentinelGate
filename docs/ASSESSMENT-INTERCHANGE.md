@@ -1,6 +1,6 @@
-# Assessment interchange, 0.1.0rc6
+# Assessment interchange, 0.1.0rc7
 
-The SentinelGate package version is `0.1.0rc6`. The FastAPI/OpenAPI application
+The SentinelGate package version is `0.1.0rc7`. The FastAPI/OpenAPI application
 version remains `1.0.0`; interchange `version: 1` and integrity/publication `v1`
 or `v2` identifiers are separate compatibility contracts.
 

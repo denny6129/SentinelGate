@@ -19,7 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from contracts.schemas import _read_contract_json, load_target_profile
 from execution.http_client import _ScopedHTTPAdapter, _capture_passive_headers
 from reasoning.llm_adapter import _load_model_json
-from sentinelgate.branding import FAVICON_LINK, LOGO_SVG
+from sentinelgate.common import FAVICON_LINK, LOGO_SVG
 
 
 def exact_request(profile, url):
@@ -241,7 +241,7 @@ def application(run, token, port):
     async def boundary(req, call_next):
         if req.headers.get("host") != host or req.headers.get("origin", "http://" + host) != "http://" + host:
             return JSONResponse({}, status_code=403)
-        if req.url.path != "/" and not hmac.compare_digest(req.headers.get("authorization", "").encode(),
+        if not hmac.compare_digest(req.headers.get("authorization", "").encode(),
                                                             ("Bearer " + token).encode()):
             return JSONResponse({}, status_code=403)
         resp = await call_next(req)
@@ -249,14 +249,6 @@ def application(run, token, port):
                              "X-Frame-Options":"DENY","X-Content-Type-Options":"nosniff"})
         return resp
 
-    @app.get("/", response_class=HTMLResponse)
-    def home():
-        return (
-            (Path(__file__).parent / "assets/supervised_legacy.html")
-            .read_text(encoding="utf-8")
-            .replace("__SG_LOGO__", LOGO_SVG)
-            .replace("__SG_FAVICON__", FAVICON_LINK)
-        )
 
     @app.get("/state")
     def state():
@@ -291,8 +283,8 @@ def application(run, token, port):
 def main(argv=None):
     import uvicorn
     from reasoning.llm_adapter import build_configured_provider
-    from sentinelgate.connect import _provider_key, _model_text
-    from reasoning.passive_provider import native_reviewer
+    from sentinelgate.client import _provider_key, _model_text
+    from reasoning.offline import native_reviewer
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("profile", "catalog", "provider", "out"):
         parser.add_argument("--"+name, required=True)

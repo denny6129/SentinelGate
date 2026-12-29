@@ -12,7 +12,7 @@ from contracts.schemas import (
     FindingTag,
     VulnClass,
 )
-from evidence_store.audit_observer import AuditObserver
+from evidence_store.repository import AuditObserver
 from evidence_store.repository import EvidenceRepository
 from execution.http_client import HTTPClient
 from gate.handlers import VerificationGatePipeline
@@ -506,7 +506,6 @@ def test_web_control_console_is_still_served():
 
     assert response.status_code == 200
     assert "SentinelGate" in response.text
-    assert "submitManualProposal" in response.text
     assert sum(getattr(route, "path", None) == "/" for route in main.app.routes) == 1
 
 
@@ -697,17 +696,6 @@ def test_console_rejects_unregistered_target_without_changes(sg_operator_headers
     assert main.active_profile is original
 
 
-def test_console_html_exposes_target_policy():
-    from fastapi.testclient import TestClient
-
-    response = TestClient(main.app).get("/")
-
-    assert response.status_code == 200
-    assert 'id="targetPolicyDetails"' in response.text
-    assert 'id="target-browser-actions" hidden' in response.text
-    assert 'data-i18n="btnOpenTarget"' in response.text
-    assert "refreshTargetPolicy" in response.text
-    assert "/api/v1/target-policy" in response.text
 
 
 def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operator_headers):
@@ -764,7 +752,7 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operat
     assert os.environ["LLM_PROVIDER_MODE"] == "mock"
     assert main.http_client._execution_boundary is not None
 
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     with pytest.raises(ExecutionAuthorizationError):
         main.http_client.send_request(
@@ -780,22 +768,6 @@ def test_console_rebinds_http_transport_on_profile_change(monkeypatch, sg_operat
 
 
 
-def test_manual_console_uses_profile_routes_not_juiceshop_defaults():
-    from fastapi.testclient import TestClient
-
-    html = TestClient(main.app).get("/").text
-
-    assert 'id="manEndpointPreset"' in html
-    assert "function applyManualTargetPolicy(policy)" in html
-    assert "function chooseManualEndpoint()" in html
-    assert "applyManualTargetPolicy(policy);" in html
-
-    assert 'id="manUrl" value=""' in html
-    assert 'id="manParam" value=""' in html
-    assert 'id="manPayload" value=""' in html
-
-    assert "Run 10-Turn Campaign" in html
-    assert "Run 10-Turn Full Campaign (All 5 CWEs)" not in html
 
 
 def test_manual_routes_follow_custom_authorized_profile(monkeypatch):
@@ -858,25 +830,6 @@ def test_empty_target_surface_is_supported(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["attack_surface"] == []
-
-    html = TestClient(main.app).get("/").text
-
-    assert "Target root / custom URL" in html
-    assert "No declared routes" in html
-
-
-def test_manual_ui_preserves_gate_execution_boundary():
-    from fastapi.testclient import TestClient
-
-    html = TestClient(main.app).get("/").text
-
-    assert "function openSelectedTarget()" in html
-    assert 'id="campaignSurfaceInfo"' in html
-
-    assert (
-        "operatorFetch('/api/v1/evaluate-and-execute'"
-        in html
-    )
 
 
 
@@ -1123,15 +1076,6 @@ def test_verify_post_only_target_is_not_probed(monkeypatch):
     assert calls == []
 
 
-def test_verify_console_labels_simulated_vs_real_evidence():
-    from fastapi.testclient import TestClient
-
-    html = TestClient(main.app).get("/").text
-
-    assert "SIMULATED_GATE" in html
-    assert "LIVE_HTTP" in html
-    assert "NOT RUN" in html
-    assert "makeElement('div', c.detail" in html
 
 
 
@@ -1246,7 +1190,7 @@ def test_sg_second_real_http_pipeline_persists_and_reloads(
         ActionType,
         VulnClass,
     )
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from evidence_store.repository import EvidenceRepository
     from execution.http_client import HTTPClient
     from gate.handlers import (
@@ -1343,7 +1287,7 @@ def test_sg_second_real_http_gate_and_executor_block_unapproved_port(
         ActionType,
         VulnClass,
     )
-    from evidence_store.audit_observer import AuditObserver
+    from evidence_store.repository import AuditObserver
     from evidence_store.repository import EvidenceRepository
     from execution.http_client import HTTPClient
     from gate.handlers import (
@@ -1468,14 +1412,11 @@ def test_sg_console_status_is_passive(monkeypatch):
         getattr(main.llm_provider._wrapped, "api_key", None)
     )
 
-    # Unknown connectivity is neither a successful probe nor a failure.
-    assert "NOT CHECKED" in main._GUI_HTML
-    assert "NON VERIFICATO" in main._GUI_HTML
 
 
 def test_sg_application_requires_execution_authorization(monkeypatch):
     import socket
-    from execution.authorization import ExecutionAuthorizationError
+    from execution.http_client import ExecutionAuthorizationError
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Unauthorized application network access")
@@ -1674,7 +1615,6 @@ def test_sg_operator_control_plane(monkeypatch):
 
         assert html.status_code == 200
         assert token not in html.text
-        assert "operatorTokenInput" in html.text
 
         status = client.get(
             "/api/v1/gui/status",
@@ -2652,7 +2592,6 @@ def test_sg_capabilities_discovery_api_is_passive(monkeypatch):
 def test_sg_operator_session_cli_uses_existing_implementation(monkeypatch, capsys):
     import pytest
     from sentinelgate import cli
-    from reporting import session_cli
 
     with pytest.raises(SystemExit) as help_exit:
         cli.main(["--help"])
@@ -2691,7 +2630,7 @@ def test_sg_operator_session_cli_uses_existing_implementation(monkeypatch, capsy
         calls.append(argv)
         return 7
 
-    monkeypatch.setattr(session_cli, "main", delegated)
+    monkeypatch.setattr(cli, "session_main", delegated)
 
     for args in (
         ["list"],
@@ -2702,67 +2641,3 @@ def test_sg_operator_session_cli_uses_existing_implementation(monkeypatch, capsy
         assert calls[-1] == args
 
     assert len(calls) == 3
-
-
-def test_sg_operator_gui_status_uses_text_rendering():
-    import main
-
-    html = main.serve_gui_dashboard()
-
-    assert isinstance(html, str)
-    assert "badge.replaceChildren(dot, document.createTextNode(text))" in html
-
-    # Provider selection is explicit and independent of adapter class names.
-    assert "document.getElementById('providerMode').value = s.provider_mode;" in html
-    assert 'value="openai-compatible" disabled' in html
-    assert "const locked = s.provider_config_locked === true;" in html
-    assert "button.disabled = locked;" in html
-
-    for badge in ("bTarget", "bDocker", "bLLM"):
-        assert f"setStatusBadge({badge}," in html
-        assert f"{badge}.innerHTML =" not in html
-
-    assert "setStatusBadge(bTarget, `Target: ${s.target_base_url} (${unchecked})`);" in html
-    assert "setStatusBadge(bDocker, `Docker: ${unchecked}`);" in html
-    assert "setStatusBadge(bLLM, `${s.adapter} [${s.model}] (${s.breaker_state})`);" in html
-
-    assert "provides 200K free tokens/day" not in html
-    assert "provides 500K free tokens/day" not in html
-    assert "offre 200K token/giorno gratuiti" not in html
-    assert "offre 500K token/giorno" not in html
-
-    # Passive findings reuse the existing read-only evidence inspector.
-    assert 'onclick="inspectPassiveFindings()"' in html
-    assert "function formatPassiveFindings(data)" in html
-
-    passive_view = html.split(
-        "function formatPassiveFindings(data)", 1
-    )[1].split(
-        "async function inspectMemoryEvidences()", 1
-    )[0]
-
-    assert "operatorFetch('/api/v1/evidences', {cache: 'no-store'})" in passive_view
-    assert "data.passive_findings" in passive_view
-    assert "Array.isArray(data.passive_findings)" in passive_view
-    assert "viewer.textContent = report" in passive_view
-    assert ".innerHTML" not in passive_view
-    assert "method: 'POST'" not in passive_view
-
-    for marker in (
-        "observed", "not_observed", "inconclusive", "not_applicable",
-        "row.check_id", "row.weakness_id", "row.reason",
-        "row.evidence_id", "row.target_id", "row.version",
-        "No passive findings available",
-        "Could not load passive findings",
-        "not proof of exploitability or execution approval",
-        "const limit = 200",
-    ):
-        assert marker in passive_view
-
-    for sink in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "escapeHtml("):
-        assert sink not in html
-    assert "element.textContent = String(text ?? '');" in html
-    assert "pill.title =" in html
-    assert "button.addEventListener('click', async () =>" in html
-    assert "await viewAuditFile(f.name, file)" in html
-    assert "window.location.reload()" in html
