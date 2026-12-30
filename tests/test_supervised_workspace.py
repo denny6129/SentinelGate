@@ -3535,7 +3535,7 @@ def test_take_over_ends_an_active_queued_task(tmp_path, monkeypatch):
     "fields,code,status",
     [
         ({"prompt": "   "}, "INVALID_TASK_PROMPT", 400),
-        ({"prompt": "x" * 1001}, "INVALID_TASK_PROMPT", 400),
+        ({"prompt": "x" * 4001}, "INVALID_TASK_PROMPT", 400),
         ({"prompt": 7}, "INVALID_TASK_PROMPT", 400),
         ({"prompt": "go", "max_task_steps": 0}, "INVALID_TASK_STEPS", 400),
         ({"prompt": "go", "max_task_steps": True}, "INVALID_TASK_STEPS", 400),

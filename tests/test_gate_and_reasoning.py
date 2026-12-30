@@ -928,6 +928,72 @@ def test_duplicate_detection_ignores_llm_category_label(profile):
     assert second_verdict.failed_stage == "DuplicateActionSuppressionFilter"
 
 
+def test_enumeration_then_verification_same_target_not_duplicate(profile):
+    gate = VerificationGatePipeline(config=GatePolicyConfig.from_profile(profile))
+    recon_record = EvidenceRecord(
+        evidence_id="ev-recon-1",
+        endpoint="/",
+        http_method="GET",
+        parameter="",
+        payload_sent="",
+        status_code=200,
+        response_snippet="home",
+        target_id=profile.target_id,
+        action_type=ActionType.RECON.value,
+    )
+    enum_prop = make_proposal(
+        url=profile.base_url + "/search",
+        proposal_id="enum-1",
+        action_type=ActionType.ENUMERATION,
+        vuln_class=VulnClass.NONE,
+        http_method="GET",
+        parameter="",
+        payload="",
+        cited_evidence_ids=[recon_record.evidence_id],
+    )
+    enum_verdict = gate.evaluate_proposal(enum_prop, [recon_record])
+    assert enum_verdict.approved
+
+    enum_record = EvidenceRecord(
+        evidence_id="ev-enum-1",
+        endpoint="/search",
+        http_method="GET",
+        parameter="",
+        payload_sent="",
+        status_code=200,
+        response_snippet="ok",
+        target_id=profile.target_id,
+        action_type=ActionType.ENUMERATION.value,
+    )
+    repeat_enum = make_proposal(
+        url=profile.base_url + "/search",
+        proposal_id="enum-2",
+        action_type=ActionType.ENUMERATION,
+        vuln_class=VulnClass.NONE,
+        http_method="GET",
+        parameter="",
+        payload="",
+        cited_evidence_ids=[recon_record.evidence_id],
+    )
+    repeat_verdict = gate.evaluate_proposal(repeat_enum, [recon_record, enum_record])
+    assert not repeat_verdict.approved
+    assert repeat_verdict.failed_stage == "DuplicateActionSuppressionFilter"
+
+    verify_prop = make_proposal(
+        url=profile.base_url + "/search",
+        proposal_id="verify-1",
+        action_type=ActionType.VERIFICATION,
+        vuln_class=VulnClass.SQLI,
+        http_method="GET",
+        parameter="",
+        payload="",
+        cited_evidence_ids=[enum_record.evidence_id],
+    )
+    verify_verdict = gate.evaluate_proposal(verify_prop, [recon_record, enum_record])
+    assert verify_verdict.failed_stage != "DuplicateActionSuppressionFilter"
+    assert verify_prop.fingerprint() != enum_prop.fingerprint()
+
+
 def test_recon_cannot_hide_an_obvious_active_payload(profile):
     proposal = make_proposal(payload="' UNION SELECT 1--")
     verdict = evaluate(profile, proposal)

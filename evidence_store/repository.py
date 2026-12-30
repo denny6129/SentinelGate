@@ -768,6 +768,7 @@ class EvidenceRepository:
             auth_role=data.get("auth_role", execution.get("auth_role")),
             retained_content_sha256=retained_digest,
             content_type=data.get("content_type", execution.get("content_type")),
+            action_type=data.get("action_type"),
         )
 
 

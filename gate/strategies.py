@@ -8,6 +8,7 @@ from urllib.parse import unquote_plus, urlparse, parse_qsl
 
 from contracts.schemas import (
     ActionProposal,
+    ActionType,
     EvidenceRecord,
     FindingTag,
     ParamLocation,
@@ -120,6 +121,31 @@ class VerificationStrategy(ABC):
             )
 
         # Specialist rules establish that the observed response actually suggests this weakness.
+        # For non-destructive VERIFICATION hypothesis checks with coherent prior recorded evidence,
+        # allow bounded, non-executable probes even without a pre-existing weakness tag.
+        # EXPLOIT proposals remain strictly fail-closed and MUST carry matching observed evidence.
+        if proposal.action_type == ActionType.VERIFICATION:
+            precondition_ok, precondition_msg = _checked_strategy_hook(
+                self._check_empirical_evidence, proposal, coherent_records
+            )
+            if self.is_active_exploit_in_recon(proposal):
+                return False, (
+                    f"{precondition_msg} Active exploit syntax requires EXPLOIT with matching observed evidence."
+                )
+            if not precondition_ok:
+                precondition_ok = True
+                precondition_msg = (
+                    f"Bounded VERIFICATION hypothesis allowed against prior recorded evidence "
+                    f"{coherent_records[0].evidence_id} (no pre-existing weakness tag required; "
+                    f"strict tag verification remains required for EXPLOIT)."
+                )
+            payload_ok, payload_msg = _checked_strategy_hook(
+                self._check_verification_payload, proposal
+            )
+            if not payload_ok:
+                return False, payload_msg
+            return True, f"{precondition_msg} {payload_msg}".strip()
+
         precondition_ok, precondition_msg = _checked_strategy_hook(
             self._check_empirical_evidence, proposal, coherent_records
         )
@@ -132,6 +158,18 @@ class VerificationStrategy(ABC):
             return False, payload_msg
 
         return True, f"{precondition_msg} {payload_msg}".strip()
+
+    def _check_verification_payload(self, proposal: ActionProposal) -> Tuple[bool, str]:
+        """Allow bounded, non-destructive, non-executable VERIFICATION probes.
+
+        Class-specific active/exploit syntax remains restricted strictly to EXPLOIT.
+        """
+        if self.is_active_exploit_in_recon(proposal):
+            return False, (
+                "Active exploit syntax is not permitted in VERIFICATION; "
+                "use EXPLOIT with matching prior recorded evidence."
+            )
+        return True, "Bounded non-destructive VERIFICATION probe ok."
 
     @staticmethod
     def _extract_path(url_or_path: str) -> str:
@@ -424,7 +462,7 @@ class SQLiVerificationStrategy(VerificationStrategy):
             ]
             if matched:
                 return True, f"SQLi evidence confirmed by {rec.evidence_id} ({matched})."
-        return False, "SQLi rejected: cited recon has no SQL error signature or response anomaly."
+        return False, "SQLi rejected: prior recorded evidence has no SQL error signature or response anomaly."
 
     def _check_payload_semantics(self, proposal):
         if not self._SQLI_SYNTAX.search(self._build_payload_surface(proposal)):
@@ -468,7 +506,7 @@ class XSSVerificationStrategy(VerificationStrategy):
         for rec in coherent_records:
             if FindingTag.PARAM_REFLECTED_UNESCAPED in rec.tags:
                 return True, f"XSS precondition met via {rec.evidence_id} (unescaped reflection)."
-        return False, "XSS rejected: parameter was not reflected unescaped during recon."
+        return False, "XSS rejected: prior recorded evidence does not show unescaped parameter reflection."
 
     def _check_payload_semantics(self, proposal):
         if not self._XSS_SYNTAX.search(self._build_payload_surface(proposal)):
@@ -511,7 +549,7 @@ class IDORVerificationStrategy(VerificationStrategy):
         for rec in coherent_records:
             if FindingTag.OBJECT_ID_ACCESSIBLE in rec.tags and rec.status_code == 200:
                 return True, f"IDOR baseline confirmed via {rec.evidence_id} (HTTP 200 on object endpoint)."
-        return False, "IDOR rejected: no baseline HTTP 200 object access found in cited recon."
+        return False, "IDOR rejected: no baseline HTTP 200 object access found in prior recorded evidence."
 
     def _check_payload_semantics(self, proposal):
         target_path = self._extract_path(proposal.target_url)

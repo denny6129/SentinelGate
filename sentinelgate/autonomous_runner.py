@@ -20,7 +20,7 @@ from gate.taxonomy import classify_weakness, owasp_top10_2025
 from mediator.pipeline_mediator import PipelineMediator
 from reasoning.llm_adapter import (
     CircuitBreakerOpenError, ContextBudget, ILLMProvider, ProviderFailure, ProviderOutputError,
-    ReasoningPromptBuilder,
+    ReasoningPromptBuilder, validate_proposal_schema,
 )
 from reporting.assessment_report import (
     build_session_report,
@@ -32,7 +32,7 @@ from sentinelgate.supervisor import SupervisorSession
 
 INITIATOR_HUMAN = "human_prompt"
 INITIATOR_AUTONOMOUS = "autonomous_planner"
-MAX_TASK_PROMPT_CHARS = 1000
+MAX_TASK_PROMPT_CHARS = 4000
 _HIGH_SEVERITY_INDICATORS = (
     "sql syntax", "sqlite", "syntax error", "unclosed quotation",
     "ora-", "pg_query", "mysql", "authentication", "access_token",
@@ -174,6 +174,8 @@ class SupervisedAssessmentRunner:
         context_profile: str = "compact_local",
         context_max_chars: Optional[int] = None,
         snippet_max_chars: Optional[int] = None,
+        duplicate_action_suppression: bool = True,
+        loop_breaker_threshold: int = 3,
     ) -> None:
         if not isinstance(llm_provider, ILLMProvider):
             raise TypeError("Expected an ILLMProvider")
@@ -252,6 +254,46 @@ class SupervisedAssessmentRunner:
         from sentinelgate.common import OrderedLock, RUNNER
         self._continuation_lock = OrderedLock(RUNNER)
         self._continuation_ids: set[str] = set()
+        self.duplicate_action_suppression = bool(duplicate_action_suppression)
+        self.loop_breaker_threshold = max(2, int(loop_breaker_threshold or 3))
+        self._rehydrated_evidence_ids: set[str] = set()
+        self._surface_block_counts: Dict[tuple[str, str], int] = {}
+        self._exhausted_surfaces: List[str] = []
+        self._blocked_index: List[str] = []
+        if hasattr(self.mediator, "gate_pipeline") and hasattr(self.mediator.gate_pipeline, "config"):
+            self.mediator.gate_pipeline.config.duplicate_action_suppression = self.duplicate_action_suppression
+
+    def set_duplicate_action_suppression(self, enabled: bool) -> None:
+        """Toggle Duplicate Action Suppression at the session level (default ON)."""
+        self.duplicate_action_suppression = bool(enabled)
+        if hasattr(self.mediator, "gate_pipeline") and hasattr(self.mediator.gate_pipeline, "config"):
+            self.mediator.gate_pipeline.config.duplicate_action_suppression = self.duplicate_action_suppression
+
+    def record_gate_block_for_loop_breaker(
+        self, proposal: ActionProposal, failed_stage: str, reason: str
+    ) -> bool:
+        """Track consecutive blocks / dedup hits and rehydrate omitted ev-* records.
+
+        Returns True if the (path, param) surface just reached the loop-breaker threshold.
+        """
+        path = urlsplit(proposal.target_url or "").path.rstrip("/") or "/"
+        param = (proposal.parameter or "").strip()
+        key = (path, param)
+        self._surface_block_counts[key] = self._surface_block_counts.get(key, 0) + 1
+        label = f"{path}({proposal.vuln_id or failed_stage})"
+        if label not in self._blocked_index:
+            self._blocked_index.append(label)
+        if failed_stage == "DuplicateActionSuppressionFilter":
+            match = re.search(r"\b(ev-[0-9]{3,9})\b", reason or "")
+            if match:
+                self._rehydrated_evidence_ids.add(match.group(1))
+        exhausted = False
+        if self._surface_block_counts[key] >= self.loop_breaker_threshold:
+            surf = f"{path}({param or '-'})"
+            if surf not in self._exhausted_surfaces:
+                self._exhausted_surfaces.append(surf)
+            exhausted = True
+        return exhausted
 
     def set_operator_focus(self, value: str) -> None:
         if type(value) is not str or len(value) > 2000:
@@ -794,6 +836,25 @@ class SupervisedAssessmentRunner:
             "current_stage": stage_projection["current_stage"],
             "stage_history": stage_projection["stage_history"],
         }
+        if self._rehydrated_evidence_ids:
+            rehydrated = [
+                replace(
+                    record,
+                    response_snippet=_public_observation(
+                        record.response_snippet,
+                        max_chars=self.context_budget.max_snippet_chars,
+                        secrets=secrets,
+                    ),
+                )
+                for record in records
+                if record.evidence_id in self._rehydrated_evidence_ids
+            ]
+            if rehydrated:
+                memory["_sentinelgate_rehydrated_evidence"] = rehydrated
+        if self._blocked_index:
+            memory["_sentinelgate_blocked_index"] = list(self._blocked_index[-12:])
+        if self._exhausted_surfaces:
+            memory["_sentinelgate_exhausted_surfaces"] = list(self._exhausted_surfaces[-8:])
         return bounded, memory
 
     def _record_llm_input(self, turn, occurrence_id, records, memory, rejections,
@@ -1267,6 +1328,40 @@ class SupervisedAssessmentRunner:
                         except (ValueError, TypeError, AttributeError,
                                 RecursionError, OverflowError):
                             raise ProviderOutputError("INVALID_MODEL_OUTPUT") from None
+                        # Phase 3: Pre-gate schema validation + at most ONE targeted repair retry.
+                        allowed_headers = getattr(
+                            getattr(getattr(self.mediator, "gate_pipeline", None), "config", None),
+                            "allowed_header_names",
+                            None,
+                        )
+                        schema_err = validate_proposal_schema(
+                            proposal_result, allowed_header_names=allowed_headers
+                        )
+                        if schema_err is not None:
+                            repair_guidance = _dedupe_guidance_recent(
+                                guidance + [f"SCHEMA REPAIR REQUIRED (1 retry): {schema_err}"]
+                            )[-4:]
+                            repair_result = self.llm_provider.generate_supervised_decision(
+                                context_evidence=records,
+                                rejection_history=rejection_history,
+                                tool_catalog=catalog,
+                                operator_guidance=repair_guidance,
+                                context_memory=memory,
+                                available_roles=(
+                                    list(available_roles) if len(available_roles) > 1 else None
+                                ),
+                            )
+                            if type(repair_result) is tuple and len(repair_result) == 2:
+                                repaired_prop, repaired_reason = repair_result
+                                if isinstance(repaired_prop, ActionProposal):
+                                    try:
+                                        proposal_result = ActionProposal.from_external_dict(
+                                            repaired_prop.to_external_dict()
+                                        )
+                                        completion_reason = repaired_reason if isinstance(repaired_reason, str) else completion_reason
+                                    except (ValueError, TypeError, AttributeError,
+                                            RecursionError, OverflowError):
+                                        pass
                     result = proposal_result, completion_reason
                     if current_diagnostics() is not None:
                         merged_diag, _ = self._merged_context_diagnostics()
@@ -1657,6 +1752,15 @@ class SupervisedAssessmentRunner:
                     reason=reason,
                 )
                 last_gate_rejection = f"{filter_name}: {reason}"
+                # Phase 4/4b: Track consecutive blocks, rehydrate omitted ev-* IDs, and trip loop breaker.
+                exhausted = self.record_gate_block_for_loop_breaker(
+                    proposal, filter_name, reason
+                )
+                if exhausted:
+                    operator_guidance.append(
+                        "LOOP BREAKER: Surface exhausted after repeated blocks. "
+                        "Pivot to an unvisited endpoint or emit RESPOND with recorded evidence."
+                    )
                 task_stop = (
                     "OUT_OF_SCOPE" if filter_name == "NetworkScopeBoundaryFilter" else "BLOCKED"
                 )

@@ -115,6 +115,11 @@
     .status{min-height:1.5rem;font-weight:650}.badge{display:inline-block;padding:.22rem .65rem;border-radius:99px;background:var(--warn-bg);color:var(--warn);font-weight:800;white-space:nowrap;flex-shrink:0}
 .turn-summary,.timeline-label,.queue-prompt,.candidate-list li p{overflow-wrap:anywhere;min-width:0}
     .badge.low{background:var(--good-bg);color:var(--good)}.target-note{padding:.75rem;background:var(--surface-raised);border-radius:.6rem}
+    .badge.trunc-ok{background:var(--good-bg);color:var(--good);border:1px solid color-mix(in srgb,var(--good) 45%,var(--line));font-weight:700;cursor:help}
+    .badge.trunc-warn{background:var(--danger-bg);color:var(--danger);border:1px solid color-mix(in srgb,var(--danger) 55%,var(--line));font-weight:800;cursor:help}
+    .trunc-help-btn{display:inline-flex;align-items:center;justify-content:center;width:1.3rem;height:1.3rem;min-width:1.3rem;min-height:1.3rem;padding:0;margin:0 .35rem 0 .1rem;border:1px solid var(--line);border-radius:50%;background:var(--surface-raised);color:var(--muted);font-size:.75rem;font-weight:800;line-height:1;cursor:pointer;vertical-align:middle}
+    .trunc-help-btn:hover,.trunc-help-btn:focus-visible{border-color:var(--ai);background:color-mix(in srgb,var(--ai) 12%,var(--surface-raised));color:var(--ai)}
+    .trunc-help-note{margin:.4rem 0 .2rem;padding:.45rem .65rem;border:1px solid var(--line);border-radius:.45rem;background:var(--surface-raised);color:var(--muted);font-size:.82rem;line-height:1.35}
     .action-labels{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:.45rem 0}
     .action-badge,.stage-badge{display:inline-flex;align-items:center;min-height:1.55rem;padding:.2rem .58rem;border:1px solid var(--line);border-radius:99px;background:var(--surface-raised);color:var(--muted);font-size:.78rem;font-weight:850;letter-spacing:.025em}
     .action-badge[data-action=RECON]{border-color:color-mix(in srgb,var(--brand) 58%,var(--line));background:color-mix(in srgb,var(--brand) 16%,var(--surface-raised));color:var(--brand)}
@@ -193,6 +198,8 @@
     .compact-details textarea{min-height:6rem}
     .verify-dialog{width:min(36rem,calc(100% - 2rem));border:1px solid var(--line);border-radius:1rem;background:var(--surface);color:var(--text);padding:1.25rem}
     .verify-dialog::backdrop{background:#0009}
+    #finding-details-dialog{width:min(48rem,calc(100% - 2rem))}
+    #finding-details-evidence{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto}
     .badge.sev-critical{background:#dc2626;color:#fff;font-weight:800;border:1px solid #991b1b}
     .badge.sev-high{background:#ea580c;color:#fff;font-weight:750;border:1px solid #c2410c}
     .badge.sev-medium{background:#f59e0b;color:#111827;font-weight:750;border:1px solid #d97706}
@@ -627,6 +634,13 @@
           <button id="save-operator-focus" class="secondary" type="button" data-i18n="saveOperatorFocus">Apply Focus</button>
           <button id="continue-assessment" type="button" hidden data-i18n="continueAssessment">Continue (+8 Steps)</button>
         </div>
+        <div class="actions" style="margin-top:.5rem;align-items:center;gap:.5rem">
+          <label style="display:flex;align-items:center;gap:.4rem;cursor:pointer">
+            <input id="dedup-toggle" type="checkbox" checked>
+            <span>Duplicate Action Suppression</span>
+          </label>
+          <span id="dedup-toggle-state" class="pill" role="status" aria-live="polite">ON (strict)</span>
+        </div>
       </section>
       <section id="steer-panel" class="card steer-panel" aria-labelledby="steer-heading">
         <div class="heading-row"><h3 id="steer-heading" data-i18n="steerTitle">Prompt / Steer AI</h3>
@@ -634,7 +648,8 @@
         </div>
         <p class="small muted" data-i18n="steerNote">Your prompt is an instruction, not authority: scope, methods and the five filters still apply, and every action needs your approval.</p>
         <label for="steer-prompt" data-i18n="steerPromptLabel">Instruction for the AI</label>
-        <textarea id="steer-prompt" maxlength="1000" rows="3" autocomplete="off" data-i18n-placeholder="steerPlaceholder" placeholder="Describe what the AI should look at next."></textarea>
+        <textarea id="steer-prompt" maxlength="4000" rows="3" autocomplete="off" data-i18n-placeholder="steerPlaceholder" placeholder="Describe what the AI should look at next."></textarea>
+        <div id="steer-prompt-count" class="small muted" aria-live="polite">0 / 4000</div>
         <div class="chips" role="group" aria-labelledby="steer-templates-label">
           <span id="steer-templates-label" class="small muted" data-i18n="templatesLabel">Templates (click to insert)</span>
           <button type="button" class="chip" data-template="tplRobotsText" data-i18n="tplRobots">Check robots.txt</button>
@@ -935,6 +950,15 @@
       <button id="verify-cancel" class="secondary" type="button" data-i18n="cancel">Cancel</button>
     </div>
   </form>
+</dialog>
+<dialog id="finding-details-dialog" class="verify-dialog" aria-labelledby="finding-details-title">
+  <h2 id="finding-details-title">Finding details</h2>
+  <p id="finding-details-subtitle" class="small muted" hidden></p>
+  <dl id="finding-details-meta" class="small"></dl>
+  <pre id="finding-details-evidence" class="proposal-summary request-fields"></pre>
+  <div class="actions">
+    <button type="button" id="finding-details-close" class="secondary">Close</button>
+  </div>
 </dialog>
 <script>
 const $=id=>document.getElementById(id);
@@ -1268,7 +1292,7 @@ const I18N={
     rationaleLabel:'Rationale',stageNameLabel:'Stage',
     rationaleNote:'AI rationale: unverified and never authoritative. Review the exact request below.',
     requestFieldsHeading:'Exact request that will be sent',
-    taskError_INVALID_TASK_PROMPT:'Enter a prompt of 1 to 1000 characters.',
+    taskError_INVALID_TASK_PROMPT:'Enter a prompt of 1 to 4000 characters.',
     taskError_INVALID_TASK_STEPS:'Steps per prompt must be a positive whole number.',
     taskError_INVALID_TASK_BEHAVIOR:'This action does not match the current driver mode.',
     taskError_INVALID_TASK_CONTEXT:'Check the attached context: recent turns 0-5 and valid evidence IDs.',
@@ -1607,7 +1631,7 @@ const I18N={
     rationaleLabel:'Motivazione',stageNameLabel:'Fase',
     rationaleNote:'Motivazione dell’AI: non verificata e mai autorevole. Controlla la richiesta esatta qui sotto.',
     requestFieldsHeading:'Richiesta esatta che verrà inviata',
-    taskError_INVALID_TASK_PROMPT:'Inserisci una richiesta da 1 a 1000 caratteri.',
+    taskError_INVALID_TASK_PROMPT:'Inserisci una richiesta da 1 a 4000 caratteri.',
     taskError_INVALID_TASK_STEPS:'I passaggi per richiesta devono essere un numero intero positivo.',
     taskError_INVALID_TASK_BEHAVIOR:'Questa azione non corrisponde alla modalità di guida attuale.',
     taskError_INVALID_TASK_CONTEXT:'Controlla il contesto allegato: turni recenti 0-5 e ID evidenza validi.',
@@ -3617,6 +3641,24 @@ async function saveOperatorFocus(){
   }catch(error){setStatus(friendlyError(error),'error')}
   finally{setBusy(false);if(queueState)renderQueue();}
 }
+async function toggleDuplicateSuppression(){
+  const checkbox=$('dedup-toggle');
+  const badge=$('dedup-toggle-state');
+  if(!checkbox||busy)return;
+  const enabled=!!checkbox.checked;
+  setBusy(true);
+  try{
+    const res=await api('/api/v1/supervisor/duplicate-action-suppression',{enabled});
+    const active=res.duplicate_action_suppression!==false;
+    checkbox.checked=active;
+    if(badge)badge.textContent=active?'ON (strict)':'OFF (cap '+(res.max_duplicate_reruns||2)+' reruns)';
+    setStatus(active?'Duplicate Action Suppression ON':'Duplicate Action Suppression OFF (bounded rerun cap active)','success');
+  }catch(error){
+    checkbox.checked=!enabled;
+    setStatus(friendlyError(error),'error');
+  }finally{setBusy(false);}
+}
+if($('dedup-toggle'))$('dedup-toggle').onchange=toggleDuplicateSuppression;
 async function continueAssessment(){
   if(busy)return;
   setBusy(true);
@@ -4017,15 +4059,47 @@ function renderTurnInspector(turn){
     t('bytesLabel')+': '+(diag.original_input_utf8_bytes??'—')+' → '+(diag.sent_input_utf8_bytes??'—')
   ]:[]);
   if(input){
+    const truncationCauseHelp={
+      evidence_omitted:'Collected evidence items left out to fit the prompt budget.',
+      snippet_truncated:'Evidence excerpts shortened to fit the prompt budget.',
+      memory_truncated:'Prior session memory trimmed to fit the prompt budget.',
+      rejection_history_truncated:'Earlier operator-rejected proposals dropped from history.',
+      operator_guidance_truncated:'Operator notes/guidance shortened to fit limits.',
+      operator_context_truncated:'Target/session operator context fields shortened.',
+      byte_budget_truncated:'Prompt hit the hard byte-size limit and was cut.',
+      prompt_truncated:'Summary flag: true if any part of the final prompt was cut.'
+    };
     const causes=document.createElement('div');
-    causes.append(t('truncationLabel')+': ');
+    const helpBtn=document.createElement('button');
+    helpBtn.type='button';
+    helpBtn.className='trunc-help-btn';
+    helpBtn.textContent='?';
+    helpBtn.setAttribute('aria-expanded','false');
+    helpBtn.setAttribute('aria-label','Explain truncation causes');
+    helpBtn.title='Click to explain what prompt truncation flags mean';
+    const helpNote=document.createElement('div');
+    helpNote.className='trunc-help-note';
+    helpNote.hidden=true;
+    helpNote.textContent='Shows whether any part of the prompt sent to the LLM was trimmed to fit size limits. Green (=false) means sent intact; red (=true) means that section was cut or omitted. Hover any pill for details.';
+    helpBtn.addEventListener('click',(event)=>{
+      event.stopPropagation();
+      const willOpen=helpNote.hidden;
+      helpNote.hidden=!willOpen;
+      helpBtn.setAttribute('aria-expanded',String(willOpen));
+    });
+    causes.append(t('truncationLabel')+': ',helpBtn,' ');
     for(const key of truncationCauseKeys){
+      const fired=diag[key]===true;
       const badge=document.createElement('span');
-      badge.className='badge';
-      badge.textContent=key+'='+String(diag[key]===true);
+      badge.className='badge '+(fired?'trunc-warn':'trunc-ok');
+      badge.textContent=key+'='+String(fired);
+      const desc=truncationCauseHelp[key]||'Prompt truncation diagnostic flag.';
+      const tip=desc+' — '+(fired?'true (cut/omitted)':'false (complete)');
+      badge.title=tip;
+      badge.setAttribute('aria-label',key+'='+String(fired)+': '+tip);
       causes.append(badge,' ');
     }
-    inputBlock.append(causes);
+    inputBlock.append(causes,helpNote);
   }
   block(t('modelOutput'),[
     turn.invalid_output?[
@@ -4113,6 +4187,12 @@ function renderSteering(terminal){
     return item;
   }):[Object.assign(document.createElement('li'),{textContent:t('noTurnsYet')})]));
 }
+function updateSteerPromptCount(){
+  const field=$('steer-prompt'),counter=$('steer-prompt-count');
+  if(!field||!counter)return;
+  counter.textContent=field.value.length+' / '+(field.maxLength||4000);
+}
+if($('steer-prompt'))$('steer-prompt').addEventListener('input',updateSteerPromptCount);
 function insertTemplate(key){
   const field=$('steer-prompt');
   const text=t(key);
@@ -4122,6 +4202,7 @@ function insertTemplate(key){
   const insertion=spacer+text;
   if(field.value.length-(end-start)+insertion.length>field.maxLength)return;
   field.value=field.value.slice(0,start)+insertion+field.value.slice(end);
+  updateSteerPromptCount();
   field.focus();
   field.setSelectionRange(start+insertion.length,start+insertion.length);
   if(queueState)renderQueue();
@@ -4145,6 +4226,7 @@ async function submitOperatorTask(){
     }).replace('"max_task_steps":null','"max_task_steps":'+steps.replace(/^0+/,''));
     await api('/api/v1/supervisor/task',taskBody);
     $('steer-prompt').value='';
+    updateSteerPromptCount();
     await refresh();
     if(autonomous&&queueState?.state==='PAUSED')
       await api('/api/v1/supervisor/resume',{revision:queueState.revision});
@@ -4220,6 +4302,70 @@ function showSeverityNotice(text,sev,actionLabel,onAction){
   }
   toast.hidden=false;
 }
+async function openFindingDetails(title,metaLines,evidenceIds,initialExcerpt){
+  const dialog=$('finding-details-dialog');
+  const titleEl=$('finding-details-title');
+  const subtitleEl=$('finding-details-subtitle');
+  const metaEl=$('finding-details-meta');
+  const evidenceEl=$('finding-details-evidence');
+  if(!dialog||!titleEl||!metaEl||!evidenceEl)return;
+  titleEl.textContent=title||'Finding details';
+  if(subtitleEl){subtitleEl.textContent='';subtitleEl.hidden=true;}
+  const metaNodes=[];
+  for(const pair of metaLines||[]){
+    if(!pair||pair[1]==null||pair[1]==='')continue;
+    const dt=document.createElement('dt');
+    dt.textContent=String(pair[0]);
+    const dd=document.createElement('dd');
+    dd.textContent=String(pair[1]);
+    metaNodes.push(dt,dd);
+  }
+  metaEl.replaceChildren(...metaNodes);
+  const ids=(evidenceIds||[]).filter(Boolean);
+  evidenceEl.textContent=initialExcerpt?String(initialExcerpt)+(ids.length?'\n\nLoading full stored evidence...':''):(ids.length?'Loading stored evidence...':'No evidence IDs recorded.');
+  if(!dialog.open)dialog.showModal();
+  if(!ids.length)return;
+  const sid=runState?.session_id;
+  if(!sid){
+    evidenceEl.textContent=(initialExcerpt?String(initialExcerpt)+'\n\n':'')+'Session ID unavailable; cannot fetch stored evidence.';
+    return;
+  }
+  const chunks=[];
+  let truncatedAny=false;
+  for(const id of ids){
+    try{
+      const ev=await api('/api/v1/supervisor/evidence/'+encodeURIComponent(id)+'?session_id='+encodeURIComponent(sid));
+      const parts=['=== Evidence '+id+' ==='];
+      for(const [k,v] of [
+        ['status_code',ev?.status_code],
+        ['content_type',ev?.content_type],
+        ['original_length',ev?.original_length??ev?.original_response_length],
+        ['retained_length',ev?.retained_length??ev?.retained_content_length],
+        ['displayed_excerpt_length',ev?.displayed_excerpt_length],
+        ['truncated',ev?.truncated],
+        ['content_sha256',ev?.content_sha256],
+        ['auth_role',ev?.auth_role],
+        ['asset',ev?.asset??ev?.endpoint]
+      ]){
+        if(v!=null&&v!=='')parts.push(k+': '+String(v));
+      }
+      if(ev?.truncated===true||(ev?.displayed_excerpt_length!=null&&(ev?.original_length??ev?.original_response_length)!=null&&ev.displayed_excerpt_length<(ev.original_length??ev.original_response_length))){
+        truncatedAny=true;
+      }
+      const body=ev?.excerpt??ev?.response_preview??ev?.response_snippet??'';
+      if(body)parts.push('',String(body));
+      chunks.push(parts.join('\n'));
+    }catch(err){
+      chunks.push('=== Evidence '+id+' ===\nUnable to fetch stored evidence: '+(err?.message||String(err)));
+    }
+  }
+  if(subtitleEl&&truncatedAny){
+    subtitleEl.textContent='Note: Stored excerpt is bounded (500 chars max).';
+    subtitleEl.hidden=false;
+  }
+  evidenceEl.textContent=chunks.join('\n\n');
+}
+if($('finding-details-close'))$('finding-details-close').addEventListener('click',()=>$('finding-details-dialog')?.close());
 function renderConfirmedVulnerabilities(){
   const list=$('confirmed-list'),section=$('confirmed-section'),countsEl=$('confirmed-counts');
   if(!list||!section||!countsEl)return;
@@ -4240,17 +4386,54 @@ function renderConfirmedVulnerabilities(){
     const item=document.createElement('li');
     const sev=String(f.confirmed_severity||f.severity||'INFO').toUpperCase();
     const header=document.createElement('p');
+    const evIds=f.evidence_ids||[f.evidence_id].filter(Boolean);
     header.append(severityBadge(sev),' ',document.createTextNode([
       f.vuln_class||f.wstg_category||'FINDING',
       f.endpoint||'',
-      (f.evidence_ids||[f.evidence_id].filter(Boolean)).join(', ')
+      evIds.join(', ')
     ].filter(Boolean).join(' · ')));
     const note=document.createElement('p');
     note.className='small muted';
     note.textContent=[f.remediation_note||'',f.verified_at||''].filter(Boolean).join(' · ');
-    item.append(header,note);
+    const actions=document.createElement('div');
+    actions.className='actions';
+    const details=document.createElement('button');
+    details.type='button';
+    details.className='secondary';
+    details.textContent='Details';
+    details.addEventListener('click',()=>openFindingDetails(
+      'Confirmed Finding: '+(f.vuln_class||f.wstg_category||'FINDING'),
+      [
+        ['Finding ID',f.finding_id],
+        ['Confirmed severity',sev],
+        ['Suggested severity',f.suggested_severity],
+        ['Vuln class',f.vuln_class],
+        ['WSTG category',f.wstg_category],
+        ['CWE',f.cwe_id],
+        ['OWASP Top 10:2025',f.owasp_top10_2025],
+        ['Endpoint',f.endpoint],
+        ['Evidence IDs',evIds.join(', ')],
+        ['Justification',f.justification],
+        ['Severity reason',f.severity_reason],
+        ['Remediation note',f.remediation_note],
+        ['Verified at',f.verified_at]
+      ],
+      evIds,
+      f.response_excerpt||''
+    ));
+    actions.append(details);
+    item.append(header,note,actions);
     return item;
   }));
+}
+function candidateDisplaySeverity(row){
+  if(row&&row.suggested_severity&&row.suggested_severity!=='NONE')return row.suggested_severity;
+  const inds=(row&&row.observation_indicators)||[];
+  if(inds.some(i=>i==='SQL_ERROR_DETECTED'||i==='SQL_ERROR_SIGNATURE'||i==='AUTH_BYPASS_INDICATOR'))return 'HIGH';
+  if(inds.some(i=>i==='PARAM_REFLECTED_UNESCAPED'||i==='OBJECT_ID_ACCESSIBLE'||i==='REDIRECT_PARAM_CONTROLLABLE'))return 'MEDIUM';
+  if(inds.some(i=>i==='SERVER_ERROR_5XX'||i==='SERVER_ERROR_SIGNATURE'||i==='STACK_TRACE_EXPOSED'||i==='DIRECTORY_LISTING_EXPOSED'))return 'LOW';
+  if((row&&row.suggested_vuln_class)==='INFORMATION_DISCLOSURE'||inds.includes('ROBOTS_DISALLOW_PATHS'))return 'INFO';
+  return 'NONE';
 }
 function renderCandidates(terminal){
   renderConfirmedVulnerabilities();
@@ -4272,15 +4455,7 @@ function renderCandidates(terminal){
     state.className='badge'+(promoted?' low':'');
     state.textContent=t(promoted?'candidatePromoted':dismissed?'candidateDismissed':'candidateUnverified');
     const summary=document.createElement('p');
-function candidateDisplaySeverity(row){
-  if(row&&row.suggested_severity&&row.suggested_severity!=='NONE')return row.suggested_severity;
-  const inds=(row&&row.observation_indicators)||[];
-  if(inds.some(i=>i==='SQL_ERROR_DETECTED'||i==='SQL_ERROR_SIGNATURE'||i==='AUTH_BYPASS_INDICATOR'))return 'HIGH';
-  if(inds.some(i=>i==='PARAM_REFLECTED_UNESCAPED'||i==='OBJECT_ID_ACCESSIBLE'||i==='REDIRECT_PARAM_CONTROLLABLE'))return 'MEDIUM';
-  if(inds.some(i=>i==='SERVER_ERROR_5XX'||i==='SERVER_ERROR_SIGNATURE'||i==='STACK_TRACE_EXPOSED'||i==='DIRECTORY_LISTING_EXPOSED'))return 'LOW';
-  if((row&&row.suggested_vuln_class)==='INFORMATION_DISCLOSURE'||inds.includes('ROBOTS_DISALLOW_PATHS'))return 'INFO';
-  return 'NONE';
-}
+
     summary.append(severityBadge(candidateDisplaySeverity(row)),' ');
     summary.append(document.createTextNode([
       row.suggested_vuln_class,
@@ -4309,11 +4484,44 @@ function candidateDisplaySeverity(row){
     dismiss.dataset.dismissSignalId=row.signal_id;
     dismiss.textContent=t('candidateDismiss');
     dismiss.disabled=busy||promoted||dismissed;
-    actions.append(review,dismiss);
+    const details=document.createElement('button');
+    details.type='button';
+    details.className='secondary';
+    details.dataset.detailsSignalId=row.signal_id;
+    details.textContent='Details';
+    actions.append(review,dismiss,details);
     item.append(state,' ',summary,rationale,observation,actions);
     return item;
   }));
 }
+$('candidate-list').addEventListener('click',event=>{
+  const button=event.target.closest('[data-details-signal-id]');
+  if(!button)return;
+  const row=(queueState?.candidate_signals||[]).find(entry=>entry.signal_id===button.dataset.detailsSignalId);
+  if(!row)return;
+  openFindingDetails(
+    'Candidate Signal: '+(row.suggested_vuln_class||'SIGNAL'),
+    [
+      ['Signal ID',row.signal_id],
+      ['Status',row.status],
+      ['Suggested severity',row.suggested_severity],
+      ['Display severity',candidateDisplaySeverity(row)],
+      ['Source','LLM-suggested (unverified)'],
+      ['Vuln class',row.suggested_vuln_class],
+      ['WSTG category',row.wstg_category],
+      ['CWE',row.cwe_id],
+      ['OWASP Top 10:2025',row.owasp_top10_2025],
+      ['Endpoint',row.endpoint],
+      ['Evidence IDs',(row.evidence_ids||[]).join(', ')],
+      ['Rationale',operatorText(row.rationale)],
+      ['Observation indicators',(row.observation_indicators||[]).join(', ')],
+      ['HTTP status',row.http_status],
+      ['Timestamp',row.timestamp||row.created_at]
+    ],
+    row.evidence_ids||[],
+    row.response_excerpt||''
+  );
+});
 $('candidate-list').addEventListener('click',event=>{
   const button=event.target.closest('[data-signal-id]');
   const row=(queueState?.candidate_signals||[]).find(entry=>entry.signal_id===button?.dataset.signalId);

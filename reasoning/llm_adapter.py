@@ -39,6 +39,139 @@ from gate.strategies import StrategyRegistry
 _ProviderResult = TypeVar("_ProviderResult")
 
 
+_PROHIBITED_HEADERS = frozenset({
+    "host", "connection", "proxy-connection", "upgrade", "transfer-encoding",
+    "content-length", "forwarded", "x-forwarded-host", "x-forwarded-server",
+    "x-original-url", "x-rewrite-url", "proxy-authorization", "proxy-authenticate",
+    "x-forwarded-for", "x-forwarded-proto", "te", "trailer",
+})
+
+
+def validate_proposal_schema(
+    proposal: ActionProposal,
+    *,
+    allowed_header_names: Optional[set] = None,
+) -> Optional[str]:
+    """Validate proposal fields before invoking the deterministic gate.
+
+    Returns a concise '<field>: <reason> | <next step>' error string, or None if valid.
+    """
+    if not isinstance(proposal, ActionProposal):
+        return "proposal: invalid object | emit a valid JSON proposal object."
+    if proposal.action_type in {ActionType.VERIFICATION, ActionType.EXPLOIT}:
+        raw_vuln_id = str(getattr(proposal, "vuln_id", "") or "").strip().lower()
+        raw_vuln_class = getattr(proposal, "vuln_class", VulnClass.NONE)
+        if raw_vuln_id in {"", "none", "vulnclass.none"} and raw_vuln_class == VulnClass.NONE:
+            return (
+                "vuln_id/vulnerability_class: required for "
+                f"{proposal.action_type.value} | provide a specific target vulnerability class."
+            )
+    if proposal.action_type in {ActionType.VERIFICATION, ActionType.EXPLOIT}:
+        if not proposal.cited_evidence_ids:
+            return (
+                "cited_evidence_ids: required for "
+                f"{proposal.action_type.value} | cite a real ev-* baseline ID."
+            )
+    if proposal.param_location == ParamLocation.HEADER:
+        name = (proposal.parameter or "").strip().lower()
+        if not name or name in _PROHIBITED_HEADERS:
+            return (
+                "parameter (header): missing or protected transport/routing header | "
+                "omit custom headers or use query/json_body/form/path."
+            )
+        if allowed_header_names is not None and name not in allowed_header_names:
+            return (
+                f"parameter (header): '{name}' is not allowed for this target | "
+                "omit custom headers or choose an allowed header."
+            )
+    return None
+
+
+def extract_passive_same_origin_routes(
+    records: List[EvidenceRecord],
+    profile: Optional[TargetProfile] = None,
+    *,
+    max_routes: int = 24,
+) -> List[str]:
+    """Extract unique, capped, strictly same-origin candidate routes from fetched responses.
+
+    Covers HTML links/forms, robots.txt entries, and conservative relative API/route literals
+    from same-origin JS bundles. Never executes anything automatically.
+    """
+    if not records or max_routes <= 0:
+        return []
+    base_url = getattr(profile, "base_url", "") if profile else ""
+    base_parsed = urlparse(base_url) if base_url else None
+    base_origin = (base_parsed.scheme.lower(), base_parsed.netloc.lower()) if base_parsed and base_parsed.netloc else None
+    base_host = base_parsed.netloc.lower() if base_parsed else ""
+
+    routes: List[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        if len(routes) >= max_routes:
+            return
+        val = (raw or "").strip()
+        if not val or val.startswith(("//", "data:", "javascript:", "mailto:", "tel:", "vbscript:", "#")):
+            return
+        parsed = urlparse(val)
+        if parsed.scheme or parsed.netloc:
+            if not base_origin:
+                return
+            if (parsed.scheme.lower(), parsed.netloc.lower()) != base_origin:
+                return
+            path = parsed.path or "/"
+        else:
+            if not val.startswith("/"):
+                return
+            path = parsed.path or "/"
+        if len(path) > 120 or any(ord(ch) < 33 or ord(ch) == 127 for ch in path):
+            return
+        if path in seen:
+            return
+        seen.add(path)
+        routes.append(path)
+
+    js_route_re = re.compile(
+        r"""["'](/(?:api|rest|graphql|v[1-9]|auth|admin|users?|search|login|logout|account|profile|orders?|products?|items?|files?|uploads?|download|config|health|status)[A-Za-z0-9_./:-]{0,80})["']""",
+        re.IGNORECASE,
+    )
+    robots_re = re.compile(r"^\s*(?:disallow|allow)\s*:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+
+    for rec in records:
+        if len(routes) >= max_routes:
+            break
+        snippet = str(getattr(rec, "response_snippet", "") or "")
+        if not snippet:
+            continue
+        endpoint_path = (urlparse(getattr(rec, "endpoint", "") or "").path or "").lower()
+        ct = (getattr(rec, "content_type", "") or "").split(";", 1)[0].strip().lower()
+
+        if endpoint_path.endswith("/robots.txt"):
+            for match in robots_re.findall(snippet[:8000]):
+                _add(match)
+        elif "html" in ct or (not ct and snippet.lstrip().startswith("<")):
+            parser = _ClueHTMLParser(base_host)
+            try:
+                parser.feed(snippet[:8000])
+                parser.close()
+            except Exception:
+                pass
+            for ref in parser.links:
+                _add(ref)
+            for form_entry in parser.forms:
+                parts = form_entry.split(" ", 1)
+                if len(parts) == 2:
+                    _add(parts[1])
+            for ref in parser.scripts:
+                _add(ref)
+        elif "javascript" in ct or endpoint_path.endswith(".js"):
+            for match in js_route_re.findall(snippet[:16000]):
+                _add(match)
+
+    return routes
+
+
 _SAFE_CLUE_HEADERS = (
     "server",
     "x-powered-by",
@@ -649,6 +782,9 @@ class ReasoningPromptBuilder:
             "_sentinelgate_operator_focus", None
         )
         operator_task = context_memory.pop("_sentinelgate_operator_task", None)
+        rehydrated_evidence = context_memory.pop("_sentinelgate_rehydrated_evidence", None)
+        blocked_index = context_memory.pop("_sentinelgate_blocked_index", None)
+        exhausted_surfaces = context_memory.pop("_sentinelgate_exhausted_surfaces", None)
         context_memory.pop("_sentinelgate_known_evidence_ids", None)
         assessment_context = context_memory.pop(
             "_sentinelgate_assessment", None
@@ -692,6 +828,15 @@ class ReasoningPromptBuilder:
         scoped = _scoped_evidence(context_evidence, profile)
         evidence_omitted_by_count = len(scoped) > max_records
         context_evidence = scoped[-max_records:]
+        # Phase 4b: Pin any rehydrated omitted evidence records into this turn's prompt packet.
+        if isinstance(rehydrated_evidence, list) and rehydrated_evidence:
+            present_ids = {r.evidence_id for r in context_evidence}
+            pinned = [
+                r for r in _scoped_evidence(rehydrated_evidence, profile)
+                if r.evidence_id not in present_ids
+            ]
+            if pinned:
+                context_evidence = pinned + context_evidence
         base_url = profile.base_url
 
         family_records: Dict[str, List[EvidenceRecord]] = {}
@@ -1044,6 +1189,50 @@ class ReasoningPromptBuilder:
                     "stop guessing frontend paths; pivot to scripts, API endpoints, parameters, "
                     "forms, auth/error clues, or RESPOND."
                 )
+            # Phase 4: Truncation-resistant State Index (prioritizes tagged and unique baselines).
+            endpoint_best: Dict[Tuple[str, str], EvidenceRecord] = {}
+            tested_tuples: List[str] = []
+            seen_tested: set[Tuple[str, str, str]] = set()
+            for rec in scoped:
+                m = (rec.http_method or "GET").upper()
+                p = urlparse(rec.endpoint or "").path or "/"
+                param = (rec.parameter or "").strip()
+                tkey = (m, p, param)
+                if tkey not in seen_tested:
+                    seen_tested.add(tkey)
+                    tested_tuples.append(f"{m} {p}({param or '-'})")
+                ekey = (m, p)
+                prev = endpoint_best.get(ekey)
+                if prev is None or (len(rec.all_tags()) > len(prev.all_tags())):
+                    endpoint_best[ekey] = rec
+            prioritized = sorted(
+                endpoint_best.values(),
+                key=lambda r: (len(r.all_tags()), r.status_code or 0),
+                reverse=True,
+            )[:12]
+            idx_entries = []
+            for r in prioritized:
+                p = urlparse(r.endpoint or "").path or "/"
+                m = (r.http_method or "GET").upper()
+                tags = ",".join(sorted(r.all_tags())) or "-"
+                idx_entries.append(f"{r.evidence_id}:{m} {p}->{r.status_code}[{tags}]")
+            if idx_entries:
+                guidance_lines.append("State index (pinned): " + "; ".join(idx_entries))
+            if tested_tuples:
+                guidance_lines.append("Tested (method path(param)): " + "; ".join(tested_tuples[-16:]))
+            candidate_routes = extract_passive_same_origin_routes(scoped, profile, max_routes=16)
+            if candidate_routes:
+                guidance_lines.append(
+                    "Passive candidate routes (unverified, same-origin): "
+                    + ", ".join(candidate_routes)
+                )
+        if isinstance(blocked_index, list) and blocked_index:
+            guidance_lines.append("Blocked surfaces: " + "; ".join(str(x)[:80] for x in blocked_index[-8:]))
+        if isinstance(exhausted_surfaces, list) and exhausted_surfaces:
+            guidance_lines.append(
+                "EXHAUSTED SURFACES (pivot away or emit RESPOND): "
+                + ", ".join(str(x)[:64] for x in exhausted_surfaces[-6:])
+            )
         # Advisory evidence-driven stage progression hint (read-only).
         if not scoped:
             stage_hint = "RECON (collect baseline, headers, tech stack, metadata, JS/link clues)"

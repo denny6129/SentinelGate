@@ -102,29 +102,48 @@ manual recovery, coverage limits, and Windows verification.
 
 ## Running Tests
 
-Set `SG_REQUIRE_RELEASE_CHECKS=1` to fail SARIF validation when the test dependencies `jsonschema` or `sarif-tools` are missing. Otherwise pytest skips the affected checks.
+`tests/__init__.py` automatically isolates `SENTINELGATE_CONFIG_DIR`, `AUDIT_LOG_DIR`, and `LLM_PROVIDER_MODE=mock` in a temporary directory, so from an active virtual environment you can run the offline suite directly:
 
-From the repository root with the virtual environment active, isolate test state and run the full suite or just the governance and reporting tests.
+```sh
+python -m pytest -q
+```
+
+For release checks, set `SG_REQUIRE_RELEASE_CHECKS=1` so missing `jsonschema` or `sarif-tools` fails SARIF validation instead of skipping it.
+
+**Windows PowerShell** (uses a short `--basetemp` path to avoid Windows `MAX_PATH` limits and shared-temp permission errors):
 
 ```powershell
-$state = Join-Path $env:TEMP ("sentinelgate-tests-" + [guid]::NewGuid())
-$env:SENTINELGATE_CONFIG_DIR = Join-Path $state "config"
-$env:AUDIT_LOG_DIR = Join-Path $state "audit"
-New-Item -ItemType Directory -Force $env:SENTINELGATE_CONFIG_DIR | Out-Null
+$state = "C:\sg-t"
+Remove-Item -Recurse -Force $state -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$state\cfg","$state\aud" | Out-Null
+$env:SENTINELGATE_CONFIG_DIR = "$state\cfg"
+$env:AUDIT_LOG_DIR = "$state\aud"
 $env:SG_REQUIRE_RELEASE_CHECKS = "1"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:LLM_PROVIDER_MODE = "mock"
-python -m pytest -q -ra --tb=short -p no:cacheprovider --basetemp (Join-Path $state "pytest")
-python -m pytest -q tests/test_release_governance.py -p no:cacheprovider
+python -m pytest -q -rs --tb=short -p no:cacheprovider --basetemp "$state\p"
+python -m pytest -q tests/test_release_governance.py -p no:cacheprovider --basetemp "$state\p"
+Remove-Item -Recurse -Force $state -ErrorAction SilentlyContinue
+Remove-Item Env:SENTINELGATE_CONFIG_DIR,Env:AUDIT_LOG_DIR,Env:SG_REQUIRE_RELEASE_CHECKS,Env:PYTHONDONTWRITEBYTECODE,Env:LLM_PROVIDER_MODE -ErrorAction SilentlyContinue
+```
+
+**Linux and macOS:**
+
+```sh
+SG_REQUIRE_RELEASE_CHECKS=1 PYTHONDONTWRITEBYTECODE=1 \
+  python -m pytest -q -rs --tb=short -p no:cacheprovider
 ```
 
 The FastAPI/OpenAPI API version is `1.0.0`; that is independent of the
 SentinelGate package release version `0.1.0rc7`.
 
-Optional integrations are disabled by default. Examples follow. Set the corresponding environment variable before running pytest.
+Optional integrations are disabled by default (remaining skips on unprivileged Windows come from symlink privileges and `MAX_PATH` fixtures). Set the corresponding environment variable before running pytest:
 
-- `SG_DOCKER_TESTS=1` enables Docker checks and requires a running Docker engine.
-- `SG_GROQ_TEST=1` enables live Groq tests. These require provider credentials and may incur API charges.
+- `SG_DOCKER_TESTS=1` enables Docker API checks (requires a running Docker engine).
+- `SG_DOCKER_RECON=1` runs a live reconnaissance request against Juice Shop.
+- `SG_VERIFY_DOCKER_ISOLATION=1` inspects the running Docker lab.
+- `SG_GROQ_TEST=1` enables live Groq tests (requires provider credentials and may incur API charges).
+- `SG_LIVE_CAPTURE_REVIEW=1` (with `SG_CAPTURE_PROVIDER`) runs live-provider capture review inference.
 
 ## Disclaimer
 

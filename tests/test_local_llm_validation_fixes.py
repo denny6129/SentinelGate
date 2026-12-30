@@ -465,7 +465,7 @@ def test_operator_task_preview_not_truncated_under_budget():
 
     source = Path("sentinelgate/autonomous_runner.py").read_text(encoding="utf-8")
     assert 'max(MAX_TASK_PROMPT_CHARS + 200, 1200)' in source
-    assert "MAX_TASK_PROMPT_CHARS = 1000" in source
+    assert "MAX_TASK_PROMPT_CHARS = 4000" in source
 
 
 def test_supervised_html_terminal_unlock_and_severity_ui():

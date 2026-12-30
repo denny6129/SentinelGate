@@ -858,6 +858,7 @@ class PipelineMediator:
             severity=finding_map[2] if finding_map else None,
             remediation=finding_map[3] if finding_map else None,
             auth_role=proposal.auth_role,
+            action_type=proposal.action_type.value,
         )
 
         # Save a compact record for the next LLM turn and the complete outcome for audit.
@@ -891,6 +892,7 @@ class PipelineMediator:
             "truncated": truncated,
             "content_sha256": exec_result.get("content_sha256"),
             "param_location": proposal.param_location.value,
+            "action_type": proposal.action_type.value,
             "vuln_id": proposal.vuln_id,
             "wstg_category": evidence_record.wstg_category,
             "cwe_id": evidence_record.cwe_id,

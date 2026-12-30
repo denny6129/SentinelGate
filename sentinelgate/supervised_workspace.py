@@ -3554,6 +3554,32 @@ def mount_supervised_workspace(app, broker, guard, *, supervisor=None):
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post("/api/v1/supervisor/duplicate-action-suppression")
+    def update_duplicate_action_suppression(request: Request, body: object = Body(...)):
+        guard_change(request)
+        if (
+            type(body) is not dict
+            or set(body) != {"enabled"}
+            or type(body["enabled"]) is not bool
+        ):
+            raise HTTPException(400, detail={"code": "INVALID_DEDUP_SETTING"})
+        with supervisor_lock:
+            require_mutable_session()
+            runner = supervisor_runner
+            if runner is None:
+                raise HTTPException(404, detail={"code": "SUPERVISOR_NOT_STARTED"})
+            runner.set_duplicate_action_suppression(body["enabled"])
+            gate_cfg = getattr(getattr(runner.mediator, "gate_pipeline", None), "config", None)
+            max_reruns = int(getattr(gate_cfg, "max_duplicate_reruns", 2))
+        return JSONResponse(
+            {
+                "ok": True,
+                "duplicate_action_suppression": runner.duplicate_action_suppression,
+                "max_duplicate_reruns": max_reruns,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/v1/supervisor/continue")
     def continue_supervisor(request: Request, body: object = Body(...)):
         nonlocal supervisor_thread

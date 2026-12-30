@@ -49,6 +49,8 @@ class GatePolicyConfig:
     target_id: str = DEFAULT_TARGET_ID
     authorized: bool = True
     policy_mode: str = GatePolicyMode.BALANCED.value
+    duplicate_action_suppression: bool = True
+    max_duplicate_reruns: int = 2
 
     def __post_init__(self):
         if (not isinstance(self.policy_mode, str)
@@ -86,6 +88,8 @@ class ValidationEnvelope:
     failed_stage: Optional[str] = None
     failure_reason: str = ""
     active_stage: AssessmentStage = AssessmentStage.CONTROL_VERIFICATION
+    duplicate_action_suppression: bool = True
+    max_duplicate_reruns: int = 2
 
     # Keeping successful steps is useful when someone needs to explain why a probe was permitted, not only why others failed.
     def record_pass(self, filter_name: str, detail: str, duration_ms: float) -> FilterStepTrace:
@@ -351,25 +355,51 @@ class DuplicateActionSuppressionFilter(GateFilterHandler):
         ):
             return True, "High 4xx/5xx streak detected; supervisor review is required."
 
-        if fp in envelope.executed_fingerprints:
-            return False, f"Duplicate action blocked (fingerprint {fp} already ran in this session)."
-
-        # Fingerprints catch duplicates from the current run.
-        # We also compare the stored request details in case the process restarted or records were loaded from disk.
         target_path = urlsplit(prop.target_url).path.rstrip("/") or "/"
+        matching_records = []
         for rec in envelope.store_records:
             rec_path = urlsplit(rec.endpoint).path.rstrip("/") or "/"
+            rec_action_type = getattr(rec, "action_type", None)
             if (
                 rec_path == target_path
                 and rec.http_method.upper() == prop.http_method.upper()
                 and rec.parameter == prop.parameter
                 and rec.payload_sent == prop.payload
                 and rec.target_id == (prop.target_id or envelope.active_target_id)
-            ):
-                return False, (
-                    f"Redundant action: payload '{prop.payload}' was already tested on "
-                    f"'{target_path}' (see evidence {rec.evidence_id})."
+                and (
+                    rec_action_type is None
+                    or rec_action_type.upper() == prop.action_type.value
                 )
+            ):
+                matching_records.append(rec)
+
+        if not envelope.duplicate_action_suppression:
+            cap = max(1, int(envelope.max_duplicate_reruns or 2))
+            if matching_records:
+                if len(matching_records) >= cap:
+                    prior_id = matching_records[-1].evidence_id
+                    return False, (
+                        f"Duplicate re-run cap reached ({len(matching_records)}/{cap}) for "
+                        f"'{target_path}' (prior {prior_id}) | pivot to a different endpoint, param, or payload."
+                    )
+                return True, (
+                    f"Replay permitted (dedup OFF, {len(matching_records) + 1}/{cap}): "
+                    f"replay of {matching_records[0].evidence_id}."
+                )
+            return True, f"Action fingerprint {fp} is new."
+
+        if matching_records:
+            prior_id = matching_records[-1].evidence_id
+            return False, (
+                f"Already recorded as {prior_id} on '{target_path}' | "
+                f"use {prior_id} or test a different surface."
+            )
+
+        if fp in envelope.executed_fingerprints:
+            return False, (
+                f"Duplicate action blocked (fingerprint {fp} already ran in this session) | "
+                "change method, path, param, or payload."
+            )
 
         return True, f"Action fingerprint {fp} is new."
 
@@ -647,6 +677,12 @@ class VerificationGatePipeline:
             active_target_id=self.config.target_id,
             active_stage=active_stage,
             executed_fingerprints=self._executed_fingerprints,
+            duplicate_action_suppression=bool(
+                getattr(self.config, "duplicate_action_suppression", True)
+            ),
+            max_duplicate_reruns=int(
+                getattr(self.config, "max_duplicate_reruns", 2)
+            ),
         )
         verdict = self._head_filter.handle(envelope, self._observers)
 

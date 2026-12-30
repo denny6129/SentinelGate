@@ -439,7 +439,7 @@ complete isolated release regression and release-artifact checks:
 
 ```powershell
 python -m pip install -r requirements.txt
-$state = Join-Path $env:TEMP ("sentinelgate-release-" + [guid]::NewGuid())
+$state = "C:\sg-t"
 $env:SENTINELGATE_CONFIG_DIR = Join-Path $state "config"
 $env:AUDIT_LOG_DIR = Join-Path $state "audit"
 New-Item -ItemType Directory -Force $env:SENTINELGATE_CONFIG_DIR | Out-Null

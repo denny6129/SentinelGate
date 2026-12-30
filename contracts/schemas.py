@@ -1238,6 +1238,7 @@ class EvidenceRecord:
     content_sha256: Optional[str] = None
     evidence_provenance: str = "UNKNOWN_LEGACY"
     auth_role: Optional[str] = None
+    action_type: Optional[str] = None
     retained_content_sha256: Optional[str] = None
     content_type: Optional[str] = None
 
@@ -1281,6 +1282,11 @@ class EvidenceRecord:
             or len(self.auth_role) > 128
         ):
             raise ValueError("Invalid evidence role")
+        if self.action_type is not None and (
+            type(self.action_type) is not str or not self.action_type.strip()
+            or len(self.action_type) > 64
+        ):
+            raise ValueError("Invalid evidence action_type")
         if self.content_type is not None:
             sanitized_ct = sanitize_content_type(self.content_type)
             if sanitized_ct is None or len(self.content_type) > 128:
@@ -1830,6 +1836,7 @@ class ActionProposal:
         canonical_url = f"{parsed.scheme.lower()}://{host}:{port}{parsed.path or '/'}?{query}"
         canonical_fields = {
             "target_id": self.target_id,
+            "action_type": self.action_type.value,
             "method": self.http_method.upper(),
             "url": canonical_url,
             "location": self.param_location.value,
