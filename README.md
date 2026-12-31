@@ -5,7 +5,10 @@
 ![OWASP WSTG v4.2](https://img.shields.io/badge/OWASP_WSTG-v4.2-253E81)
 ![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-6554C0)
 
-SentinelGate is a local-first, human-in-the-loop workspace for security governance and compliance reporting. Its FastAPI dashboard lets reviewers set policy, approve AI proposals, and trace verified findings back to evidence and OWASP Web Security Testing Guide (WSTG) v4.2 controls.
+SentinelGate is human-in-the-loop workspace for AI-assisted web security pentesting. It places a 5-stage deterministic policy gate between the LLM and live HTTP requests—checking syntax, authorized scope, duplicate actions, evidence citations, and vulnerability-specific rules—and requires step-by-step human approval by default before anything runs.
+
+Its FastAPI dashboard works with local or cloud models (Ollama, LM Studio, or OpenAI-compatible APIs), keeps AI suggestions strictly unverified until reviewed against recorded evidence, and exports snapshots as OWASP WSTG v4.2 HTML/JSON reports alongside verified-only SARIF 2.1.0 findings.
+
 
 ## Features
 
